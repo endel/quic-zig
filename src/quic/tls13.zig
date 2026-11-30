@@ -511,7 +511,7 @@ pub fn parseCertificateRequest(body: []const u8) error{ DecodeError, MissingExte
         pos += len;
         if (kind == @backingInt(tls.ExtensionType.signature_algorithms)) {
             if (sig_algs != null) return error.IllegalParameter;
-            if (data.len < 2 or readU16(data) + 2 != data.len or data.len % 2 != 0) return error.DecodeError;
+            if (data.len < 2 or @as(usize, readU16(data)) + 2 != data.len or data.len % 2 != 0) return error.DecodeError;
             sig_algs = data[2..];
         }
     }
@@ -2410,6 +2410,7 @@ pub const Tls13Handshake = struct {
 
         const session_id_len = body[pos];
         pos += 1;
+        if (session_id_len > body.len - pos) return error.DecodeError;
         // Save peer's legacy_session_id for ServerHello echo (RFC 8446 §4.1.3)
         if (session_id_len > 0 and session_id_len <= 32) {
             self.peer_session_id_len = session_id_len;
@@ -2539,7 +2540,7 @@ pub const Tls13Handshake = struct {
         const elen = data.len;
         // Parse client's ALPN list and try to match with our configured ALPNs
         if (elen >= 2) {
-            const list_len = readU16(data);
+            const list_len: usize = readU16(data);
             var alpn_pos: usize = 2;
             var matched = false;
             while (alpn_pos < 2 + list_len and alpn_pos + 1 <= elen) {
@@ -3114,7 +3115,7 @@ pub const Tls13Handshake = struct {
         if (psk_ext_len < 6) return null;
 
         // Parse identities list
-        const identities_len = readU16(psk_data[0..]);
+        const identities_len: usize = readU16(psk_data[0..]);
         if (2 + identities_len > psk_ext_len) return null;
 
         // Parse first identity
@@ -4736,6 +4737,39 @@ test "loopback PSK resumption: two handshakes with session ticket" {
         &client2.key_schedule.server_app_traffic_secret,
         &server2.key_schedule.server_app_traffic_secret,
     );
+}
+
+test "server: a ClientHello that ends inside its session id is a decode error" {
+    var server = Tls13Handshake.initServer(.{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = &[_][]const u8{"h3"},
+    }, .{});
+    // legacy_version, random, then a 32-byte session id that is not there.
+    const hello = [_]u8{ @backingInt(tls.HandshakeType.client_hello), 0, 0, 35 } ++
+        @as([34]u8, @splat(0)) ++ [_]u8{32};
+    server.provideData(&hello);
+    try std.testing.expectError(error.DecodeError, server.step());
+}
+
+test "server: an ALPN or pre_shared_key list length near 0xFFFF does not overflow" {
+    var server = Tls13Handshake.initServer(.{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = &[_][]const u8{"h3"},
+    }, .{});
+    for ([_]u8{ 0xfe, 0xff }) |low| {
+        try server.serverProcessClientHelloAlpn(&.{ 0xff, low, 2, 'h', '3' });
+        try std.testing.expectEqualStrings("h3", server.selected_alpn[0..server.selected_alpn_len]);
+        try std.testing.expect(Tls13Handshake.tryProcessPskParse(&.{ 0xff, low, 0, 0, 0, 0 }) == null);
+    }
+}
+
+test "client: a CertificateRequest signature list length near 0xFFFF is a decode error" {
+    for ([_]u8{ 0xfe, 0xff }) |low| {
+        const body = [_]u8{ 0, 0, 6, 0, 13, 0, 2, 0xff, low };
+        try std.testing.expectError(error.DecodeError, parseCertificateRequest(&body));
+    }
 }
 
 test "server: a PSK identity longer than any ticket we issue falls back to a full handshake" {
