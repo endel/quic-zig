@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 const sys = @import("../sys.zig");
 const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
@@ -20,7 +21,7 @@ pub const QlogWriter = struct {
     /// No-op where there is no filesystem (ESP-IDF): call sites keep their
     /// `if (conn.qlog_writer) |*ql|` shape, the writer just never exists.
     fn emit(self: *Self, bytes: []const u8) void {
-        self.file.writeAll(bytes) catch {};
+        self.file.writeAll(bytes) catch {}; // best effort: a trace never fails its connection
     }
 
     pub fn init(dir_path: []const u8, odcid: []const u8, is_server: bool) ?Self {
@@ -49,6 +50,7 @@ pub const QlogWriter = struct {
         const suffix = if (is_server) "_server.sqlog" else "_client.sqlog";
         @memcpy(path_buf[pos..][0..suffix.len], suffix);
         pos += suffix.len;
+        assert(pos <= path_buf.len);
 
         // Named after an ODCID the client chose: never someone else's file.
         const file = sys.createFileNew(path_buf[0..pos]) catch return null;
@@ -96,6 +98,7 @@ pub const QlogWriter = struct {
         const tail = "\"}}}\n";
         @memcpy(buf[pos..][0..tail.len], tail);
         pos += tail.len;
+        assert(pos <= buf.len);
 
         self.emit(buf[0..pos]);
     }
@@ -108,6 +111,7 @@ pub const QlogWriter = struct {
     }
 
     // ── Event writers ────────────────────────────────────────────────────
+    // An event too long for its buffer is left out of the trace (`catch return`).
 
     pub fn connectionStarted(self: *Self, now: i64) void {
         var buf: [256]u8 = undefined;
@@ -253,6 +257,7 @@ pub const QlogWriter = struct {
             const rest = self.out[@min(self.pos, self.out.len)..];
             const wrote = std.fmt.bufPrint(rest, fmt, args) catch return;
             self.pos += wrote.len;
+            assert(self.pos <= self.out.len);
         }
     };
 
@@ -268,11 +273,13 @@ pub const QlogWriter = struct {
             const written = serializeFrame(f, out[pos..]);
             if (written == 0) continue;
             pos += written;
+            assert(pos <= out.len);
             first = false;
         }
         return pos;
     }
 
+    /// 0 when the frame does not fit `out`: it is left out of the trace.
     pub fn serializeFrame(f: Frame, out: []u8) usize {
         const result: []u8 = switch (f) {
             .padding => |len| std.fmt.bufPrint(out, "{{\"frame_type\":\"padding\",\"length\":{d}}}", .{len}) catch return 0,
@@ -319,6 +326,9 @@ pub const QlogWriter = struct {
 
     fn serializeAckRanges(largest_ack: u64, first_range: u64, ranges: []const frame_mod.AckRange, out: []u8) usize {
         var pos: usize = 0;
+        assert(out.len >= 20);
+        // Frame parsing rejects a first range reaching below zero.
+        assert(first_range <= largest_ack);
         const lo = largest_ack - first_range;
         if (lo == largest_ack) {
             const r = std.fmt.bufPrint(out[pos..], "[{d}]", .{largest_ack}) catch return pos;

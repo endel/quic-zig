@@ -12,6 +12,7 @@ const std = @import("std");
 const sys = @import("../sys.zig");
 const xev_backend = @import("../xev_backend.zig");
 const xev = xev_backend.xev;
+const assert = std.debug.assert;
 
 pub fn nowMs() i64 {
     return @divTrunc(sys.nanoTimestamp(), std.time.ns_per_ms);
@@ -87,6 +88,8 @@ pub const Timers = struct {
     pub fn set(self: *Timers, d: *Deadline, ms: u32) void {
         d.at_ms = nowMs() + ms;
         if (d.state != .armed) {
+            assert(d.prev == null);
+            assert(d.next == null);
             d.state = .armed;
             d.prev = null;
             d.next = self.head;
@@ -109,6 +112,8 @@ pub const Timers = struct {
     }
 
     fn unlink(self: *Timers, d: *Deadline) void {
+        assert(d.state == .armed);
+        if (d.prev == null) assert(self.head == d);
         if (d.prev) |p| p.next = d.next else self.head = d.next;
         if (d.next) |n| n.prev = d.prev;
         d.prev = null;
@@ -121,6 +126,7 @@ pub const Timers = struct {
         if (d.queued) return;
         d.queued = true;
         d.next = null;
+        if (self.deferred_tail == null) assert(self.deferred_head == null);
         if (self.deferred_tail) |t| t.next = d else self.deferred_head = d;
         self.deferred_tail = d;
         if (!self.defer_armed) {
@@ -137,6 +143,7 @@ pub const Timers = struct {
         self.deferred_tail = null;
         while (d) |cur| {
             d = cur.next;
+            assert(cur.queued);
             cur.queued = false;
             cur.next = null;
             cur.callback(cur);
@@ -144,7 +151,7 @@ pub const Timers = struct {
     }
 
     fn onDefer(ud: ?*Timers, _: *xev.Loop, _: *xev.Completion, r: xev.Timer.RunError!void) xev.CallbackAction {
-        _ = r catch {};
+        _ = r catch {}; // cancelled or not, what was deferred still has to run
         const self = ud.?;
         self.defer_armed = false;
         // Callbacks may queue more; those run on the next round.
@@ -187,6 +194,8 @@ pub const Timers = struct {
             expired = cur.fire_next;
             cur.fire_next = null;
             if (cur.state != .firing) continue;
+            assert(cur.prev == null);
+            assert(cur.next == null);
             cur.state = .idle;
             cur.callback(cur);
         }

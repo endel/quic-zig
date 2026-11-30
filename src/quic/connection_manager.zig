@@ -1,6 +1,7 @@
 const std = @import("std");
 const sys = @import("../sys.zig");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const posix = std.posix;
 const io = @import("../io_compat.zig");
 
@@ -29,6 +30,7 @@ pub const CidKey = struct {
     }
 
     pub fn getSlice(self: *const CidKey) []const u8 {
+        assert(self.len <= self.buf.len);
         return self.buf[0..self.len];
     }
 };
@@ -229,6 +231,7 @@ pub const ConnEntry = struct {
     }
 
     fn removeRegisteredCid(self: *ConnEntry, key: CidKey) void {
+        assert(self.registered_cid_count <= self.registered_cids.len);
         var i: usize = 0;
         while (i < self.registered_cid_count) {
             if (CidKeyContext.eql(.{}, self.registered_cids[i], key)) {
@@ -246,6 +249,25 @@ pub const ConnEntry = struct {
 };
 
 const no_slot = std.math.maxInt(u32);
+
+comptime {
+    // The entry's counts of both are u8, and it mirrors a pool slot for slot.
+    assert(connection.LocalCidPool.MAX_POOL_SIZE <= std.math.maxInt(u8));
+    const peer_slots = fieldLen(connection.ConnectionIdPool, "entries");
+    const local_slots = fieldLen(connection.LocalCidPool, "entries");
+    assert(fieldLen(ConnEntry, "reset_keys") >= peer_slots);
+    assert(fieldLen(ConnEntry, "registered_cids") == local_slots);
+    // A ServerId, and `foreign_id`, hold any id a QUIC-LB config can name.
+    const id_len = fieldLen(ServerId, "bytes");
+    assert(id_len == fieldLen(quic_lb.Config, "server_id"));
+    assert(id_len == fieldLen(ConnectionManager, "foreign_id"));
+    assert(id_len >= std.math.maxInt(@FieldType(quic_lb.Config, "server_id_len")));
+}
+
+/// Length of the array field `name` of `T`.
+fn fieldLen(comptime T: type, comptime name: []const u8) usize {
+    return @as(@FieldType(T, name), undefined).len;
+}
 
 const Timer = struct { at: i64, entry: *ConnEntry };
 
@@ -359,7 +381,7 @@ const SpinLock = struct {
         var spins: u32 = 0;
         while (self.held.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
             spins += 1;
-            // Its holder may have been preempted.
+            // Its holder may have been preempted; a failed yield spins on.
             if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
@@ -619,6 +641,7 @@ pub const ConnectionManager = struct {
     }
 
     fn dropResetKeys(self: *ConnectionManager, entry: *ConnEntry) void {
+        assert(entry.reset_key_count <= entry.reset_keys.len);
         for (entry.reset_keys[0..entry.reset_key_count]) |k| {
             if (self.reset_token_map.get(k)) |owner| {
                 if (owner == entry) _ = self.reset_token_map.remove(k);
@@ -633,7 +656,7 @@ pub const ConnectionManager = struct {
     /// free count, so a long-running server's maps never grow past them;
     /// they fill with tombstones, and every packet's lookup probes through
     /// them. O(1) per removal, amortised.
-    fn noteRemovals(self: *ConnectionManager, n: usize) void {
+    fn noteRemovals(self: *ConnectionManager, n: u32) void {
         self.removed_since_rehash += n;
         const capacity = self.cid_map.capacity() + self.reset_token_map.capacity() + self.source_handshakes.capacity();
         if (self.removed_since_rehash <= capacity / 4) return;
@@ -649,9 +672,11 @@ pub const ConnectionManager = struct {
         if (entry.reset_pool_gen == pool.generation) return;
         entry.reset_pool_gen = pool.generation;
         self.dropResetKeys(entry);
+        assert(entry.reset_key_count == 0);
         for (&pool.entries) |*e| {
             if (!e.occupied) continue;
             const key = self.resetKey(&e.stateless_reset_token);
+            // Unmapped, a reset bearing it goes unrecognised: the idle timeout ends it.
             self.reset_token_map.put(self.allocator, key, entry) catch continue;
             entry.reset_keys[entry.reset_key_count] = key;
             entry.reset_key_count += 1;
@@ -683,18 +708,7 @@ pub const ConnectionManager = struct {
         }
         // No Retry is left to ask of a proven address: this is its bound.
         const source: ?SourceKey = if (odcid != null) sourceKey(&remote) else null;
-        if (source) |s| {
-            if ((self.source_handshakes.get(s) orelse 0) >= self.max_handshakes_per_source) return error.SourceBusy;
-            try self.source_handshakes.ensureUnusedCapacity(1);
-        }
-        try self.entries.ensureUnusedCapacity(self.allocator, 1);
-        try self.dead_entries.ensureTotalCapacity(
-            self.allocator,
-            self.entries.items.len + self.dead_entries.items.len + 1,
-        );
-        // Each holds a live entry at most once, so neither has to grow later.
-        try self.to_visit.ensureTotalCapacity(self.allocator, self.entries.items.len + 1);
-        try self.timers.ensureTotalCapacity(self.allocator, self.entries.items.len + 1);
+        try self.acceptConnectionReserve(source);
 
         // Heap-allocate Connection, then build it in place: the by-value
         // accept() would stage all ~185 KB on the stack first.
@@ -724,6 +738,7 @@ pub const ConnectionManager = struct {
         const scid_key = CidKey.fromSlice(conn.scid[0..conn.scid_len]);
         try self.cid_map.put(scid_key, entry);
         entry.addRegisteredCid(scid_key);
+        assert(entry.registered_cid_count == 1);
         errdefer _ = self.cid_map.remove(scid_key);
 
         // Also register the client's initial DCID so retransmitted Initials route correctly
@@ -734,6 +749,7 @@ pub const ConnectionManager = struct {
         self.entries.appendAssumeCapacity(entry);
         entry.mgr = self;
         entry.mark(true);
+        assert(entry.queued);
         entry.handshaking = true;
         self.handshakes += 1;
         if (source) |s| {
@@ -743,6 +759,27 @@ pub const ConnectionManager = struct {
         }
 
         return entry;
+    }
+
+    /// Room for one more entry everywhere a live one is held, and for
+    /// `source`'s count, so that nothing after it in `acceptConnection`, nor
+    /// the entry's removal, has to allocate for them.
+    fn acceptConnectionReserve(self: *ConnectionManager, source: ?SourceKey) !void {
+        if (source) |s| {
+            if ((self.source_handshakes.get(s) orelse 0) >= self.max_handshakes_per_source) return error.SourceBusy;
+            try self.source_handshakes.ensureUnusedCapacity(1);
+        }
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        try self.dead_entries.ensureTotalCapacity(
+            self.allocator,
+            self.entries.items.len + self.dead_entries.items.len + 1,
+        );
+        // Each holds a live entry at most once, so neither has to grow later.
+        try self.to_visit.ensureTotalCapacity(self.allocator, self.entries.items.len + 1);
+        try self.timers.ensureTotalCapacity(self.allocator, self.entries.items.len + 1);
+        assert(self.entries.capacity > self.entries.items.len);
+        assert(self.to_visit.capacity > self.entries.items.len);
+        assert(self.timers.capacity > self.entries.items.len);
     }
 
     /// Synchronize the CID routing map with the connection's LocalCidPool.
@@ -758,8 +795,9 @@ pub const ConnectionManager = struct {
         const pool = &entry.conn.local_cid_pool;
         if (entry.cid_pool_gen == pool.generation) return;
 
-        var removed: usize = 0;
+        var removed: u32 = 0;
         var i: usize = 0;
+        // Each turn passes a CID or removes one.
         while (i < entry.registered_cid_count) {
             const key = entry.registered_cids[i];
             if (poolHasActive(pool, key)) {
@@ -772,7 +810,7 @@ pub const ConnectionManager = struct {
             removed += 1;
         }
 
-        var unrouted: usize = 0;
+        var unrouted: u32 = 0;
         for (&pool.entries) |*cid_entry| {
             if (!cid_entry.occupied or cid_entry.retired or cid_entry.cid_len == 0) continue;
             const key = CidKey.fromSlice(cid_entry.getCid());
@@ -842,6 +880,8 @@ pub const ConnectionManager = struct {
             entry.queued = false;
         }
         self.setDeadline(entry, null);
+        assert(entry.timer_slot == no_slot);
+        assert(!entry.handshaking);
         entry.mgr = null;
 
         // Swap-remove from entries list
@@ -918,7 +958,7 @@ pub const ConnectionManager = struct {
         }
         for (keys) |key| self.unrouteCid(key, entry);
         if (entry.initial_dcid.len > 0) self.unrouteCid(entry.initial_dcid, entry);
-        self.noteRemovals(keys.len + 1);
+        self.noteRemovals(@intCast(keys.len + 1));
         self.dropResetKeys(entry);
         entry.registered_cid_count = 0;
         entry.initial_dcid = .{};
@@ -931,6 +971,8 @@ pub const ConnectionManager = struct {
             entry.queued = false;
         }
         self.setDeadline(entry, null);
+        assert(entry.timer_slot == no_slot);
+        assert(!entry.handshaking);
         entry.mgr = null;
         if (std.mem.indexOfScalar(*ConnEntry, self.entries.items, entry)) |i| _ = self.entries.swapRemove(i);
         // A stale Session on this thread then wakes nobody.
@@ -958,6 +1000,7 @@ pub const ConnectionManager = struct {
         entry.deadline = null;
         self.syncCids(entry);
         entry.mark(true);
+        assert(entry.queued);
     }
 
     /// Drop `entry`'s CIDs from `moved`, once it closes.
@@ -976,13 +1019,16 @@ pub const ConnectionManager = struct {
         const owner = m.get(CidKey.fromSlice(dcid)) orelse return null;
         const lb = &(self.conn_config.quic_lb orelse return null);
         if (std.mem.eql(u8, owner.slice(), lb.server_id[0..lb.server_id_len])) return "";
+        assert(owner.len <= self.foreign_id.len);
         @memcpy(self.foreign_id[0..owner.len], owner.slice());
         return self.foreign_id[0..owner.len];
     }
 
     fn enqueue(self: *ConnectionManager, e: *ConnEntry) void {
+        assert(e.mgr == self);
         if (e.queued) return;
         e.queued = true;
+        assert(self.to_visit.items.len < self.to_visit.capacity);
         self.to_visit.appendAssumeCapacity(e);
     }
 
@@ -1018,10 +1064,13 @@ pub const ConnectionManager = struct {
         const at = deadline orelse return self.dropTimer(entry);
         if (entry.mgr == null) return self.dropTimer(entry);
         if (entry.timer_slot == no_slot) {
+            assert(self.timers.items.len < self.timers.capacity);
             entry.timer_slot = @intCast(self.timers.items.len);
             self.timers.appendAssumeCapacity(.{ .at = at, .entry = entry });
         } else {
+            assert(entry.timer_slot < self.timers.items.len);
             const t = &self.timers.items[entry.timer_slot];
+            assert(t.entry == entry);
             if (t.at == at) return;
             t.at = at;
         }
@@ -1038,6 +1087,7 @@ pub const ConnectionManager = struct {
     pub fn queueDue(self: *ConnectionManager, now: i64) void {
         while (self.timers.items.len > 0 and self.timers.items[0].at <= now) {
             const e = self.timers.items[0].entry;
+            assert(e.timer_slot == 0); // so dropTimer takes it out, and the loop ends
             self.dropTimer(e);
             self.enqueue(e);
         }
@@ -1046,6 +1096,8 @@ pub const ConnectionManager = struct {
     fn dropTimer(self: *ConnectionManager, entry: *ConnEntry) void {
         const slot = entry.timer_slot;
         if (slot == no_slot) return;
+        assert(slot < self.timers.items.len);
+        assert(self.timers.items[slot].entry == entry);
         entry.timer_slot = no_slot;
         const last = self.timers.pop().?;
         if (last.entry == entry) return;
@@ -1057,6 +1109,7 @@ pub const ConnectionManager = struct {
     /// Move the timer at `slot` up or down to where its deadline belongs.
     fn siftTimer(self: *ConnectionManager, slot: u32) void {
         const items = self.timers.items;
+        assert(slot < items.len);
         const t = items[slot];
         var i: usize = slot;
         while (i > 0) {
@@ -1066,15 +1119,15 @@ pub const ConnectionManager = struct {
             items[i].entry.timer_slot = @intCast(i);
             i = parent;
         }
-        while (true) {
+        while (2 * i + 1 < items.len) {
             var child = 2 * i + 1;
-            if (child >= items.len) break;
             if (child + 1 < items.len and items[child + 1].at < items[child].at) child += 1;
             if (items[child].at >= t.at) break;
             items[i] = items[child];
             items[i].entry.timer_slot = @intCast(i);
             i = child;
         }
+        assert(i < items.len);
         items[i] = t;
         t.entry.timer_slot = @intCast(i);
     }
@@ -1107,7 +1160,15 @@ pub const ConnectionManager = struct {
         ecn_val: u2,
         out_buf: []u8,
     ) RecvAction {
-        return self.route(bytes, from, local, ecn_val, out_buf, self.steer_foreign, false);
+        return self.route(&.{
+            .bytes = bytes,
+            .from = &from,
+            .local = &local,
+            .ecn = ecn_val,
+            .out_buf = out_buf,
+            .steer = self.steer_foreign,
+            .handed_in = false,
+        });
     }
 
     /// `recvDatagram` for a datagram another server already reported as
@@ -1122,19 +1183,39 @@ pub const ConnectionManager = struct {
         ecn_val: u2,
         out_buf: []u8,
     ) RecvAction {
-        return self.route(bytes, from, local, ecn_val, out_buf, false, true);
+        return self.route(&.{
+            .bytes = bytes,
+            .from = &from,
+            .local = &local,
+            .ecn = ecn_val,
+            .out_buf = out_buf,
+            .steer = false,
+            .handed_in = true,
+        });
     }
 
-    fn route(
-        self: *ConnectionManager,
+    /// One datagram on its way through `route`, and where a reply to it goes.
+    const Datagram = struct {
         bytes: []u8,
-        from: posix.sockaddr.storage,
-        local: posix.sockaddr.storage,
-        ecn_val: u2,
+        from: *const posix.sockaddr.storage,
+        local: *const posix.sockaddr.storage,
+        ecn: u2,
         out_buf: []u8,
         steer: bool,
         handed_in: bool,
-    ) RecvAction {
+    };
+
+    /// What a packet for no known connection comes to: a connection opened
+    /// for it, or the datagram's answer.
+    const Routed = union(enum) {
+        entry: *ConnEntry,
+        action: RecvAction,
+    };
+
+    const dropped: Routed = .{ .action = .{ .dropped = {} } };
+
+    fn route(self: *ConnectionManager, dg: *const Datagram) RecvAction {
+        const bytes = dg.bytes;
         var fbs = io.fixedBufferStream(bytes);
         var current_entry: ?*ConnEntry = null;
         // Out here: the new connection's transport parameters point into it
@@ -1149,116 +1230,26 @@ pub const ConnectionManager = struct {
             var header = packet.Header.parse(&fbs, self.local_cid_len) catch break;
             // Clamped: a Length past the datagram would wrap a 32-bit usize.
             const full_size = @min(fbs.seek - pkt_start +| header.remainder_len, bytes.len - pkt_start);
+            assert(fbs.seek > pkt_start);
+            assert(full_size >= fbs.seek - pkt_start);
 
             // Version negotiation (RFC 9000 §6). Only for a datagram as large
             // as a real Initial, so it cannot amplify a spoofed small one.
             if (header.version != 0 and !protocol.isSupportedVersion(header.version)) {
-                if (bytes.len < MIN_INITIAL_DATAGRAM) return .{ .dropped = {} };
-                if (!self.reply_limits.version_negotiation.allow(sys.nanoTimestamp())) return .{ .dropped = {} };
-                var vn_fbs = io.fixedBufferStream(out_buf);
-                packet.negotiateVersion(header, &vn_fbs) catch return .{ .dropped = {} };
-                return .{ .send_response = vn_fbs.buffered() };
+                return self.routeVersionNegotiation(&header, dg);
             }
 
             // Route to existing connection by DCID
             var entry = current_entry orelse self.findByDcid(header.dcid);
 
-            if (entry == null and current_entry == null and header.packet_type == .one_rtt) {
-                if (self.findByResetToken(bytes)) |e| {
-                    // Now draining: a visit sets the deadline that ends it.
-                    if (e.conn.handleStatelessReset(bytes)) e.mark(false);
-                    return .{ .processed = e };
-                }
-            }
-
+            const first = current_entry == null;
             if (entry == null) {
-                // Initials open a connection wherever they land, and 0-RTT
-                // carries the client's own DCID, which encodes nothing.
-                if (current_entry == null and (header.packet_type == .one_rtt or header.packet_type == .handshake)) {
-                    if (steer) if (self.foreignServerId(header.dcid)) |id| return .{ .foreign = id };
-                    // A CID of ours, or one steered here, whose connection moved on.
-                    if (self.movedTo(header.dcid)) |id| return if (id.len > 0) .{ .foreign = id } else .{ .dropped = {} };
-                }
-                if (header.packet_type != .initial) {
-                    // Short-header for unknown CID: stateless reset (RFC 9000 §10.3)
-                    if (header.packet_type == .one_rtt and full_size >= MIN_RESET_TRIGGER and self.reset_unknown and
-                        self.reply_limits.stateless_reset.allow(sys.nanoTimestamp()))
-                    {
-                        // RFC 9000 §10.3.3: response SHOULD be smaller than the trigger
-                        // packet to prevent loops (a reset responding to a reset).
-                        // Also MUST NOT be 3x or more larger (amplification limit).
-                        const sr_max = @min(full_size -| 1, out_buf.len);
-                        const sr_len = stateless_reset.generatePacket(out_buf, sr_max, self.static_reset_key, header.dcid);
-                        if (sr_len > 0) {
-                            return .{ .send_response = out_buf[0..sr_len] };
-                        }
-                    }
-                    return .{ .dropped = {} };
-                }
-
-                // RFC 9000 14.1, 7.2: a connection opens only from a full-size
-                // datagram with an unpredictable DCID. Anything less is dropped
-                // before it costs a connection's state.
-                if (bytes.len < MIN_INITIAL_DATAGRAM or header.dcid.len < MIN_INITIAL_DCID_LEN) {
-                    return .{ .dropped = {} };
-                }
-                if (self.source_filter) |f| if (!f.func(f.ctx, &from)) return .{ .dropped = {} };
-                if (!self.initialOpens(header, bytes[pkt_start..][0..full_size], fbs.seek - pkt_start)) {
-                    return .{ .dropped = {} };
-                }
-
-                if (self.refuse_new or self.entries.items.len >= self.max_connections) {
-                    if (!self.refuse_new) self.noteFull();
-                    if (self.refuse_new and !handed_in) if (self.hand_new) |h| {
-                        if (h.func(h.ctx, bytes, &from, &local, ecn_val)) return .{ .dropped = {} };
-                    };
-                    return self.refuse(header, out_buf);
-                }
-
-                // A token is honoured whether or not Retry is required now:
-                // load may have dropped since we sent the Retry, and its
-                // client will insist on seeing retry_source_connection_id.
-                const token = header.token orelse &[_]u8{};
-                const need_retry = self.require_retry or
-                    (if (self.retry_threshold) |n| self.entries.items.len >= n else false) or
-                    self.openHandshakes() >= self.max_handshakes;
-                if (token.len > 0) {
-                    retry_token = packet.validateRetryToken(token, header.dcid, from, self.retry_token_key) catch null;
-                    if (retry_token) |*vt| {
-                        entry = self.acceptConnection(header, local, from, vt.getOdcid(), vt.getRetryScid()) catch
-                            return .{ .dropped = {} };
-                    } else if (packet.validateNewToken(token, from, self.retry_token_key)) {
-                        // Valid NEW_TOKEN — the address is proven already
-                        entry = self.acceptConnection(header, local, from, header.dcid, null) catch
-                            return .{ .dropped = {} };
-                    } else if (need_retry and !packet.isNewTokenSized(token)) {
-                        // An invalid Retry token: its client takes no second Retry.
-                        return .{ .dropped = {} };
-                    }
-                }
-                // No token, or a NEW_TOKEN one that no longer holds, which
-                // counts as none (RFC 9000 8.1.3).
-                if (entry == null and need_retry) {
-                    var retry_scid: [8]u8 = undefined;
-                    sys.randomBytes(&retry_scid);
-
-                    var token_buf: [packet.TOKEN_MAX_LEN]u8 = undefined;
-                    const token_len = packet.generateRetryToken(
-                        &token_buf,
-                        header.dcid,
-                        &retry_scid,
-                        from,
-                        self.retry_token_key,
-                    ) catch return .{ .dropped = {} };
-
-                    var retry_fbs = io.fixedBufferStream(out_buf);
-                    packet.retry(header, &retry_scid, token_buf[0..token_len], &retry_fbs) catch
-                        return .{ .dropped = {} };
-                    return .{ .send_response = retry_fbs.buffered() };
-                }
-                if (entry == null) {
-                    entry = self.acceptConnection(header, local, from, null, null) catch
-                        return .{ .dropped = {} };
+                assert(first); // a datagram's later packets go to its first one's entry
+                const pkt = bytes[pkt_start..][0..full_size];
+                const pn_offset = fbs.seek - pkt_start;
+                switch (self.routeUnknown(dg, &header, pkt, pn_offset, &retry_token)) {
+                    .entry => |e| entry = e,
+                    .action => |action| return action,
                 }
             }
 
@@ -1266,20 +1257,12 @@ pub const ConnectionManager = struct {
             // optional is a wild dereference rather than a panic. Every branch
             // above assigns or returns; drop the datagram if that ever changes.
             const e = entry orelse return .{ .dropped = {} };
-            // Only count datagram_size for the first packet in a coalesced datagram
-            // to avoid double-counting in amplification limit calculations.
-            const dg_size: u64 = if (current_entry == null) bytes.len else 0;
             current_entry = e;
-            const recv_info: connection.RecvInfo = .{ .to = local, .from = from, .ecn = ecn_val, .datagram_size = dg_size, .now = self.recv_time };
-            e.mark(false);
-            e.conn.recv(&header, &fbs, recv_info) catch |err| {
-                if (err == error.UndecryptablePacket and pkt_start == 0) _ = e.conn.handleStatelessReset(bytes);
-                break;
-            };
-            self.syncCids(e);
+            if (!self.routeDeliver(dg, e, &header, &fbs, pkt_start, first)) break;
 
             const next_pos = pkt_start + full_size;
             if (fbs.seek < next_pos) fbs.seek = next_pos;
+            assert(fbs.seek > pkt_start); // each packet moves on, so the loop ends
         }
 
         if (current_entry) |e| {
@@ -1287,6 +1270,175 @@ pub const ConnectionManager = struct {
             return .{ .processed = e };
         }
         return .{ .dropped = {} };
+    }
+
+    /// Give `e` the packet `header` leads, at `pkt_start`. False when it
+    /// could not take it, and the rest of the datagram goes unread.
+    fn routeDeliver(
+        self: *ConnectionManager,
+        dg: *const Datagram,
+        e: *ConnEntry,
+        header: *packet.Header,
+        fbs: *io.FixedBufferStream([]u8),
+        pkt_start: usize,
+        first: bool,
+    ) bool {
+        // Only count datagram_size for the first packet in a coalesced datagram
+        // to avoid double-counting in amplification limit calculations.
+        const dg_size: u64 = if (first) dg.bytes.len else 0;
+        const recv_info: connection.RecvInfo = .{ .to = dg.local.*, .from = dg.from.*, .ecn = dg.ecn, .datagram_size = dg_size, .now = self.recv_time };
+        e.mark(false);
+        e.conn.recv(header, fbs, recv_info) catch |err| {
+            if (err == error.UndecryptablePacket and pkt_start == 0) _ = e.conn.handleStatelessReset(dg.bytes);
+            return false;
+        };
+        self.syncCids(e);
+        return true;
+    }
+
+    fn routeVersionNegotiation(
+        self: *ConnectionManager,
+        header: *const packet.Header,
+        dg: *const Datagram,
+    ) RecvAction {
+        if (dg.bytes.len < MIN_INITIAL_DATAGRAM) return .{ .dropped = {} };
+        if (!self.reply_limits.version_negotiation.allow(sys.nanoTimestamp())) return .{ .dropped = {} };
+        var vn_fbs = io.fixedBufferStream(dg.out_buf);
+        packet.negotiateVersion(header.*, &vn_fbs) catch return .{ .dropped = {} };
+        return .{ .send_response = vn_fbs.buffered() };
+    }
+
+    /// A packet whose DCID routes nowhere, leading its datagram: `pkt`, with
+    /// its header ending at `pn_offset`.
+    fn routeUnknown(
+        self: *ConnectionManager,
+        dg: *const Datagram,
+        header: *const packet.Header,
+        pkt: []const u8,
+        pn_offset: usize,
+        retry_token: *?packet.ValidatedToken,
+    ) Routed {
+        if (header.packet_type == .one_rtt) {
+            if (self.findByResetToken(dg.bytes)) |e| {
+                // Now draining: a visit sets the deadline that ends it.
+                if (e.conn.handleStatelessReset(dg.bytes)) e.mark(false);
+                return .{ .action = .{ .processed = e } };
+            }
+        }
+        // Initials open a connection wherever they land, and 0-RTT
+        // carries the client's own DCID, which encodes nothing.
+        if (header.packet_type == .one_rtt or header.packet_type == .handshake) {
+            if (dg.steer) if (self.foreignServerId(header.dcid)) |id| return .{ .action = .{ .foreign = id } };
+            // A CID of ours, or one steered here, whose connection moved on.
+            if (self.movedTo(header.dcid)) |id| return if (id.len > 0) .{ .action = .{ .foreign = id } } else dropped;
+        }
+        if (header.packet_type != .initial) {
+            return .{ .action = self.routeUnknownReset(header, pkt.len, dg.out_buf) };
+        }
+
+        // RFC 9000 14.1, 7.2: a connection opens only from a full-size
+        // datagram with an unpredictable DCID. Anything less is dropped
+        // before it costs a connection's state.
+        if (dg.bytes.len < MIN_INITIAL_DATAGRAM or header.dcid.len < MIN_INITIAL_DCID_LEN) {
+            return dropped;
+        }
+        if (self.source_filter) |f| if (!f.func(f.ctx, dg.from)) return dropped;
+        if (!self.initialOpens(header.*, pkt, pn_offset)) {
+            return dropped;
+        }
+
+        if (self.refuse_new or self.entries.items.len >= self.max_connections) {
+            if (!self.refuse_new) self.noteFull();
+            if (self.refuse_new and !dg.handed_in) if (self.hand_new) |h| {
+                if (h.func(h.ctx, dg.bytes, dg.from, dg.local, dg.ecn)) return dropped;
+            };
+            return .{ .action = self.refuse(header.*, dg.out_buf) };
+        }
+        return self.routeUnknownInitial(dg, header, retry_token);
+    }
+
+    /// Short-header for unknown CID: stateless reset (RFC 9000 §10.3)
+    fn routeUnknownReset(
+        self: *ConnectionManager,
+        header: *const packet.Header,
+        full_size: usize,
+        out_buf: []u8,
+    ) RecvAction {
+        if (header.packet_type == .one_rtt and full_size >= MIN_RESET_TRIGGER and self.reset_unknown and
+            self.reply_limits.stateless_reset.allow(sys.nanoTimestamp()))
+        {
+            // RFC 9000 §10.3.3: response SHOULD be smaller than the trigger
+            // packet to prevent loops (a reset responding to a reset).
+            // Also MUST NOT be 3x or more larger (amplification limit).
+            const sr_max = @min(full_size -| 1, out_buf.len);
+            const sr_len = stateless_reset.generatePacket(out_buf, sr_max, self.static_reset_key, header.dcid);
+            if (sr_len > 0) {
+                return .{ .send_response = out_buf[0..sr_len] };
+            }
+        }
+        return .{ .dropped = {} };
+    }
+
+    /// An Initial that may open a connection: one is accepted for it, or it
+    /// is answered with a Retry.
+    fn routeUnknownInitial(
+        self: *ConnectionManager,
+        dg: *const Datagram,
+        header: *const packet.Header,
+        retry_token: *?packet.ValidatedToken,
+    ) Routed {
+        var entry: ?*ConnEntry = null;
+        // A token is honoured whether or not Retry is required now:
+        // load may have dropped since we sent the Retry, and its
+        // client will insist on seeing retry_source_connection_id.
+        const token = header.token orelse &[_]u8{};
+        const need_retry = self.require_retry or
+            (if (self.retry_threshold) |n| self.entries.items.len >= n else false) or
+            self.openHandshakes() >= self.max_handshakes;
+        if (token.len > 0) {
+            retry_token.* = packet.validateRetryToken(token, header.dcid, dg.from.*, self.retry_token_key) catch null;
+            if (retry_token.*) |*vt| {
+                entry = self.acceptConnection(header.*, dg.local.*, dg.from.*, vt.getOdcid(), vt.getRetryScid()) catch
+                    return dropped;
+            } else if (packet.validateNewToken(token, dg.from.*, self.retry_token_key)) {
+                // Valid NEW_TOKEN — the address is proven already
+                entry = self.acceptConnection(header.*, dg.local.*, dg.from.*, header.dcid, null) catch
+                    return dropped;
+            } else if (need_retry and !packet.isNewTokenSized(token)) {
+                // An invalid Retry token: its client takes no second Retry.
+                return dropped;
+            }
+        }
+        // No token, or a NEW_TOKEN one that no longer holds, which
+        // counts as none (RFC 9000 8.1.3).
+        if (entry) |e| return .{ .entry = e };
+        if (need_retry) return .{ .action = self.routeRetry(dg, header) };
+        const e = self.acceptConnection(header.*, dg.local.*, dg.from.*, null, null) catch
+            return dropped;
+        return .{ .entry = e };
+    }
+
+    fn routeRetry(
+        self: *ConnectionManager,
+        dg: *const Datagram,
+        header: *const packet.Header,
+    ) RecvAction {
+        var retry_scid: [8]u8 = undefined;
+        sys.randomBytes(&retry_scid);
+
+        var token_buf: [packet.TOKEN_MAX_LEN]u8 = undefined;
+        const token_len = packet.generateRetryToken(
+            &token_buf,
+            header.dcid,
+            &retry_scid,
+            dg.from.*,
+            self.retry_token_key,
+        ) catch return .{ .dropped = {} };
+
+        var retry_fbs = io.fixedBufferStream(dg.out_buf);
+        packet.retry(header.*, &retry_scid, token_buf[0..token_len], &retry_fbs) catch
+            return .{ .dropped = {} };
+        return .{ .send_response = retry_fbs.buffered() };
     }
 
     /// The server id `dcid` encodes, if it is another server's under our
@@ -1323,10 +1475,12 @@ pub const ConnectionManager = struct {
     fn endHandshake(self: *ConnectionManager, e: *ConnEntry) void {
         if (!e.handshaking) return;
         e.handshaking = false;
+        assert(self.handshakes > 0);
         self.handshakes -= 1;
         const source = e.source orelse return;
         e.source = null;
         const n = self.source_handshakes.getPtr(source) orelse return;
+        assert(n.* > 0);
         n.* -= 1;
         if (n.* == 0) {
             _ = self.source_handshakes.remove(source);
@@ -1349,6 +1503,7 @@ pub const ConnectionManager = struct {
     fn initialOpens(self: *ConnectionManager, header: packet.Header, pkt: []const u8, pn_offset: usize) bool {
         const keys = crypto.deriveInitialKeyMaterial(header.dcid, header.version, true) catch return false;
         self.initial_scratch.resize(self.allocator, pkt.len) catch return false;
+        assert(pn_offset <= pkt.len);
         const copy = self.initial_scratch.items;
         @memcpy(copy, pkt);
         var h = header;
@@ -1415,6 +1570,7 @@ pub fn writeRefusal(header: packet.Header, out: []u8) !usize {
     if (out.len < header_len + payload.len + tag_len) return error.NoSpaceLeft;
     const sealed = seal.encryptPayload(0, out[0..header_len], &payload, out[header_len..]);
     const total = header_len + sealed;
+    assert(total <= out.len);
     seal.applyHeaderProtection(out[0..total], pn_offset, pn_len);
     return total;
 }

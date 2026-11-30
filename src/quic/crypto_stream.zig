@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Frame = @import("frame.zig").Frame;
@@ -75,6 +76,7 @@ pub const CryptoStream = struct {
     pub fn writeData(self: *CryptoStream, data: []const u8) !void {
         try self.send_buffer.appendSlice(self.allocator, data);
         self.write_offset += data.len;
+        assert(self.write_offset == self.send_buffer.items.len);
     }
 
     /// Reset the send offset so previously-sent data is re-sent.
@@ -90,6 +92,8 @@ pub const CryptoStream = struct {
 
     /// Pop a CRYPTO frame with at most max_len bytes of payload.
     pub fn popCryptoFrame(self: *CryptoStream, max_len: u64) ?Frame {
+        assert(self.write_offset == self.send_buffer.items.len);
+        assert(self.send_offset <= self.write_offset);
         const unsent_len = self.write_offset - self.send_offset;
         if (unsent_len == 0) return null;
 
@@ -98,6 +102,7 @@ pub const CryptoStream = struct {
         const data = self.send_buffer.items[@intCast(offset)..][0..@intCast(data_len)];
 
         self.send_offset += data_len;
+        assert(self.send_offset <= self.write_offset);
 
         return Frame{
             .crypto = .{
@@ -141,7 +146,7 @@ pub const CryptoStreamManager = struct {
             1 => &self.initial, // early_data (not used, reuse initial)
             2 => &self.handshake, // handshake
             3 => &self.one_rtt, // application (1-RTT)
-            else => unreachable,
+            else => unreachable, // callers pass an EncryptionLevel or readLevel(), 0-3
         };
     }
 

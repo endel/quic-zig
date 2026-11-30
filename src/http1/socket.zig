@@ -26,6 +26,7 @@ const xev_backend = @import("../xev_backend.zig");
 const xev = xev_backend.xev;
 const timers = @import("timers.zig");
 const sys = @import("../sys.zig");
+const assert = std.debug.assert;
 
 /// With epoll every socket on a thread reads into one buffer, so an idle
 /// connection doesn't hold one: epoll reads only just before running that
@@ -68,6 +69,11 @@ const send_flags: c_int = if (builtin.target.os.tag == .linux) std.posix.MSG.NOS
 /// Owners stop producing output above this.
 pub const high_water = 256 * 1024;
 pub const low_water = 64 * 1024;
+
+comptime {
+    assert(low_water < high_water);
+    assert(read_buffer_size > 0);
+}
 
 pub fn Socket(comptime Owner: type) type {
     return struct {
@@ -164,6 +170,7 @@ pub fn Socket(comptime Owner: type) type {
         fn onRead(ud: ?*Self, _: *xev.Loop, _: *xev.Completion, _: xev.TCP, _: xev.ReadBuffer, r: xev.ReadError!usize) xev.CallbackAction {
             const self = ud.?;
             const n = r catch return self.readEnded();
+            assert(n <= read_buffer_size);
             return self.afterRead(self.readBuf()[0..n]);
         }
 
@@ -234,6 +241,7 @@ pub fn Socket(comptime Owner: type) type {
                 const rc = sys.send(self.tcp.fd, data, send_flags);
                 if (rc > 0) {
                     const n: usize = @intCast(rc);
+                    assert(n <= data.len);
                     if (n == data.len) return;
                     data = data[n..];
                 }
@@ -315,6 +323,7 @@ pub fn Socket(comptime Owner: type) type {
                 const rc = sys.send(self.tcp.fd, self.pending.items, send_flags);
                 // An error (not EAGAIN) resurfaces on the queued write below.
                 if (rc > 0) {
+                    assert(rc <= self.pending.items.len);
                     self.drained += @intCast(rc);
                     // The rest is written from where the kernel stopped, uncopied.
                     self.active.clearRetainingCapacity();
@@ -348,6 +357,7 @@ pub fn Socket(comptime Owner: type) type {
         fn kickWrite(self: *Self) void {
             if (self.writing or self.held() or self.corked or self.batched) return;
             if (self.state == .closing or self.state == .closed or self.state == .lingering) return;
+            assert(self.active_off <= self.active.items.len);
             if (self.active_off >= self.active.items.len) {
                 self.active.clearRetainingCapacity();
                 self.active_off = 0;
@@ -357,6 +367,7 @@ pub fn Socket(comptime Owner: type) type {
                 }
                 std.mem.swap(std.ArrayList(u8), &self.active, &self.pending);
             }
+            assert(self.active_off < self.active.items.len);
             self.writing = true;
             self.tcp.write(self.loop, &self.write_c, .{ .slice = self.active.items[self.active_off..] }, Self, self, onWrite);
         }
@@ -376,6 +387,7 @@ pub fn Socket(comptime Owner: type) type {
                 self.maybeParked();
                 return .disarm;
             };
+            assert(n <= self.active.items.len - self.active_off);
             self.active_off += n;
             self.drained += n;
             if (self.active_off >= self.active.items.len) {
@@ -401,6 +413,7 @@ pub fn Socket(comptime Owner: type) type {
 
         fn maybeParked(self: *Self) void {
             if (!self.held() or self.reading or self.writing) return;
+            assert(self.state == .open);
             self.timers.defer_(&self.parked_cb);
         }
 
@@ -479,6 +492,8 @@ pub fn Socket(comptime Owner: type) type {
             if (self.reading or self.writing) return;
             // `cancelRead`'s, which libxev holds until its callback.
             if (polls_for_reads and self.write_c.state() != .dead) return;
+            assert(!self.reading);
+            assert(!self.writing);
             self.state = .closed;
             // The fd is closed from the deferred callback, not here: this
             // may run inside a completion's callback, and libxev's epoll
@@ -537,6 +552,7 @@ pub fn acceptNow(listen_fd: std.posix.socket_t) ?std.posix.socket_t {
 }
 
 pub fn setNoDelay(fd: std.posix.socket_t) void {
+    // Best effort: a Unix socket has no Nagle to turn off.
     sys.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
 }
 
@@ -552,6 +568,7 @@ pub fn tcpRtt(fd: std.posix.socket_t) ?u64 {
         else => return null,
     };
     var info: [128]u8 align(4) = undefined;
+    comptime assert(68 + 4 <= info.len); // the further of the two offsets
     var len: std.posix.socklen_t = info.len;
     if (std.c.getsockopt(fd, std.posix.IPPROTO.TCP, opt, &info, &len) != 0 or len < at + 4) return null;
     return @as(u64, std.mem.readInt(u32, info[at..][0..4], builtin.cpu.arch.endian())) * unit_ns;

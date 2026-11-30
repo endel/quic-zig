@@ -19,6 +19,7 @@ const Server = @import("server.zig").Server;
 const StreamHandlers = @import("server.zig").StreamHandlers;
 const http = @import("../http/exchange.zig");
 const Exchange = http.Exchange;
+const assert = std.debug.assert;
 
 const log = std.log.scoped(.http1);
 
@@ -37,6 +38,10 @@ const keep_input_capacity = 256 * 1024;
 const file_chunk = 16 * 1024;
 /// Messages up to this size go out as one write (one TLS record).
 const coalesce_limit = 16 * 1024;
+
+comptime {
+    assert(coalesce_limit > 10); // a frame header and some payload
+}
 
 const Phase = enum {
     /// Waiting for a request head (and, first, the TLS handshake).
@@ -643,6 +648,7 @@ pub const Conn = struct {
         self.in.clearRetainingCapacity();
         self.in_pos = 0;
         const used = self.processBuf(data) orelse 0;
+        assert(used <= data.len);
         if (used == data.len or !self.sock.isOpen()) return;
         self.in.appendSlice(self.server.alloc, data[used..]) catch return self.finish(websocket.CloseCode.abnormal, .abort);
         self.afterInput();
@@ -713,6 +719,8 @@ pub const Conn = struct {
     pub fn onSocketParked(self: *Conn) void {
         if (self.phase != .moving or self.server.stopping) return;
         self.server.removeConn(self);
+        assert(!self.ws.notified); // handOver took an open WebSocket
+        assert(self.server.ws_count > 0);
         self.server.ws_count -= 1;
         const h = self.server.handlers;
         h.handover.?(h.ctx, .{ .conn = self });
@@ -819,6 +827,7 @@ pub const Conn = struct {
         }
         if (self.ws.notified) return;
         self.ws.notified = true;
+        assert(self.server.ws_count > 0);
         self.server.ws_count -= 1;
         self.server.handlers.close(self.server.handlers.ctx, &self.ws, code, reason);
     }
@@ -832,7 +841,9 @@ pub const Conn = struct {
             const used = self.processBuf(t.unread()) orelse return;
             t.consume(used);
         } else {
+            assert(self.in_pos <= self.in.items.len);
             const used = self.processBuf(self.in.items[self.in_pos..]) orelse return;
+            assert(used <= self.in.items.len - self.in_pos);
             self.in_pos += used;
             self.compactInput();
         }
@@ -853,21 +864,29 @@ pub const Conn = struct {
         var pos: usize = 0;
         // Past high_water the rest waits: a peer that sends and never reads
         // would otherwise have every pipelined request answered into memory.
+        // Ends: each pass takes input, or leaves `.head` for a phase that
+        // takes it or breaks.
         while (self.sock.isOpen() and self.sock.buffered() <= socket.high_water) {
-            const used = switch (self.phase) {
+            const phase = self.phase;
+            const used = switch (phase) {
                 .head => self.processHead(buf[pos..]),
                 .ws_open, .ws_closing => self.processFrame(buf[pos..]),
                 .raw => self.processRaw(buf[pos..]),
                 .stream => self.processStreamBody(buf[pos..]),
                 .static_body, .exchange, .closing, .moving => null,
             } orelse break;
+            assert(used <= buf.len - pos);
+            if (used == 0) assert(phase == .head);
+            if (used == 0) assert(self.phase != .head);
             pos += used;
         }
+        assert(pos <= buf.len);
         return pos;
     }
 
     fn unreadLen(self: *Conn) usize {
         if (self.tls) |t| return t.unread().len;
+        assert(self.in_pos <= self.in.items.len);
         return self.in.items.len - self.in_pos;
     }
 
@@ -879,6 +898,7 @@ pub const Conn = struct {
 
     fn compactInput(self: *Conn) void {
         if (self.in_pos == 0) return;
+        assert(self.in_pos <= self.in.items.len);
         const rest = self.in.items.len - self.in_pos;
         @memmove(self.in.items[0..rest], self.in.items[self.in_pos..]);
         self.in.items.len = rest;
@@ -901,6 +921,8 @@ pub const Conn = struct {
             self.respond(status, parser.reason(status), .close, null);
             return null;
         } orelse return null;
+        assert(parsed.len > 0);
+        assert(parsed.len <= buf.len);
         self.server.timers.clear(&self.deadline);
         const head = &parsed.head;
         self.keep_alive = head.keep_alive and !self.server.draining;
@@ -929,6 +951,7 @@ pub const Conn = struct {
                 return null;
             }
             self.body_window = null;
+            assert(total <= buf.len);
             switch (self.offer(ex, head, total, buf[parsed.len..total])) {
                 // Input stays put, the request at its start, for the answer.
                 .waiting => return 0,
@@ -968,6 +991,8 @@ pub const Conn = struct {
     /// read callback.
     fn consumeInput(self: *Conn, n: usize) void {
         if (self.tls) |t| return t.consume(n);
+        // The request it drops has waited whole at the start of the input.
+        assert(n <= self.in.items.len - self.in_pos);
         self.in_pos += n;
         self.compactInput();
     }
@@ -1035,6 +1060,8 @@ pub const Conn = struct {
             self.finish(websocket.CloseCode.abnormal, .abort);
             return null;
         };
+        assert(step.consumed <= buf.len);
+        assert(step.data.len <= step.consumed);
         if (self.body_window) |*w| w.got += step.consumed;
         const h = self.server.handlers;
         if (step.data.len > 0) h.stream.?.body(h.ctx, &s.ex, step.data);
@@ -1095,6 +1122,8 @@ pub const Conn = struct {
         const self = streamConn(ptr);
         if (self.stream.chunked) {
             var size: [20]u8 = undefined;
+            // A usize in hex and a CRLF always fit.
+            comptime assert(2 * @sizeOf(usize) + 2 <= size.len);
             self.sock.cork();
             self.output(std.fmt.bufPrint(&size, "{x}\r\n", .{data.len}) catch unreachable);
             self.output(data);
@@ -1119,6 +1148,7 @@ pub const Conn = struct {
     }
 
     fn armBodyWindow(self: *Conn) void {
+        assert(self.body_window != null);
         const left = self.body_window.?.ends_ms - timers.nowMs();
         self.server.timers.set(&self.deadline, @intCast(std.math.clamp(left, 0, self.server.config.stall_timeout_ms)));
     }
@@ -1210,6 +1240,7 @@ pub const Conn = struct {
             return null;
         };
         if (step.consumed == 0) return null;
+        assert(step.consumed <= buf.len);
         const ev = step.event orelse return step.consumed;
         switch (ev) {
             .message => |m| {
@@ -1279,6 +1310,7 @@ pub const Conn = struct {
     /// our output unread, it must keep up `min_receive_rate`.
     fn wsProgressed(self: *Conn, interval_ms: u32) bool {
         // Paused, we read nothing: the peer's reading is what moves.
+        assert(self.sock.drained >= self.ws.drained_mark);
         const drained = if (self.sock.read_paused) self.sock.drained - self.ws.drained_mark else 0;
         const moved = self.ws.rx_bytes +| drained;
         const holding = self.unreadLen() > 0 or self.ws.decoder.fragment_kind != null or self.sock.read_paused;
@@ -1299,7 +1331,9 @@ pub const Conn = struct {
         // Small frames, and the first TLS record of a large one: the header
         // travels with (the start of) the payload, not in a record of its own.
         var buf: [coalesce_limit]u8 = undefined;
+        assert(hdr.len <= hdr_buf.len);
         const head = @min(payload.len, buf.len - hdr.len);
+        assert(hdr.len + head <= buf.len);
         @memcpy(buf[0..hdr.len], hdr);
         @memcpy(buf[hdr.len..][0..head], payload[0..head]);
         self.output(buf[0 .. hdr.len + head]);
@@ -1382,6 +1416,10 @@ pub const Conn = struct {
         var buf: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         const close = after == .close or !self.keep_alive;
+        // Unreachable below: every caller's `body` and `extra` are short
+        // literals or a reason phrase, and Alt-Svc is 48 bytes at most.
+        assert(body.len <= 64);
+        if (extra) |e| assert(e.len <= 64);
         w.print("HTTP/1.1 {d} {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\n", .{
             status, parser.reason(status), body.len,
         }) catch unreachable;
@@ -1423,6 +1461,8 @@ pub const Conn = struct {
 
         var hdr: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hdr);
+        // Unreachable below: fixed text, a MIME type from our table, a u64
+        // and an Alt-Svc of 48 bytes at most.
         w.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n" ++
             "Access-Control-Allow-Origin: *\r\n" ++
             // Cross-origin isolation: sub-millisecond performance.now() in
@@ -1471,6 +1511,7 @@ pub const Conn = struct {
             const n = file.read(buf[0..want]) catch 0;
             // The file shrank or failed mid-response: the length is a lie now.
             if (n == 0) return self.finish(websocket.CloseCode.abnormal, .abort);
+            assert(n <= want);
             self.output(buf[0..n]);
             self.file_remaining -= n;
         }

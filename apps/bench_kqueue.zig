@@ -95,6 +95,7 @@ const Stats = struct {
 fn createSocket(port: u16) posix.socket_t {
     const fd = sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0) catch @panic("socket");
     const yes: c_int = 1;
+    // Bind reports a port still in use.
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&yes)) catch {};
     var addr: posix.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, port),
@@ -118,6 +119,7 @@ fn recvAndEcho(sockfd: posix.socket_t, recv_buf: []u8) void {
         var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
         const bytes = sys.recvfrom(sockfd, recv_buf, 0, @ptrCast(&from_addr), &from_len) catch break;
         if (bytes >= 16) {
+            // A lost echo is a sample never taken.
             _ = sys.sendto(sockfd, recv_buf[0..bytes], 0, @ptrCast(&from_addr), from_len) catch {};
         }
     }
@@ -345,7 +347,7 @@ fn xevBench(iterations: usize, interval_us: u64, timer_ms: u64) Stats {
 
     ready.store(true, .release);
 
-    loop.run(.until_done) catch {};
+    loop.run(.until_done) catch {}; // a loop error only ends the run early
 
     sender.join();
     return .{ .samples = rtts };
@@ -423,7 +425,7 @@ fn xevWorkBench(iterations: usize, interval_us: u64, timer_ms: u64) Stats {
 
     ready.store(true, .release);
 
-    loop.run(.until_done) catch {};
+    loop.run(.until_done) catch {}; // a loop error only ends the run early
 
     sender.join();
     return .{ .samples = rtts };

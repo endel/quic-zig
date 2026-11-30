@@ -90,7 +90,7 @@ const EchoHandler = struct {
 
     fn reject(session: *event_loop.Session, session_id: u64, status: u16) void {
         std.log.info("WT session {d} rejected: {d}", .{ session_id, status });
-        session.rejectSession(session_id, status) catch {};
+        session.rejectSession(session_id, status) catch {}; // the peer is turned away either way
     }
 
     pub fn onConnectRequest(
@@ -123,6 +123,7 @@ const EchoHandler = struct {
         if (chosen) |name| {
             std.log.info("WT protocol negotiated: {s}", .{name});
             const encoded = wt_protocol.encodeItem(name, &value_buf) catch {
+                // A session that cannot be accepted never starts.
                 session.acceptSession(session_id) catch {};
                 return;
             };
@@ -168,7 +169,7 @@ const EchoHandler = struct {
         if (self.findRacer(session, session_id)) |i| {
             const r = &self.racers[i].?;
             if (data.len == 4 and data[0] == race.MSG_PING) {
-                session.sendDatagram(session_id, data) catch {};
+                session.sendDatagram(session_id, data) catch {}; // datagrams are unreliable anyway
             } else if (data.len == 1 + race.STATE_LEN and data[0] == race.MSG_STATE) {
                 const now = sys.nanoTimestamp();
                 if (now - r.state_at_ns < race.MIN_STATE_GAP_NS) return;
@@ -220,6 +221,7 @@ const EchoHandler = struct {
             const r = if (slot.*) |*r| r else continue;
             if (r.session.isDatagramSendQueueFull()) continue;
             buf[1] = @intCast(i); // sendDatagram copies, so one buffer serves everyone
+            // Datagrams are unreliable anyway.
             r.session.sendDatagram(r.session_id, buf[0..len]) catch {};
         }
     }

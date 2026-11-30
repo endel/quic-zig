@@ -36,6 +36,25 @@ pub const nonce_len = 12;
 // Max key length across all cipher suites (ChaCha20 = 32 bytes)
 pub const max_key_len = 32;
 
+/// Largest packet number encoding (RFC 9000 §17.1).
+const max_pn_len = 4;
+/// Both suites' AEAD tag.
+const aead_tag_len = 16;
+
+comptime {
+    assert(key_len == Aes128Gcm.key_length);
+    assert(max_key_len == ChaCha20Poly1305.key_length);
+    assert(key_len <= max_key_len);
+    assert(nonce_len == Aes128Gcm.nonce_length);
+    assert(nonce_len == ChaCha20Poly1305.nonce_length);
+    assert(aead_tag_len == Aes128Gcm.tag_length);
+    assert(aead_tag_len == ChaCha20Poly1305.tag_length);
+    // The mask covers the first byte and the longest packet number.
+    assert(MASK_LEN == 1 + max_pn_len);
+    assert(MASK_LEN <= SAMPLE_LEN);
+    assert(Hmac.key_length == 32);
+}
+
 pub const CipherSuite = enum(u16) {
     aes_128_gcm_sha256 = 0x1301,
     chacha20_poly1305_sha256 = 0x1303,
@@ -52,6 +71,13 @@ pub const CipherSuite = enum(u16) {
             .aes_128_gcm_sha256 => 16,
             .chacha20_poly1305_sha256 => 32,
         };
+    }
+
+    comptime {
+        for (std.enums.values(CipherSuite)) |suite| {
+            assert(suite.keyLen() == 16 or suite.keyLen() == 32);
+            assert(suite.hpKeyLen() == suite.keyLen());
+        }
     }
 
     /// Confidentiality limit: max packets before key rotation required.
@@ -112,7 +138,7 @@ pub const Open = struct {
         associated_data: []const u8,
         payload: []u8,
     ) error{ AuthenticationFailed, OutOfMemory }![]u8 {
-        const tag_len = 16; // Same for both AES-128-GCM and ChaCha20-Poly1305
+        const tag_len = aead_tag_len;
         const payload_len = payload.len;
 
         // The payload length is the peer's Length varint minus the packet
@@ -127,6 +153,7 @@ pub const Open = struct {
 
         const aead_nonce = makeNonce(self.nonce, packet_number);
         const bytes = payload[0..(payload_len - tag_len)];
+        if (self.aead_ctx != null) assert(self.cipher_suite == .aes_128_gcm_sha256);
 
         switch (self.cipher_suite) {
             .aes_128_gcm_sha256 => {
@@ -192,6 +219,8 @@ pub const Seal = struct {
         pn_offset: usize,
         pn_len: usize,
     ) void {
+        assert(pn_len >= 1);
+        assert(pn_len <= max_pn_len);
         const sample_offset = pn_offset + 4;
         if (sample_offset + SAMPLE_LEN > pkt_buf.len) return;
 
@@ -220,9 +249,10 @@ pub const Seal = struct {
         out: []u8,
     ) usize {
         const aead_nonce = makeNonce(self.nonce, packet_number);
-        const tag_len = 16; // Same for both
+        const tag_len = aead_tag_len;
 
         assert(out.len >= plaintext.len + tag_len);
+        if (self.aead_ctx != null) assert(self.cipher_suite == .aes_128_gcm_sha256);
 
         var tag: [tag_len]u8 = undefined;
         switch (self.cipher_suite) {
@@ -286,6 +316,8 @@ pub fn applyHeaderProtection(
     hp_key: [max_key_len]u8,
     cipher_suite: CipherSuite,
 ) void {
+    assert(pn_len >= 1);
+    assert(pn_len <= max_pn_len);
     const sample_offset = pn_offset + 4;
     if (sample_offset + SAMPLE_LEN > pkt_buf.len) return;
 
@@ -327,6 +359,8 @@ pub fn removeHeaderProtection(
     }
 
     const pn_len: usize = (pkt_buf[0] & 0x03) + 1;
+    assert(pn_len <= max_pn_len);
+    assert(pn_offset + pn_len <= sample_offset);
 
     // Unmask packet number bytes
     for (0..pn_len) |i| {
@@ -344,6 +378,7 @@ fn isLongHeader(first_byte: u8) bool {
 /// RFC 9000 Appendix A.2.
 /// Returns the number of bytes used (1-4) and writes to `out`.
 pub fn encodePacketNumber(pn: u64, largest_acked: ?u64, out: *[4]u8) usize {
+    assert(pn < 1 << 62); // RFC 9000 §12.3; keeps 2 * num_unacked inside a u64
     // Calculate the number of bits needed
     const num_unacked: u64 = if (largest_acked) |la|
         (pn -| la) // saturating sub
@@ -358,7 +393,7 @@ pub fn encodePacketNumber(pn: u64, largest_acked: ?u64, out: *[4]u8) usize {
         break :blk if (needed <= 8) 8 else if (needed <= 16) 16 else if (needed <= 24) 24 else 32;
     };
 
-    const pn_len = min_bits / 8;
+    const pn_len = @divExact(min_bits, 8);
 
     switch (pn_len) {
         1 => out[0] = @truncate(pn),
@@ -369,7 +404,7 @@ pub fn encodePacketNumber(pn: u64, largest_acked: ?u64, out: *[4]u8) usize {
             out[2] = @truncate(pn);
         },
         4 => std.mem.writeInt(u32, out[0..4], @truncate(pn), .big),
-        else => unreachable,
+        else => unreachable, // min_bits is 8, 16, 24 or 32
     }
 
     return pn_len;
@@ -598,6 +633,7 @@ fn deriveKeyPaddedL(secret: [32]u8, actual_len: usize, label: []const u8) [max_k
     if (actual_len == 32) {
         result = hkdfExpandLabel(secret, label, "", 32);
     } else {
+        assert(actual_len == 16);
         const k16 = hkdfExpandLabel(secret, label, "", 16);
         @memcpy(result[0..16], &k16);
     }
@@ -738,6 +774,9 @@ pub const KeyUpdateManager = struct {
     /// Toggles the key phase bit. The previous keys stay until a packet
     /// opens with the new ones; see `onCurrentPacketOpened`.
     pub fn rollKeys(self: *KeyUpdateManager) void {
+        assert(self.next_open.cipher_suite == self.cipher_suite);
+        assert(self.next_seal.cipher_suite == self.cipher_suite);
+        const phase_before = self.key_phase;
         // Move current → previous
         self.prev_open = self.current_open;
         self.prev_open_expires = null;
@@ -774,6 +813,8 @@ pub const KeyUpdateManager = struct {
 
         // Toggle key phase
         self.key_phase = !self.key_phase;
+        assert(self.key_phase != phase_before);
+        assert(self.prev_open != null);
 
         // Reset tracking for the new generation
         self.first_sent_with_current = null;
@@ -826,6 +867,7 @@ pub const KeyUpdateManager = struct {
     /// Drop previous-generation keys if they have expired.
     pub fn maybeDropPrevKeys(self: *KeyUpdateManager, now: i64) void {
         if (self.prev_open_expires) |expires| {
+            assert(self.prev_open != null); // the timer only starts with keys to drop
             if (now >= expires) {
                 self.prev_open = null;
                 self.prev_open_expires = null;

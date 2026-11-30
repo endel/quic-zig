@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const rtt_mod = @import("rtt.zig");
@@ -10,6 +11,10 @@ const WINDOW_UPDATE_FRACTION: u64 = 4; // 1/4
 
 /// Maximum auto-tuning window size (default 6MB).
 const MAX_RECEIVE_WINDOW: u64 = 6 * 1024 * 1024;
+
+comptime {
+    assert(WINDOW_UPDATE_FRACTION > 0);
+}
 
 /// Base flow controller shared by both stream and connection level.
 pub const BaseFlowController = struct {
@@ -45,6 +50,7 @@ pub const BaseFlowController = struct {
             // Clear blocked_at so we can send a new blocked frame if we hit the new limit
             self.blocked_at = null;
         }
+        assert(self.send_window >= new_window);
     }
 
     /// Returns the number of bytes available to send.
@@ -83,6 +89,7 @@ pub const BaseFlowController = struct {
         if (offset > self.highest_received) {
             self.highest_received = offset;
         }
+        assert(self.highest_received <= self.receive_window);
     }
 
     /// Record bytes consumed by the application.
@@ -95,6 +102,9 @@ pub const BaseFlowController = struct {
     pub fn getWindowUpdate(self: *BaseFlowController, rtt_stats: *const RttStats) ?u64 {
         const consumed = self.bytes_read;
         const window_end = self.receive_window;
+        // The limit only moves forward, so what was accepted stays under it.
+        assert(self.highest_received <= window_end);
+        assert(self.receive_window_size <= self.max_receive_window_size);
 
         // Don't update until we've consumed a significant portion
         if (consumed + self.receive_window_size / WINDOW_UPDATE_FRACTION > window_end) {
@@ -108,6 +118,7 @@ pub const BaseFlowController = struct {
                 return new_window;
             }
         }
+        assert(self.receive_window == window_end);
         return null;
     }
 
@@ -115,6 +126,7 @@ pub const BaseFlowController = struct {
     fn maybeAdjustWindowSize(self: *BaseFlowController, rtt_stats: *const RttStats) void {
         if (!rtt_stats.has_measurement) return;
 
+        assert(self.bytes_read >= self.epoch_start_offset);
         const bytes_consumed = self.bytes_read - self.epoch_start_offset;
         if (bytes_consumed == 0) return;
 
@@ -127,10 +139,13 @@ pub const BaseFlowController = struct {
         // Threshold: if consumed > window_size * fraction / (4 * RTT) * RTT
         // Simplified: if consumed > window_size / 4
         if (bytes_consumed > self.receive_window_size / WINDOW_UPDATE_FRACTION) {
+            const before = self.receive_window_size;
             self.receive_window_size = @min(
                 self.receive_window_size * 2,
                 self.max_receive_window_size,
             );
+            assert(self.receive_window_size >= before);
+            assert(self.receive_window_size <= self.max_receive_window_size);
         }
 
         // Reset epoch

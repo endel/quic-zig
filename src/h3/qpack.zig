@@ -1,6 +1,7 @@
 const std = @import("std");
 const limits = @import("../quic/limits.zig");
 const testing = std.testing;
+const assert = std.debug.assert;
 const huffman = @import("huffman.zig");
 
 /// A single HTTP header field (name-value pair).
@@ -142,7 +143,9 @@ fn findStaticMatch(name: []const u8, value: []const u8) ?struct { index: u8, ful
 
 /// Encode a QPACK integer with the given prefix bit count.
 /// RFC 9204 Section 4.1.1 (same as HPACK integer encoding).
-fn encodeInteger(buf: []u8, pos: *usize, value: usize, prefix_bits: u4, first_byte: u8) !void {
+fn encodeInteger(buf: []u8, pos: *usize, value: u64, prefix_bits: u4, first_byte: u8) !void {
+    assert(prefix_bits >= 1);
+    assert(prefix_bits <= 8);
     const max_prefix: u8 = @intCast((@as(u16, 1) << prefix_bits) - 1);
 
     if (value < max_prefix) {
@@ -176,6 +179,8 @@ fn putBytes(buf: []u8, pos: *usize, s: []const u8) !void {
 fn decodeInteger(data: []const u8, pos: *usize, prefix_bits: u4) !usize {
     if (pos.* >= data.len) return error.BufferTooShort;
 
+    assert(prefix_bits >= 1);
+    assert(prefix_bits <= 8);
     const max_prefix: u8 = @intCast((@as(u16, 1) << prefix_bits) - 1);
     var value: usize = data[pos.*] & max_prefix;
     pos.* += 1;
@@ -246,6 +251,7 @@ fn stashString(raw: []const u8, is_huffman: bool, scratch: []u8, scratch_pos: *u
         @memcpy(dst[0..raw.len], raw);
         break :blk raw.len;
     };
+    assert(n <= dst.len);
     scratch_pos.* += n;
     return dst[0..n];
 }
@@ -269,6 +275,7 @@ const SectionBudget = struct {
             error.BufferTooSmall => return error.FieldSectionTooLarge,
             else => |e| return e,
         };
+        assert(s.len <= self.left);
         self.left -= s.len;
         return s;
     }
@@ -279,6 +286,7 @@ const SectionBudget = struct {
             error.BufferTooSmall => return error.FieldSectionTooLarge,
             else => |e| return e,
         };
+        assert(s.len <= self.left);
         self.left -= s.len;
         return s;
     }
@@ -286,6 +294,8 @@ const SectionBudget = struct {
     /// Scratch up to where the budget runs out. Every byte stashed is
     /// charged, so this never reaches past the end of `scratch`.
     fn room(self: *const SectionBudget, scratch: []u8, scratch_pos: usize) []u8 {
+        assert(scratch_pos <= scratch.len);
+        assert(self.left <= scratch.len - scratch_pos);
         return scratch[0 .. scratch_pos + self.left];
     }
 };
@@ -323,7 +333,13 @@ pub const DynamicTable = struct {
     pub const MAX_CAPACITY: usize = limits.qpack_table_capacity;
     /// An entry costs at least ENTRY_OVERHEAD, so this many is the most the
     /// capacity can ever hold.
-    const MAX_ENTRIES: usize = MAX_CAPACITY / ENTRY_OVERHEAD;
+    const MAX_ENTRIES: usize = @divFloor(MAX_CAPACITY, ENTRY_OVERHEAD);
+
+    comptime {
+        assert(MAX_ENTRIES > 0);
+        // Desc holds name and value lengths in 16 bits.
+        assert(MAX_CAPACITY <= std.math.maxInt(u16));
+    }
 
     const Desc = struct {
         off: u32 = 0,
@@ -347,11 +363,13 @@ pub const DynamicTable = struct {
     }
 
     fn tailIndex(self: *const DynamicTable) usize {
+        assert(self.count <= MAX_ENTRIES);
         return (self.headIndex() + MAX_ENTRIES - self.count) % MAX_ENTRIES;
     }
 
     fn entryAt(self: *const DynamicTable, ring_idx: usize) DynEntry {
         const d = self.descs[ring_idx];
+        assert(@as(usize, d.off) + d.name_len + d.value_len <= self.used);
         return .{
             .name = self.arena[d.off..][0..d.name_len],
             .value = self.arena[d.off + d.name_len ..][0..d.value_len],
@@ -371,9 +389,11 @@ pub const DynamicTable = struct {
     /// contiguous — insertion only ever appends, eviction only ever drops the
     /// oldest — so this is one move plus an offset fixup.
     fn compact(self: *DynamicTable) void {
+        assert(self.count > 0);
         const tail = self.tailIndex();
         const base = self.descs[tail].off;
         if (base == 0) return;
+        assert(base <= self.used);
         const live = self.used - base;
         @memmove(self.arena[0..live], self.arena[base..][0..live]);
         var i: usize = 0;
@@ -406,6 +426,8 @@ pub const DynamicTable = struct {
         while (self.size + entry_size > self.capacity and self.count > 0) {
             self.evict();
         }
+        if (self.count == 0) assert(self.size == 0);
+        assert(self.size + entry_size <= self.capacity);
 
         if (self.used + content > MAX_CAPACITY) self.compact();
 
@@ -423,6 +445,8 @@ pub const DynamicTable = struct {
         self.count += 1;
         self.size += entry_size;
         self.insert_count += 1;
+        assert(self.count <= MAX_ENTRIES);
+        assert(self.used <= MAX_CAPACITY);
     }
 
     /// Evict the oldest entry (tail of the FIFO). Arena space is reclaimed
@@ -430,7 +454,9 @@ pub const DynamicTable = struct {
     fn evict(self: *DynamicTable) void {
         if (self.count == 0) return;
         const tail = self.tailIndex();
-        self.size -= self.entryAt(tail).entrySize();
+        const entry_size = self.entryAt(tail).entrySize();
+        assert(self.size >= entry_size);
+        self.size -= entry_size;
         self.count -= 1;
         if (self.count == 0) self.used = 0;
     }
@@ -439,6 +465,7 @@ pub const DynamicTable = struct {
     /// Returns null if the entry has been evicted or not yet inserted.
     pub fn get(self: *const DynamicTable, abs_idx: u64) ?DynEntry {
         if (self.count == 0) return null;
+        assert(self.count <= self.insert_count);
         const oldest = self.insert_count - self.count;
         if (abs_idx < oldest or abs_idx >= self.insert_count) return null;
 
@@ -475,7 +502,7 @@ fn decodeRequiredInsertCount(encoded: u64, max_entries: u64, total_insert_count:
     if (encoded > full_range) return error.InvalidRIC;
 
     const max_value = total_insert_count + max_entries;
-    const max_wrapped = max_value / full_range * full_range;
+    const max_wrapped = @divFloor(max_value, full_range) * full_range;
     var ric = max_wrapped + encoded - 1;
 
     if (ric > max_value) {
@@ -537,6 +564,7 @@ pub const QpackEncoder = struct {
                 error.BufferTooShort => return start,
                 else => return err,
             };
+            assert(pos > start);
             // Only Stream Cancellation (01XXXXXX) is valid for us; see above.
             if (first & 0xc0 != 0x40) return error.QpackDecoderStreamError;
         }
@@ -546,7 +574,7 @@ pub const QpackEncoder = struct {
 
 /// Longest QPACK prefixed integer we accept: a prefix byte plus enough
 /// continuation bytes for a usize (`decodeInteger` rejects longer).
-const MAX_INTEGER_LEN: usize = 1 + (@bitSizeOf(usize) + 6) / 7;
+const MAX_INTEGER_LEN: usize = 1 + @divFloor(@bitSizeOf(usize) + 6, 7);
 
 /// Holds the incomplete instruction at the end of one read of a QPACK
 /// stream, so the next read continues it. Instructions are processed only
@@ -562,6 +590,7 @@ fn PendingInstruction(comptime cap: usize) type {
         /// returns how many bytes it consumed, stopping before an instruction
         /// it could not finish; that tail is kept for the next call.
         fn feed(self: *Self, data: []const u8, ctx: anytype, comptime process: anytype) !void {
+            assert(self.len <= cap);
             var rest = data;
             if (self.len > 0) {
                 const held = self.len;
@@ -575,11 +604,13 @@ fn PendingInstruction(comptime cap: usize) type {
                     return;
                 }
                 // Held bytes are a prefix of one instruction, so `used` covers them.
-                std.debug.assert(used > held);
+                assert(used > held);
+                assert(used <= self.len);
                 self.len = 0;
                 rest = rest[used - held ..];
             }
             const used = try process(ctx, rest);
+            assert(used <= rest.len);
             const tail = rest[used..];
             if (tail.len >= cap) return error.InstructionTooLarge;
             @memcpy(self.buf[0..tail.len], tail);
@@ -678,11 +709,15 @@ pub const QpackDecoder = struct {
                 error.BufferTooShort => return start,
                 else => return err,
             };
+            assert(pos > start);
+            assert(scratch_pos <= scratch.len);
         }
+        assert(pos == data.len);
         return pos;
     }
 
     fn processOneEncoderInstruction(self: *QpackDecoder, data: []const u8, pos_ptr: *usize, scratch: []u8, scratch_pos: *usize) !void {
+        assert(pos_ptr.* < data.len);
         const first = data[pos_ptr.*];
         if (first & 0x80 != 0) {
             // Insert with Name Reference: 1TNNNNNN
@@ -733,7 +768,9 @@ pub const QpackDecoder = struct {
         var pos = self.instruction_len;
         if (pos + 8 > self.instruction_buf.len) return;
         // Header Ack: 1XXXXXXX — 7-bit stream ID
+        // No room: the ack is dropped, as it is above.
         encodeInteger(&self.instruction_buf, &pos, stream_id, 7, 0x80) catch return;
+        assert(pos > self.instruction_len);
         self.instruction_len = pos;
     }
 
@@ -744,12 +781,15 @@ pub const QpackDecoder = struct {
         var pos = self.instruction_len;
         if (pos + 8 > self.instruction_buf.len) return;
         // Stream Cancellation: 01XXXXXX — 6-bit stream ID
+        // No room: the cancellation is dropped, as it is above.
         encodeInteger(&self.instruction_buf, &pos, stream_id, 6, 0x40) catch return;
+        assert(pos > self.instruction_len);
         self.instruction_len = pos;
     }
 
     /// Get pending decoder instructions and clear the buffer.
     pub fn getInstructions(self: *QpackDecoder) []const u8 {
+        assert(self.instruction_len <= self.instruction_buf.len);
         const result = self.instruction_buf[0..self.instruction_len];
         self.instruction_len = 0;
         return result;
@@ -769,7 +809,6 @@ pub fn decodeBlock(
     if (data.len < 2) return error.BufferTooShort;
 
     var pos: usize = 0;
-    var scratch_pos: usize = 0;
 
     // Decode Required Insert Count
     const encoded_ric = try decodeInteger(data, &pos, 8);
@@ -787,7 +826,7 @@ pub fn decodeBlock(
         const d = dec orelse return error.InvalidIndex;
         // RFC 9204 4.5.1.1: from the capacity we advertised, not the
         // encoder's current one.
-        const max_entries = d.max_capacity / ENTRY_OVERHEAD;
+        const max_entries = @divFloor(d.max_capacity, ENTRY_OVERHEAD);
         ric = try decodeRequiredInsertCount(encoded_ric, max_entries, d.dynamic.insert_count);
         if (sign_bit) {
             // RFC 9204 4.5.1.2: Base = RIC - DeltaBase - 1 must not go negative.
@@ -797,86 +836,29 @@ pub fn decodeBlock(
             base = std.math.add(u64, ric, delta_base) catch return error.InvalidBase;
         }
     }
+    if (ric > 0) assert(dec != null);
 
     var count: usize = 0;
-    var budget: SectionBudget = .{ .left = scratch.len };
+    var st: DecodeBlockState = .{
+        .dec = dec,
+        .data = data,
+        .pos = pos,
+        .scratch = scratch,
+        .budget = .{ .left = scratch.len },
+        .ric = ric,
+        .base = base,
+    };
 
-    while (pos < data.len) {
+    while (st.pos < data.len) {
         if (count >= headers_buf.len) return error.TooManyHeaders;
-        try budget.take(ENTRY_OVERHEAD);
+        try st.budget.take(ENTRY_OVERHEAD);
 
-        const first = data[pos];
-
-        if (first & 0xc0 == 0xc0) {
-            // Indexed static: 11NNNNNN
-            const index = try decodeInteger(data, &pos, 6);
-            if (index >= static_table.len) return error.InvalidIndex;
-            const e = static_table[index];
-            // One byte on the wire and no scratch: only the budget bounds these.
-            try budget.take(e.name.len + e.value.len);
-            headers_buf[count] = .{ .name = e.name, .value = e.value };
-            count += 1;
-        } else if (first & 0xc0 == 0x80) {
-            // Indexed dynamic: 10NNNNNN (T=0, relative index from base)
-            const rel_idx = try decodeInteger(data, &pos, 6);
-            const entry = try (dec orelse return error.InvalidIndex).fieldRef(ric, relativeToAbsolute(base, rel_idx));
-            // Copy name/value from dynamic entry into scratch
-            const name = try budget.stash(entry.name, false, scratch, &scratch_pos);
-            const value = try budget.stash(entry.value, false, scratch, &scratch_pos);
-            headers_buf[count] = .{ .name = name, .value = value };
-            count += 1;
-        } else if (first & 0xc0 == 0x40) {
-            // Literal Field Line with Name Reference: 01NTNNNN (RFC 9204 §4.5.4)
-            // N = never-indexed (bit 5), T = table type (bit 4): 1=static, 0=dynamic
-            const is_static = (first & 0x10) != 0;
-            if (is_static) {
-                const index = try decodeInteger(data, &pos, 4);
-                if (index >= static_table.len) return error.InvalidIndex;
-                try budget.take(static_table[index].name.len);
-                const value = try budget.string(data, &pos, scratch, &scratch_pos);
-                headers_buf[count] = .{
-                    .name = static_table[index].name,
-                    .value = value,
-                };
-                count += 1;
-            } else {
-                const rel_idx = try decodeInteger(data, &pos, 4);
-                const entry = try (dec orelse return error.InvalidIndex).fieldRef(ric, relativeToAbsolute(base, rel_idx));
-                const name = try budget.stash(entry.name, false, scratch, &scratch_pos);
-                const value = try budget.string(data, &pos, scratch, &scratch_pos);
-                headers_buf[count] = .{ .name = name, .value = value };
-                count += 1;
-            }
-        } else if (first & 0xe0 == 0x20) {
-            // Literal with literal name: 001NHNNN
-            const is_name_huffman = (first & 0x08) != 0;
-            const name_len = try decodeInteger(data, &pos, 3);
-            if (name_len > data.len - pos) return error.BufferTooShort;
-            const name = try budget.stash(data[pos..][0..name_len], is_name_huffman, scratch, &scratch_pos);
-            pos += name_len;
-            const value = try budget.string(data, &pos, scratch, &scratch_pos);
-            headers_buf[count] = .{ .name = name, .value = value };
-            count += 1;
-        } else if (first & 0xf0 == 0x10) {
-            // Post-base indexed: 0001NNNN
-            const post_idx = try decodeInteger(data, &pos, 4);
-            const entry = try (dec orelse return error.InvalidIndex).fieldRef(ric, std.math.add(u64, base, post_idx) catch null);
-            const name = try budget.stash(entry.name, false, scratch, &scratch_pos);
-            const value = try budget.stash(entry.value, false, scratch, &scratch_pos);
-            headers_buf[count] = .{ .name = name, .value = value };
-            count += 1;
-        } else if (first & 0xf0 == 0x00) {
-            // Literal with post-base name ref: 0000NNNN
-            const post_idx = try decodeInteger(data, &pos, 3);
-            const entry = try (dec orelse return error.InvalidIndex).fieldRef(ric, std.math.add(u64, base, post_idx) catch null);
-            const name = try budget.stash(entry.name, false, scratch, &scratch_pos);
-            const value = try budget.string(data, &pos, scratch, &scratch_pos);
-            headers_buf[count] = .{ .name = name, .value = value };
-            count += 1;
-        } else {
-            pos += 1;
-        }
+        const pos_before = st.pos;
+        if (try decodeBlockField(&st, &headers_buf[count])) count += 1;
+        assert(st.pos > pos_before);
     }
+    assert(st.pos == data.len);
+    assert(st.scratch_pos <= scratch.len);
 
     // Emit Header Acknowledgment if we used dynamic refs
     if (ric > 0) {
@@ -884,6 +866,99 @@ pub fn decodeBlock(
     }
 
     return count;
+}
+
+/// Where `decodeBlock` is in a field section, and what its references
+/// resolve against.
+const DecodeBlockState = struct {
+    dec: ?*const QpackDecoder,
+    data: []const u8,
+    pos: usize,
+    scratch: []u8,
+    scratch_pos: usize = 0,
+    budget: SectionBudget,
+    ric: u64,
+    base: u64,
+};
+
+/// Decode the field line at `st.pos` into `out`. False if the line produced
+/// no field.
+fn decodeBlockField(st: *DecodeBlockState, out: *Header) !bool {
+    const data = st.data;
+    const scratch = st.scratch;
+    const first = data[st.pos];
+
+    if (first & 0xc0 == 0xc0) {
+        // Indexed static: 11NNNNNN
+        const index = try decodeInteger(data, &st.pos, 6);
+        if (index >= static_table.len) return error.InvalidIndex;
+        const e = static_table[index];
+        // One byte on the wire and no scratch: only the budget bounds these.
+        try st.budget.take(e.name.len + e.value.len);
+        out.* = .{ .name = e.name, .value = e.value };
+    } else if (first & 0xc0 == 0x80) {
+        // Indexed dynamic: 10NNNNNN (T=0, relative index from base)
+        const rel_idx = try decodeInteger(data, &st.pos, 6);
+        const entry = try (st.dec orelse return error.InvalidIndex).fieldRef(st.ric, relativeToAbsolute(st.base, rel_idx));
+        // Copy name/value from dynamic entry into scratch
+        const name = try st.budget.stash(entry.name, false, scratch, &st.scratch_pos);
+        const value = try st.budget.stash(entry.value, false, scratch, &st.scratch_pos);
+        out.* = .{ .name = name, .value = value };
+    } else if (first & 0xc0 == 0x40) {
+        try decodeBlockFieldNameRef(st, first, out);
+    } else if (first & 0xe0 == 0x20) {
+        // Literal with literal name: 001NHNNN
+        const is_name_huffman = (first & 0x08) != 0;
+        const name_len = try decodeInteger(data, &st.pos, 3);
+        if (name_len > data.len - st.pos) return error.BufferTooShort;
+        const name = try st.budget.stash(data[st.pos..][0..name_len], is_name_huffman, scratch, &st.scratch_pos);
+        st.pos += name_len;
+        const value = try st.budget.string(data, &st.pos, scratch, &st.scratch_pos);
+        out.* = .{ .name = name, .value = value };
+    } else if (first & 0xf0 == 0x10) {
+        // Post-base indexed: 0001NNNN
+        const post_idx = try decodeInteger(data, &st.pos, 4);
+        const entry = try (st.dec orelse return error.InvalidIndex).fieldRef(st.ric, std.math.add(u64, st.base, post_idx) catch null);
+        const name = try st.budget.stash(entry.name, false, scratch, &st.scratch_pos);
+        const value = try st.budget.stash(entry.value, false, scratch, &st.scratch_pos);
+        out.* = .{ .name = name, .value = value };
+    } else if (first & 0xf0 == 0x00) {
+        // Literal with post-base name ref: 0000NNNN
+        const post_idx = try decodeInteger(data, &st.pos, 3);
+        const entry = try (st.dec orelse return error.InvalidIndex).fieldRef(st.ric, std.math.add(u64, st.base, post_idx) catch null);
+        const name = try st.budget.stash(entry.name, false, scratch, &st.scratch_pos);
+        const value = try st.budget.string(data, &st.pos, scratch, &st.scratch_pos);
+        out.* = .{ .name = name, .value = value };
+    } else {
+        st.pos += 1;
+        return false;
+    }
+    return true;
+}
+
+fn decodeBlockFieldNameRef(st: *DecodeBlockState, first: u8, out: *Header) !void {
+    assert(first & 0xc0 == 0x40);
+    const data = st.data;
+    const scratch = st.scratch;
+    // Literal Field Line with Name Reference: 01NTNNNN (RFC 9204 §4.5.4)
+    // N = never-indexed (bit 5), T = table type (bit 4): 1=static, 0=dynamic
+    const is_static = (first & 0x10) != 0;
+    if (is_static) {
+        const index = try decodeInteger(data, &st.pos, 4);
+        if (index >= static_table.len) return error.InvalidIndex;
+        try st.budget.take(static_table[index].name.len);
+        const value = try st.budget.string(data, &st.pos, scratch, &st.scratch_pos);
+        out.* = .{
+            .name = static_table[index].name,
+            .value = value,
+        };
+    } else {
+        const rel_idx = try decodeInteger(data, &st.pos, 4);
+        const entry = try (st.dec orelse return error.InvalidIndex).fieldRef(st.ric, relativeToAbsolute(st.base, rel_idx));
+        const name = try st.budget.stash(entry.name, false, scratch, &st.scratch_pos);
+        const value = try st.budget.string(data, &st.pos, scratch, &st.scratch_pos);
+        out.* = .{ .name = name, .value = value };
+    }
 }
 
 /// Encode HTTP headers into a QPACK header block (static-only, no Huffman).
@@ -921,6 +996,8 @@ pub fn encodeHeaders(headers: []const Header, buf: []u8) !usize {
         }
     }
 
+    assert(pos >= 2);
+    assert(pos <= buf.len);
     return pos;
 }
 
@@ -946,69 +1023,83 @@ pub fn decodeHeaders(data: []const u8, headers_buf: []Header, scratch: []u8) !us
     while (pos < data.len) {
         if (count >= headers_buf.len) return error.TooManyHeaders;
 
-        const first = data[pos];
-
-        if (first & 0xc0 == 0xc0) {
-            // Indexed field line (static): 11NNNNNN
-            const index = try decodeInteger(data, &pos, 6);
-            if (index >= static_table.len) return error.InvalidIndex;
-            headers_buf[count] = .{
-                .name = static_table[index].name,
-                .value = static_table[index].value,
-            };
+        const pos_before = pos;
+        if (try decodeHeadersField(data, &pos, scratch, &scratch_pos, &headers_buf[count])) {
             count += 1;
-        } else if (first & 0xc0 == 0x40) {
-            // Literal Field Line with Name Reference: 01NTNNNN (RFC 9204 §4.5.4)
-            // N = never-indexed (bit 5), T = table type (bit 4): 1=static, 0=dynamic
-            const is_static = (first & 0x10) != 0;
-            const index = try decodeInteger(data, &pos, 4);
-            const value = try decodeString(data, &pos, scratch, &scratch_pos);
-            if (is_static) {
-                if (index >= static_table.len) return error.InvalidIndex;
-                headers_buf[count] = .{
-                    .name = static_table[index].name,
-                    .value = value,
-                };
-                count += 1;
-            }
-            // Dynamic refs (T=0): skip — value already consumed above
-        } else if (first & 0xe0 == 0x20) {
-            // Literal with literal name: 001NHNNN
-            // H bit (bit 3) indicates Huffman for name, 3-bit name length prefix
-            const is_name_huffman = (first & 0x08) != 0;
-            const name_len = try decodeInteger(data, &pos, 3);
-            if (name_len > data.len - pos) return error.BufferTooShort;
-            const name = try stashString(data[pos..][0..name_len], is_name_huffman, scratch, &scratch_pos);
-            pos += name_len;
-            const value = try decodeString(data, &pos, scratch, &scratch_pos);
-            headers_buf[count] = .{
-                .name = name,
-                .value = value,
-            };
-            count += 1;
-        } else if (first & 0x80 == 0x80) {
-            // Indexed field line: 1TNNNNNN
-            if (first & 0x40 == 0) {
-                // T=0: dynamic table reference — skip (consume the integer)
-                _ = try decodeInteger(data, &pos, 6);
-                continue;
-            }
-            // T=1 already handled above (0xc0 check)
-            _ = try decodeInteger(data, &pos, 6);
-        } else if (first & 0xf0 == 0x10) {
-            // Post-base indexed (dynamic): 0001NNNN — skip
-            _ = try decodeInteger(data, &pos, 4);
-        } else if (first & 0xf0 == 0x00) {
-            // Literal with post-base name ref (dynamic): 0000NNNN — skip
-            _ = try decodeInteger(data, &pos, 3);
-            _ = try decodeString(data, &pos, scratch, &scratch_pos);
-        } else {
-            // Unknown encoding pattern — skip byte
-            pos += 1;
         }
+        assert(pos > pos_before);
     }
+    assert(pos == data.len);
+    assert(scratch_pos <= scratch.len);
 
     return count;
+}
+
+/// Decode the field line at `pos` into `out`. False if it was skipped.
+fn decodeHeadersField(
+    data: []const u8,
+    pos: *usize,
+    scratch: []u8,
+    scratch_pos: *usize,
+    out: *Header,
+) !bool {
+    const first = data[pos.*];
+
+    if (first & 0xc0 == 0xc0) {
+        // Indexed field line (static): 11NNNNNN
+        const index = try decodeInteger(data, pos, 6);
+        if (index >= static_table.len) return error.InvalidIndex;
+        out.* = .{
+            .name = static_table[index].name,
+            .value = static_table[index].value,
+        };
+        return true;
+    } else if (first & 0xc0 == 0x40) {
+        // Literal Field Line with Name Reference: 01NTNNNN (RFC 9204 §4.5.4)
+        // N = never-indexed (bit 5), T = table type (bit 4): 1=static, 0=dynamic
+        const is_static = (first & 0x10) != 0;
+        const index = try decodeInteger(data, pos, 4);
+        const value = try decodeString(data, pos, scratch, scratch_pos);
+        if (is_static) {
+            if (index >= static_table.len) return error.InvalidIndex;
+            out.* = .{
+                .name = static_table[index].name,
+                .value = value,
+            };
+            return true;
+        }
+        // Dynamic refs (T=0): skip — value already consumed above
+    } else if (first & 0xe0 == 0x20) {
+        // Literal with literal name: 001NHNNN
+        // H bit (bit 3) indicates Huffman for name, 3-bit name length prefix
+        const is_name_huffman = (first & 0x08) != 0;
+        const name_len = try decodeInteger(data, pos, 3);
+        if (name_len > data.len - pos.*) return error.BufferTooShort;
+        const name = try stashString(data[pos.*..][0..name_len], is_name_huffman, scratch, scratch_pos);
+        pos.* += name_len;
+        const value = try decodeString(data, pos, scratch, scratch_pos);
+        out.* = .{
+            .name = name,
+            .value = value,
+        };
+        return true;
+    } else if (first & 0x80 == 0x80) {
+        // Indexed field line: 1TNNNNNN
+        // T=0: dynamic table reference — skip (consume the integer)
+        // T=1 already handled above (0xc0 check)
+        _ = try decodeInteger(data, pos, 6);
+    } else if (first & 0xf0 == 0x10) {
+        // Post-base indexed (dynamic): 0001NNNN — skip
+        _ = try decodeInteger(data, pos, 4);
+    } else if (first & 0xf0 == 0x00) {
+        // Literal with post-base name ref (dynamic): 0000NNNN — skip
+        _ = try decodeInteger(data, pos, 3);
+        _ = try decodeString(data, pos, scratch, scratch_pos);
+    } else {
+        // Unknown encoding pattern — skip byte
+        pos.* += 1;
+    }
+    return false;
 }
 
 // Tests

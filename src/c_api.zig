@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const quic = @import("quic");
 const event_loop = quic.event_loop;
 const ConnEntry = quic.connection_manager.ConnEntry;
@@ -30,6 +31,11 @@ const EventType = enum(u8) {
 
 const HEADER_SIZE: usize = 24;
 
+comptime {
+    // type, flags, reserved, payload length, client id, id.
+    assert(HEADER_SIZE == 1 + 1 + 2 + 4 + 8 + 8);
+}
+
 // ---------------------------------------------------------------------------
 // QueuedEvent — internal representation of a pending event
 // ---------------------------------------------------------------------------
@@ -52,6 +58,7 @@ const QueuedEvent = struct {
 
     fn payload(self: *const QueuedEvent) []const u8 {
         const d = self.data orelse return &.{};
+        assert(self.sent <= d.len);
         return d[self.sent..];
     }
 
@@ -74,6 +81,9 @@ const QueuedEvent = struct {
     /// Serialize with the first `n` bytes of the payload into `out`, which
     /// must hold them. Returns bytes written.
     fn serialize(self: *const QueuedEvent, out: []u8, n: usize) u32 {
+        assert(n <= self.payload().len);
+        assert(out.len >= self.headerSize());
+        assert(out.len - self.headerSize() >= n);
         const data = self.payload()[0..n];
         // FIN goes with the last part.
         const flags = if (self.event_type == .stream_data and n < self.payload().len) self.flags & ~@as(u8, 1) else self.flags;
@@ -100,6 +110,7 @@ const QueuedEvent = struct {
             else => {},
         }
 
+        assert(offset == self.headerSize());
         @memcpy(out[offset..][0..n], data);
         return @intCast(offset + n);
     }
@@ -115,8 +126,13 @@ const max_client_backlog = 1 << 20;
 /// A client's paused streams resume once the host has drained it to this.
 const resume_client_backlog = max_client_backlog / 2;
 
+comptime {
+    // Resuming at the cap would pause again on the next event.
+    assert(resume_client_backlog < max_client_backlog);
+}
+
 const Backlog = struct {
-    bytes: usize = 0,
+    bytes: u64 = 0,
     paused: std.ArrayListUnmanaged(u64) = .empty,
 };
 
@@ -144,7 +160,9 @@ pub const CApiHandler = struct {
     fn getOrAssignClientId(self: *CApiHandler, entry: *ConnEntry) u64 {
         if (self.entry_to_client.get(entry)) |id| return id;
         const id = self.next_client_id;
+        assert(id != 0); // 0 is the id of no client
         self.next_client_id += 1;
+        // Out of memory: the events still go out, under an id the host cannot address.
         self.entry_to_client.put(self.allocator, entry, id) catch return 0;
         self.client_to_entry.put(self.allocator, id, entry) catch return 0;
         return id;
@@ -159,13 +177,14 @@ pub const CApiHandler = struct {
         b.value_ptr.bytes += if (ev.data) |d| d.len else 0;
     }
 
-    fn backlogOf(self: *const CApiHandler, client_id: u64) usize {
+    fn backlogOf(self: *const CApiHandler, client_id: u64) u64 {
         return if (self.backlogs.get(client_id)) |b| b.bytes else 0;
     }
 
     fn pause(self: *CApiHandler, session: *event_loop.Session, client_id: u64, stream_id: u64) void {
         const b = self.backlogs.getPtr(client_id) orelse return;
         if (std.mem.indexOfScalar(u64, b.paused.items, stream_id) != null) return;
+        // Out of memory: left unpaused, and its next event tries again.
         b.paused.append(self.allocator, stream_id) catch return;
         session.pauseStream(stream_id) catch {
             _ = b.paused.pop();
@@ -175,6 +194,8 @@ pub const CApiHandler = struct {
     /// The host took `n` bytes of `client_id`'s backlog.
     fn release(self: *CApiHandler, client_id: u64, n: usize) void {
         const b = self.backlogs.getPtr(client_id) orelse return;
+        // Every byte released was counted by `push` while this entry lived.
+        assert(b.bytes >= n);
         b.bytes -|= n;
         if (b.bytes > resume_client_backlog or b.paused.items.len == 0) return;
         if (self.client_to_entry.get(client_id)) |entry| {
@@ -200,6 +221,7 @@ pub const CApiHandler = struct {
     fn poll(self: *CApiHandler, buf: []u8) u32 {
         while (self.event_queue.frontPtr()) |ev| {
             const head = ev.headerSize();
+            assert(head >= HEADER_SIZE);
             if (head > buf.len) return 0;
             const room = buf.len - head;
             const len = ev.payload().len;
@@ -226,6 +248,8 @@ pub const CApiHandler = struct {
     fn take(self: *CApiHandler, buf: []u8, n: usize, last: bool) u32 {
         const ev = self.event_queue.frontPtr().?;
         const written = ev.serialize(buf, n);
+        assert(written <= buf.len);
+        assert(written >= HEADER_SIZE);
         if (!last and n < ev.payload().len) {
             ev.sent += n;
             self.release(ev.client_id, n);
@@ -295,7 +319,7 @@ pub const CApiHandler = struct {
         const client_id = self.getOrAssignClientId(session.entry);
         if (self.backlogOf(client_id) > max_client_backlog) return;
         // Datagram data is freed by event_loop after this callback — copy only
-        const data_copy = self.allocator.dupe(u8, data) catch return;
+        const data_copy = self.allocator.dupe(u8, data) catch return; // datagrams may be lost
         self.push(.{
             .event_type = .datagram,
             .client_id = client_id,
@@ -306,6 +330,7 @@ pub const CApiHandler = struct {
 
     pub fn onSessionClosed(self: *CApiHandler, session: *event_loop.Session, session_id: u64, error_code: u32, reason: []const u8, abrupt: bool) void {
         const client_id = self.getOrAssignClientId(session.entry);
+        // Out of memory: the close is still reported, without its reason.
         const reason_copy: ?[]u8 = if (reason.len > 0) (self.allocator.dupe(u8, reason) catch null) else null;
         self.push(.{
             .event_type = .session_closed,

@@ -4,6 +4,7 @@ const net = @import("../sockaddr.zig");
 const BASE_PLPMTU = @import("mtu.zig").BASE_PLPMTU;
 const posix = std.posix;
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 
 const is_windows = builtin.target.os.tag == .windows;
 const is_linux = builtin.target.os.tag == .linux;
@@ -70,6 +71,13 @@ const CMSG_SPACE = (CMSG_HDR_SIZE + 4 + @alignOf(CmsgHdr) - 1) & ~@as(usize, @al
 // A receive timestamp is a timespec, wider than the 4-byte TOS cmsgs.
 const CMSG_SPACE_TS = (CMSG_HDR_SIZE + 16 + @alignOf(CmsgHdr) - 1) & ~@as(usize, @alignOf(CmsgHdr) - 1);
 const CMSG_BUF_SIZE = CMSG_SPACE * 2 + CMSG_SPACE_TS;
+
+comptime {
+    assert(std.math.isPowerOfTwo(@alignOf(CmsgHdr)));
+    assert(CMSG_SPACE >= CMSG_HDR_SIZE + 4);
+    assert(CMSG_SPACE_TS >= CMSG_HDR_SIZE + 16);
+    assert(CMSG_BUF_SIZE % @alignOf(CmsgHdr) == 0);
+}
 
 // SO_TIMESTAMPNS: the kernel stamps each datagram as it is queued, which is the
 // only way to see how long one waited for the loop to come and read it.
@@ -242,6 +250,7 @@ fn parseControl(control: []align(@alignOf(CmsgHdr)) const u8) Control {
         }
         // Advance to next cmsg (aligned)
         const total = (CMSG_HDR_SIZE + data_len + @alignOf(CmsgHdr) - 1) & ~@as(usize, @alignOf(CmsgHdr) - 1);
+        assert(total >= CMSG_HDR_SIZE); // so the walk advances
         if (total == 0) break;
         offset += total;
     }
@@ -357,6 +366,16 @@ pub const SendBatch = struct {
     const max_gso_bytes: usize = 65507;
     /// Room for one packet, and the size of a `reserve` slot.
     pub const max_packet: usize = 1500;
+    /// One UDP_SEGMENT control message: the segment size, a u16.
+    const gso_control_len = if (is_linux) cmsgSpace(@sizeOf(u16)) else 0;
+
+    comptime {
+        // `offsets` and `lengths` are u32, the GSO segment size a u16.
+        assert(MAX_BATCH * max_packet <= std.math.maxInt(u32));
+        assert(max_packet <= std.math.maxInt(u16));
+        assert(max_gso_bytes <= std.math.maxInt(u16));
+        assert(BASE_PLPMTU <= max_packet);
+    }
 
     sockfd: posix.socket_t,
     count: usize = 0,
@@ -383,15 +402,20 @@ pub const SendBatch = struct {
     /// copy: the batch sends from this buffer. Followed by `commit`.
     pub fn reserve(self: *SendBatch) *[max_packet]u8 {
         if (self.count >= MAX_BATCH or self.data_len + max_packet > self.data_buf.len) self.flush();
+        assert(self.count < MAX_BATCH);
+        assert(self.data_len + max_packet <= self.data_buf.len);
         return self.data_buf[self.data_len..][0..max_packet];
     }
 
     /// Record the packet just written into `reserve`'s slot.
     pub fn commit(self: *SendBatch, len: usize, addr: *const posix.sockaddr, addr_len: posix.socklen_t, ecn: u2) void {
         const idx = self.count;
+        assert(idx < MAX_BATCH);
+        assert(len <= max_packet); // it was written into a `reserve` slot
         self.offsets[idx] = @intCast(self.data_len);
         self.lengths[idx] = @intCast(len);
         self.data_len += len;
+        assert(self.data_len <= self.data_buf.len);
         self.addrs[idx] = @as(*const posix.sockaddr.storage, @ptrCast(@alignCast(addr))).*;
         self.addr_lens[idx] = addr_len;
         self.ecn_marks[idx] = ecn;
@@ -404,6 +428,7 @@ pub const SendBatch = struct {
             self.flush();
         }
         const idx = self.count;
+        assert(idx < MAX_BATCH);
         self.offsets[idx] = @intCast(self.data_len);
         self.lengths[idx] = @intCast(data.len);
         @memcpy(self.data_buf[self.data_len..][0..data.len], data);
@@ -416,6 +441,8 @@ pub const SendBatch = struct {
 
     /// Send everything queued, in as few syscalls as the platform allows.
     pub fn flush(self: *SendBatch) void {
+        assert(self.count <= MAX_BATCH);
+        assert(self.data_len <= self.data_buf.len);
         defer {
             self.count = 0;
             self.data_len = 0;
@@ -429,8 +456,10 @@ pub const SendBatch = struct {
             while (end < self.count and self.ecn_marks[end] == self.ecn_marks[start]) : (end += 1) {}
             if (self.ecn_marks[start] != self.current_ecn) {
                 self.current_ecn = self.ecn_marks[start];
+                // Best effort: a mark the socket refuses costs ECN, not the send.
                 setEcnMark(self.sockfd, self.current_ecn) catch {};
             }
+            assert(end > start);
             self.sendRun(start, end);
             start = end;
         }
@@ -453,6 +482,8 @@ pub const SendBatch = struct {
     }
 
     fn sendRun(self: *SendBatch, from: usize, to: usize) void {
+        assert(from < to);
+        assert(to <= self.count);
         if (!is_linux or to - from == 1) return self.sendEach(from, to);
         if (!self.gso) return self.sendMany(from, to);
         // GSO takes equal-sized packets and one shorter last, so a whole run
@@ -464,50 +495,27 @@ pub const SendBatch = struct {
         // it saved where the stretches are short.
         var iovs: [MAX_BATCH]posix.iovec_const = undefined;
         var msgs: [MAX_BATCH]linux.mmsghdr = undefined;
-        var controls: [MAX_BATCH][cmsgSpace(@sizeOf(u16))]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+        var controls: [MAX_BATCH][gso_control_len]u8 align(@alignOf(linux.cmsghdr)) = undefined;
         var starts: [MAX_BATCH]usize = undefined; // first packet of each message
         var n: usize = 0;
         var i = from;
         while (i < to) : (n += 1) {
             var end = self.segmentEnd(i, to);
             if (end - i < 2) end = i + 1;
-            const last = end - 1;
-            const bytes = self.offsets[last] + self.lengths[last] - self.offsets[i];
-            iovs[n] = .{ .base = self.data_buf[self.offsets[i]..].ptr, .len = bytes };
-            msgs[n] = .{
-                .hdr = .{
-                    .name = @ptrCast(&self.addrs[i]),
-                    .namelen = self.addr_lens[i],
-                    .iov = @ptrCast(&iovs[n]),
-                    .iovlen = 1,
-                    .control = null,
-                    .controllen = 0,
-                    .flags = 0,
-                },
-                .len = 0,
-            };
-            if (end - i >= 2) {
-                const control = &controls[n];
-                const cmsg: *linux.cmsghdr = @ptrCast(control);
-                cmsg.* = .{
-                    .len = cmsgLen(@sizeOf(u16)),
-                    .level = linux.IPPROTO.UDP,
-                    .type = linux.UDP.SEGMENT,
-                };
-                const seg16: u16 = @intCast(self.lengths[i]);
-                @memcpy(control[cmsgLen(0)..][0..@sizeOf(u16)], std.mem.asBytes(&seg16));
-                msgs[n].hdr.control = control;
-                msgs[n].hdr.controllen = @intCast(control.len);
-            }
+            assert(end <= to);
+            self.sendRunMessage(i, end, &msgs[n], &iovs[n], &controls[n]);
             starts[n] = i;
             i = end;
         }
+        assert(n >= 1);
+        assert(n <= to - from);
         // Partial sends are normal: keep going from where it stopped.
         var sent: usize = 0;
         while (sent < n) {
             const rc = std.c.sendmmsg(self.sockfd, msgs[sent..].ptr, @intCast(n - sent), 0);
             if (rc > 0) {
                 sent += @intCast(rc);
+                assert(sent <= n);
                 continue;
             }
             // A kernel or socket without UDP_SEGMENT will keep saying so, so
@@ -526,10 +534,52 @@ pub const SendBatch = struct {
         }
     }
 
+    /// Fill `msg` for packets `i..end`, which lie end to end in `data_buf`:
+    /// two or more go as one GSO send, with UDP_SEGMENT in `control`.
+    fn sendRunMessage(
+        self: *SendBatch,
+        i: usize,
+        end: usize,
+        msg: *linux.mmsghdr,
+        iov: *posix.iovec_const,
+        control: *align(@alignOf(linux.cmsghdr)) [gso_control_len]u8,
+    ) void {
+        assert(i < end);
+        const last = end - 1;
+        const bytes = self.offsets[last] + self.lengths[last] - self.offsets[i];
+        iov.* = .{ .base = self.data_buf[self.offsets[i]..].ptr, .len = bytes };
+        msg.* = .{
+            .hdr = .{
+                .name = @ptrCast(&self.addrs[i]),
+                .namelen = self.addr_lens[i],
+                .iov = @ptrCast(iov),
+                .iovlen = 1,
+                .control = null,
+                .controllen = 0,
+                .flags = 0,
+            },
+            .len = 0,
+        };
+        if (end - i >= 2) {
+            assert(bytes <= max_gso_bytes);
+            const cmsg: *linux.cmsghdr = @ptrCast(control);
+            cmsg.* = .{
+                .len = cmsgLen(@sizeOf(u16)),
+                .level = linux.IPPROTO.UDP,
+                .type = linux.UDP.SEGMENT,
+            };
+            const seg16: u16 = @intCast(self.lengths[i]);
+            @memcpy(control[cmsgLen(0)..][0..@sizeOf(u16)], std.mem.asBytes(&seg16));
+            msg.hdr.control = control;
+            msg.hdr.controllen = @intCast(control.len);
+        }
+    }
+
     /// Where a GSO send starting at `from` has to stop: packets to its address
     /// the size of the first, then at most one shorter, within the length
     /// limit.
     fn segmentEnd(self: *const SendBatch, from: usize, to: usize) usize {
+        assert(from < to);
         const seg = self.lengths[from];
         var total: usize = seg;
         var i = from + 1;
@@ -539,6 +589,8 @@ pub const SendBatch = struct {
             total += len;
             if (len < seg) return i + 1;
         }
+        assert(i > from);
+        assert(i <= to);
         return i;
     }
 
@@ -546,6 +598,8 @@ pub const SendBatch = struct {
     fn sendMany(self: *SendBatch, from: usize, to: usize) void {
         var iovs: [MAX_BATCH]posix.iovec_const = undefined;
         var msgs: [MAX_BATCH]linux.mmsghdr = undefined;
+        assert(from <= to);
+        assert(to <= self.count);
         const n = to - from;
         for (0..n) |k| {
             const i = from + k;
@@ -569,6 +623,7 @@ pub const SendBatch = struct {
             const rc = std.c.sendmmsg(self.sockfd, msgs[sent..].ptr, @intCast(n - sent), 0);
             if (rc <= 0) return self.sendEach(from + sent, to);
             sent += @intCast(rc);
+            assert(sent <= n);
         }
     }
 };
@@ -587,6 +642,7 @@ fn cmsgSpace(len: usize) usize {
 /// sendmsg, and without control data sendto is all WSASendMsg would add up to.
 fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.sockaddr.storage, addr_len: posix.socklen_t) void {
     if (comptime is_windows) {
+        // A datagram the socket refuses is one the path lost: recovery resends.
         _ = sys.sendto(sockfd, data, 0, @ptrCast(addr), addr_len) catch {};
         return;
     }

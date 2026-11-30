@@ -41,6 +41,7 @@ const X25519 = crypto.dh.X25519;
 const P256 = crypto.ecc.P256;
 const EcdsaP256Sha256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 const Ed25519 = crypto.sign.Ed25519;
+const assert = std.debug.assert;
 
 pub const Certificate = tls13.ServerCertificate;
 pub const CertEntry = tls13.CertEntry;
@@ -301,6 +302,7 @@ pub const Conn = struct {
     /// answers with its own (`peerClosed()`).
     pub fn close(self: *Conn) void {
         if (self.close_sent or self.state == .failed) return;
+        // Best effort: out of memory, the peer sees the socket close instead.
         self.queueAlert(.warning, .close_notify) catch {};
         self.close_sent = true;
     }
@@ -382,7 +384,10 @@ pub const Conn = struct {
         while (rest.len > 0) {
             // RFC 8446 §6.1: anything after close_notify is ignored.
             if (self.peer_closed) return;
+            assert(self.in_len <= bufs.in.len);
             const n = @min(rest.len, bufs.in.len - self.in_len);
+            // `in` holds a whole record, so a full one never survives the pass below.
+            assert(n > 0);
             @memcpy(bufs.in[self.in_len..][0..n], rest[0..n]);
             self.in_len += n;
             rest = rest[n..];
@@ -398,12 +403,15 @@ pub const Conn = struct {
                 try self.processRecord(bufs.in[off..][0..total]);
                 off += total;
             }
+            assert(off <= self.in_len);
             @memmove(bufs.in[0 .. self.in_len - off], bufs.in[off..self.in_len]);
             self.in_len -= off;
         }
     }
 
     fn processRecord(self: *Conn, record: []const u8) Error!void {
+        assert(record.len >= tls.record_header_len);
+        assert(record.len <= tls.max_ciphertext_record_len);
         const payload = record[tls.record_header_len..];
         // RFC 8446 §5.1: nothing comes between a handshake message's records.
         if (self.hs_in.items.len > 0 and record[0] != ct_handshake and
@@ -472,6 +480,8 @@ pub const Conn = struct {
 
     fn appendAppData(self: *Conn, content: []const u8) Error!void {
         if (content.len == 0) return;
+        assert(self.state == .connected);
+        assert(self.app_in_pos <= self.app_in.items.len);
         if (self.app_in_pos > 0 and self.app_in_pos >= self.app_in.items.len / 2) {
             const live = self.app_in.items[self.app_in_pos..];
             @memmove(self.app_in.items[0..live.len], live);
@@ -495,11 +505,14 @@ pub const Conn = struct {
     }
 
     fn openRecord(self: *Conn, record: []const u8) Error![]u8 {
+        assert(self.read_keys != null);
+        assert(self.bufs != null);
         return openWith(self.suite, &self.read_keys.?, record, &self.bufs.?.scratch);
     }
 
     /// Encrypts one record of at most 2^14 bytes with the write keys.
     fn sealRecord(self: *Conn, inner: tls.ContentType, content: []const u8) Error!void {
+        assert(content.len <= max_plaintext);
         const keys = &self.write_keys.?;
         if (keys.seq == std.math.maxInt(u64)) return error.InternalError;
         const bufs = try self.buffers();
@@ -510,6 +523,7 @@ pub const Conn = struct {
     fn writePlainRecords(self: *Conn, content_type: u8, data: []const u8) Error!void {
         var records = mem.window(u8, data, max_plaintext, max_plaintext);
         while (records.next()) |record| {
+            assert(record.len <= max_plaintext);
             const dst = try self.reserveOutput(tls.record_header_len + record.len);
             dst[0..3].* = .{ content_type, 0x03, 0x03 };
             mem.writeInt(u16, dst[3..5], @intCast(record.len), .big);
@@ -523,6 +537,7 @@ pub const Conn = struct {
     }
 
     fn reserveOutput(self: *Conn, n: usize) Error![]u8 {
+        assert(self.out_pos <= self.out.items.len);
         if (self.out_pos > 0 and self.out_pos >= self.out.items.len / 2) {
             const live = self.out.items[self.out_pos..];
             @memmove(self.out.items[0..live.len], live);
@@ -543,10 +558,12 @@ pub const Conn = struct {
 
     fn fail(self: *Conn, err: Error) void {
         self.state = .failed;
+        // Best effort: the connection is dead with or without the alert.
         if (alertFor(err)) |desc| self.queueAlert(.fatal, desc) catch {};
     }
 
     fn maybeRotateWriteKeys(self: *Conn) Error!void {
+        assert(self.state == .connected);
         if (!self.key_update_owed and self.write_keys.?.seq < key_update_after) return;
         self.key_update_owed = false;
         try self.sendKeyUpdate(false);
@@ -565,6 +582,7 @@ pub const Conn = struct {
         try self.hs_in.appendSlice(self.allocator, bytes);
         var pos: usize = 0;
         defer {
+            assert(pos <= self.hs_in.items.len);
             const rest = self.hs_in.items.len - pos;
             @memmove(self.hs_in.items[0..rest], self.hs_in.items[pos..]);
             self.hs_in.shrinkRetainingCapacity(rest);
@@ -583,6 +601,8 @@ pub const Conn = struct {
 
     /// True when the message changed keys, or began a new flight.
     fn handleHandshakeMessage(self: *Conn, msg: []const u8) Error!bool {
+        assert(msg.len >= 4);
+        assert(msg.len <= 4 + max_handshake_msg);
         const kind = msg[0];
         switch (self.state) {
             .wait_client_hello, .wait_client_hello_retry => {
@@ -613,7 +633,10 @@ pub const Conn = struct {
     }
 
     fn onClientHello(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_client_hello or self.state == .wait_client_hello_retry);
+        assert(msg.len >= 4);
         const retry = self.state == .wait_client_hello_retry;
+        if (retry) assert(self.hrr_group != null);
         // The second, after a HelloRetryRequest, is the one we asked for.
         if (!retry) if (self.config.fingerprint_filter) |f| if (!f.admits(msg[4..], .tcp, &self.fp)) return error.HandshakeFailure;
         const ch = try ClientHello.parse(msg[4..]);
@@ -623,6 +646,55 @@ pub const Conn = struct {
         if (!containsU16(versions, tls13_version)) return error.ProtocolVersion;
         if (ch.compression_methods.len != 1 or ch.compression_methods[0] != 0) return error.IllegalParameter;
 
+        const selection = try self.onClientHelloSelect(&ch, retry);
+        const cert = &selection.entry.cert;
+
+        // psk_dhe_ke still needs a key share, so groups come first either way.
+        const share = switch (try self.onClientHelloShare(&ch, retry)) {
+            .share => |s| s,
+            .hello_retry => |g| return self.sendHelloRetryRequest(msg, ch, g),
+        };
+        self.group = share.group;
+
+        // RFC 8446 §4.2.9: a PSK offer must say how it may be used.
+        if (ch.psk_identities != null and ch.psk_modes == null) return error.MissingExtension;
+        var psk: ?Resumption = null;
+        // A ticket carries no client identity: with client auth, always a full handshake.
+        if (config.ticket_key) |key| if (self.client_auth == null) {
+            if (ch.psk_identities != null and mem.indexOfScalar(u8, ch.psk_modes.?, psk_dhe_ke) != null)
+                psk = try self.acceptTicket(key, msg, ch);
+        };
+        self.resumed = psk != null;
+
+        const sig_scheme: ?tls.SignatureScheme = if (psk == null) blk: {
+            const sig_algs = ch.signature_algorithms orelse return error.MissingExtension;
+            break :blk tls13.signatureSchemeFor(cert.private_key_algorithm, sig_algs) orelse
+                return error.HandshakeFailure;
+        } else null;
+
+        const resumption: ?*const Resumption = if (psk) |*r| r else null;
+        const hs_secrets = try self.onClientHelloServerHello(msg, &ch, share, resumption, retry);
+        var server_hs_secret = hs_secrets.server;
+        defer crypto.secureZero(u8, &server_hs_secret);
+
+        try self.onClientHelloFlight(cert, selection.matched, sig_scheme, &server_hs_secret);
+
+        // Application secrets: ours now, the client's after its Finished.
+        const app = appSecrets(self.suite, hs_secrets.handshake, self.transcript.peek());
+        self.write_keys = .derive(self.suite, app.server);
+        self.client_app_secret = app.client;
+        self.master_secret = app.master;
+
+        self.state = if (self.client_auth != null) .wait_client_certificate else .wait_finished;
+    }
+
+    /// Settle the suite, the name, the certificate and the ALPN protocol.
+    fn onClientHelloSelect(
+        self: *Conn,
+        ch: *const ClientHello,
+        retry: bool,
+    ) Error!tls13.CertSelection {
+        const config = self.config;
         if (retry) {
             // RFC 8446 §4.1.4: the suite in the HelloRetryRequest stands.
             if (!containsU16(ch.cipher_suites, @backingInt(self.suite))) return error.IllegalParameter;
@@ -639,7 +711,6 @@ pub const Conn = struct {
             self.server_name_len = @intCast(name.len);
         } else self.server_name_len = null;
         const selection = tls13.selectCertificateFor(config.certs, ch.server_name, ch.signature_algorithms) orelse return error.InternalError;
-        const cert = &selection.entry.cert;
         // The selection can change across a HelloRetryRequest; this one stands.
         self.client_auth = selection.entry.client_auth;
 
@@ -651,8 +722,17 @@ pub const Conn = struct {
                 } else return error.NoApplicationProtocol;
             }
         }
+        return selection;
+    }
 
-        // psk_dhe_ke still needs a key share, so groups come first either way.
+    const ShareChoice = union(enum) {
+        share: KeyShare,
+        /// No usable share, but a group both sides support to ask for.
+        hello_retry: Group,
+    };
+
+    fn onClientHelloShare(self: *Conn, ch: *const ClientHello, retry: bool) Error!ShareChoice {
+        const config = self.config;
         const client_groups = ch.supported_groups orelse return error.MissingExtension;
         const shares = ch.key_shares orelse return error.MissingExtension;
         const chosen: ?KeyShare = for (config.groups) |g| {
@@ -663,30 +743,24 @@ pub const Conn = struct {
             const g = for (config.groups) |g| {
                 if (containsU16(client_groups, @backingInt(g))) break g;
             } else return error.HandshakeFailure;
-            return self.sendHelloRetryRequest(msg, ch, g);
+            return .{ .hello_retry = g };
         };
         if (retry) {
             // Exactly the one share we asked for.
             if (share.group != self.hrr_group.? or shares.len != 4 + share.key.len) return error.IllegalParameter;
         }
-        self.group = share.group;
+        return .{ .share = share };
+    }
 
-        // RFC 8446 §4.2.9: a PSK offer must say how it may be used.
-        if (ch.psk_identities != null and ch.psk_modes == null) return error.MissingExtension;
-        var psk: ?Resumption = null;
-        // A ticket carries no client identity: with client auth, always a full handshake.
-        if (config.ticket_key) |key| if (self.client_auth == null) {
-            if (ch.psk_identities != null and mem.indexOfScalar(u8, ch.psk_modes.?, psk_dhe_ke) != null)
-                psk = try self.acceptTicket(key, msg, ch);
-        };
-        self.resumed = psk != null;
-
-        var sig_scheme: tls.SignatureScheme = undefined;
-        if (psk == null) {
-            const sig_algs = ch.signature_algorithms orelse return error.MissingExtension;
-            sig_scheme = tls13.signatureSchemeFor(cert.private_key_algorithm, sig_algs) orelse return error.HandshakeFailure;
-        }
-
+    /// Run the key exchange, send the ServerHello and switch to handshake keys.
+    fn onClientHelloServerHello(
+        self: *Conn,
+        msg: []const u8,
+        ch: *const ClientHello,
+        share: KeyShare,
+        psk: ?*const Resumption,
+        retry: bool,
+    ) Error!HandshakeSecrets {
         var shared_buf: [32]u8 = undefined;
         var our_public_buf: [65]u8 = undefined;
         const our_public = try keyExchange(share, &shared_buf, &our_public_buf);
@@ -715,18 +789,28 @@ pub const Conn = struct {
         self.ccs_sent = true;
 
         // Handshake keys.
-        const hs_secrets = handshakeSecrets(self.suite, if (psk) |*r| &r.psk else null, self.transcript.peek(), &shared_buf);
-        var server_hs_secret = hs_secrets.server;
-        defer crypto.secureZero(u8, &server_hs_secret);
+        const hs_secrets = handshakeSecrets(self.suite, if (psk) |r| &r.psk else null, self.transcript.peek(), &shared_buf);
         self.client_hs_secret = hs_secrets.client;
         self.write_keys = .derive(self.suite, hs_secrets.server);
         self.read_keys = .derive(self.suite, hs_secrets.client);
+        return hs_secrets;
+    }
 
-        // EncryptedExtensions, Certificate, CertificateVerify, Finished.
+    /// EncryptedExtensions, Certificate, CertificateVerify, Finished.
+    /// `sig_scheme` is null on resumption, which sends no certificate.
+    fn onClientHelloFlight(
+        self: *Conn,
+        cert: *const Certificate,
+        sni_matched: bool,
+        sig_scheme: ?tls.SignatureScheme,
+        server_hs_secret: *const Secret,
+    ) Error!void {
+        assert(self.write_keys != null);
+        assert(self.resumed == (sig_scheme == null));
         self.hs_out.clearRetainingCapacity();
         var b: Builder = .{ .list = &self.hs_out, .gpa = self.allocator };
         var start = self.hs_out.items.len;
-        try buildEncryptedExtensions(&b, self.selected_alpn, selection.matched);
+        try buildEncryptedExtensions(&b, self.selected_alpn, sni_matched);
         self.transcript.update(self.hs_out.items[start..]);
 
         if (self.client_auth) |auth| {
@@ -734,23 +818,24 @@ pub const Conn = struct {
             const n = 4 + 1 + 2 + 6 + tls13.client_auth_signature_schemes.len + 4 + auth.authorities.len;
             const dst = try self.hs_out.addManyAsSlice(self.allocator, n);
             const req = tls13.buildCertificateRequest(dst, auth) catch return error.InternalError;
+            assert(req.len <= n);
             self.hs_out.shrinkRetainingCapacity(start + req.len);
             self.transcript.update(self.hs_out.items[start..]);
         }
 
-        if (psk == null) {
+        if (sig_scheme) |scheme| {
             start = self.hs_out.items.len;
             try buildCertificate(&b, cert.cert_chain_der);
             self.transcript.update(self.hs_out.items[start..]);
 
             start = self.hs_out.items.len;
             const th_cert = self.transcript.peek();
-            try buildCertificateVerify(&b, cert, sig_scheme, th_cert[0..hashLen(self.suite)]);
+            try buildCertificateVerify(&b, cert, scheme, th_cert[0..hashLen(self.suite)]);
             self.transcript.update(self.hs_out.items[start..]);
         }
 
         start = self.hs_out.items.len;
-        const verify_data = finishedMac(self.suite, &server_hs_secret, self.transcript.peek());
+        const verify_data = finishedMac(self.suite, server_hs_secret, self.transcript.peek());
         try b.u8_(hs_finished);
         try b.u24_(@intCast(hashLen(self.suite)));
         try b.bytes(verify_data[0..hashLen(self.suite)]);
@@ -759,17 +844,11 @@ pub const Conn = struct {
         try self.writeProtected(.handshake, self.hs_out.items);
         crypto.secureZero(u8, self.hs_out.items);
         self.hs_out.clearRetainingCapacity();
-
-        // Application secrets: ours now, the client's after its Finished.
-        const app = appSecrets(self.suite, hs_secrets.handshake, self.transcript.peek());
-        self.write_keys = .derive(self.suite, app.server);
-        self.client_app_secret = app.client;
-        self.master_secret = app.master;
-
-        self.state = if (self.client_auth != null) .wait_client_certificate else .wait_finished;
     }
 
     fn onClientCertificate(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_client_certificate);
+        assert(self.peer_cert == null);
         const auth = self.client_auth.?;
         var chain_buf: [tls13.max_client_chain][]const u8 = undefined;
         const chain = (try tls13.parseCertificateList(msg[4..], &chain_buf)) orelse {
@@ -786,6 +865,8 @@ pub const Conn = struct {
     }
 
     fn onClientCertificateVerify(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_client_certificate_verify);
+        assert(self.peer_cert != null);
         var p: Parser = .{ .buf = msg[4..] };
         const scheme = try p.int(u16);
         const sig = try p.vec(u16);
@@ -796,7 +877,8 @@ pub const Conn = struct {
 
         const context = "TLS 1.3, client CertificateVerify";
         const len = hashLen(self.suite);
-        var content: [64 + context.len + 1 + 48]u8 = undefined;
+        assert(len <= @sizeOf(Secret));
+        var content: [64 + context.len + 1 + @sizeOf(Secret)]u8 = undefined;
         @memset(content[0..64], 0x20);
         content[64..][0..context.len].* = context.*;
         content[64 + context.len] = 0;
@@ -814,6 +896,8 @@ pub const Conn = struct {
     }
 
     fn sendHelloRetryRequest(self: *Conn, ch_msg: []const u8, ch: ClientHello, group: Group) Error!void {
+        assert(self.state == .wait_client_hello);
+        assert(self.hrr_group == null);
         // RFC 8446 §4.4.1: ClientHello1 enters the transcript as its hash.
         self.transcript = .init(self.suite);
         {
@@ -840,6 +924,8 @@ pub const Conn = struct {
     }
 
     fn onClientFinished(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_finished);
+        assert(self.read_keys != null);
         const len = hashLen(self.suite);
         if (msg.len != 4 + len) return error.DecodeError;
         const expected = finishedMac(self.suite, &self.client_hs_secret, self.transcript.peek());
@@ -860,6 +946,8 @@ pub const Conn = struct {
     }
 
     fn sendTicket(self: *Conn, key: [16]u8) Error!void {
+        assert(self.state == .connected);
+        assert(self.client_auth == null);
         const len = hashLen(self.suite);
         const nonce = [1]u8{0}; // one ticket per connection
         var psk: Secret = @splat(0);
@@ -915,8 +1003,7 @@ pub const Conn = struct {
         var plain: [max_ticket_len]u8 = undefined;
         var t: Ticket = undefined;
         var binder: []const u8 = undefined;
-        while (true) : (index += 1) {
-            if (ids.rest() == 0) return null;
+        while (ids.rest() > 0) : (index += 1) {
             const identity = try ids.vec(u16);
             _ = try ids.int(u32); // obfuscated_ticket_age: only 0-RTT needs it
             binder = try binders.vec(u8);
@@ -926,14 +1013,16 @@ pub const Conn = struct {
             if (now < t.issued_s or now - t.issued_s > self.ticketLifetime()) continue;
             if (!std.ascii.eqlIgnoreCase(t.server_name, ch.server_name orelse "")) continue;
             break;
-        }
+        } else return null;
 
         var r: Resumption = .{ .psk = @splat(0), .index = index };
+        assert(t.psk.len == hashLen(self.suite));
         @memcpy(r.psk[0..t.psk.len], t.psk);
         crypto.secureZero(u8, &plain);
 
         // Binders cover the ClientHello up to the binders list, after any HRR.
         var transcript = if (self.state == .wait_client_hello_retry) self.transcript else Transcript.init(self.suite);
+        assert(ch.psk_binders_len <= ch_msg.len);
         transcript.update(ch_msg[0 .. ch_msg.len - ch.psk_binders_len]);
         var expected: Secret = @splat(0);
         switch (self.suite) {
@@ -953,6 +1042,7 @@ pub const Conn = struct {
     }
 
     fn onKeyUpdate(self: *Conn, body: []const u8) Error!void {
+        assert(self.state == .connected);
         if (body.len != 1) return error.DecodeError;
         if (body[0] > 1) return error.IllegalParameter;
         self.read_keys = self.read_keys.?.next(self.suite);
@@ -1060,6 +1150,7 @@ const ClientHello = struct {
         var seen: [64]u16 = undefined;
         var n_seen: usize = 0;
         while (exts.rest() > 0) {
+            assert(n_seen <= seen.len);
             const kind = try exts.int(u16);
             const data = try exts.vec(u16);
             if (containsSlice(seen[0..n_seen], kind)) return error.IllegalParameter;
@@ -1067,66 +1158,77 @@ const ClientHello = struct {
             seen[n_seen] = kind;
             n_seen += 1;
 
-            switch (kind) {
-                ext.supported_versions => ch.supported_versions = try u16List(data, u8),
-                ext.supported_groups => ch.supported_groups = try u16List(data, u16),
-                ext.signature_algorithms => ch.signature_algorithms = try u16List(data, u16),
-                ext.key_share => {
-                    var d: Parser = .{ .buf = data };
-                    const list = try d.vec(u16);
-                    if (d.rest() != 0) return error.DecodeError;
-                    var l: Parser = .{ .buf = list };
-                    while (l.rest() > 0) {
-                        _ = try l.int(u16);
-                        if ((try l.vec(u16)).len == 0) return error.DecodeError;
-                    }
-                    ch.key_shares = list;
-                },
-                ext.server_name => ch.server_name = tls13.parseServerNameExtension(data) catch return error.DecodeError,
-                ext.alpn => {
-                    var d: Parser = .{ .buf = data };
-                    const list = try d.vec(u16);
-                    if (d.rest() != 0 or list.len == 0) return error.DecodeError;
-                    var l: Parser = .{ .buf = list };
-                    while (l.rest() > 0) {
-                        if ((try l.vec(u8)).len == 0) return error.DecodeError;
-                    }
-                    ch.alpn = list;
-                },
-                ext.early_data => {
-                    if (data.len != 0) return error.DecodeError;
-                    ch.early_data = true;
-                },
-                ext.cookie => ch.cookie = true,
-                ext.psk_key_exchange_modes => {
-                    var d: Parser = .{ .buf = data };
-                    const modes = try d.vec(u8);
-                    if (d.rest() != 0 or modes.len == 0) return error.DecodeError;
-                    ch.psk_modes = modes;
-                },
-                ext.pre_shared_key => {
-                    // RFC 8446 §4.2.11: pre_shared_key must be last.
-                    if (exts.rest() != 0) return error.IllegalParameter;
-                    var d: Parser = .{ .buf = data };
-                    const ids = try d.vec(u16);
-                    const binders = try d.vec(u16);
-                    if (d.rest() != 0 or ids.len == 0) return error.DecodeError;
-                    var i: Parser = .{ .buf = ids };
-                    var bs: Parser = .{ .buf = binders };
-                    while (i.rest() > 0) {
-                        if ((try i.vec(u16)).len == 0) return error.DecodeError;
-                        _ = try i.int(u32);
-                        if ((try bs.vec(u8)).len < 32) return error.DecodeError;
-                    }
-                    if (bs.rest() != 0) return error.IllegalParameter;
-                    ch.psk_identities = ids;
-                    ch.psk_binders = binders;
-                    ch.psk_binders_len = 2 + binders.len;
-                },
-                else => {},
-            }
+            try ch.parseExtension(kind, data, exts.rest() == 0);
         }
+        if (ch.psk_identities != null) assert(ch.psk_binders != null);
+        assert(ch.psk_binders_len <= body.len);
         return ch;
+    }
+
+    /// Record one extension; `last` when nothing follows it.
+    fn parseExtension(ch: *ClientHello, kind: u16, data: []const u8, last: bool) Error!void {
+        switch (kind) {
+            ext.supported_versions => ch.supported_versions = try u16List(data, u8),
+            ext.supported_groups => ch.supported_groups = try u16List(data, u16),
+            ext.signature_algorithms => ch.signature_algorithms = try u16List(data, u16),
+            ext.key_share => {
+                var d: Parser = .{ .buf = data };
+                const list = try d.vec(u16);
+                if (d.rest() != 0) return error.DecodeError;
+                var l: Parser = .{ .buf = list };
+                while (l.rest() > 0) {
+                    _ = try l.int(u16);
+                    if ((try l.vec(u16)).len == 0) return error.DecodeError;
+                }
+                ch.key_shares = list;
+            },
+            ext.server_name => ch.server_name = tls13.parseServerNameExtension(data) catch return error.DecodeError,
+            ext.alpn => {
+                var d: Parser = .{ .buf = data };
+                const list = try d.vec(u16);
+                if (d.rest() != 0 or list.len == 0) return error.DecodeError;
+                var l: Parser = .{ .buf = list };
+                while (l.rest() > 0) {
+                    if ((try l.vec(u8)).len == 0) return error.DecodeError;
+                }
+                ch.alpn = list;
+            },
+            ext.early_data => {
+                if (data.len != 0) return error.DecodeError;
+                ch.early_data = true;
+            },
+            ext.cookie => ch.cookie = true,
+            ext.psk_key_exchange_modes => {
+                var d: Parser = .{ .buf = data };
+                const modes = try d.vec(u8);
+                if (d.rest() != 0 or modes.len == 0) return error.DecodeError;
+                ch.psk_modes = modes;
+            },
+            ext.pre_shared_key => {
+                // RFC 8446 §4.2.11: pre_shared_key must be last.
+                if (!last) return error.IllegalParameter;
+                try ch.parseExtensionPreSharedKey(data);
+            },
+            else => {},
+        }
+    }
+
+    fn parseExtensionPreSharedKey(ch: *ClientHello, data: []const u8) Error!void {
+        var d: Parser = .{ .buf = data };
+        const ids = try d.vec(u16);
+        const binders = try d.vec(u16);
+        if (d.rest() != 0 or ids.len == 0) return error.DecodeError;
+        var i: Parser = .{ .buf = ids };
+        var bs: Parser = .{ .buf = binders };
+        while (i.rest() > 0) {
+            if ((try i.vec(u16)).len == 0) return error.DecodeError;
+            _ = try i.int(u32);
+            if ((try bs.vec(u8)).len < 32) return error.DecodeError;
+        }
+        if (bs.rest() != 0) return error.IllegalParameter;
+        ch.psk_identities = ids;
+        ch.psk_binders = binders;
+        ch.psk_binders_len = 2 + binders.len;
     }
 };
 
@@ -1163,6 +1265,8 @@ const Ticket = struct {
 fn sealTicket(key: [16]u8, t: Ticket, out: *[max_ticket_len]u8) []const u8 {
     const nonce = out[0..Aes128Gcm.nonce_length];
     sys.randomBytes(nonce);
+    assert(t.server_name.len <= 255);
+    assert(t.psk.len == hashLen(t.suite));
     var plain: [max_ticket_len]u8 = undefined;
     defer crypto.secureZero(u8, &plain);
     var n: usize = 0;
@@ -1178,6 +1282,7 @@ fn sealTicket(key: [16]u8, t: Ticket, out: *[max_ticket_len]u8) []const u8 {
     n += t.server_name.len;
     @memcpy(plain[n..][0..t.psk.len], t.psk);
     n += t.psk.len;
+    assert(n <= max_ticket_len - Aes128Gcm.nonce_length - Aes128Gcm.tag_length);
 
     const ct = out[Aes128Gcm.nonce_length..][0..n];
     const tag = out[Aes128Gcm.nonce_length + n ..][0..Aes128Gcm.tag_length];
@@ -1200,6 +1305,7 @@ fn openTicket(key: [16]u8, blob: []const u8, plain: *[max_ticket_len]u8) ?Ticket
     const issued = p.int(i64) catch return null;
     const sni = p.vec(u8) catch return null;
     if (p.rest() != hashLen(suite)) return null;
+    assert(sni.len <= 255);
     return .{ .suite = suite, .issued_s = issued, .server_name = sni, .psk = p.buf[p.pos..] };
 }
 
@@ -1210,6 +1316,8 @@ const ServerKeyShare = struct { group: Group, key: ?[]const u8 };
 /// ServerHello, or a HelloRetryRequest when `random` is the HRR sentinel and
 /// `share.key` is null.
 fn buildServerHello(b: *Builder, random: [32]u8, session_id: []const u8, suite: CipherSuite, share: ServerKeyShare, psk_index: ?u16) Error!void {
+    assert(session_id.len <= 32);
+    if (share.key) |key| assert(key.len <= 65);
     try b.u8_(hs_server_hello);
     const msg = try b.begin(u24);
     try b.u16_(0x0303);
@@ -1278,7 +1386,8 @@ fn buildCertificate(b: *Builder, chain: []const []const u8) Error!void {
 
 fn buildCertificateVerify(b: *Builder, cert: *const Certificate, scheme: tls.SignatureScheme, transcript_hash: []const u8) Error!void {
     const context = "TLS 1.3, server CertificateVerify";
-    var content: [64 + context.len + 1 + 48]u8 = undefined;
+    assert(transcript_hash.len <= @sizeOf(Secret));
+    var content: [64 + context.len + 1 + @sizeOf(Secret)]u8 = undefined;
     @memset(content[0..64], 0x20);
     content[64..][0..context.len].* = context.*;
     content[64 + context.len] = 0;
@@ -1600,6 +1709,15 @@ const MiniClient = struct {
         try b.end(u16, sa_list);
         try b.end(u16, sa);
 
+        try c.clientHelloShares(&b, only_group);
+
+        try c.clientHelloOptional(&b);
+        if (c.offer) |*t| return c.clientHelloPsk(&b, t, msg_start, exts, msg);
+        try b.end(u16, exts);
+        try b.end(u24, msg);
+    }
+
+    fn clientHelloShares(c: *MiniClient, b: *Builder, only_group: ?u16) !void {
         try b.u16_(ext.key_share);
         const ks = try b.begin(u16);
         const ks_list = try b.begin(u16);
@@ -1619,7 +1737,9 @@ const MiniClient = struct {
         }
         try b.end(u16, ks_list);
         try b.end(u16, ks);
+    }
 
+    fn clientHelloOptional(c: *MiniClient, b: *Builder) !void {
         if (c.sni) |name| {
             try b.u16_(ext.server_name);
             const sn = try b.begin(u16);
@@ -1645,40 +1765,46 @@ const MiniClient = struct {
             try b.end(u16, a_list);
             try b.end(u16, a);
         }
-        if (c.offer) |*t| {
-            if (!c.omit_psk_modes) try b.bytes(&.{ 0, ext.psk_key_exchange_modes, 0, 2, 1, psk_dhe_ke });
-            const L = hashLen(t.suite);
-            try b.u16_(ext.pre_shared_key);
-            const e = try b.begin(u16);
-            const ids = try b.begin(u16);
-            try b.u16_(@intCast(t.len));
-            try b.bytes(t.identity[0..t.len]);
-            try b.bytes(&.{ 0, 0, 0, 0 });
-            try b.end(u16, ids);
-            try b.u16_(@intCast(1 + L));
-            try b.u8_(@intCast(L));
-            try b.list.appendNTimes(c.gpa, 0, L);
-            try b.end(u16, e);
-            try b.end(u16, exts);
-            try b.end(u24, msg);
+    }
 
-            var transcript = if (c.got_hrr) c.transcript else Transcript.init(t.suite);
-            transcript.update(list.items[msg_start .. list.items.len - (2 + 1 + L)]);
-            var early: Secret = @splat(0);
-            switch (t.suite) {
-                inline else => |suite| {
-                    const S = Suite(suite);
-                    early[0..S.hash_len].* = S.Hkdf.extract(&.{}, t.psk[0..S.hash_len]);
-                },
-            }
-            const binder_key = testExpand(t.suite, &early, "res binder", emptyHashOf(t.suite)[0..L]);
-            var binder = finishedMac(t.suite, &binder_key, transcript.peek());
-            if (c.corrupt_binder) binder[0] ^= 1;
-            @memcpy(list.items[list.items.len - L ..], binder[0..L]);
-            return;
-        }
+    /// Close the message with a pre_shared_key offer and its binder.
+    fn clientHelloPsk(
+        c: *MiniClient,
+        b: *Builder,
+        t: *const ClientTicket,
+        msg_start: usize,
+        exts: usize,
+        msg: usize,
+    ) !void {
+        if (!c.omit_psk_modes) try b.bytes(&.{ 0, ext.psk_key_exchange_modes, 0, 2, 1, psk_dhe_ke });
+        const L = hashLen(t.suite);
+        try b.u16_(ext.pre_shared_key);
+        const e = try b.begin(u16);
+        const ids = try b.begin(u16);
+        try b.u16_(@intCast(t.len));
+        try b.bytes(t.identity[0..t.len]);
+        try b.bytes(&.{ 0, 0, 0, 0 });
+        try b.end(u16, ids);
+        try b.u16_(@intCast(1 + L));
+        try b.u8_(@intCast(L));
+        try b.list.appendNTimes(c.gpa, 0, L);
+        try b.end(u16, e);
         try b.end(u16, exts);
         try b.end(u24, msg);
+
+        var transcript = if (c.got_hrr) c.transcript else Transcript.init(t.suite);
+        transcript.update(b.list.items[msg_start .. b.list.items.len - (2 + 1 + L)]);
+        var early: Secret = @splat(0);
+        switch (t.suite) {
+            inline else => |suite| {
+                const S = Suite(suite);
+                early[0..S.hash_len].* = S.Hkdf.extract(&.{}, t.psk[0..S.hash_len]);
+            },
+        }
+        const binder_key = testExpand(t.suite, &early, "res binder", emptyHashOf(t.suite)[0..L]);
+        var binder = finishedMac(t.suite, &binder_key, transcript.peek());
+        if (c.corrupt_binder) binder[0] ^= 1;
+        @memcpy(b.list.items[b.list.items.len - L ..], binder[0..L]);
     }
 
     fn sendPlain(c: *MiniClient, conn: *Conn, content_type: u8, data: []const u8) !void {
@@ -1753,63 +1879,7 @@ const MiniClient = struct {
     fn onHandshake(c: *MiniClient, conn: *Conn, msg: []const u8) !void {
         var p: Parser = .{ .buf = msg[4..] };
         switch (msg[0]) {
-            hs_server_hello => {
-                _ = try p.int(u16);
-                const random = try p.take(32);
-                _ = try p.vec(u8);
-                c.suite = @fromBackingInt(@intCast(try p.int(u16)));
-                _ = try p.int(u8);
-                var exts: Parser = .{ .buf = try p.vec(u16) };
-                var group: u16 = 0;
-                var key: []const u8 = &.{};
-                while (exts.rest() > 0) {
-                    const kind = try exts.int(u16);
-                    var data: Parser = .{ .buf = try exts.vec(u16) };
-                    if (kind == ext.key_share) {
-                        group = try data.int(u16);
-                        if (data.rest() > 0) key = try data.vec(u16);
-                    } else if (kind == ext.pre_shared_key) {
-                        try testing.expectEqual(@as(u16, 0), try data.int(u16));
-                        c.resuming = true;
-                    }
-                }
-                if (mem.eql(u8, random, &tls.hello_retry_request_sequence)) {
-                    try testing.expect(!c.got_hrr);
-                    c.got_hrr = true;
-                    c.transcript = .init(c.suite);
-                    var h = Transcript.init(c.suite);
-                    h.update(c.ch1.items);
-                    const digest = h.peek();
-                    c.transcript.update(&.{ hs_message_hash, 0, 0, @intCast(hashLen(c.suite)) });
-                    c.transcript.update(digest[0..hashLen(c.suite)]);
-                    c.transcript.update(msg);
-                    var ch2: std.ArrayList(u8) = .empty;
-                    defer ch2.deinit(c.gpa);
-                    try c.clientHello(&ch2, c.hrr_wrong_group orelse group);
-                    c.transcript.update(ch2.items);
-                    try c.sendPlain(conn, ct_ccs, &.{1});
-                    try c.sendPlain(conn, ct_handshake, ch2.items);
-                    return;
-                }
-                if (!c.got_hrr) {
-                    c.transcript = .init(c.suite);
-                    c.transcript.update(c.ch1.items);
-                }
-                c.transcript.update(msg);
-                var shared: [32]u8 = undefined;
-                if (group == @backingInt(Group.x25519)) {
-                    shared = try X25519.scalarmult(c.x25519.secret_key, key[0..32].*);
-                } else {
-                    const point = try (try P256.fromSec1(key)).mul(c.p256.secret_key.bytes, .big);
-                    shared = point.toUncompressedSec1()[1..33].*;
-                }
-                const s = handshakeSecrets(c.suite, if (c.resuming) &c.offer.?.psk else null, c.transcript.peek(), &shared);
-                client_hs_secret = s.client;
-                server_hs_secret = s.server;
-                handshake_secret = s.handshake;
-                c.read_keys = .derive(c.suite, s.server);
-                c.write_keys = .derive(c.suite, s.client);
-            },
+            hs_server_hello => try c.onHandshakeServerHello(conn, msg, &p),
             hs_encrypted_extensions => {
                 c.transcript.update(msg);
                 var exts: Parser = .{ .buf = try p.vec(u16) };
@@ -1828,68 +1898,132 @@ const MiniClient = struct {
                 var list: Parser = .{ .buf = try p.vec(u24) };
                 try c.leaf.appendSlice(c.gpa, try list.vec(u24));
             },
-            hs_certificate_verify => {
-                const scheme: tls.SignatureScheme = @fromBackingInt(@intCast(try p.int(u16)));
-                const sig = try p.vec(u16);
-                const context = "TLS 1.3, server CertificateVerify";
-                const th = c.transcript.peek();
-                var content: [64 + context.len + 1 + 48]u8 = undefined;
-                @memset(content[0..64], 0x20);
-                content[64..][0..context.len].* = context.*;
-                content[64 + context.len] = 0;
-                @memcpy(content[64 + context.len + 1 ..][0..hashLen(c.suite)], th[0..hashLen(c.suite)]);
-                const signed = content[0 .. 64 + context.len + 1 + hashLen(c.suite)];
-                const leaf = try (crypto.Certificate{ .buffer = c.leaf.items, .index = 0 }).parse();
-                const pk = leaf.pubKey();
-                switch (scheme) {
-                    .ecdsa_secp256r1_sha256 => try (try EcdsaP256Sha256.Signature.fromDer(sig)).verify(signed, try EcdsaP256Sha256.PublicKey.fromSec1(pk)),
-                    .ed25519 => try Ed25519.Signature.fromBytes(sig[0..64].*).verify(signed, try Ed25519.PublicKey.fromBytes(pk[0..32].*)),
-                    .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 => try tls13.verifyCertificateVerifySignature(
-                        pk,
-                        std.meta.activeTag(leaf.pub_key_algo),
-                        @backingInt(scheme),
-                        sig,
-                        signed,
-                    ),
-                    else => return error.UnexpectedMessage,
-                }
-                c.cv_verified = true;
-                c.cv_scheme = scheme;
-                c.transcript.update(msg);
-            },
-            hs_finished => {
-                const expected = finishedMac(c.suite, &server_hs_secret, c.transcript.peek());
-                try testing.expectEqualSlices(u8, expected[0..hashLen(c.suite)], msg[4..]);
-                c.transcript.update(msg);
-                const app = appSecrets(c.suite, handshake_secret, c.transcript.peek());
-                c.master = app.master;
-
-                var fin = finishedMac(c.suite, &client_hs_secret, c.transcript.peek());
-                if (c.corrupt_finished) fin[0] ^= 1;
-                var fin_msg: [4 + 48]u8 = undefined;
-                fin_msg[0..4].* = .{ hs_finished, 0, 0, @intCast(hashLen(c.suite)) };
-                @memcpy(fin_msg[4..][0..hashLen(c.suite)], fin[0..hashLen(c.suite)]);
-                // The server's answer, even an alert, comes under its app keys.
-                c.read_keys = .derive(c.suite, app.server);
-                try c.sendPlain(conn, ct_ccs, &.{1});
-                c.transcript.update(fin_msg[0 .. 4 + hashLen(c.suite)]);
-                try c.sendProtected(conn, .handshake, fin_msg[0 .. 4 + hashLen(c.suite)]);
-                c.write_keys = .derive(c.suite, app.client);
-            },
+            hs_certificate_verify => try c.onHandshakeCertificateVerify(msg, &p),
+            hs_finished => try c.onHandshakeFinished(conn, msg),
             hs_key_update => c.read_keys = c.read_keys.?.next(c.suite),
-            hs_new_session_ticket => {
-                c.ticket_lifetime = try p.int(u32);
-                _ = try p.int(u32); // age_add
-                const nonce = try p.vec(u8);
-                const ticket = try p.vec(u16);
-                try testing.expectEqual(@as(usize, 0), (try p.vec(u16)).len);
-                const res_master = testExpand(c.suite, &c.master, "res master", c.transcript.peek()[0..hashLen(c.suite)]);
-                var t: ClientTicket = .{ .suite = c.suite, .psk = testExpand(c.suite, &res_master, "resumption", nonce), .len = ticket.len };
-                @memcpy(t.identity[0..ticket.len], ticket);
-                c.received = t;
-            },
+            hs_new_session_ticket => try c.onHandshakeNewSessionTicket(&p),
             else => return error.UnexpectedMessage,
         }
+    }
+
+    fn onHandshakeServerHello(c: *MiniClient, conn: *Conn, msg: []const u8, p: *Parser) !void {
+        _ = try p.int(u16);
+        const random = try p.take(32);
+        _ = try p.vec(u8);
+        c.suite = @fromBackingInt(@intCast(try p.int(u16)));
+        _ = try p.int(u8);
+        var exts: Parser = .{ .buf = try p.vec(u16) };
+        var group: u16 = 0;
+        var key: []const u8 = &.{};
+        while (exts.rest() > 0) {
+            const kind = try exts.int(u16);
+            var data: Parser = .{ .buf = try exts.vec(u16) };
+            if (kind == ext.key_share) {
+                group = try data.int(u16);
+                if (data.rest() > 0) key = try data.vec(u16);
+            } else if (kind == ext.pre_shared_key) {
+                try testing.expectEqual(@as(u16, 0), try data.int(u16));
+                c.resuming = true;
+            }
+        }
+        if (mem.eql(u8, random, &tls.hello_retry_request_sequence)) {
+            try testing.expect(!c.got_hrr);
+            c.got_hrr = true;
+            c.transcript = .init(c.suite);
+            var h = Transcript.init(c.suite);
+            h.update(c.ch1.items);
+            const digest = h.peek();
+            c.transcript.update(&.{ hs_message_hash, 0, 0, @intCast(hashLen(c.suite)) });
+            c.transcript.update(digest[0..hashLen(c.suite)]);
+            c.transcript.update(msg);
+            var ch2: std.ArrayList(u8) = .empty;
+            defer ch2.deinit(c.gpa);
+            try c.clientHello(&ch2, c.hrr_wrong_group orelse group);
+            c.transcript.update(ch2.items);
+            try c.sendPlain(conn, ct_ccs, &.{1});
+            try c.sendPlain(conn, ct_handshake, ch2.items);
+            return;
+        }
+        if (!c.got_hrr) {
+            c.transcript = .init(c.suite);
+            c.transcript.update(c.ch1.items);
+        }
+        c.transcript.update(msg);
+        var shared: [32]u8 = undefined;
+        if (group == @backingInt(Group.x25519)) {
+            shared = try X25519.scalarmult(c.x25519.secret_key, key[0..32].*);
+        } else {
+            const point = try (try P256.fromSec1(key)).mul(c.p256.secret_key.bytes, .big);
+            shared = point.toUncompressedSec1()[1..33].*;
+        }
+        const s = handshakeSecrets(c.suite, if (c.resuming) &c.offer.?.psk else null, c.transcript.peek(), &shared);
+        client_hs_secret = s.client;
+        server_hs_secret = s.server;
+        handshake_secret = s.handshake;
+        c.read_keys = .derive(c.suite, s.server);
+        c.write_keys = .derive(c.suite, s.client);
+    }
+
+    fn onHandshakeCertificateVerify(c: *MiniClient, msg: []const u8, p: *Parser) !void {
+        const scheme: tls.SignatureScheme = @fromBackingInt(@intCast(try p.int(u16)));
+        const sig = try p.vec(u16);
+        const context = "TLS 1.3, server CertificateVerify";
+        const th = c.transcript.peek();
+        var content: [64 + context.len + 1 + 48]u8 = undefined;
+        @memset(content[0..64], 0x20);
+        content[64..][0..context.len].* = context.*;
+        content[64 + context.len] = 0;
+        @memcpy(content[64 + context.len + 1 ..][0..hashLen(c.suite)], th[0..hashLen(c.suite)]);
+        const signed = content[0 .. 64 + context.len + 1 + hashLen(c.suite)];
+        const leaf = try (crypto.Certificate{ .buffer = c.leaf.items, .index = 0 }).parse();
+        const pk = leaf.pubKey();
+        switch (scheme) {
+            .ecdsa_secp256r1_sha256 => try (try EcdsaP256Sha256.Signature.fromDer(sig)).verify(signed, try EcdsaP256Sha256.PublicKey.fromSec1(pk)),
+            .ed25519 => try Ed25519.Signature.fromBytes(sig[0..64].*).verify(signed, try Ed25519.PublicKey.fromBytes(pk[0..32].*)),
+            .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 => try tls13.verifyCertificateVerifySignature(
+                pk,
+                std.meta.activeTag(leaf.pub_key_algo),
+                @backingInt(scheme),
+                sig,
+                signed,
+            ),
+            else => return error.UnexpectedMessage,
+        }
+        c.cv_verified = true;
+        c.cv_scheme = scheme;
+        c.transcript.update(msg);
+    }
+
+    fn onHandshakeFinished(c: *MiniClient, conn: *Conn, msg: []const u8) !void {
+        const expected = finishedMac(c.suite, &server_hs_secret, c.transcript.peek());
+        try testing.expectEqualSlices(u8, expected[0..hashLen(c.suite)], msg[4..]);
+        c.transcript.update(msg);
+        const app = appSecrets(c.suite, handshake_secret, c.transcript.peek());
+        c.master = app.master;
+
+        var fin = finishedMac(c.suite, &client_hs_secret, c.transcript.peek());
+        if (c.corrupt_finished) fin[0] ^= 1;
+        var fin_msg: [4 + 48]u8 = undefined;
+        fin_msg[0..4].* = .{ hs_finished, 0, 0, @intCast(hashLen(c.suite)) };
+        @memcpy(fin_msg[4..][0..hashLen(c.suite)], fin[0..hashLen(c.suite)]);
+        // The server's answer, even an alert, comes under its app keys.
+        c.read_keys = .derive(c.suite, app.server);
+        try c.sendPlain(conn, ct_ccs, &.{1});
+        c.transcript.update(fin_msg[0 .. 4 + hashLen(c.suite)]);
+        try c.sendProtected(conn, .handshake, fin_msg[0 .. 4 + hashLen(c.suite)]);
+        c.write_keys = .derive(c.suite, app.client);
+    }
+
+    fn onHandshakeNewSessionTicket(c: *MiniClient, p: *Parser) !void {
+        c.ticket_lifetime = try p.int(u32);
+        _ = try p.int(u32); // age_add
+        const nonce = try p.vec(u8);
+        const ticket = try p.vec(u16);
+        try testing.expectEqual(@as(usize, 0), (try p.vec(u16)).len);
+        const res_master = testExpand(c.suite, &c.master, "res master", c.transcript.peek()[0..hashLen(c.suite)]);
+        var t: ClientTicket = .{ .suite = c.suite, .psk = testExpand(c.suite, &res_master, "resumption", nonce), .len = ticket.len };
+        @memcpy(t.identity[0..ticket.len], ticket);
+        c.received = t;
     }
 };
 

@@ -12,6 +12,7 @@
 //! Ported from routez's `http1/parser.zig` (request half).
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 /// The same as HTTP/3's, so a request's headers pass between them as they are.
 pub const Header = @import("../http/exchange.zig").Header;
@@ -123,9 +124,12 @@ const Lines = struct {
     pos: usize = 0,
 
     fn next(self: *Lines) ?[]const u8 {
+        assert(self.pos <= self.buf.len);
         const end = std.mem.indexOfPos(u8, self.buf, self.pos, "\r\n") orelse return null;
+        assert(end >= self.pos);
         const line = self.buf[self.pos..end];
         self.pos = end + 2;
+        assert(self.pos <= self.buf.len);
         return line;
     }
 };
@@ -152,6 +156,7 @@ fn parseHeaderLines(lines: *Lines, out: []Header) Error![]Header {
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (!isFieldValue(value)) return error.BadRequest;
         if (n == out.len) return error.TooManyHeaders;
+        assert(name.len > 0); // a token
         out[n] = .{ .name = name, .value = value };
         n += 1;
     }
@@ -216,6 +221,8 @@ pub fn parseRequest(buf: []const u8, headers_out: []Header, limits: Limits) Erro
     // RFC 9112 §2.2: ignore empty lines before the request line.
     var skip: usize = 0;
     while (skip + 1 < buf.len and buf[skip] == '\r' and buf[skip + 1] == '\n' and skip < 8) skip += 2;
+    assert(skip <= 8);
+    assert(skip <= buf.len);
     const body = buf[skip..];
 
     const end = findHeadEnd(body, 0) orelse {
@@ -223,6 +230,8 @@ pub fn parseRequest(buf: []const u8, headers_out: []Header, limits: Limits) Erro
         return null;
     };
     if (end > limits.max_head) return error.HeadTooLarge;
+    assert(end >= 4); // the blank line itself
+    assert(end <= body.len);
 
     var lines: Lines = .{ .buf = body[0..end] };
     const request_line = lines.next() orelse return error.BadRequest;
@@ -238,6 +247,8 @@ pub fn parseRequest(buf: []const u8, headers_out: []Header, limits: Limits) Erro
 
     const max = @min(headers_out.len, limits.max_headers);
     const headers = try parseHeaderLines(&lines, headers_out[0..max]);
+    assert(headers.len <= max);
+    assert(lines.pos == end); // the head ends at its blank line
     const f = try scanFraming(headers);
 
     var head: RequestHead = .{
@@ -348,80 +359,87 @@ pub const BodyDecoder = struct {
             return .{ .consumed = n, .data = input[0..n] };
         }
         var i: usize = 0;
-        while (i < input.len) {
-            const c = input[i];
+        while (i < input.len) : (i += 1) {
             switch (self.state) {
-                .size => {
-                    if (std.fmt.charToDigit(c, 16)) |d| {
-                        if (self.digits == 16) return error.BadChunk;
-                        self.remaining = (self.remaining << 4) | d;
-                        self.digits += 1;
-                    } else |_| {
-                        if (self.digits == 0) return error.BadChunk;
-                        self.state = switch (c) {
-                            ';', ' ', '\t' => .ext,
-                            '\r' => .size_lf,
-                            else => return error.BadChunk,
-                        };
-                    }
-                    i += 1;
-                },
-                .ext => {
-                    if (c == '\n') return error.BadChunk;
-                    if (c == '\r') self.state = .size_lf else {
-                        self.ext_bytes += 1;
-                        if (self.ext_bytes > 4096) return error.BadChunk;
-                    }
-                    i += 1;
-                },
-                .size_lf => {
-                    if (c != '\n') return error.BadChunk;
-                    i += 1;
-                    self.digits = 0;
-                    self.ext_bytes = 0;
-                    self.state = if (self.remaining == 0) .trailer_start else .data;
-                },
                 .data => {
+                    assert(self.remaining > 0);
                     const n: usize = @intCast(@min(self.remaining, input.len - i));
                     self.remaining -= n;
                     if (self.remaining == 0) self.state = .data_cr;
                     return .{ .consumed = i + n, .data = input[i .. i + n] };
                 },
-                .data_cr => {
-                    if (c != '\r') return error.BadChunk;
-                    self.state = .data_lf;
-                    i += 1;
-                },
-                .data_lf => {
-                    if (c != '\n') return error.BadChunk;
-                    self.state = .size;
-                    i += 1;
-                },
-                .trailer_start => {
-                    if (c == '\n') return error.BadChunk;
-                    self.state = if (c == '\r') .final_lf else .trailer;
-                    i += 1;
-                },
-                .trailer => {
-                    if (c == '\n') return error.BadChunk;
-                    if (c == '\r') self.state = .trailer_lf;
-                    self.trailer_bytes += 1;
-                    if (self.trailer_bytes > 8192) return error.BadChunk;
-                    i += 1;
-                },
-                .trailer_lf => {
-                    if (c != '\n') return error.BadChunk;
-                    self.state = .trailer_start;
-                    i += 1;
-                },
                 .final_lf => {
-                    if (c != '\n') return error.BadChunk;
+                    if (input[i] != '\n') return error.BadChunk;
                     self.done = true;
                     return .{ .consumed = i + 1, .data = &.{} };
                 },
+                .size, .ext, .size_lf, .data_cr, .data_lf, .trailer_start, .trailer, .trailer_lf => {
+                    try self.decodeFraming(input[i]);
+                },
             }
         }
+        assert(i == input.len);
         return .{ .consumed = i, .data = &.{} };
+    }
+
+    /// Takes one byte of chunk framing: a size line, the CRLF after a
+    /// chunk's data, or the trailer section.
+    fn decodeFraming(self: *BodyDecoder, c: u8) error{BadChunk}!void {
+        assert(self.chunked);
+        assert(!self.done);
+        switch (self.state) {
+            .size => {
+                if (std.fmt.charToDigit(c, 16)) |d| {
+                    if (self.digits == 16) return error.BadChunk;
+                    if (self.digits == 0) assert(self.remaining == 0);
+                    self.remaining = (self.remaining << 4) | d;
+                    self.digits += 1;
+                } else |_| {
+                    if (self.digits == 0) return error.BadChunk;
+                    self.state = switch (c) {
+                        ';', ' ', '\t' => .ext,
+                        '\r' => .size_lf,
+                        else => return error.BadChunk,
+                    };
+                }
+            },
+            .ext => {
+                if (c == '\n') return error.BadChunk;
+                if (c == '\r') self.state = .size_lf else {
+                    self.ext_bytes += 1;
+                    if (self.ext_bytes > 4096) return error.BadChunk;
+                }
+            },
+            .size_lf => {
+                if (c != '\n') return error.BadChunk;
+                self.digits = 0;
+                self.ext_bytes = 0;
+                self.state = if (self.remaining == 0) .trailer_start else .data;
+            },
+            .data_cr => {
+                if (c != '\r') return error.BadChunk;
+                self.state = .data_lf;
+            },
+            .data_lf => {
+                if (c != '\n') return error.BadChunk;
+                self.state = .size;
+            },
+            .trailer_start => {
+                if (c == '\n') return error.BadChunk;
+                self.state = if (c == '\r') .final_lf else .trailer;
+            },
+            .trailer => {
+                if (c == '\n') return error.BadChunk;
+                if (c == '\r') self.state = .trailer_lf;
+                self.trailer_bytes += 1;
+                if (self.trailer_bytes > 8192) return error.BadChunk;
+            },
+            .trailer_lf => {
+                if (c != '\n') return error.BadChunk;
+                self.state = .trailer_start;
+            },
+            .data, .final_lf => unreachable, // decode takes these itself
+        }
     }
 };
 

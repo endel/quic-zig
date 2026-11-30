@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 /// ECN validation state machine (RFC 9000 §13.4.2.1).
@@ -12,6 +13,10 @@ pub const EcnValidator = struct {
     testing_count: u8 = 0,
 
     const TESTING_THRESHOLD: u8 = 10;
+
+    comptime {
+        assert(TESTING_THRESHOLD > 0);
+    }
 
     pub const State = enum {
         disabled,
@@ -35,6 +40,8 @@ pub const EcnValidator = struct {
     pub fn onPacketSent(self: *EcnValidator) void {
         self.sent_ect0_count += 1;
         if (self.state == .testing) {
+            // Reaching the threshold leaves .testing, so the count never passes it.
+            assert(self.testing_count < TESTING_THRESHOLD);
             self.testing_count += 1;
             if (self.testing_count >= TESTING_THRESHOLD) {
                 self.state = .unknown;

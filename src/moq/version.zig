@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub const Draft = enum(u8) {
     draft_17 = 17,
@@ -47,6 +48,21 @@ pub const Draft = enum(u8) {
 // list goes in WT-Available-Protocols, where the connection still succeeds
 // and only the MoQ on top of it goes quiet.
 pub const PREFERRED: []const Draft = &.{ .draft_22, .draft_18, .draft_17 };
+
+comptime {
+    assert(PREFERRED.len == std.enums.values(Draft).len);
+    for (PREFERRED[1..], PREFERRED[0 .. PREFERRED.len - 1]) |d, newer| {
+        assert(d.number() < newer.number());
+    }
+    for (std.enums.values(Draft)) |d| {
+        const r = Rules.of(d);
+        // message.zig reads a FETCH's range as the typed LOCATION_FILTER
+        // value: the parameter must have that shape wherever FETCH uses it.
+        if (r.fetch_range_in_filter) assert(r.location_filter);
+        // One message carries both roles, or there are two messages.
+        assert(r.subscribe_namespace_options != r.has_subscribe_tracks);
+    }
+}
 
 /// Where the two drafts differ on the wire, in one place.
 ///
@@ -148,6 +164,7 @@ pub const DEFAULT: Draft = .draft_18;
 // Fills `out` with the ALPN tokens for `drafts`, in the given order.
 pub fn alpnOffer(drafts: []const Draft, out: [][]const u8) [][]const u8 {
     const n = @min(drafts.len, out.len);
+    assert(n <= out.len);
     for (drafts[0..n], out[0..n]) |d, *slot| slot.* = d.alpn();
     return out[0..n];
 }

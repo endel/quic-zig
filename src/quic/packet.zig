@@ -325,6 +325,7 @@ fn splitProtected(header: *const Header, fbs: anytype, first_byte: u8, ad_buf: [
     if (pkt_start >= fbs.seek) return error.InvalidPacket;
     const header_len = fbs.seek - pkt_start;
     if (header_len > ad_buf.len) return error.InvalidPacket;
+    assert(header_len >= 1);
 
     ad_buf[0] = first_byte;
     @memcpy(ad_buf[1..][0 .. header_len - 1], fbs.buffer[pkt_start + 1 .. fbs.seek]);
@@ -333,6 +334,51 @@ fn splitProtected(header: *const Header, fbs: anytype, first_byte: u8, ad_buf: [
         .ad = ad_buf[0..header_len],
         .payload = fbs.buffer[fbs.seek..][0..payload_len],
     };
+}
+
+comptime {
+    assert(crypto.MASK_LEN == 1 + MAX_PACKET_NUMBER_LEN);
+    assert(PACKET_NUM_MASK + 1 == MAX_PACKET_NUMBER_LEN);
+}
+
+/// Unmasks the packet number, whose length the unprotected `first_byte`
+/// gives, and steps past it. Returns it as sent, still truncated. The caller
+/// has checked that the sample fits, so the four bytes at `fbs.seek` do too.
+fn unprotectPacketNumber(
+    header: *Header,
+    fbs: anytype,
+    first_byte: u8,
+    mask: *const [crypto.MASK_LEN]u8,
+) !u64 {
+    assert(fbs.seek <= fbs.buffer.len);
+    assert(fbs.buffer.len - fbs.seek >= MAX_PACKET_NUMBER_LEN + crypto.SAMPLE_LEN);
+
+    // Calculate packet number length from the unprotected first byte BEFORE using it
+    header.packet_number_len = @as(usize, @intCast(first_byte & PACKET_NUM_MASK)) + 1;
+    assert(header.packet_number_len >= 1);
+    assert(header.packet_number_len <= MAX_PACKET_NUMBER_LEN);
+
+    // Remove header protection from packet number bytes
+    var i: usize = 0;
+    while (i < header.packet_number_len) : (i += 1) {
+        fbs.buffer[fbs.seek + i] ^= mask[1 + i];
+    }
+
+    // Now extract the decrypted packet number
+    const pn_ciphertext: *const [MAX_PACKET_NUMBER_LEN]u8 = fbs.buffer[fbs.seek..][0..MAX_PACKET_NUMBER_LEN];
+
+    // read truncated/raw packet number
+    const truncated_packet_number: u64 = try switch (header.packet_number_len) {
+        1 => @as(u64, std.mem.readInt(u8, pn_ciphertext.*[0..util.sizeOf(u8)], ENDIAN)),
+        2 => @as(u64, std.mem.readInt(u16, pn_ciphertext.*[0..util.sizeOf(u16)], ENDIAN)),
+        3 => @as(u64, std.mem.readInt(u24, pn_ciphertext.*[0..util.sizeOf(u24)], ENDIAN)),
+        4 => @as(u64, std.mem.readInt(u32, pn_ciphertext.*[0..util.sizeOf(u32)], ENDIAN)),
+        else => error.InvalidPacket,
+    };
+
+    // Skip the packet number bytes in the buffer
+    try fbs.seekBy(@intCast(header.packet_number_len));
+    return truncated_packet_number;
 }
 
 pub fn decrypt(header: *Header, fbs: anytype, space: *const PacketNumSpace) ![]u8 {
@@ -378,29 +424,7 @@ pub fn decrypt(header: *Header, fbs: anytype, space: *const PacketNumSpace) ![]u
         header.spin_bit = (first_byte & PACKET_SPIN_BIT) != 0;
     }
 
-    // Calculate packet number length from the unprotected first byte BEFORE using it
-    header.packet_number_len = @as(usize, @intCast(first_byte & PACKET_NUM_MASK)) + 1;
-
-    // Remove header protection from packet number bytes
-    var i: usize = 0;
-    while (i < header.packet_number_len) : (i += 1) {
-        fbs.buffer[fbs.seek + i] ^= mask[1 + i];
-    }
-
-    // Now extract the decrypted packet number
-    const pn_ciphertext: *const [MAX_PACKET_NUMBER_LEN]u8 = fbs.buffer[fbs.seek..][0..MAX_PACKET_NUMBER_LEN];
-
-    // read truncated/raw packet number
-    const truncated_packet_number: u64 = try switch (header.packet_number_len) {
-        1 => @as(u64, std.mem.readInt(u8, pn_ciphertext.*[0..util.sizeOf(u8)], ENDIAN)),
-        2 => @as(u64, std.mem.readInt(u16, pn_ciphertext.*[0..util.sizeOf(u16)], ENDIAN)),
-        3 => @as(u64, std.mem.readInt(u24, pn_ciphertext.*[0..util.sizeOf(u24)], ENDIAN)),
-        4 => @as(u64, std.mem.readInt(u32, pn_ciphertext.*[0..util.sizeOf(u32)], ENDIAN)),
-        else => error.InvalidPacket,
-    };
-
-    // Skip the packet number bytes in the buffer
-    try fbs.seekBy(@intCast(header.packet_number_len));
+    const truncated_packet_number = try unprotectPacketNumber(header, fbs, first_byte, &mask);
 
     // A header runs to the whole datagram when the peer sends a long token.
     var header_bytes_buf: [MAX_PACKET_LEN]u8 = undefined;
@@ -470,25 +494,7 @@ pub fn decryptWithKeyUpdate(header: *Header, fbs: anytype, space: *const PacketN
     header.key_phase = (first_byte & KEY_PHASE_BIT) != 0;
     header.spin_bit = (first_byte & PACKET_SPIN_BIT) != 0;
 
-    header.packet_number_len = @as(usize, @intCast(first_byte & PACKET_NUM_MASK)) + 1;
-
-    // Unmask packet number bytes
-    var i: usize = 0;
-    while (i < header.packet_number_len) : (i += 1) {
-        fbs.buffer[fbs.seek + i] ^= mask[1 + i];
-    }
-
-    // Extract truncated packet number
-    const pn_ciphertext: *const [MAX_PACKET_NUMBER_LEN]u8 = fbs.buffer[fbs.seek..][0..MAX_PACKET_NUMBER_LEN];
-    const truncated_packet_number: u64 = try switch (header.packet_number_len) {
-        1 => @as(u64, std.mem.readInt(u8, pn_ciphertext.*[0..util.sizeOf(u8)], ENDIAN)),
-        2 => @as(u64, std.mem.readInt(u16, pn_ciphertext.*[0..util.sizeOf(u16)], ENDIAN)),
-        3 => @as(u64, std.mem.readInt(u24, pn_ciphertext.*[0..util.sizeOf(u24)], ENDIAN)),
-        4 => @as(u64, std.mem.readInt(u32, pn_ciphertext.*[0..util.sizeOf(u32)], ENDIAN)),
-        else => error.InvalidPacket,
-    };
-
-    try fbs.seekBy(@intCast(header.packet_number_len));
+    const truncated_packet_number = try unprotectPacketNumber(header, fbs, first_byte, mask);
 
     var header_bytes_buf: [MAX_PACKET_LEN]u8 = undefined;
     const split = try splitProtected(header, fbs, first_byte, &header_bytes_buf);
@@ -524,112 +530,126 @@ pub fn parseQuicHeader(fbs: anytype, short_dcid_len: u8) !Header {
 
     if (isLongHeader(first_byte)) {
         // Long header packet
-
-        const version = try fbs.takeInt(u32, ENDIAN);
-        header.version = version;
-
-        const dcid_length = try fbs.takeByte();
-        if (dcid_length > CONNECTION_ID_MAX_SIZE) {
-            std.log.debug("Destination CID is too long ({any} bytes)", .{dcid_length});
-            return error.PacketError;
-        }
-        if (fbs.seek + dcid_length > fbs.buffer.len) return error.BufferTooShort;
-
-        header.dcid = fbs.buffer[fbs.seek..(fbs.seek + dcid_length)];
-
-        // advance length
-        fbs.seek += dcid_length;
-
-        const scid_length = try fbs.takeByte();
-        if (scid_length > CONNECTION_ID_MAX_SIZE) {
-            std.log.debug("Source CID is too long ({any} bytes)", .{scid_length});
-            return error.InvalidPacket;
-        }
-        if (fbs.seek + scid_length > fbs.buffer.len) return error.BufferTooShort;
-
-        header.scid = fbs.buffer[fbs.seek..(fbs.seek + scid_length)];
-
-        // advance scid_length
-        fbs.seek += scid_length;
-
-        if ((first_byte & FIXED_BIT) == 0) {
-            std.log.debug("Packet fixed bit is zero", .{});
-            return error.InvalidPacket;
-        }
-
-        // Use version-aware packet type mapping (v1 vs v2 bit patterns differ)
-        if (version == 0) {
-            header.packet_type = PacketType.version_negotiation;
-        } else {
-            header.packet_type = longHeaderPacketType(first_byte, version);
-        }
-
-        switch (header.packet_type) {
-            PacketType.initial => {
-                // NOTE: RFC 9000 Section 8.1 requires clients to send Initial packets
-                // with at least 1200 bytes payload. This is validated when sending (in packet_packer),
-                // not when receiving, since the server may send smaller Initial packets.
-
-                const token_length = try readVarInt(fbs);
-                if (token_length > 0) {
-                    // compare in u64: seek + token_length would overflow a 32-bit usize
-                    if (token_length > fbs.buffer.len - fbs.seek) return error.BufferTooShort;
-                    const n: usize = @intCast(token_length);
-                    header.token = fbs.buffer[fbs.seek..][0..n];
-                    fbs.seek += n;
-                }
-
-                header.remainder_len = try readVarIntUsize(fbs);
-            },
-
-            PacketType.retry => {
-                // Retry packet: everything after header, before 16-byte integrity tag, is the token
-                const remaining = fbs.buffer.len - fbs.seek;
-                if (remaining > RETRY_INTEGRITY_TAG_SIZE) {
-                    header.token = fbs.buffer[fbs.seek .. fbs.buffer.len - RETRY_INTEGRITY_TAG_SIZE];
-                }
-                // Retry packets have no Length field — they consume the entire datagram
-                header.remainder_len = remaining;
-            },
-
-            // The supported-versions list runs to the end of the datagram.
-            PacketType.version_negotiation => header.remainder_len = fbs.buffer.len - fbs.seek,
-
-            PacketType.handshake, PacketType.zero_rtt => {
-                // Long header packets (like Initial but without Token field)
-                header.remainder_len = try readVarIntUsize(fbs);
-            },
-
-            PacketType.one_rtt => {
-                // Short header packet (1-RTT)
-                if (fbs.seek + short_dcid_len <= fbs.buffer.len) {
-                    header.dcid = fbs.buffer[fbs.seek..(fbs.seek + short_dcid_len)];
-                    fbs.seek += short_dcid_len;
-                }
-
-                header.remainder_len = fbs.buffer.len - fbs.seek;
-            },
-
-            else => {
-                std.log.debug("Packet type not recognized: {any}", .{header.packet_type});
-                header.remainder_len = try readVarIntUsize(fbs);
-            },
-        }
+        try parseQuicHeaderLong(fbs, first_byte, &header);
+        try parseQuicHeaderRemainder(fbs, short_dcid_len, &header);
     } else {
         // Short header (1-RTT) packet
 
         header.packet_type = PacketType.one_rtt;
 
         // Short header: first_byte + DCID (known length from connection state) + payload
-        if (fbs.seek + short_dcid_len <= fbs.buffer.len) {
-            header.dcid = fbs.buffer[fbs.seek..(fbs.seek + short_dcid_len)];
-            fbs.seek += short_dcid_len;
-        }
+        parseQuicHeaderShortDcid(fbs, short_dcid_len, &header);
 
         header.remainder_len = fbs.buffer.len - fbs.seek;
     }
 
+    assert(fbs.seek <= fbs.buffer.len);
+    assert(header.packet_start < fbs.seek);
     return header;
+}
+
+/// A long header from the version through the SCID, and the packet type
+/// its first byte names in that version.
+fn parseQuicHeaderLong(fbs: anytype, first_byte: u8, header: *Header) !void {
+    const version = try fbs.takeInt(u32, ENDIAN);
+    header.version = version;
+
+    const dcid_length = try fbs.takeByte();
+    if (dcid_length > CONNECTION_ID_MAX_SIZE) {
+        std.log.debug("Destination CID is too long ({any} bytes)", .{dcid_length});
+        return error.PacketError;
+    }
+    if (fbs.seek + dcid_length > fbs.buffer.len) return error.BufferTooShort;
+
+    header.dcid = fbs.buffer[fbs.seek..(fbs.seek + dcid_length)];
+
+    // advance length
+    fbs.seek += dcid_length;
+
+    const scid_length = try fbs.takeByte();
+    if (scid_length > CONNECTION_ID_MAX_SIZE) {
+        std.log.debug("Source CID is too long ({any} bytes)", .{scid_length});
+        return error.InvalidPacket;
+    }
+    if (fbs.seek + scid_length > fbs.buffer.len) return error.BufferTooShort;
+
+    header.scid = fbs.buffer[fbs.seek..(fbs.seek + scid_length)];
+
+    // advance scid_length
+    fbs.seek += scid_length;
+
+    if ((first_byte & FIXED_BIT) == 0) {
+        std.log.debug("Packet fixed bit is zero", .{});
+        return error.InvalidPacket;
+    }
+
+    // Use version-aware packet type mapping (v1 vs v2 bit patterns differ)
+    if (version == 0) {
+        header.packet_type = PacketType.version_negotiation;
+    } else {
+        header.packet_type = longHeaderPacketType(first_byte, version);
+    }
+}
+
+/// What follows a long header's SCID, by packet type: the token where there
+/// is one, and how much of the datagram the packet takes.
+fn parseQuicHeaderRemainder(fbs: anytype, short_dcid_len: u8, header: *Header) !void {
+    switch (header.packet_type) {
+        PacketType.initial => {
+            // NOTE: RFC 9000 Section 8.1 requires clients to send Initial packets
+            // with at least 1200 bytes payload. This is validated when sending (in packet_packer),
+            // not when receiving, since the server may send smaller Initial packets.
+
+            const token_length = try readVarInt(fbs);
+            if (token_length > 0) {
+                // compare in u64: seek + token_length would overflow a 32-bit usize
+                if (token_length > fbs.buffer.len - fbs.seek) return error.BufferTooShort;
+                const n: usize = @intCast(token_length);
+                header.token = fbs.buffer[fbs.seek..][0..n];
+                fbs.seek += n;
+            }
+
+            header.remainder_len = try readVarIntUsize(fbs);
+        },
+
+        PacketType.retry => {
+            // Retry packet: everything after header, before 16-byte integrity tag, is the token
+            const remaining = fbs.buffer.len - fbs.seek;
+            if (remaining > RETRY_INTEGRITY_TAG_SIZE) {
+                header.token = fbs.buffer[fbs.seek .. fbs.buffer.len - RETRY_INTEGRITY_TAG_SIZE];
+            }
+            // Retry packets have no Length field — they consume the entire datagram
+            header.remainder_len = remaining;
+        },
+
+        // The supported-versions list runs to the end of the datagram.
+        PacketType.version_negotiation => header.remainder_len = fbs.buffer.len - fbs.seek,
+
+        PacketType.handshake, PacketType.zero_rtt => {
+            // Long header packets (like Initial but without Token field)
+            header.remainder_len = try readVarIntUsize(fbs);
+        },
+
+        PacketType.one_rtt => {
+            // Short header packet (1-RTT)
+            parseQuicHeaderShortDcid(fbs, short_dcid_len, header);
+
+            header.remainder_len = fbs.buffer.len - fbs.seek;
+        },
+
+        else => {
+            std.log.debug("Packet type not recognized: {any}", .{header.packet_type});
+            header.remainder_len = try readVarIntUsize(fbs);
+        },
+    }
+}
+
+/// The DCID of a short header, left empty when the datagram is too short for it.
+fn parseQuicHeaderShortDcid(fbs: anytype, short_dcid_len: u8, header: *Header) void {
+    if (fbs.seek + short_dcid_len <= fbs.buffer.len) {
+        header.dcid = fbs.buffer[fbs.seek..(fbs.seek + short_dcid_len)];
+        fbs.seek += short_dcid_len;
+    }
 }
 
 pub fn negotiateVersion(header: Header, writer: anytype) !void {
@@ -743,6 +763,16 @@ pub const TOKEN_MAX_LEN = TOKEN_NONCE_LEN + TOKEN_MAX_PLAINTEXT_LEN + TOKEN_TAG_
 
 const ADDR_BINDING_LEN = 2 + 16;
 
+comptime {
+    assert(TOKEN_NONCE_LEN == crypto.nonce_len);
+    assert(TOKEN_TAG_LEN == crypto.Aead.tag_length);
+    assert(RETRY_INTEGRITY_TAG_SIZE == crypto.Aead.tag_length);
+    // ValidatedToken's buffers and the plaintext layout both hold a full CID.
+    assert(CONNECTION_ID_MAX_SIZE == 20);
+    const cid_max: usize = CONNECTION_ID_MAX_SIZE;
+    assert(TOKEN_MAX_PLAINTEXT_LEN == 2 * (1 + cid_max) + 8 + ADDR_BINDING_LEN);
+}
+
 pub const v4_mapped_prefix = @as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff };
 
 /// The client's IP as 16 bytes, IPv4 in its v4-mapped form so either socket
@@ -793,6 +823,7 @@ pub fn generateRetryToken(
     try pt_writer.writeAll(&addrBinding(&client_addr));
 
     const pt_len = pt_fbs.seek;
+    assert(pt_len <= TOKEN_MAX_PLAINTEXT_LEN);
     const pt_data = plaintext[0..pt_len];
 
     var ciphertext_buf: [TOKEN_MAX_PLAINTEXT_LEN]u8 = undefined;
@@ -858,6 +889,7 @@ pub fn validateRetryToken(
     const tag = token_data[token_data.len - TOKEN_TAG_LEN ..][0..TOKEN_TAG_LEN].*;
 
     // Decrypt
+    assert(ct_len <= TOKEN_MAX_PLAINTEXT_LEN);
     var plaintext: [TOKEN_MAX_PLAINTEXT_LEN]u8 = undefined;
     crypto.Aead.decrypt(
         plaintext[0..ct_len],
@@ -877,6 +909,7 @@ pub fn validateRetryToken(
     // Read ODCID
     result.odcid_len = pt_reader.takeByte() catch return null;
     if (result.odcid_len > 20) return null;
+    // A short read leaves the stream at its end, so the next take rejects the token.
     _ = pt_reader.readSliceShort(result.odcid_buf[0..result.odcid_len]) catch return null;
 
     // Read retry SCID
@@ -993,6 +1026,8 @@ pub fn readVarInt(reader: anytype) !u64 {
     // the first two bits of the first byte encode the length
     var len: i32 = @as(i32, 1) << @intCast((first_byte & 0xc0) >> 6);
     len = len - 1;
+    assert(len >= 0);
+    assert(len <= 7);
 
     var value: u64 = first_byte & 0x3F;
     while (len > 0) {

@@ -15,6 +15,7 @@
 const std = @import("std");
 const posix = std.posix;
 const mem = std.mem;
+const assert = std.debug.assert;
 
 const lib = @import("quic");
 const net = lib.sockaddr;
@@ -29,6 +30,10 @@ const qpack = lib.qpack;
 const webtransport = lib.webtransport;
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
+
+comptime {
+    assert(MAX_DATAGRAM_SIZE >= 1200); // an Initial datagram is padded to 1200 bytes
+}
 const MAX_FILE_SIZE: usize = 4 * 1024 * 1024; // 4MB
 const TIMEOUT_NS: i128 = 120 * std.time.ns_per_s;
 
@@ -84,6 +89,7 @@ const ConnState = struct {
     }
 
     fn sessionPath(self: *const ConnState) []const u8 {
+        assert(self.session_path_len <= self.session_path_buf.len);
         return self.session_path_buf[0..self.session_path_len];
     }
 
@@ -115,6 +121,21 @@ const ConnState = struct {
 // One QPACK decode buffer for every connection this process serves: the
 // header slices it hands back live only until the next decode.
 var qpack_scratch: [qpack.SCRATCH_SIZE]u8 = undefined;
+
+/// What the serving loop's steps share.
+const Serving = struct {
+    alloc: std.mem.Allocator,
+    sockfd: posix.fd_t,
+    local_addr: net.Address,
+    conn_mgr: *connection_manager.ConnectionManager,
+    /// Per-connection state map (keyed by conn pointer)
+    conn_states: *std.AutoHashMap(usize, *ConnState),
+    testcase: TestCase,
+    server_protocols: []const []const u8,
+    request_paths: []const []const u8,
+    /// What the connection polled last said about the test being over.
+    done: bool = false,
+};
 
 pub fn main(_: std.process.Init.Minimal) !void {
     // A server outlives its streams, so it needs an allocator that reuses what
@@ -156,11 +177,22 @@ pub fn main(_: std.process.Init.Minimal) !void {
 
     // Open SSLKEYLOGFILE if requested
     const keylog_file: ?sys.File = if (sslkeylogfile_path) |path|
-        sys.createFile(path) catch null
+        sys.createFile(path) catch null // the key log is optional
     else
         null;
     defer if (keylog_file) |f| f.close();
 
+    var key_der_buf: [4096]u8 = undefined;
+    var tls_config = try mainLoadTlsConfig(alloc, &key_der_buf);
+    tls_config.keylog_file = keylog_file;
+
+    const protocols = server_protocols.items;
+    try mainServe(alloc, testcase, tls_config, qlog_dir, protocols, request_paths.items);
+}
+
+/// Loads /certs/cert.pem and /certs/priv.key into a server TLS config with the
+/// h3 ALPN and a fresh ticket key. The private key bytes live in `key_der_buf`.
+fn mainLoadTlsConfig(alloc: std.mem.Allocator, key_der_buf: *[4096]u8) !tls13.TlsConfig {
     // Load certificates
     const cert_pem = loadFile(alloc, "/certs/cert.pem") catch |err| {
         std.log.err("failed to load /certs/cert.pem: {any}", .{err});
@@ -174,8 +206,7 @@ pub fn main(_: std.process.Init.Minimal) !void {
     const cert_chain = try tls13.parsePemCertChain(alloc, cert_pem);
     std.log.info("loaded {d} certificate(s)", .{cert_chain.len});
 
-    var key_der_buf: [4096]u8 = undefined;
-    const key_der = try tls13.parsePemPrivateKey(key_pem, &key_der_buf);
+    const key_der = try tls13.parsePemPrivateKey(key_pem, key_der_buf);
     const key = try tls13.extractPrivateKey(key_der);
 
     // ALPN: h3 for WebTransport
@@ -185,38 +216,50 @@ pub fn main(_: std.process.Init.Minimal) !void {
     var ticket_key: [16]u8 = undefined;
     sys.randomBytes(&ticket_key);
 
+    return .{
+        .cert_chain_der = cert_chain,
+        .private_key_bytes = key.bytes,
+        .private_key_algorithm = key.algorithm,
+        .alpn = alpn,
+        .ticket_key = ticket_key,
+    };
+}
+
+fn mainBindSocket() !struct { posix.fd_t, net.Address } {
+    // Create UDP socket: IPv6 dual-stack, or IPv4 where IPv6 is unavailable
+    for ([_]net.Address{
+        try net.Address.parseIp6("::", 443),
+        try net.Address.parseIp4("0.0.0.0", 443),
+    }) |addr| {
+        const fd = sys.udpSocket(addr.any.family, .{}) catch continue;
+        sys.bind(fd, &addr.any, addr.getOsSockLen()) catch {
+            sys.close(fd);
+            continue;
+        };
+        return .{ fd, addr };
+    }
+    return error.BindFailed;
+}
+
+/// Binds the socket and serves on it. Exits the process: 0 when the test
+/// completed, 1 on timeout.
+fn mainServe(
+    alloc: std.mem.Allocator,
+    testcase: TestCase,
+    tls_config: tls13.TlsConfig,
+    qlog_dir: ?[]const u8,
+    server_protocols: []const []const u8,
+    request_paths: []const []const u8,
+) !void {
     var retry_token_key: [16]u8 = undefined;
     sys.randomBytes(&retry_token_key);
 
     var static_reset_key: [16]u8 = undefined;
     sys.randomBytes(&static_reset_key);
 
-    const tls_config: tls13.TlsConfig = .{
-        .cert_chain_der = cert_chain,
-        .private_key_bytes = key.bytes,
-        .private_key_algorithm = key.algorithm,
-        .alpn = alpn,
-        .ticket_key = ticket_key,
-        .keylog_file = keylog_file,
-    };
-
-    // Create UDP socket: IPv6 dual-stack, or IPv4 where IPv6 is unavailable
-    const sockfd, const local_addr = blk: {
-        for ([_]net.Address{
-            try net.Address.parseIp6("::", 443),
-            try net.Address.parseIp4("0.0.0.0", 443),
-        }) |addr| {
-            const fd = sys.udpSocket(addr.any.family, .{}) catch continue;
-            sys.bind(fd, &addr.any, addr.getOsSockLen()) catch {
-                sys.close(fd);
-                continue;
-            };
-            break :blk .{ fd, addr };
-        }
-        return error.BindFailed;
-    };
+    const sockfd, const local_addr = try mainBindSocket();
     defer sys.close(sockfd);
-    ecn_socket.enableEcnRecv(sockfd) catch {};
+    ecn_socket.enableEcnRecv(sockfd) catch {}; // ECN is optional
     std.log.info("interop wt server listening on [::]:{d}", .{@as(u16, 443)});
 
     // ConnectionManager for accepting connections
@@ -237,183 +280,25 @@ pub fn main(_: std.process.Init.Minimal) !void {
     );
     defer conn_mgr.deinit();
 
-    // Per-connection state map (keyed by conn pointer)
     var conn_states = std.AutoHashMap(usize, *ConnState).init(alloc);
     defer conn_states.deinit();
 
-    var remote_addr: posix.sockaddr.storage = mem.zeroes(posix.sockaddr.storage);
-    var addr_size: posix.socklen_t = @sizeOf(posix.sockaddr);
-    var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
-
-    const start_time = sys.nanoTimestamp();
-    var done = false;
-
-    // transfer test runs until killed by the runner; other tests have a timeout
-    const has_timeout = (testcase != .transfer);
-
-    while (!done and (!has_timeout or (sys.nanoTimestamp() - start_time) < TIMEOUT_NS)) {
-        // Read loop: process all available UDP packets
-        var packets_received: usize = 0;
-        read_loop: while (true) {
-            var bytes: [MAX_DATAGRAM_SIZE]u8 = undefined;
-            addr_size = @sizeOf(posix.sockaddr);
-
-            const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch |err| {
-                if (err == error.WouldBlock) break :read_loop;
-                std.log.err("recvmsg error: {any}", .{err});
-                break :read_loop;
-            };
-            packets_received += 1;
-            remote_addr = recv_result.from_addr;
-            addr_size = recv_result.addr_len;
-
-            switch (conn_mgr.recvDatagram(bytes[0..recv_result.bytes_read], remote_addr, connection.sockaddrToStorage(&local_addr.any), recv_result.ecn, &out)) {
-                .processed => |entry| {
-                    const bytes_written = entry.conn.send(&out) catch continue;
-                    if (bytes_written > 0) {
-                        ecn_socket.setEcnMark(sockfd, entry.conn.getEcnMark()) catch {};
-                        const send_addr = entry.conn.peerAddress();
-                        _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
-                    }
-                },
-                .send_response => |data| {
-                    _ = sys.sendto(sockfd, data, 0, @ptrCast(&remote_addr), addr_size) catch {};
-                },
-                .dropped, .foreign => {},
-            }
-        }
-
-        // Per-connection processing
-        var i: usize = 0;
-        while (i < conn_mgr.entries.items.len) {
-            const entry = conn_mgr.entries.items[i];
-            const conn = entry.conn;
-            const conn_key = @intFromPtr(conn);
-
-            // Initialize H3 + WT when connection is established
-            if (conn.isEstablished() and !entry.h3_initialized) {
-                const h3c = alloc.create(h3.H3Connection) catch {
-                    i += 1;
-                    continue;
-                };
-                h3c.* = h3.H3Connection.init(alloc, conn, true);
-                h3c.qpack_scratch = &qpack_scratch;
-                h3c.local_settings.enable_connect_protocol = true;
-                h3c.local_settings.h3_datagram = true;
-                h3c.local_settings.enable_webtransport = true;
-                h3c.local_settings.webtransport_max_sessions = 1;
-                entry.h3_conn = h3c;
-                h3c.initConnection() catch |err| {
-                    std.log.err("H3 init error: {any}", .{err});
-                    i += 1;
-                    continue;
-                };
-
-                // Create per-connection state
-                const state = alloc.create(ConnState) catch {
-                    i += 1;
-                    continue;
-                };
-                state.* = ConnState.init(alloc);
-                state.wt_conn = webtransport.WebTransportConnection.init(alloc, h3c, conn, true);
-                conn_states.put(conn_key, state) catch {};
-
-                entry.h3_initialized = true;
-                std.log.info("connection established (total: {d})", .{conn_mgr.connectionCount()});
-            }
-
-            // Poll WT events
-            if (conn_states.get(conn_key)) |state| {
-                if (state.wt_conn != null) {
-                    done = pollWtEvents(alloc, &state.wt_conn.?, state, testcase, server_protocols.items, request_paths.items);
-                }
-            }
-
-            // Reclaim streams that finished during this poll, in the same order
-            // the event loop does: WebTransport first, then QUIC.
-            if (conn_states.get(conn_key)) |state| {
-                if (state.wt_conn != null) state.wt_conn.?.drainDisposalQueue();
-            }
-            entry.conn.streams.drainDisposalQueue();
-
-            // Timeouts + close check
-            if (!conn_mgr.tickEntry(entry)) {
-                if (conn_states.get(conn_key)) |state| {
-                    state.deinit(alloc);
-                    alloc.destroy(state);
-                    _ = conn_states.remove(conn_key);
-                }
-                continue;
-            }
-
-            // Drip-feed deferred datagram replies
-            if (conn_states.get(conn_key)) |state| {
-                sendPendingDgramReplies(alloc, state, conn);
-                // Continue drip-feeding GET requests for datagram-send test
-                // Pace at 20ms intervals (matching Go interop's time.Sleep(20ms))
-                if (testcase == .transfer_datagram_send and
-                    state.dgram_get_offset < request_paths.items.len and state.session_ready)
-                {
-                    const now_ns = sys.nanoTimestamp();
-                    const elapsed = now_ns - state.last_dgram_get_time;
-                    if (elapsed >= 20 * std.time.ns_per_ms) {
-                        if (!conn.isDatagramSendQueueFull()) {
-                            const wt_for_dgram = if (state.wt_conn) |*wt| wt else continue;
-                            const filename = extractFilename(request_paths.items[state.dgram_get_offset]);
-                            var get_buf: [1024]u8 = undefined;
-                            const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch continue;
-                            wt_for_dgram.sendDatagram(state.session_id.?, get_msg) catch continue;
-                            state.dgram_get_offset += 1;
-                            state.last_dgram_get_time = now_ns;
-                        }
-                    }
-                }
-            }
-
-            // Burst send
-            {
-                var sc: usize = 0;
-                while (sc < 100) : (sc += 1) {
-                    const bytes_written = conn.send(&out) catch break;
-                    if (bytes_written == 0) break;
-                    ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                    const send_addr = conn.peerAddress();
-                    _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
-                }
-            }
-
-            i += 1;
-        }
-
-        if (packets_received == 0) sys.sleepNs(200 * std.time.ns_per_us);
-    }
-
-    if (done) {
+    var srv: Serving = .{
+        .alloc = alloc,
+        .sockfd = sockfd,
+        .local_addr = local_addr,
+        .conn_mgr = &conn_mgr,
+        .conn_states = &conn_states,
+        .testcase = testcase,
+        .server_protocols = server_protocols,
+        .request_paths = request_paths,
+    };
+    if (mainServeLoop(&srv)) {
         // Flush remaining data before exiting
-        for (conn_mgr.entries.items) |entry| {
-            const conn = entry.conn;
-            var flush_count: usize = 0;
-            while (flush_count < 50) : (flush_count += 1) {
-                const bytes_written = conn.send(&out) catch break;
-                if (bytes_written == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                const send_addr = conn.peerAddress();
-                _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
-            }
-        }
+        for (conn_mgr.entries.items) |entry| sendBurst(sockfd, entry.conn, 50);
         // Brief drain to let final packets be sent
         sys.sleepNs(100 * std.time.ns_per_ms);
-        for (conn_mgr.entries.items) |entry| {
-            const conn = entry.conn;
-            var flush_count: usize = 0;
-            while (flush_count < 50) : (flush_count += 1) {
-                const bytes_written = conn.send(&out) catch break;
-                if (bytes_written == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                const send_addr = conn.peerAddress();
-                _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
-            }
-        }
+        for (conn_mgr.entries.items) |entry| sendBurst(sockfd, entry.conn, 50);
 
         std.log.info("interop wt server: test complete, exiting", .{});
         std.process.exit(0);
@@ -421,6 +306,185 @@ pub fn main(_: std.process.Init.Minimal) !void {
 
     std.log.err("interop wt server: timeout", .{});
     std.process.exit(1);
+}
+
+/// Serves until the test is done or time runs out; returns whether it is done.
+fn mainServeLoop(srv: *Serving) bool {
+    const start_time = sys.nanoTimestamp();
+
+    // transfer test runs until killed by the runner; other tests have a timeout
+    const has_timeout = (srv.testcase != .transfer);
+
+    while (!srv.done and (!has_timeout or (sys.nanoTimestamp() - start_time) < TIMEOUT_NS)) {
+        const packets_received = mainRecvPackets(srv);
+
+        // Per-connection processing
+        var i: usize = 0;
+        while (i < srv.conn_mgr.entries.items.len) {
+            if (mainServeEntry(srv, srv.conn_mgr.entries.items[i])) i += 1;
+        }
+
+        if (packets_received == 0) sys.sleepNs(200 * std.time.ns_per_us);
+    }
+    return srv.done;
+}
+
+/// Read loop: process all available UDP packets. Returns how many there were.
+fn mainRecvPackets(srv: *const Serving) usize {
+    const sockfd = srv.sockfd;
+    var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
+    var packets_received: usize = 0;
+    // Ends when the socket has nothing more to read.
+    while (true) {
+        var bytes: [MAX_DATAGRAM_SIZE]u8 = undefined;
+        const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch |err| {
+            if (err == error.WouldBlock) break;
+            std.log.err("recvmsg error: {any}", .{err});
+            break;
+        };
+        packets_received += 1;
+        const remote_addr = recv_result.from_addr;
+
+        switch (srv.conn_mgr.recvDatagram(bytes[0..recv_result.bytes_read], remote_addr, connection.sockaddrToStorage(&srv.local_addr.any), recv_result.ecn, &out)) {
+            .processed => |entry| {
+                const bytes_written = entry.conn.send(&out) catch continue;
+                if (bytes_written > 0) {
+                    // ECN is optional
+                    ecn_socket.setEcnMark(sockfd, entry.conn.getEcnMark()) catch {};
+                    const send_addr = entry.conn.peerAddress();
+                    // a failed sendto is a lost packet
+                    _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
+                }
+            },
+            .send_response => |data| {
+                // a failed sendto is a lost packet
+                _ = sys.sendto(sockfd, data, 0, @ptrCast(&remote_addr), recv_result.addr_len) catch {};
+            },
+            .dropped, .foreign => {},
+        }
+    }
+    return packets_received;
+}
+
+/// One pass over a connection. Returns false when the caller must not move on
+/// to the next entry: this one was removed, or is to be served again at once.
+fn mainServeEntry(srv: *Serving, entry: *connection_manager.ConnEntry) bool {
+    const alloc = srv.alloc;
+    const conn = entry.conn;
+    const conn_key = @intFromPtr(conn);
+
+    // Initialize H3 + WT when connection is established
+    if (conn.isEstablished() and !entry.h3_initialized) {
+        if (!mainServeEntryInit(srv, entry)) return true;
+        entry.h3_initialized = true;
+        std.log.info("connection established (total: {d})", .{srv.conn_mgr.connectionCount()});
+    }
+
+    // Poll WT events
+    if (srv.conn_states.get(conn_key)) |state| {
+        if (state.wt_conn != null) {
+            srv.done = pollWtEvents(alloc, &state.wt_conn.?, state, srv.testcase, srv.server_protocols, srv.request_paths);
+        }
+    }
+
+    // Reclaim streams that finished during this poll, in the same order
+    // the event loop does: WebTransport first, then QUIC.
+    if (srv.conn_states.get(conn_key)) |state| {
+        if (state.wt_conn != null) state.wt_conn.?.drainDisposalQueue();
+    }
+    entry.conn.streams.drainDisposalQueue();
+
+    // Timeouts + close check
+    if (!srv.conn_mgr.tickEntry(entry)) {
+        if (srv.conn_states.get(conn_key)) |state| {
+            state.deinit(alloc);
+            alloc.destroy(state);
+            _ = srv.conn_states.remove(conn_key);
+        }
+        return false;
+    }
+
+    // Drip-feed deferred datagram replies
+    if (srv.conn_states.get(conn_key)) |state| {
+        sendPendingDgramReplies(alloc, state, conn);
+        if (srv.testcase == .transfer_datagram_send) {
+            if (!mainServeEntryDripGet(srv, state, conn)) return false;
+        }
+    }
+
+    // Burst send
+    sendBurst(srv.sockfd, conn, 100);
+    return true;
+}
+
+/// Attaches H3, WebTransport and the per-connection state to a newly
+/// established connection. Returns false when it could not, leaving the entry
+/// to be retried on a later pass.
+fn mainServeEntryInit(srv: *const Serving, entry: *connection_manager.ConnEntry) bool {
+    const alloc = srv.alloc;
+    const conn = entry.conn;
+    const h3c = alloc.create(h3.H3Connection) catch return false;
+    h3c.* = h3.H3Connection.init(alloc, conn, true);
+    h3c.qpack_scratch = &qpack_scratch;
+    h3c.local_settings.enable_connect_protocol = true;
+    h3c.local_settings.h3_datagram = true;
+    h3c.local_settings.enable_webtransport = true;
+    h3c.local_settings.webtransport_max_sessions = 1;
+    entry.h3_conn = h3c;
+    h3c.initConnection() catch |err| {
+        std.log.err("H3 init error: {any}", .{err});
+        return false;
+    };
+
+    // Create per-connection state
+    const state = alloc.create(ConnState) catch return false;
+    state.* = ConnState.init(alloc);
+    state.wt_conn = webtransport.WebTransportConnection.init(alloc, h3c, conn, true);
+    srv.conn_states.put(@intFromPtr(conn), state) catch {};
+    return true;
+}
+
+/// Sends the next GET datagram of the datagram-send test when one is due.
+/// Returns false when it could not be sent.
+fn mainServeEntryDripGet(
+    srv: *const Serving,
+    state: *ConnState,
+    conn: *connection.Connection,
+) bool {
+    // Continue drip-feeding GET requests for datagram-send test
+    // Pace at 20ms intervals (matching Go interop's time.Sleep(20ms))
+    if (state.dgram_get_offset >= srv.request_paths.len or !state.session_ready) return true;
+    assert(state.session_id != null);
+
+    const now_ns = sys.nanoTimestamp();
+    const elapsed = now_ns - state.last_dgram_get_time;
+    if (elapsed < 20 * std.time.ns_per_ms) return true;
+    if (conn.isDatagramSendQueueFull()) return true;
+
+    const wt_for_dgram = if (state.wt_conn) |*wt| wt else return false;
+    const filename = extractFilename(srv.request_paths[state.dgram_get_offset]);
+    var get_buf: [1024]u8 = undefined;
+    const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch return false;
+    wt_for_dgram.sendDatagram(state.session_id.?, get_msg) catch return false;
+    state.dgram_get_offset += 1;
+    state.last_dgram_get_time = now_ns;
+    return true;
+}
+
+/// Sends up to `max` datagrams the connection has ready, to its current peer
+/// address.
+fn sendBurst(sockfd: posix.fd_t, conn: *connection.Connection, max: u32) void {
+    var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
+    var sc: u32 = 0;
+    while (sc < max) : (sc += 1) {
+        const bytes_written = conn.send(&out) catch break;
+        if (bytes_written == 0) break;
+        assert(bytes_written <= out.len);
+        ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {}; // ECN is optional
+        const send_addr = conn.peerAddress();
+        // a failed sendto is a lost packet
+        _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
+    }
 }
 
 /// Poll WT events and handle test-case-specific logic.
@@ -435,214 +499,11 @@ fn pollWtEvents(
 ) bool {
     // For *-send tests: initiate requests after session is ready
     if (state.session_ready and !state.send_requests_initiated) {
-        switch (testcase) {
-            .transfer_unidirectional_send => {
-                state.send_requests_initiated = true;
-                state.files_expected = request_paths.len;
-                for (request_paths) |path| {
-                    const filename = extractFilename(path);
-                    const stream_id = wt.openUniStream(state.session_id.?, null) catch |err| {
-                        std.log.err("failed to open uni stream: {any}", .{err});
-                        continue;
-                    };
-                    var get_buf: [1024]u8 = undefined;
-                    const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch continue;
-                    wt.sendStreamData(stream_id, get_msg) catch |err| {
-                        std.log.err("failed to send GET on uni stream: {any}", .{err});
-                        continue;
-                    };
-                    wt.closeStream(stream_id);
-                    state.pending_gets.put(stream_id, filename) catch {};
-                    std.log.info("sent GET {s} on uni stream {d}", .{ filename, stream_id });
-                }
-            },
-            .transfer_bidirectional_send => {
-                state.send_requests_initiated = true;
-                state.files_expected = request_paths.len;
-                for (request_paths) |path| {
-                    const filename = extractFilename(path);
-                    const stream_id = wt.openBidiStream(state.session_id.?, null) catch |err| {
-                        std.log.err("failed to open bidi stream: {any}", .{err});
-                        continue;
-                    };
-                    var get_buf: [1024]u8 = undefined;
-                    const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch continue;
-                    wt.sendStreamData(stream_id, get_msg) catch |err| {
-                        std.log.err("failed to send GET on bidi stream: {any}", .{err});
-                        continue;
-                    };
-                    wt.closeStream(stream_id);
-                    // Track this bidi stream for reading response
-                    state.bidi_bufs.put(stream_id, .empty) catch {};
-                    state.pending_gets.put(stream_id, filename) catch {};
-                    std.log.info("sent GET {s} on bidi stream {d}", .{ filename, stream_id });
-                }
-            },
-            .transfer_datagram_send => {
-                // Server sends GET datagrams (paced at 20ms intervals, matching Go interop).
-                // Client's generic "transfer" handler responds with PUSH datagrams.
-                state.send_requests_initiated = true;
-                state.files_expected = request_paths.len;
-                // Send first GET immediately
-                if (request_paths.len > 0) {
-                    const filename = extractFilename(request_paths[0]);
-                    var get_buf: [1024]u8 = undefined;
-                    if (std.fmt.bufPrint(&get_buf, "GET {s}", .{filename})) |get_msg| {
-                        wt.sendDatagram(state.session_id.?, get_msg) catch {};
-                        std.log.info("sent GET {s} via datagram", .{filename});
-                        state.dgram_get_offset = 1;
-                        state.last_dgram_get_time = sys.nanoTimestamp();
-                    } else |_| {}
-                }
-            },
-            else => {},
-        }
+        pollWtEventsSendRequests(wt, state, testcase, request_paths);
     }
 
-    while (true) {
-        const event = wt.poll() catch break;
-        if (event == null) break;
-
-        switch (event.?) {
-            .connect_request => |req| {
-                std.log.info("WT connect request: session_id={d}, path={s}", .{ req.session_id, req.path });
-
-                // Sub-protocol negotiation: find first client protocol matching server protocols
-                var negotiated: ?[]const u8 = null;
-                for (req.headers) |hdr| {
-                    if (mem.eql(u8, hdr.name, "wt-available-protocols") or mem.eql(u8, hdr.name, "sec-webtransport-protocol")) {
-                        // Client sends comma-separated protocols, possibly as HTTP Structured Fields
-                        // (quoted strings like: "proto1", "proto2"). Strip quotes if present.
-                        var proto_it = mem.splitScalar(u8, hdr.value, ',');
-                        while (proto_it.next()) |client_proto_raw| {
-                            const client_proto = mem.trim(u8, mem.trim(u8, client_proto_raw, " "), "\"");
-                            for (server_protocols) |sp| {
-                                if (mem.eql(u8, client_proto, sp)) {
-                                    negotiated = sp;
-                                    break;
-                                }
-                            }
-                            if (negotiated != null) break;
-                        }
-                        if (negotiated != null) break;
-                    }
-                }
-
-                // Accept with sub-protocol header if negotiated
-                if (negotiated) |proto| {
-                    // Format as HTTP Structured Fields Item (RFC 8941): quoted string
-                    var sfv_buf: [256]u8 = undefined;
-                    sfv_buf[0] = '"';
-                    @memcpy(sfv_buf[1..][0..proto.len], proto);
-                    sfv_buf[1 + proto.len] = '"';
-                    const sfv_value = sfv_buf[0 .. proto.len + 2];
-                    const extra = [_]qpack.Header{
-                        .{ .name = "wt-protocol", .value = sfv_value },
-                    };
-                    wt.acceptSessionWithHeaders(req.session_id, &extra) catch |err| {
-                        std.log.err("WT accept error: {any}", .{err});
-                        continue;
-                    };
-                    std.log.info("WT session accepted with protocol: {s}", .{proto});
-
-                    // For handshake test: write negotiated protocol and exit
-                    if (testcase == .handshake) {
-                        saveFile("/downloads", "negotiated_protocol.txt", proto) catch |err| {
-                            std.log.err("failed to save negotiated_protocol.txt: {any}", .{err});
-                        };
-                        state.session_id = req.session_id;
-                        state.session_ready = true;
-                        return true;
-                    }
-                } else {
-                    wt.acceptSession(req.session_id) catch |err| {
-                        std.log.err("WT accept error: {any}", .{err});
-                        continue;
-                    };
-                    std.log.info("WT session accepted (no sub-protocol)", .{});
-
-                    // For handshake test with no protocol match: still write empty file and succeed
-                    if (testcase == .handshake) {
-                        saveFile("/downloads", "negotiated_protocol.txt", "") catch {};
-                        state.session_id = req.session_id;
-                        state.session_ready = true;
-                        return true;
-                    }
-                }
-
-                state.session_id = req.session_id;
-                state.session_ready = true;
-                state.setSessionPath(req.path);
-            },
-
-            .bidi_stream => |bs| {
-                std.log.info("WT bidi stream: session_id={d}, stream_id={d}", .{ bs.session_id, bs.stream_id });
-                // Register for data tracking
-                state.bidi_bufs.put(bs.stream_id, .empty) catch {};
-            },
-
-            .uni_stream => |us| {
-                std.log.info("WT uni stream: session_id={d}, stream_id={d}", .{ us.session_id, us.stream_id });
-                state.uni_bufs.put(us.stream_id, .empty) catch {};
-            },
-
-            .stream_data => |sd| {
-                // Accumulate data for the stream
-                if (state.bidi_bufs.getPtr(sd.stream_id)) |buf| {
-                    buf.appendSlice(alloc, sd.data) catch {};
-                } else if (state.uni_bufs.getPtr(sd.stream_id)) |buf| {
-                    buf.appendSlice(alloc, sd.data) catch {};
-                }
-                if (sd.data.len > 0) alloc.free(sd.data);
-                if (sd.fin) {
-                    if (state.bidi_bufs.get(sd.stream_id)) |buf| {
-                        handleBidiStreamComplete(alloc, wt, state, testcase, sd.stream_id, buf.items);
-                        if (state.bidi_bufs.getPtr(sd.stream_id)) |buf_ptr| {
-                            buf_ptr.deinit(alloc);
-                            _ = state.bidi_bufs.remove(sd.stream_id);
-                        }
-                    } else if (state.uni_bufs.get(sd.stream_id)) |buf| {
-                        handleUniStreamComplete(alloc, wt, state, testcase, sd.stream_id, buf.items);
-                        if (state.uni_bufs.getPtr(sd.stream_id)) |buf_ptr| {
-                            buf_ptr.deinit(alloc);
-                            _ = state.uni_bufs.remove(sd.stream_id);
-                        }
-                    }
-                }
-            },
-
-            .datagram => |dg| {
-                // dg.data is borrowed until the next poll: not ours to free.
-                handleDatagram(alloc, wt, state, testcase, dg.session_id, dg.data);
-            },
-
-            .session_ready => |sr| {
-                std.log.info("WT session {d} ready", .{sr.session_id});
-            },
-
-            .session_closed => |sc| {
-                std.log.info("WT session {d} closed (code={d})", .{ sc.session_id, sc.error_code });
-            },
-
-            .session_rejected => |sr| {
-                std.log.info("WT session {d} rejected: {s}", .{ sr.session_id, sr.status });
-            },
-
-            .session_draining => |sd| {
-                std.log.info("WT session {d} draining", .{sd.session_id});
-            },
-
-            .stream_reset => |rst| {
-                std.log.info("WT stream {d} reset by peer, code {d}", .{ rst.stream_id, rst.error_code });
-            },
-
-            .stream_stop_sending => |ss| {
-                std.log.info("WT stream {d} STOP_SENDING from peer, code {d}", .{ ss.stream_id, ss.error_code });
-            },
-            .writable => {}, // never asked for: no notifyWritable here
-            // Plain HTTP/3 requests on the WebTransport listener: not served here.
-            .request, .request_data, .request_end, .request_cancelled => {},
-        }
+    while (wt.poll() catch null) |event| {
+        if (pollWtEventsHandle(alloc, wt, state, testcase, server_protocols, event)) return true;
     }
 
     // Check if *-send tests are done (all expected files received)
@@ -652,6 +513,264 @@ fn pollWtEvents(
     }
 
     return false;
+}
+
+fn pollWtEventsSendRequests(
+    wt: *webtransport.WebTransportConnection,
+    state: *ConnState,
+    testcase: TestCase,
+    request_paths: []const []const u8,
+) void {
+    assert(state.session_ready);
+    assert(state.session_id != null);
+    assert(!state.send_requests_initiated);
+    switch (testcase) {
+        .transfer_unidirectional_send => {
+            state.send_requests_initiated = true;
+            state.files_expected = request_paths.len;
+            pollWtEventsSendGets(wt, state, request_paths, false);
+        },
+        .transfer_bidirectional_send => {
+            state.send_requests_initiated = true;
+            state.files_expected = request_paths.len;
+            pollWtEventsSendGets(wt, state, request_paths, true);
+        },
+        .transfer_datagram_send => {
+            // Server sends GET datagrams (paced at 20ms intervals, matching Go interop).
+            // Client's generic "transfer" handler responds with PUSH datagrams.
+            state.send_requests_initiated = true;
+            state.files_expected = request_paths.len;
+            // Send first GET immediately
+            if (request_paths.len > 0) {
+                const filename = extractFilename(request_paths[0]);
+                var get_buf: [1024]u8 = undefined;
+                if (std.fmt.bufPrint(&get_buf, "GET {s}", .{filename})) |get_msg| {
+                    wt.sendDatagram(state.session_id.?, get_msg) catch {};
+                    std.log.info("sent GET {s} via datagram", .{filename});
+                    state.dgram_get_offset = 1;
+                    state.last_dgram_get_time = sys.nanoTimestamp();
+                } else |_| {}
+            }
+        },
+        else => {},
+    }
+}
+
+/// Asks for every requested file with a "GET name" on a stream of its own:
+/// bidirectional when `bidi`, where the reply comes back on the same stream.
+fn pollWtEventsSendGets(
+    wt: *webtransport.WebTransportConnection,
+    state: *ConnState,
+    request_paths: []const []const u8,
+    bidi: bool,
+) void {
+    const kind = if (bidi) "bidi" else "uni";
+    for (request_paths) |path| {
+        const filename = extractFilename(path);
+        const opened = if (bidi)
+            wt.openBidiStream(state.session_id.?, null)
+        else
+            wt.openUniStream(state.session_id.?, null);
+        const stream_id = opened catch |err| {
+            std.log.err("failed to open {s} stream: {any}", .{ kind, err });
+            continue;
+        };
+        var get_buf: [1024]u8 = undefined;
+        const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch continue;
+        wt.sendStreamData(stream_id, get_msg) catch |err| {
+            std.log.err("failed to send GET on {s} stream: {any}", .{ kind, err });
+            continue;
+        };
+        wt.closeStream(stream_id);
+        // untracked on OOM: the response is dropped and the run times out
+        if (bidi) {
+            // Track this bidi stream for reading response
+            state.bidi_bufs.put(stream_id, .empty) catch {};
+        }
+        state.pending_gets.put(stream_id, filename) catch {};
+        std.log.info("sent GET {s} on {s} stream {d}", .{ filename, kind, stream_id });
+    }
+}
+
+/// Handles one event; returns true when it ends the test.
+fn pollWtEventsHandle(
+    alloc: std.mem.Allocator,
+    wt: *webtransport.WebTransportConnection,
+    state: *ConnState,
+    testcase: TestCase,
+    server_protocols: []const []const u8,
+    event: webtransport.WtEvent,
+) bool {
+    switch (event) {
+        .connect_request => |req| {
+            std.log.info("WT connect request: session_id={d}, path={s}", .{ req.session_id, req.path });
+            const negotiated = pollWtEventsNegotiate(req.headers, server_protocols);
+            return pollWtEventsAccept(wt, state, testcase, req.session_id, req.path, negotiated);
+        },
+
+        .bidi_stream => |bs| {
+            std.log.info("WT bidi stream: session_id={d}, stream_id={d}", .{ bs.session_id, bs.stream_id });
+            // Register for data tracking
+            state.bidi_bufs.put(bs.stream_id, .empty) catch {}; // untracked: its data is dropped
+        },
+
+        .uni_stream => |us| {
+            std.log.info("WT uni stream: session_id={d}, stream_id={d}", .{ us.session_id, us.stream_id });
+            state.uni_bufs.put(us.stream_id, .empty) catch {}; // untracked: its data is dropped
+        },
+
+        .stream_data => |sd| {
+            pollWtEventsStreamData(alloc, wt, state, testcase, sd.stream_id, sd.data, sd.fin);
+        },
+
+        .datagram => |dg| {
+            // dg.data is borrowed until the next poll: not ours to free.
+            handleDatagram(alloc, wt, state, testcase, dg.session_id, dg.data);
+        },
+
+        .session_ready => |sr| {
+            std.log.info("WT session {d} ready", .{sr.session_id});
+        },
+
+        .session_closed => |sc| {
+            std.log.info("WT session {d} closed (code={d})", .{ sc.session_id, sc.error_code });
+        },
+
+        .session_rejected => |sr| {
+            std.log.info("WT session {d} rejected: {s}", .{ sr.session_id, sr.status });
+        },
+
+        .session_draining => |sd| {
+            std.log.info("WT session {d} draining", .{sd.session_id});
+        },
+
+        .stream_reset => |rst| {
+            std.log.info("WT stream {d} reset by peer, code {d}", .{ rst.stream_id, rst.error_code });
+        },
+
+        .stream_stop_sending => |ss| {
+            std.log.info("WT stream {d} STOP_SENDING from peer, code {d}", .{ ss.stream_id, ss.error_code });
+        },
+        .writable => {}, // never asked for: no notifyWritable here
+        // Plain HTTP/3 requests on the WebTransport listener: not served here.
+        .request, .request_data, .request_end, .request_cancelled => {},
+    }
+    return false;
+}
+
+/// Sub-protocol negotiation: find first client protocol matching server protocols
+fn pollWtEventsNegotiate(
+    headers: []const qpack.Header,
+    server_protocols: []const []const u8,
+) ?[]const u8 {
+    for (headers) |hdr| {
+        if (mem.eql(u8, hdr.name, "wt-available-protocols") or mem.eql(u8, hdr.name, "sec-webtransport-protocol")) {
+            // Client sends comma-separated protocols, possibly as HTTP Structured Fields
+            // (quoted strings like: "proto1", "proto2"). Strip quotes if present.
+            var proto_it = mem.splitScalar(u8, hdr.value, ',');
+            while (proto_it.next()) |client_proto_raw| {
+                const client_proto = mem.trim(u8, mem.trim(u8, client_proto_raw, " "), "\"");
+                for (server_protocols) |sp| {
+                    if (mem.eql(u8, client_proto, sp)) return sp;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Accepts the session, with the sub-protocol header if one was negotiated.
+/// Returns true when that ends the test, as it does for the handshake case.
+fn pollWtEventsAccept(
+    wt: *webtransport.WebTransportConnection,
+    state: *ConnState,
+    testcase: TestCase,
+    session_id: u64,
+    path: []const u8,
+    negotiated: ?[]const u8,
+) bool {
+    if (negotiated) |proto| {
+        // Format as HTTP Structured Fields Item (RFC 8941): quoted string
+        var sfv_buf: [256]u8 = undefined;
+        sfv_buf[0] = '"';
+        @memcpy(sfv_buf[1..][0..proto.len], proto);
+        sfv_buf[1 + proto.len] = '"';
+        const sfv_value = sfv_buf[0 .. proto.len + 2];
+        const extra = [_]qpack.Header{
+            .{ .name = "wt-protocol", .value = sfv_value },
+        };
+        wt.acceptSessionWithHeaders(session_id, &extra) catch |err| {
+            std.log.err("WT accept error: {any}", .{err});
+            return false;
+        };
+        std.log.info("WT session accepted with protocol: {s}", .{proto});
+
+        // For handshake test: write negotiated protocol and exit
+        if (testcase == .handshake) {
+            saveFile("/downloads", "negotiated_protocol.txt", proto) catch |err| {
+                std.log.err("failed to save negotiated_protocol.txt: {any}", .{err});
+            };
+            state.session_id = session_id;
+            state.session_ready = true;
+            return true;
+        }
+    } else {
+        wt.acceptSession(session_id) catch |err| {
+            std.log.err("WT accept error: {any}", .{err});
+            return false;
+        };
+        std.log.info("WT session accepted (no sub-protocol)", .{});
+
+        // For handshake test with no protocol match: still write empty file and succeed
+        if (testcase == .handshake) {
+            // the runner reports the missing file
+            saveFile("/downloads", "negotiated_protocol.txt", "") catch {};
+            state.session_id = session_id;
+            state.session_ready = true;
+            return true;
+        }
+    }
+
+    state.session_id = session_id;
+    state.session_ready = true;
+    state.setSessionPath(path);
+    return false;
+}
+
+/// Buffers a stream's data and, on FIN, hands the whole of it to the test case.
+/// Takes ownership of `data`.
+fn pollWtEventsStreamData(
+    alloc: std.mem.Allocator,
+    wt: *webtransport.WebTransportConnection,
+    state: *ConnState,
+    testcase: TestCase,
+    stream_id: u64,
+    data: []const u8,
+    fin: bool,
+) void {
+    // Accumulate data for the stream
+    // a short file fails the runner's comparison
+    if (state.bidi_bufs.getPtr(stream_id)) |buf| {
+        buf.appendSlice(alloc, data) catch {};
+    } else if (state.uni_bufs.getPtr(stream_id)) |buf| {
+        buf.appendSlice(alloc, data) catch {};
+    }
+    if (data.len > 0) alloc.free(data);
+    if (!fin) return;
+
+    if (state.bidi_bufs.get(stream_id)) |buf| {
+        handleBidiStreamComplete(alloc, wt, state, testcase, stream_id, buf.items);
+        if (state.bidi_bufs.getPtr(stream_id)) |buf_ptr| {
+            buf_ptr.deinit(alloc);
+            _ = state.bidi_bufs.remove(stream_id);
+        }
+    } else if (state.uni_bufs.get(stream_id)) |buf| {
+        handleUniStreamComplete(alloc, wt, state, testcase, stream_id, buf.items);
+        if (state.uni_bufs.getPtr(stream_id)) |buf_ptr| {
+            buf_ptr.deinit(alloc);
+            _ = state.uni_bufs.remove(stream_id);
+        }
+    }
 }
 
 /// Check for streams that have received FIN and process accumulated data.
@@ -828,6 +947,7 @@ fn sendPendingDgramReplies(
         var pos: usize = 0;
         const push_header = std.fmt.bufPrint(dgram_buf[pos..], "PUSH {s}\n", .{filename}) catch continue;
         pos += push_header.len;
+        assert(pos <= dgram_buf.len);
         const copy_len = @min(file_data.len, dgram_buf.len - pos);
         @memcpy(dgram_buf[pos..][0..copy_len], file_data[0..copy_len]);
         pos += copy_len;

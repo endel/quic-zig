@@ -25,6 +25,7 @@
 //! Not supported, by design: TLS 1.2 and earlier, session resumption and
 //! 0-RTT (NewSessionTicket is ignored), revocation checks.
 const std = @import("std");
+const assert = std.debug.assert;
 const sys = @import("../sys.zig");
 const tls13 = @import("../quic/tls13.zig");
 const ca_bundle = @import("../quic/ca_bundle.zig");
@@ -257,6 +258,7 @@ pub const Conn = struct {
 
     /// Copies out decrypted application data; returns 0 when none is buffered.
     pub fn read(self: *Conn, buf: []u8) usize {
+        assert(self.app_in_pos <= self.app_in.items.len);
         const avail = self.app_in.items[self.app_in_pos..];
         const n = @min(avail.len, buf.len);
         @memcpy(buf[0..n], avail[0..n]);
@@ -301,6 +303,7 @@ pub const Conn = struct {
     /// with its own (`peerClosed()`).
     pub fn close(self: *Conn) void {
         if (self.close_sent or self.state == .failed) return;
+        // Best effort: out of memory, the peer sees the socket close instead.
         self.queueAlert(.warning, .close_notify) catch {};
         self.close_sent = true;
     }
@@ -349,7 +352,10 @@ pub const Conn = struct {
         while (rest.len > 0) {
             // RFC 8446 §6.1: anything after close_notify is ignored.
             if (self.peer_closed) return;
+            assert(self.in_len <= bufs.in.len);
             const n = @min(rest.len, bufs.in.len - self.in_len);
+            // `in` holds a whole record, so a full one never survives the pass below.
+            assert(n > 0);
             @memcpy(bufs.in[self.in_len..][0..n], rest[0..n]);
             self.in_len += n;
             rest = rest[n..];
@@ -365,12 +371,15 @@ pub const Conn = struct {
                 try self.processRecord(bufs.in[off..][0..total]);
                 off += total;
             }
+            assert(off <= self.in_len);
             @memmove(bufs.in[0 .. self.in_len - off], bufs.in[off..self.in_len]);
             self.in_len -= off;
         }
     }
 
     fn processRecord(self: *Conn, record: []const u8) Error!void {
+        assert(record.len >= tls.record_header_len);
+        assert(record.len <= tls.max_ciphertext_record_len);
         const payload = record[tls.record_header_len..];
         // RFC 8446 §5.1: nothing comes between a handshake message's records.
         if (self.hs_in.items.len > 0 and record[0] != ct_handshake and
@@ -421,6 +430,8 @@ pub const Conn = struct {
 
     fn appendAppData(self: *Conn, content: []const u8) Error!void {
         if (content.len == 0) return;
+        assert(self.state == .connected);
+        assert(self.app_in_pos <= self.app_in.items.len);
         if (self.app_in_pos > 0 and self.app_in_pos >= self.app_in.items.len / 2) {
             const live = self.app_in.items[self.app_in_pos..];
             @memmove(self.app_in.items[0..live.len], live);
@@ -444,6 +455,7 @@ pub const Conn = struct {
     }
 
     fn sealRecord(self: *Conn, inner: tls.ContentType, content: []const u8) Error!void {
+        assert(content.len <= max_plaintext);
         const keys = &self.write_keys.?;
         if (keys.seq == std.math.maxInt(u64)) return error.InternalError;
         const bufs = try self.buffers();
@@ -454,6 +466,7 @@ pub const Conn = struct {
     fn writePlainRecords(self: *Conn, content_type: u8, data: []const u8) Error!void {
         var records = mem.window(u8, data, max_plaintext, max_plaintext);
         while (records.next()) |record| {
+            assert(record.len <= max_plaintext);
             const dst = try self.reserveOutput(tls.record_header_len + record.len);
             // RFC 8446 §5.1: 0x0301 in the first ClientHello's record, for old middleboxes.
             const minor: u8 = if (content_type == ct_handshake and !self.hrr_seen) 1 else 3;
@@ -469,6 +482,7 @@ pub const Conn = struct {
     }
 
     fn reserveOutput(self: *Conn, n: usize) Error![]u8 {
+        assert(self.out_pos <= self.out.items.len);
         if (self.out_pos > 0 and self.out_pos >= self.out.items.len / 2) {
             const live = self.out.items[self.out_pos..];
             @memmove(self.out.items[0..live.len], live);
@@ -489,10 +503,12 @@ pub const Conn = struct {
 
     fn fail(self: *Conn, err: Error) void {
         self.state = .failed;
+        // Best effort: the connection is dead with or without the alert.
         if (alertFor(err)) |desc| self.queueAlert(.fatal, desc) catch {};
     }
 
     fn maybeRotateWriteKeys(self: *Conn) Error!void {
+        assert(self.state == .connected);
         if (!self.key_update_owed and self.write_keys.?.seq < key_update_after) return;
         self.key_update_owed = false;
         const msg = [5]u8{ hs_key_update, 0, 0, 1, 0 };
@@ -507,6 +523,7 @@ pub const Conn = struct {
         try self.hs_in.appendSlice(self.allocator, bytes);
         var pos: usize = 0;
         defer {
+            assert(pos <= self.hs_in.items.len);
             const rest = self.hs_in.items.len - pos;
             @memmove(self.hs_in.items[0..rest], self.hs_in.items[pos..]);
             self.hs_in.shrinkRetainingCapacity(rest);
@@ -525,6 +542,8 @@ pub const Conn = struct {
 
     /// True when the message changed the read keys.
     fn handleHandshakeMessage(self: *Conn, msg: []const u8) Error!bool {
+        assert(msg.len >= 4);
+        assert(msg.len <= 4 + max_handshake_msg);
         const kind = msg[0];
         switch (self.state) {
             .wait_server_hello => {
@@ -576,7 +595,9 @@ pub const Conn = struct {
     fn sendClientHello(self: *Conn, cookie: ?[]const u8) Error!void {
         const cfg = self.config;
         // RFC 8446 §4.1.2: a retry keeps the share unless the group changed.
+        assert(self.state == .wait_server_hello);
         if (self.key_public_len == 0) try self.newKeyShare();
+        assert(self.key_public_len > 0);
         const public = self.key_public[0..self.key_public_len];
 
         self.hs_out.clearRetainingCapacity();
@@ -596,6 +617,26 @@ pub const Conn = struct {
         try b.bytes(&.{ 1, 0 }); // null compression only
 
         const exts = try b.begin(u16);
+        try self.sendClientHelloExtensions(&b, public, cookie);
+        try b.end(u16, exts);
+        try b.end(u24, msg);
+
+        if (self.hrr_seen) {
+            self.transcript.update(self.hs_out.items);
+        } else {
+            try self.client_hello.appendSlice(self.allocator, self.hs_out.items);
+        }
+        try self.writePlainRecords(ct_handshake, self.hs_out.items);
+        self.hs_out.clearRetainingCapacity();
+    }
+
+    fn sendClientHelloExtensions(
+        self: *Conn,
+        b: *Builder,
+        public: []const u8,
+        cookie: ?[]const u8,
+    ) Error!void {
+        const cfg = self.config;
         if (self.sniName()) |name| {
             try b.u16_(ext.server_name);
             const e = try b.begin(u16);
@@ -653,16 +694,6 @@ pub const Conn = struct {
             try b.bytes(c);
             try b.end(u16, e);
         }
-        try b.end(u16, exts);
-        try b.end(u24, msg);
-
-        if (self.hrr_seen) {
-            self.transcript.update(self.hs_out.items);
-        } else {
-            try self.client_hello.appendSlice(self.allocator, self.hs_out.items);
-        }
-        try self.writePlainRecords(ct_handshake, self.hs_out.items);
-        self.hs_out.clearRetainingCapacity();
     }
 
     fn newKeyShare(self: *Conn) Error!void {
@@ -683,6 +714,7 @@ pub const Conn = struct {
                 self.key_public_len = 65;
             },
         }
+        assert(self.key_public_len <= self.key_public.len);
     }
 
     fn sharedSecret(self: *Conn, server_key: []const u8) Error![32]u8 {
@@ -704,6 +736,9 @@ pub const Conn = struct {
 
     /// True for a ServerHello (read keys installed), false for a HelloRetryRequest.
     fn onServerHello(self: *Conn, msg: []const u8) Error!bool {
+        assert(self.state == .wait_server_hello);
+        assert(self.read_keys == null);
+        if (!self.hrr_seen) assert(self.client_hello.items.len > 0);
         var p: Parser = .{ .buf = msg[4..] };
         if (try p.int(u16) != 0x0303) return error.ProtocolVersion;
         const random = try p.take(32);
@@ -714,31 +749,10 @@ pub const Conn = struct {
         if (p.rest() != 0) return error.DecodeError;
 
         const hrr = mem.eql(u8, random, &tls.hello_retry_request_sequence);
-        var version: ?u16 = null;
-        var share_group: ?u16 = null;
-        var share_key: ?[]const u8 = null;
-        var cookie: ?[]const u8 = null;
-        var e: Parser = .{ .buf = exts };
-        while (e.rest() > 0) {
-            const kind = try e.int(u16);
-            var body: Parser = .{ .buf = try e.vec(u16) };
-            if (kind == ext.supported_versions) {
-                if (version != null) return error.IllegalParameter;
-                version = try body.int(u16);
-            } else if (kind == ext.key_share) {
-                if (share_group != null) return error.IllegalParameter;
-                share_group = try body.int(u16);
-                if (!hrr) share_key = try body.vec(u16);
-            } else if (kind == ext.cookie and hrr) {
-                if (cookie != null) return error.IllegalParameter;
-                cookie = try body.vec(u16);
-                if (cookie.?.len == 0) return error.DecodeError;
-            } else return error.UnsupportedExtension;
-            if (body.rest() != 0) return error.DecodeError;
-        }
+        const found = try onServerHelloExtensions(exts, hrr);
 
         // Without supported_versions the server speaks TLS 1.2 or older.
-        if (version != tls13_version) return error.ProtocolVersion;
+        if (found.version != tls13_version) return error.ProtocolVersion;
         if (!mem.eql(u8, session_id, &self.session_id)) return error.IllegalParameter;
         if (compression != 0) return error.IllegalParameter;
         const suite = for (self.config.cipher_suites) |cs| {
@@ -747,40 +761,12 @@ pub const Conn = struct {
         if (self.hrr_seen and suite != self.suite) return error.IllegalParameter;
 
         if (hrr) {
-            if (self.hrr_seen) return error.UnexpectedMessage;
-            self.hrr_seen = true;
-            self.suite = suite;
-            if (share_group) |id| {
-                // RFC 8446 §4.1.4: a group we offered, and not the one we sent.
-                const g = for (self.config.groups) |g| {
-                    if (@backingInt(g) == id) break g;
-                } else return error.IllegalParameter;
-                if (g == self.group) return error.IllegalParameter;
-                self.group = g;
-                self.key_public_len = 0;
-            } else if (cookie == null) {
-                // A retry that changes nothing.
-                return error.IllegalParameter;
-            }
-            // RFC 8446 §4.4.1: ClientHello1 enters the transcript as its hash.
-            self.transcript = .init(suite);
-            var ch_hash = Transcript.init(suite);
-            ch_hash.update(self.client_hello.items);
-            const h = ch_hash.peek();
-            const len = hashLen(suite);
-            self.transcript.update(&.{ hs_message_hash, 0, 0, @intCast(len) });
-            self.transcript.update(h[0..len]);
-            self.transcript.update(msg);
-            self.client_hello.clearAndFree(self.allocator);
-
-            if (!self.ccs_sent) try self.writePlainRecords(ct_ccs, &.{1});
-            self.ccs_sent = true;
-            try self.sendClientHello(cookie);
+            try self.onServerHelloRetry(msg, suite, found.share_group, found.cookie);
             return false;
         }
 
-        if (share_group != @backingInt(self.group)) return error.IllegalParameter;
-        const key = share_key orelse return error.MissingExtension;
+        if (found.share_group != @backingInt(self.group)) return error.IllegalParameter;
+        const key = found.share_key orelse return error.MissingExtension;
         self.suite = suite;
         if (!self.hrr_seen) {
             self.transcript = .init(suite);
@@ -800,7 +786,78 @@ pub const Conn = struct {
         return true;
     }
 
+    const ServerHelloExtensions = struct {
+        version: ?u16 = null,
+        share_group: ?u16 = null,
+        share_key: ?[]const u8 = null,
+        cookie: ?[]const u8 = null,
+    };
+
+    fn onServerHelloExtensions(exts: []const u8, hrr: bool) Error!ServerHelloExtensions {
+        var found: ServerHelloExtensions = .{};
+        var e: Parser = .{ .buf = exts };
+        while (e.rest() > 0) {
+            const kind = try e.int(u16);
+            var body: Parser = .{ .buf = try e.vec(u16) };
+            if (kind == ext.supported_versions) {
+                if (found.version != null) return error.IllegalParameter;
+                found.version = try body.int(u16);
+            } else if (kind == ext.key_share) {
+                if (found.share_group != null) return error.IllegalParameter;
+                found.share_group = try body.int(u16);
+                if (!hrr) found.share_key = try body.vec(u16);
+            } else if (kind == ext.cookie and hrr) {
+                if (found.cookie != null) return error.IllegalParameter;
+                found.cookie = try body.vec(u16);
+                if (found.cookie.?.len == 0) return error.DecodeError;
+            } else return error.UnsupportedExtension;
+            if (body.rest() != 0) return error.DecodeError;
+        }
+        return found;
+    }
+
+    /// Answer a HelloRetryRequest with a second ClientHello.
+    fn onServerHelloRetry(
+        self: *Conn,
+        msg: []const u8,
+        suite: CipherSuite,
+        share_group: ?u16,
+        cookie: ?[]const u8,
+    ) Error!void {
+        if (self.hrr_seen) return error.UnexpectedMessage;
+        self.hrr_seen = true;
+        self.suite = suite;
+        if (share_group) |id| {
+            // RFC 8446 §4.1.4: a group we offered, and not the one we sent.
+            const g = for (self.config.groups) |g| {
+                if (@backingInt(g) == id) break g;
+            } else return error.IllegalParameter;
+            if (g == self.group) return error.IllegalParameter;
+            self.group = g;
+            self.key_public_len = 0;
+        } else if (cookie == null) {
+            // A retry that changes nothing.
+            return error.IllegalParameter;
+        }
+        // RFC 8446 §4.4.1: ClientHello1 enters the transcript as its hash.
+        self.transcript = .init(suite);
+        var ch_hash = Transcript.init(suite);
+        ch_hash.update(self.client_hello.items);
+        const h = ch_hash.peek();
+        const len = hashLen(suite);
+        self.transcript.update(&.{ hs_message_hash, 0, 0, @intCast(len) });
+        self.transcript.update(h[0..len]);
+        self.transcript.update(msg);
+        self.client_hello.clearAndFree(self.allocator);
+
+        if (!self.ccs_sent) try self.writePlainRecords(ct_ccs, &.{1});
+        self.ccs_sent = true;
+        try self.sendClientHello(cookie);
+    }
+
     fn onEncryptedExtensions(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_encrypted_extensions);
+        assert(self.read_keys != null);
         var p: Parser = .{ .buf = msg[4..] };
         var e: Parser = .{ .buf = try p.vec(u16) };
         if (p.rest() != 0) return error.DecodeError;
@@ -824,6 +881,7 @@ pub const Conn = struct {
     }
 
     fn onCertificate(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_certificate);
         var p: Parser = .{ .buf = msg[4..] };
         if ((try p.vec(u8)).len != 0) return error.IllegalParameter;
         var list: Parser = .{ .buf = try p.vec(u24) };
@@ -839,12 +897,15 @@ pub const Conn = struct {
         }
         // RFC 8446 §4.4.2.4.
         if (n == 0) return error.DecodeError;
+        assert(n <= max_chain);
         if (self.anchors) |bundle| try self.verifyChain(chain[0..n], bundle);
         self.transcript.update(msg);
         self.state = .wait_certificate_verify;
     }
 
     fn verifyChain(self: *Conn, chain: []const []const u8, bundle: *const Certificate.Bundle) Error!void {
+        assert(chain.len > 0);
+        assert(chain.len <= max_chain);
         if (!tls13.certificateWellFormed(chain[0])) return error.BadCertificate;
         const leaf_cert: Certificate = .{ .buffer = chain[0], .index = 0 };
         const leaf = leaf_cert.parse() catch return error.BadCertificate;
@@ -858,6 +919,8 @@ pub const Conn = struct {
     }
 
     fn checkName(self: *Conn, leaf: Certificate.Parsed) Error!void {
+        // Verifying at all means init() saw a name.
+        assert(self.anchors != null);
         const name = self.config.server_name.?;
         var ip = std.Io.net.IpAddress.parse(name, 0) catch {
             leaf.verifyHostName(name) catch return error.CertificateHostMismatch;
@@ -882,7 +945,9 @@ pub const Conn = struct {
     }
 
     fn onCertificateVerify(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_certificate_verify);
         if (self.anchors != null) {
+            assert(self.leaf_key_len <= self.leaf_key_buf.len);
             var p: Parser = .{ .buf = msg[4..] };
             const scheme = try p.int(u16);
             const sig = try p.vec(u16);
@@ -890,7 +955,8 @@ pub const Conn = struct {
 
             const context = "TLS 1.3, server CertificateVerify";
             const len = hashLen(self.suite);
-            var content: [64 + context.len + 1 + 48]u8 = undefined;
+            assert(len <= @sizeOf(Secret));
+            var content: [64 + context.len + 1 + @sizeOf(Secret)]u8 = undefined;
             @memset(content[0..64], 0x20);
             content[64..][0..context.len].* = context.*;
             content[64 + context.len] = 0;
@@ -909,6 +975,8 @@ pub const Conn = struct {
     }
 
     fn onServerFinished(self: *Conn, msg: []const u8) Error!void {
+        assert(self.state == .wait_finished);
+        assert(self.read_keys != null);
         const len = hashLen(self.suite);
         if (msg.len != 4 + len) return error.DecodeError;
         const expected = common.finishedMac(self.suite, &self.server_hs_secret, self.transcript.peek());
@@ -958,6 +1026,7 @@ pub const Conn = struct {
 
     /// Our Certificate and CertificateVerify, into the transcript as built.
     fn writeClientCertificate(self: *Conn, b: *Builder, scheme: tls.SignatureScheme) Error!void {
+        assert(self.certificate_requested);
         const cert = self.config.client_certificate.?;
         var start = b.list.items.len;
         try b.u8_(hs_certificate);
@@ -977,7 +1046,8 @@ pub const Conn = struct {
         start = b.list.items.len;
         const context = "TLS 1.3, client CertificateVerify";
         const len = hashLen(self.suite);
-        var content: [64 + context.len + 1 + 48]u8 = undefined;
+        assert(len <= @sizeOf(Secret));
+        var content: [64 + context.len + 1 + @sizeOf(Secret)]u8 = undefined;
         @memset(content[0..64], 0x20);
         content[64..][0..context.len].* = context.*;
         content[64 + context.len] = 0;
@@ -995,6 +1065,7 @@ pub const Conn = struct {
     }
 
     fn onKeyUpdate(self: *Conn, body: []const u8) Error!void {
+        assert(self.state == .connected);
         if (body.len != 1) return error.DecodeError;
         if (body[0] > 1) return error.IllegalParameter;
         self.read_keys = self.read_keys.?.next(self.suite);

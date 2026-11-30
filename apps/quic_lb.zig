@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const posix = std.posix;
+const assert = std.debug.assert;
 const net = @import("quic").sockaddr;
 const quic = @import("quic");
 const sys = quic.sys;
@@ -23,6 +24,12 @@ const quic_lb = quic.quic_lb;
 const MAX_PACKET_SIZE: usize = 1500;
 const MAX_SERVERS: usize = 256;
 const MAX_CLIENTS: usize = 4096;
+comptime {
+    // storeClientMapping evicts into slot 0 of a full table.
+    assert(MAX_CLIENTS > 0);
+    // A ClientMapping holds any QUIC v1 connection ID.
+    assert(@sizeOf(@FieldType(ClientMapping, "cid")) == 20);
+}
 
 /// Mapping: server_id (hex) → backend address
 const ServerMapping = struct {
@@ -51,8 +58,54 @@ const LbConfig = struct {
         .nonce_len = 6,
     },
     servers: [MAX_SERVERS]ServerMapping = undefined,
-    server_count: usize = 0,
+    server_count: u32 = 0,
 };
+
+fn parseConfigFileKey(config: *LbConfig, hex: []const u8) !void {
+    if (hex.len != 32) {
+        std.log.err("key must be 32 hex chars (16 bytes), got {d}", .{hex.len});
+        return error.InvalidConfig;
+    }
+    var key: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&key, hex) catch {
+        std.log.err("invalid hex key: {s}", .{hex});
+        return error.InvalidConfig;
+    };
+    config.lb_config.key = key;
+}
+
+/// Parse: <server_id_hex> <backend_addr>
+fn parseConfigFileServer(config: *LbConfig, rest: []const u8) !void {
+    const space_idx = std.mem.indexOf(u8, rest, " ") orelse {
+        std.log.err("invalid server line: {s}", .{rest});
+        return error.InvalidConfig;
+    };
+    const sid_hex = rest[0..space_idx];
+    const addr_str = std.mem.trim(u8, rest[space_idx + 1 ..], &std.ascii.whitespace);
+
+    if (config.server_count >= MAX_SERVERS) {
+        std.log.err("too many servers (max {d})", .{MAX_SERVERS});
+        return error.InvalidConfig;
+    }
+
+    var mapping = &config.servers[config.server_count];
+    const sid_len = config.lb_config.server_id_len;
+    if (sid_hex.len != @as(usize, sid_len) * 2) {
+        std.log.err("server_id hex length mismatch: expected {d} chars, got {d}", .{ @as(usize, sid_len) * 2, sid_hex.len });
+        return error.InvalidConfig;
+    }
+    _ = std.fmt.hexToBytes(mapping.server_id[0..sid_len], sid_hex) catch {
+        std.log.err("invalid server_id hex: {s}", .{sid_hex});
+        return error.InvalidConfig;
+    };
+    mapping.server_id_len = sid_len;
+    mapping.addr = parseAddress(addr_str) orelse {
+        std.log.err("invalid server address: {s}", .{addr_str});
+        return error.InvalidConfig;
+    };
+    config.server_count += 1;
+    assert(config.server_count <= MAX_SERVERS);
+}
 
 fn parseConfigFile(path: []const u8, allocator: std.mem.Allocator) !LbConfig {
     var config = LbConfig{};
@@ -91,47 +144,10 @@ fn parseConfigFile(path: []const u8, allocator: std.mem.Allocator) !LbConfig {
             };
         } else if (std.mem.startsWith(u8, trimmed, "key ")) {
             const hex = std.mem.trim(u8, trimmed["key ".len..], &std.ascii.whitespace);
-            if (hex.len != 32) {
-                std.log.err("key must be 32 hex chars (16 bytes), got {d}", .{hex.len});
-                return error.InvalidConfig;
-            }
-            var key: [16]u8 = undefined;
-            _ = std.fmt.hexToBytes(&key, hex) catch {
-                std.log.err("invalid hex key: {s}", .{hex});
-                return error.InvalidConfig;
-            };
-            config.lb_config.key = key;
+            try parseConfigFileKey(&config, hex);
         } else if (std.mem.startsWith(u8, trimmed, "server ")) {
             const rest = std.mem.trim(u8, trimmed["server ".len..], &std.ascii.whitespace);
-            // Parse: <server_id_hex> <backend_addr>
-            const space_idx = std.mem.indexOf(u8, rest, " ") orelse {
-                std.log.err("invalid server line: {s}", .{rest});
-                return error.InvalidConfig;
-            };
-            const sid_hex = rest[0..space_idx];
-            const addr_str = std.mem.trim(u8, rest[space_idx + 1 ..], &std.ascii.whitespace);
-
-            if (config.server_count >= MAX_SERVERS) {
-                std.log.err("too many servers (max {d})", .{MAX_SERVERS});
-                return error.InvalidConfig;
-            }
-
-            var mapping = &config.servers[config.server_count];
-            const sid_len = config.lb_config.server_id_len;
-            if (sid_hex.len != @as(usize, sid_len) * 2) {
-                std.log.err("server_id hex length mismatch: expected {d} chars, got {d}", .{ @as(usize, sid_len) * 2, sid_hex.len });
-                return error.InvalidConfig;
-            }
-            _ = std.fmt.hexToBytes(mapping.server_id[0..sid_len], sid_hex) catch {
-                std.log.err("invalid server_id hex: {s}", .{sid_hex});
-                return error.InvalidConfig;
-            };
-            mapping.server_id_len = sid_len;
-            mapping.addr = parseAddress(addr_str) orelse {
-                std.log.err("invalid server address: {s}", .{addr_str});
-                return error.InvalidConfig;
-            };
-            config.server_count += 1;
+            try parseConfigFileServer(&config, rest);
         }
     }
 
@@ -159,6 +175,7 @@ fn parseAddress(addr_str: []const u8) ?net.Address {
 
 fn findBackend(config: *const LbConfig, server_id: []const u8) ?net.Address {
     const sid_len: usize = @as(usize, config.lb_config.server_id_len);
+    assert(server_id.len >= sid_len);
     for (config.servers[0..config.server_count]) |mapping| {
         if (std.mem.eql(u8, mapping.server_id[0..sid_len], server_id[0..sid_len])) {
             return mapping.addr;
@@ -204,11 +221,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Client mappings for return traffic
     var client_mappings: [MAX_CLIENTS]ClientMapping = @splat(ClientMapping{});
 
-    var next_rr: usize = 0; // round-robin index for Initial packets
+    var next_rr: u32 = 0; // round-robin index for Initial packets
     var recv_buf: [MAX_PACKET_SIZE]u8 = undefined;
     var src_addr: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
 
+    // The forwarding loop runs until the process is killed.
     while (true) {
         // Try to receive a packet
         addr_len = @sizeOf(posix.sockaddr.storage);
@@ -225,103 +243,149 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         if (n < 1) continue;
 
-        const now: i64 = sys.nanoTimestamp();
-
+        const pkt = recv_buf[0..n];
         // Check if this is from a known backend (return traffic)
         if (isFromBackend(&config, &src_addr)) {
-            // Find client by: 1) DCID in response, 2) fallback to backend address
-            const resp_dcid = extractDcid(recv_buf[0..n]);
-            const client_entry = if (resp_dcid) |dcid|
-                findClientByCid(&client_mappings, dcid) orelse findMappingForBackend(&client_mappings, &src_addr)
-            else
-                findMappingForBackend(&client_mappings, &src_addr);
-
-            if (client_entry) |entry| {
-                const client_sa: *const posix.sockaddr = @ptrCast(&entry.client_addr);
-                const client_addr_len: posix.socklen_t = if (entry.client_addr.family == posix.AF.INET6)
-                    @sizeOf(posix.sockaddr.in6)
-                else
-                    @sizeOf(posix.sockaddr.in);
-                _ = sys.sendto(sock, recv_buf[0..n], 0, client_sa, client_addr_len) catch |err| {
-                    std.log.err("sendto client error: {any}", .{err});
-                    continue;
-                };
-            }
-            continue;
-        }
-
-        // This is from a client — extract server_id from CID
-        // QUIC long header: byte 0 has form bit (1), then DCID starts at offset 6 (after version+len)
-        // QUIC short header: byte 0 has form bit (0), DCID starts at offset 1
-        const is_long_header = (recv_buf[0] & 0x80) != 0;
-
-        var dcid_offset: usize = undefined;
-        var dcid_len: usize = undefined;
-
-        if (is_long_header) {
-            // Long header: byte 5 = DCID length, DCID starts at byte 6
-            if (n < 6) continue;
-            dcid_len = recv_buf[5];
-            dcid_offset = 6;
-            if (n < dcid_offset + dcid_len) continue;
+            mainForwardReturn(sock, &client_mappings, &src_addr, pkt);
         } else {
-            // Short header: DCID starts at byte 1, length from config
-            dcid_len = quic_lb.cidLength(&config.lb_config);
-            dcid_offset = 1;
-            if (n < dcid_offset + dcid_len) continue;
+            mainForwardClient(sock, &config, &client_mappings, &next_rr, &src_addr, pkt);
         }
+    }
+}
 
-        const dcid = recv_buf[dcid_offset .. dcid_offset + dcid_len];
+/// Return traffic: backend to the client it is mapped to.
+fn mainForwardReturn(
+    sock: posix.socket_t,
+    client_mappings: []ClientMapping,
+    src_addr: *const posix.sockaddr.storage,
+    pkt: []const u8,
+) void {
+    // Find client by: 1) DCID in response, 2) fallback to backend address
+    const resp_dcid = extractDcid(pkt);
+    const client_entry = if (resp_dcid) |dcid|
+        findClientByCid(client_mappings, dcid) orelse findMappingForBackend(client_mappings, src_addr)
+    else
+        findMappingForBackend(client_mappings, src_addr);
 
-        // Try to extract server_id from CID for routing
-        var backend_addr: ?net.Address = null;
-
-        if (dcid.len >= quic_lb.cidLength(&config.lb_config)) {
-            var server_id: [15]u8 = undefined;
-            if (quic_lb.extractServerId(&config.lb_config, dcid, &server_id)) {
-                backend_addr = findBackend(&config, &server_id);
-            }
-        }
-
-        // Fallback: Initial packets have random client-generated DCIDs.
-        // Route by round-robin, or reuse existing client mapping.
-        if (backend_addr == null) {
-            // Check if we already have a mapping for this client
-            if (findMappingForClient(&client_mappings, &src_addr)) |existing| {
-                // Find the server entry matching this backend address
-                for (config.servers[0..config.server_count]) |mapping| {
-                    if (sockaddrEql(&existing.backend_addr, &addrToStorage(&mapping.addr.any))) {
-                        backend_addr = mapping.addr;
-                        break;
-                    }
-                }
-            }
-            if (backend_addr == null and config.server_count > 0) {
-                // Round-robin for new clients
-                backend_addr = config.servers[next_rr].addr;
-                next_rr = (next_rr + 1) % config.server_count;
-            }
-        }
-
-        const dest = backend_addr orelse continue;
-
-        // Store client → backend mapping for return traffic
-        // Extract client's SCID from long header (Initial/Handshake)
-        if (is_long_header and n > dcid_offset + dcid_len + 1) {
-            const scid_len_pos = dcid_offset + dcid_len;
-            const scid_len_val = recv_buf[scid_len_pos];
-            if (n > scid_len_pos + 1 + scid_len_val) {
-                const scid = recv_buf[scid_len_pos + 1 .. scid_len_pos + 1 + scid_len_val];
-                storeClientMapping(&client_mappings, scid, &src_addr, &dest.any, now);
-            }
-        }
-
-        // Forward to backend
-        _ = sys.sendto(sock, recv_buf[0..n], 0, &dest.any, dest.getOsSockLen()) catch |err| {
-            std.log.err("sendto backend error: {any}", .{err});
-            continue;
+    if (client_entry) |entry| {
+        const client_sa: *const posix.sockaddr = @ptrCast(&entry.client_addr);
+        const client_addr_len: posix.socklen_t = if (entry.client_addr.family == posix.AF.INET6)
+            @sizeOf(posix.sockaddr.in6)
+        else
+            @sizeOf(posix.sockaddr.in);
+        _ = sys.sendto(sock, pkt, 0, client_sa, client_addr_len) catch |err| {
+            std.log.err("sendto client error: {any}", .{err});
+            return;
         };
     }
+}
+
+/// Where a client packet's DCID sits; null when the packet is too short.
+const DcidRange = struct { long: bool, offset: usize, len: usize };
+
+fn mainDcidRange(config: *const LbConfig, pkt: []const u8) ?DcidRange {
+    assert(pkt.len >= 1);
+    // QUIC long header: byte 0 has form bit (1), then DCID starts at offset 6 (after version+len)
+    // QUIC short header: byte 0 has form bit (0), DCID starts at offset 1
+    const is_long_header = (pkt[0] & 0x80) != 0;
+    const n = pkt.len;
+
+    var dcid_offset: usize = undefined;
+    var dcid_len: usize = undefined;
+
+    if (is_long_header) {
+        // Long header: byte 5 = DCID length, DCID starts at byte 6
+        if (n < 6) return null;
+        dcid_len = pkt[5];
+        dcid_offset = 6;
+        if (n < dcid_offset + dcid_len) return null;
+    } else {
+        // Short header: DCID starts at byte 1, length from config
+        dcid_len = quic_lb.cidLength(&config.lb_config);
+        dcid_offset = 1;
+        if (n < dcid_offset + dcid_len) return null;
+    }
+    assert(dcid_offset + dcid_len <= n);
+    return .{ .long = is_long_header, .offset = dcid_offset, .len = dcid_len };
+}
+
+fn mainPickBackend(
+    config: *const LbConfig,
+    client_mappings: []ClientMapping,
+    next_rr: *u32,
+    src_addr: *const posix.sockaddr.storage,
+    dcid: []const u8,
+) ?net.Address {
+    // Try to extract server_id from CID for routing
+    var backend_addr: ?net.Address = null;
+
+    if (dcid.len >= quic_lb.cidLength(&config.lb_config)) {
+        var server_id: [15]u8 = undefined;
+        if (quic_lb.extractServerId(&config.lb_config, dcid, &server_id)) {
+            backend_addr = findBackend(config, &server_id);
+        }
+    }
+
+    // Fallback: Initial packets have random client-generated DCIDs.
+    // Route by round-robin, or reuse existing client mapping.
+    if (backend_addr == null) {
+        // Check if we already have a mapping for this client
+        if (findMappingForClient(client_mappings, src_addr)) |existing| {
+            // Find the server entry matching this backend address
+            for (config.servers[0..config.server_count]) |mapping| {
+                if (sockaddrEql(&existing.backend_addr, &addrToStorage(&mapping.addr.any))) {
+                    backend_addr = mapping.addr;
+                    break;
+                }
+            }
+        }
+        if (backend_addr == null and config.server_count > 0) {
+            // Round-robin for new clients
+            assert(next_rr.* < config.server_count);
+            backend_addr = config.servers[next_rr.*].addr;
+            next_rr.* = (next_rr.* + 1) % config.server_count;
+        }
+    }
+    return backend_addr;
+}
+
+/// Client traffic: route by the server_id in the CID, else round-robin.
+fn mainForwardClient(
+    sock: posix.socket_t,
+    config: *const LbConfig,
+    client_mappings: []ClientMapping,
+    next_rr: *u32,
+    src_addr: *const posix.sockaddr.storage,
+    pkt: []const u8,
+) void {
+    const now: i64 = sys.nanoTimestamp();
+    const n = pkt.len;
+
+    // This is from a client — extract server_id from CID
+    const range = mainDcidRange(config, pkt) orelse return;
+    const is_long_header = range.long;
+    const dcid_offset = range.offset;
+    const dcid_len = range.len;
+    const dcid = pkt[dcid_offset .. dcid_offset + dcid_len];
+
+    const dest = mainPickBackend(config, client_mappings, next_rr, src_addr, dcid) orelse return;
+
+    // Store client → backend mapping for return traffic
+    // Extract client's SCID from long header (Initial/Handshake)
+    if (is_long_header and n > dcid_offset + dcid_len + 1) {
+        const scid_len_pos = dcid_offset + dcid_len;
+        const scid_len_val = pkt[scid_len_pos];
+        if (n > scid_len_pos + 1 + scid_len_val) {
+            const scid = pkt[scid_len_pos + 1 .. scid_len_pos + 1 + scid_len_val];
+            storeClientMapping(client_mappings, scid, src_addr, &dest.any, now);
+        }
+    }
+
+    // Forward to backend
+    _ = sys.sendto(sock, pkt, 0, &dest.any, dest.getOsSockLen()) catch |err| {
+        std.log.err("sendto backend error: {any}", .{err});
+        return;
+    };
 }
 
 fn isFromBackend(config: *const LbConfig, addr: *const posix.sockaddr.storage) bool {
@@ -370,8 +434,8 @@ fn findClientByCid(mappings: []ClientMapping, dcid: []const u8) ?*ClientMapping 
     return null;
 }
 
-fn countOccupied(mappings: []const ClientMapping) usize {
-    var n: usize = 0;
+fn countOccupied(mappings: []const ClientMapping) u32 {
+    var n: u32 = 0;
     for (mappings) |m| {
         if (m.occupied) n += 1;
     }
@@ -402,6 +466,7 @@ fn findMappingForBackend(mappings: []ClientMapping, backend_addr: *const posix.s
 }
 
 fn storeClientMapping(mappings: []ClientMapping, client_scid: []const u8, client_addr: *const posix.sockaddr.storage, backend_addr: *const posix.sockaddr, now: i64) void {
+    assert(mappings.len > 0);
     var oldest_idx: usize = 0;
     var oldest_time: i64 = std.math.maxInt(i64);
 

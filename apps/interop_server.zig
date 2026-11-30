@@ -92,6 +92,7 @@ const H3InteropHandler = struct {
             const resp_headers = [_]qpack.Header{
                 .{ .name = ":status", .value = "404" },
             };
+            // no way to answer
             session.sendResponse(stream_id, &resp_headers, "Not Found\n") catch {};
             return;
         };
@@ -100,7 +101,7 @@ const H3InteropHandler = struct {
         const resp_headers = [_]qpack.Header{
             .{ .name = ":status", .value = "200" },
         };
-        session.sendResponse(stream_id, &resp_headers, file_data) catch {};
+        session.sendResponse(stream_id, &resp_headers, file_data) catch {}; // no way to answer
     }
 };
 
@@ -154,11 +155,98 @@ pub fn main(_: std.process.Init.Minimal) !void {
 
     // Open SSLKEYLOGFILE if requested
     const keylog_file: ?sys.File = if (sslkeylogfile_path) |path|
-        sys.createFile(path) catch null
+        sys.createFile(path) catch null // the key log is optional
     else
         null;
     defer if (keylog_file) |f| f.close();
 
+    const use_h3 = (testcase == .http3);
+    const alpn = try alloc.alloc([]const u8, 1);
+    alpn[0] = if (use_h3) "h3" else "hq-interop";
+
+    var key_der_buf: [4096]u8 = undefined;
+    var tls_config = try mainLoadTlsConfig(alloc, certs_dir, &key_der_buf);
+    tls_config.alpn = alpn;
+    tls_config.keylog_file = keylog_file;
+    tls_config.cipher_suite_only = if (testcase == .chacha20) .chacha20_poly1305_sha256 else null;
+
+    const listen_port: u16 = std.fmt.parseInt(u16, port_str, 10) catch 443;
+    const config = mainServerConfig(testcase, listen_port, tls_config, qlog_dir);
+
+    std.log.info("interop server listening on [::]:{d} (ALPN={s})", .{ listen_port, alpn[0] });
+
+    if (use_h3) {
+        var handler = H3InteropHandler{ .alloc = alloc, .www_dir = www_dir };
+        var server = try event_loop.Server(H3InteropHandler).init(alloc, &handler, config);
+        defer server.deinit();
+        try server.run();
+    } else {
+        var handler = H0InteropHandler{
+            .www_dir = www_dir,
+            .close_when_served = (testcase == .multiconnect),
+        };
+        var server = try event_loop.Server(H0InteropHandler).init(alloc, &handler, config);
+        defer server.deinit();
+        try server.run();
+    }
+}
+
+fn mainServerConfig(
+    testcase: TestCase,
+    listen_port: u16,
+    tls_config: tls13.TlsConfig,
+    qlog_dir: ?[]const u8,
+) event_loop.Config {
+    var retry_token_key: [16]u8 = undefined;
+    sys.randomBytes(&retry_token_key);
+
+    var static_reset_key: [16]u8 = undefined;
+    sys.randomBytes(&static_reset_key);
+
+    // Build preferred_address for connectionmigration test case
+    // Use a DIFFERENT port (preferred_port) so clients actually migrate
+    // (if we use the same port+address, clients see no difference and skip migration)
+    const preferred_port: u16 = 4433;
+    var preferred_addr: ?transport_params.PreferredAddress = null;
+    if (testcase == .connectionmigration) {
+        preferred_addr = mainPreferredAddress(static_reset_key, preferred_port);
+    }
+
+    const conn_config: connection.ConnectionConfig = .{
+        .token_key = retry_token_key,
+        .enable_v2 = (testcase == .v2),
+        .disable_pmtud = true,
+        .preferred_address = preferred_addr,
+        .qlog_dir = qlog_dir,
+        .initial_max_streams_bidi = 1000,
+        .initial_max_streams_uni = 1000,
+        // Shorter idle timeout for multiconnect (50 sequential connections under loss).
+        // Under 30% loss, PTO retransmissions can take up to ~3.5s (5-6 retries
+        // with exponential backoff: 115+230+460+920+1840ms). Use 5s to cover this.
+        // quic-go enforces a minimum of 5s regardless, so smaller values are ignored.
+        .max_idle_timeout = if (testcase == .multiconnect) 5_000 else 30_000,
+        .close_when_idle = false,
+    };
+
+    return .{
+        .port = listen_port,
+        .ipv6 = true,
+        .require_retry = (testcase == .retry),
+        .tls_config = tls_config,
+        .conn_config = conn_config,
+        .retry_token_key = retry_token_key,
+        .static_reset_key = static_reset_key,
+        .preferred_port = if (testcase == .connectionmigration) preferred_port else null,
+    };
+}
+
+/// Loads cert.pem and priv.key from `certs_dir` into a server TLS config with
+/// a fresh ticket key. The private key bytes live in `key_der_buf`.
+fn mainLoadTlsConfig(
+    alloc: std.mem.Allocator,
+    certs_dir: []const u8,
+    key_der_buf: *[4096]u8,
+) !tls13.TlsConfig {
     // Load certificates
     var cert_path_buf: [256]u8 = undefined;
     const cert_path = std.fmt.bufPrint(&cert_path_buf, "{s}/cert.pem", .{certs_dir}) catch "/certs/cert.pem";
@@ -177,110 +265,49 @@ pub fn main(_: std.process.Init.Minimal) !void {
     const cert_chain = try tls13.parsePemCertChain(alloc, cert_pem);
     std.log.info("loaded {d} certificate(s)", .{cert_chain.len});
 
-    var key_der_buf: [4096]u8 = undefined;
-    const key_der = try tls13.parsePemPrivateKey(key_pem, &key_der_buf);
+    const key_der = try tls13.parsePemPrivateKey(key_pem, key_der_buf);
     const key = try tls13.extractPrivateKey(key_der);
-
-    const use_h3 = (testcase == .http3);
-    const alpn = try alloc.alloc([]const u8, 1);
-    alpn[0] = if (use_h3) "h3" else "hq-interop";
 
     var ticket_key: [16]u8 = undefined;
     sys.randomBytes(&ticket_key);
 
-    var retry_token_key: [16]u8 = undefined;
-    sys.randomBytes(&retry_token_key);
-
-    var static_reset_key: [16]u8 = undefined;
-    sys.randomBytes(&static_reset_key);
-
-    const cipher_only: ?quic_crypto.CipherSuite = if (testcase == .chacha20) .chacha20_poly1305_sha256 else null;
-
-    const tls_config: tls13.TlsConfig = .{
+    return .{
         .cert_chain_der = cert_chain,
         .private_key_bytes = key.bytes,
         .private_key_algorithm = key.algorithm,
-        .alpn = alpn,
+        .alpn = &.{},
         .ticket_key = ticket_key,
-        .keylog_file = keylog_file,
-        .cipher_suite_only = cipher_only,
     };
+}
 
-    // Build preferred_address for connectionmigration test case
-    // Use a DIFFERENT port (preferred_port) so clients actually migrate
-    // (if we use the same port+address, clients see no difference and skip migration)
-    const preferred_port: u16 = 4433;
-    var preferred_addr: ?transport_params.PreferredAddress = null;
-    if (testcase == .connectionmigration) {
-        const addrs = getServerAddresses();
-        if (addrs.ipv4 != null or addrs.ipv6 != null) {
-            var pref = transport_params.PreferredAddress{};
-            if (addrs.ipv4) |v4| {
-                pref.ipv4_addr = v4;
-                pref.ipv4_port = preferred_port;
-            }
-            if (addrs.ipv6) |v6| {
-                pref.ipv6_addr = v6;
-                pref.ipv6_port = preferred_port;
-            }
-            pref.cid_len = 8;
-            sys.randomBytes(pref.cid_buf[0..8]);
-            const stateless_reset = lib.stateless_reset;
-            pref.stateless_reset_token = stateless_reset.computeToken(static_reset_key, pref.cid_buf[0..8]);
-            preferred_addr = pref;
-            std.log.info("connectionmigration: preferred_address ipv4={any} ipv6={any} port={d} cid_len={d}", .{
-                addrs.ipv4, addrs.ipv6, preferred_port, pref.cid_len,
-            });
-        } else {
-            std.log.warn("connectionmigration: could not determine server addresses for preferred_address", .{});
-        }
+/// The preferred_address to advertise on `preferred_port`, or null when this
+/// host has no usable address.
+fn mainPreferredAddress(
+    static_reset_key: [16]u8,
+    preferred_port: u16,
+) ?transport_params.PreferredAddress {
+    const addrs = getServerAddresses();
+    if (addrs.ipv4 == null and addrs.ipv6 == null) {
+        std.log.warn("connectionmigration: could not determine server addresses for preferred_address", .{});
+        return null;
     }
-
-    const listen_port: u16 = std.fmt.parseInt(u16, port_str, 10) catch 443;
-
-    const conn_config: connection.ConnectionConfig = .{
-        .token_key = retry_token_key,
-        .enable_v2 = (testcase == .v2),
-        .disable_pmtud = true,
-        .preferred_address = preferred_addr,
-        .qlog_dir = qlog_dir,
-        .initial_max_streams_bidi = 1000,
-        .initial_max_streams_uni = 1000,
-        // Shorter idle timeout for multiconnect (50 sequential connections under loss).
-        // Under 30% loss, PTO retransmissions can take up to ~3.5s (5-6 retries
-        // with exponential backoff: 115+230+460+920+1840ms). Use 5s to cover this.
-        // quic-go enforces a minimum of 5s regardless, so smaller values are ignored.
-        .max_idle_timeout = if (testcase == .multiconnect) 5_000 else 30_000,
-        .close_when_idle = false,
-    };
-
-    const config: event_loop.Config = .{
-        .port = listen_port,
-        .ipv6 = true,
-        .require_retry = (testcase == .retry),
-        .tls_config = tls_config,
-        .conn_config = conn_config,
-        .retry_token_key = retry_token_key,
-        .static_reset_key = static_reset_key,
-        .preferred_port = if (testcase == .connectionmigration) preferred_port else null,
-    };
-
-    std.log.info("interop server listening on [::]:{d} (ALPN={s})", .{ listen_port, alpn[0] });
-
-    if (use_h3) {
-        var handler = H3InteropHandler{ .alloc = alloc, .www_dir = www_dir };
-        var server = try event_loop.Server(H3InteropHandler).init(alloc, &handler, config);
-        defer server.deinit();
-        try server.run();
-    } else {
-        var handler = H0InteropHandler{
-            .www_dir = www_dir,
-            .close_when_served = (testcase == .multiconnect),
-        };
-        var server = try event_loop.Server(H0InteropHandler).init(alloc, &handler, config);
-        defer server.deinit();
-        try server.run();
+    var pref = transport_params.PreferredAddress{};
+    if (addrs.ipv4) |v4| {
+        pref.ipv4_addr = v4;
+        pref.ipv4_port = preferred_port;
     }
+    if (addrs.ipv6) |v6| {
+        pref.ipv6_addr = v6;
+        pref.ipv6_port = preferred_port;
+    }
+    pref.cid_len = 8;
+    sys.randomBytes(pref.cid_buf[0..8]);
+    const stateless_reset = lib.stateless_reset;
+    pref.stateless_reset_token = stateless_reset.computeToken(static_reset_key, pref.cid_buf[0..8]);
+    std.log.info("connectionmigration: preferred_address ipv4={any} ipv6={any} port={d} cid_len={d}", .{
+        addrs.ipv4, addrs.ipv6, preferred_port, pref.cid_len,
+    });
+    return pref;
 }
 
 fn readFileFromWww(alloc: std.mem.Allocator, www_dir: []const u8, path: []const u8) ![]u8 {

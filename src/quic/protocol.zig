@@ -3,6 +3,13 @@ pub const QUIC_V2: u32 = 0x6b3343cf; // RFC 9369
 
 pub const SUPPORTED_VERSIONS = [_]u32{ QUIC_V1, QUIC_V2 };
 
+comptime {
+    const assert = @import("std").debug.assert;
+    assert(QUIC_V1 != QUIC_V2);
+    // Version 0 on the wire is Version Negotiation (RFC 9000 17.2.1), never a version.
+    for (SUPPORTED_VERSIONS) |v| assert(v != 0);
+}
+
 pub fn isSupportedVersion(version: u32) bool {
     for (SUPPORTED_VERSIONS) |v| {
         if (version == v) return true;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 /// QUIC minimum datagram size — always works (RFC 9000 Section 14).
@@ -21,6 +22,15 @@ const MIN_PROBE_INTERVAL: i64 = 200_000_000;
 
 /// Timer for re-probing after search completes (600 seconds = 10 minutes).
 const RAISE_TIMER_NS: i64 = 600_000_000_000;
+
+comptime {
+    assert(BASE_PLPMTU < MAX_PLPMTU);
+    assert(MTU_SEARCH_STEP > 0);
+    // A search narrower than a step would end before its first probe.
+    assert(MAX_PLPMTU - BASE_PLPMTU > MTU_SEARCH_STEP);
+    assert(MAX_PROBES > 0);
+    assert(PROBE_DELAY_MULTIPLIER > 0);
+}
 
 pub const MtuState = enum {
     /// Search not started yet (waiting for handshake).
@@ -86,6 +96,7 @@ pub const MtuDiscoverer = struct {
 
     /// Get the next probe size (binary search midpoint).
     pub fn nextProbeSize(self: *const MtuDiscoverer) u16 {
+        assert(self.search_min <= self.search_max);
         return self.search_min + (self.search_max - self.search_min) / 2;
     }
 
@@ -101,6 +112,8 @@ pub const MtuDiscoverer = struct {
         if (self.probe_pn == null or self.probe_pn.? != pn) return false;
         if (self.state != .searching) return false;
 
+        assert(self.probe_size >= self.search_min);
+        assert(self.probe_size <= self.search_max);
         // Confirmed: this size works
         self.current_mtu = self.probe_size;
         self.search_min = self.probe_size;
@@ -123,10 +136,12 @@ pub const MtuDiscoverer = struct {
         if (self.probe_pn == null or self.probe_pn.? != pn) return false;
         if (self.state != .searching) return false;
 
+        assert(self.probe_count < MAX_PROBES);
         self.probe_pn = null;
         self.probe_count += 1;
 
         if (self.probe_count >= MAX_PROBES) {
+            assert(self.probe_size >= self.search_min);
             // This size doesn't work — narrow the upper bound
             self.search_max = self.probe_size;
             self.probe_count = 0;

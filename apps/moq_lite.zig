@@ -140,7 +140,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                 var scratch: [64]u8 = undefined;
                 if (wt_protocol.decodeItem(raw, &scratch)) |v| {
                     print("negotiated: {s}\n", .{v});
-                } else |_| {}
+                } else |_| {} // undecodable WT-Protocol: nothing to print
             }
             self.begin();
         }
@@ -183,10 +183,12 @@ fn Peer(comptime proto: event_loop.Protocol) type {
         }
 
         pub fn onBidiStream(self: *Self, _: *event_loop.ClientSession, _: u64, stream_id: u64) void {
+            // TooManyStreams: the stream goes unserved.
             self.sess.onPeerStream(stream_id, true) catch {};
         }
 
         pub fn onUniStream(self: *Self, _: *event_loop.ClientSession, _: u64, stream_id: u64) void {
+            // TooManyStreams: the stream goes unserved.
             self.sess.onPeerStream(stream_id, false) catch {};
         }
 
@@ -230,6 +232,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                 .announce_request => |a| self.serveAnnounce(a.stream_id, a.request),
                 .subscribe_request => |sr| self.serveSubscribe(sr.stream_id, sr.subscribe),
                 .track_request => |tr| {
+                    // Best effort: no recovery for a peer we cannot write to.
                     self.sess.sendTrackInfo(tr.stream_id, .{ .timescale = 1000 }) catch {};
                 },
                 .group_start => |g| {
@@ -271,7 +274,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             self.sess.sendAnnounceBroadcast(stream_id, .{
                 .status = .active,
                 .suffix = suffix,
-            }) catch {};
+            }) catch {}; // best effort: no recovery for a peer we cannot write to
             print("announced \"{s}\" to a subscriber\n", .{self.broadcast});
         }
 
@@ -287,6 +290,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             }
             self.subscriber_stream = stream_id;
             self.subscriber_id = sub.id;
+            // Best effort: no recovery for a peer we cannot write to.
             self.sess.sendSubscribeResponse(stream_id, .{ .ok = .{ .group = self.group_seq } }) catch {};
             print("serving subscription {d}\n", .{sub.id});
         }
@@ -456,9 +460,10 @@ fn Server(comptime proto: event_loop.Protocol) type {
                         const extra = [_]qpack.Header{
                             .{ .name = wt_protocol.HEADER_SELECTED, .value = encoded },
                         };
+                        // A session that cannot be accepted never starts.
                         session.acceptSessionWithHeaders(session_id, &extra) catch {};
                         return;
-                    } else |_| {}
+                    } else |_| {} // unencodable name: refuse below
                 }
                 // §3.1: the version rides the ALPN, so no overlap means no
                 // shared protocol. Better to refuse than to guess.
@@ -466,6 +471,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
                 session.closeSession(session_id);
                 return;
             }
+            // A session that cannot be accepted never starts.
             session.acceptSession(session_id) catch {};
         }
 
@@ -479,12 +485,14 @@ fn Server(comptime proto: event_loop.Protocol) type {
         pub fn onBidiStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
             const i = self.enter(session) orelse return;
             defer self.cur = null;
+            // TooManyStreams: the stream goes unserved.
             self.clients[i].sess.onPeerStream(stream_id, true) catch {};
         }
 
         pub fn onUniStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
             const i = self.enter(session) orelse return;
             defer self.cur = null;
+            // TooManyStreams: the stream goes unserved.
             self.clients[i].sess.onPeerStream(stream_id, false) catch {};
         }
 
@@ -525,11 +533,12 @@ fn Server(comptime proto: event_loop.Protocol) type {
                         c.sess.sendAnnounceBroadcast(a.stream_id, .{
                             .status = .active,
                             .suffix = suffix,
-                        }) catch {};
+                        }) catch {}; // best effort: no recovery for a peer we cannot write to
                         print("client {d}: announced \"{s}\"\n", .{ i, self.broadcast });
                     }
                 },
                 .track_request => |t| {
+                    // Best effort: no recovery for a peer we cannot write to.
                     c.sess.sendTrackInfo(t.stream_id, .{ .timescale = 1000 }) catch {};
                 },
                 .subscribe_request => |sr| {
@@ -543,6 +552,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
                     }
                     c.sub_stream = sr.stream_id;
                     c.sub_id = sub.id;
+                    // Best effort: no recovery for a peer we cannot write to.
                     c.sess.sendSubscribeResponse(sr.stream_id, .{ .ok = .{ .group = c.group_seq } }) catch {};
                     print("client {d}: serving {s}/{s} as subscription {d}\n", .{
                         i, sub.broadcast, sub.track, sub.id,
@@ -606,11 +616,11 @@ fn resolveNumeric(host: []const u8, port: u16, out: []u8) !struct { addr: []cons
     if (quic.sockaddr.Address.parseIp4(host, port)) |_| {
         @memcpy(out[0..host.len], host);
         return .{ .addr = out[0..host.len], .ipv6 = false };
-    } else |_| {}
+    } else |_| {} // not an IPv4 literal
     if (quic.sockaddr.Address.parseIp6(host, port)) |_| {
         @memcpy(out[0..host.len], host);
         return .{ .addr = out[0..host.len], .ipv6 = true };
-    } else |_| {}
+    } else |_| {} // not an IPv6 literal
 
     const storage = try sys.resolveHost(host, port);
     if (storage.family == posix.AF.INET) {
@@ -677,51 +687,51 @@ fn Run(comptime proto: event_loop.Protocol) type {
     };
 }
 
-pub fn main(init: std.process.Init.Minimal) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+const Options = struct {
+    mode: ?Mode = null,
+    url: []const u8 = "https://localhost:4443/anon",
+    broadcast: []const u8 = "clock",
+    track: []const u8 = "clock",
+    prefix: []const u8 = "",
+    seconds: u64 = 10,
+    skip_verify: bool = false,
+    port: u16 = 4447,
+    cert_path: []const u8 = "interop/certs/server.crt",
+    key_path: []const u8 = "interop/certs/server.key",
+};
 
-    var mode: ?Mode = null;
-    var url: []const u8 = "https://localhost:4443/anon";
-    var broadcast: []const u8 = "clock";
-    var track: []const u8 = "clock";
-    var prefix: []const u8 = "";
-    var seconds: u64 = 10;
-    var skip_verify = false;
-    var port: u16 = 4447;
-    var cert_path: []const u8 = "interop/certs/server.crt";
-    var key_path: []const u8 = "interop/certs/server.key";
-
+/// Null once --help has been printed.
+fn parseArgs(init: std.process.Init.Minimal) ?Options {
+    var opts: Options = .{};
     var args = sys.argsIterator(init.args);
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "publish")) {
-            mode = .publish;
+            opts.mode = .publish;
         } else if (std.mem.eql(u8, arg, "subscribe")) {
-            mode = .subscribe;
+            opts.mode = .subscribe;
         } else if (std.mem.eql(u8, arg, "announce")) {
-            mode = .announce;
+            opts.mode = .announce;
         } else if (std.mem.eql(u8, arg, "serve")) {
-            mode = .serve;
+            opts.mode = .serve;
         } else if (std.mem.eql(u8, arg, "--port")) {
-            if (args.next()) |v| port = std.fmt.parseInt(u16, v, 10) catch 4447;
+            if (args.next()) |v| opts.port = std.fmt.parseInt(u16, v, 10) catch 4447;
         } else if (std.mem.eql(u8, arg, "--cert")) {
-            if (args.next()) |v| cert_path = v;
+            if (args.next()) |v| opts.cert_path = v;
         } else if (std.mem.eql(u8, arg, "--key")) {
-            if (args.next()) |v| key_path = v;
+            if (args.next()) |v| opts.key_path = v;
         } else if (std.mem.eql(u8, arg, "--url")) {
-            if (args.next()) |v| url = v;
+            if (args.next()) |v| opts.url = v;
         } else if (std.mem.eql(u8, arg, "--broadcast")) {
-            if (args.next()) |v| broadcast = v;
+            if (args.next()) |v| opts.broadcast = v;
         } else if (std.mem.eql(u8, arg, "--track")) {
-            if (args.next()) |v| track = v;
+            if (args.next()) |v| opts.track = v;
         } else if (std.mem.eql(u8, arg, "--prefix")) {
-            if (args.next()) |v| prefix = v;
+            if (args.next()) |v| opts.prefix = v;
         } else if (std.mem.eql(u8, arg, "--seconds")) {
-            if (args.next()) |v| seconds = std.fmt.parseInt(u64, v, 10) catch 10;
+            if (args.next()) |v| opts.seconds = std.fmt.parseInt(u64, v, 10) catch 10;
         } else if (std.mem.eql(u8, arg, "--tls-disable-verify")) {
-            skip_verify = true;
+            opts.skip_verify = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             print(
                 \\moq-lite <publish|subscribe|announce> [options]
@@ -737,16 +747,31 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
                 \\  --cert PATH --key PATH    TLS material
                 \\
             , .{});
-            return 0;
+            return null;
         }
     }
+    return opts;
+}
 
-    const m = mode orelse {
+pub fn main(init: std.process.Init.Minimal) !u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const opts = parseArgs(init) orelse return 0;
+    const url = opts.url;
+    const broadcast = opts.broadcast;
+    const track = opts.track;
+    const prefix = opts.prefix;
+
+    const m = opts.mode orelse {
         print("usage: moq-lite <publish|subscribe|announce> --url URL [...]\n", .{});
         return 2;
     };
 
-    if (m == .serve) return serveMain(alloc, port, cert_path, key_path, broadcast, track);
+    if (m == .serve) {
+        return serveMain(alloc, opts.port, opts.cert_path, opts.key_path, broadcast, track);
+    }
 
     const loc = moq_url.parse(url) catch |e| {
         print("bad --url {s}: {t}\n", .{ url, e });
@@ -765,12 +790,12 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     switch (loc.defaultTransport()) {
         .quic => {
             var handler = Peer(.quic){ .mode = m, .broadcast = broadcast, .track = track, .prefix = prefix };
-            try Run(.quic).go(alloc, loc, resolved.addr, resolved.ipv6, &handler, skip_verify, seconds);
+            try Run(.quic).go(alloc, loc, resolved.addr, resolved.ipv6, &handler, opts.skip_verify, opts.seconds);
             print("\n{d} groups, {d} frames\n", .{ handler.groups_seen, handler.frames_seen });
         },
         .webtransport => {
             var handler = Peer(.webtransport){ .mode = m, .broadcast = broadcast, .track = track, .prefix = prefix };
-            try Run(.webtransport).go(alloc, loc, resolved.addr, resolved.ipv6, &handler, skip_verify, seconds);
+            try Run(.webtransport).go(alloc, loc, resolved.addr, resolved.ipv6, &handler, opts.skip_verify, opts.seconds);
             print("\n{d} groups, {d} frames\n", .{ handler.groups_seen, handler.frames_seen });
         },
     }

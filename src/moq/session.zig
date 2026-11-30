@@ -36,6 +36,8 @@ const codes = @import("message_codes.zig");
 const track = @import("track.zig");
 const version = @import("version.zig");
 
+const assert = std.debug.assert;
+
 pub const MAX_STREAMS: usize = 32;
 /// Events one read produces at most; each gets its own namespace buffer.
 pub const MAX_EVENTS: usize = 16;
@@ -101,12 +103,15 @@ const StreamState = struct {
     release_pending: bool = false,
 
     fn append(self: *StreamState, bytes: []const u8) void {
+        assert(self.len <= self.buf.len);
         const n = @min(bytes.len, self.buf.len - self.len);
         @memcpy(self.buf[self.len..][0..n], bytes[0..n]);
         self.len += n;
+        assert(self.len <= self.buf.len);
     }
 
     fn consume(self: *StreamState, n: usize) void {
+        assert(n <= self.len);
         @memmove(self.buf[0 .. self.len - n], self.buf[n..self.len]);
         self.len -= n;
     }
@@ -234,9 +239,14 @@ pub fn Session(comptime Transport: type) type {
                 // improve by waiting for more bytes.
                 if (s.len == s.buf.len) return Error.StreamStalled;
 
+                assert(s.parsed <= s.len);
+                // Ends: each pass moves `parsed` on towards `len`.
                 while (n < @min(out.len, MAX_EVENTS)) {
+                    // Not all here yet; or never parsable, which stalls the stream.
                     const parsed = msg.parseEnvelope(s.buf[s.parsed..s.len]) catch break;
+                    assert(parsed.consumed > 0);
                     s.parsed += parsed.consumed;
+                    assert(s.parsed <= s.len);
                     const ev = self.classify(stream_id, s, parsed.env, &self.ns_bufs[n]) catch continue;
                     if (ev) |e| {
                         out[n] = e;
@@ -262,6 +272,7 @@ pub fn Session(comptime Transport: type) type {
                 if (s.release_pending) {
                     s.* = .{};
                 } else if (s.parsed > 0) {
+                    assert(s.parsed <= s.len);
                     s.consume(s.parsed);
                     s.parsed = 0;
                 }

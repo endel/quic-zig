@@ -28,6 +28,8 @@ const wire = @import("wire.zig");
 const msg = @import("message.zig");
 const version = @import("version.zig");
 
+const assert = std.debug.assert;
+
 pub const MAX_STREAMS: usize = 32;
 /// Enough for any control message we exchange — they carry paths and track
 /// names, not media. Group payloads never pass through it, so this bounds
@@ -125,6 +127,8 @@ const StreamState = struct {
 
     /// Appends what fits and returns how much that was.
     fn append(self: *StreamState, bytes: []const u8) usize {
+        assert(self.start <= self.len);
+        assert(self.len <= self.buf.len);
         if (self.start > 0) {
             const rest = self.len - self.start;
             @memmove(self.buf[0..rest], self.buf[self.start..self.len]);
@@ -134,14 +138,17 @@ const StreamState = struct {
         const n = @min(bytes.len, self.buf.len - self.len);
         @memcpy(self.buf[self.len..][0..n], bytes[0..n]);
         self.len += n;
+        assert(self.len <= self.buf.len);
         return n;
     }
 
     fn consume(self: *StreamState, n: usize) void {
+        assert(n <= self.len - self.start);
         self.start += n;
     }
 
     fn slice(self: *const StreamState) []const u8 {
+        assert(self.start <= self.len);
         return self.buf[self.start..self.len];
     }
 
@@ -411,12 +418,15 @@ pub fn Session(comptime Transport: type) type {
 
         fn drain(self: *Self, stream_id: u64, s: *StreamState, out_all: []Event) !usize {
             const out = out_all[0..@min(out_all.len, MAX_EVENTS)];
+            assert(out.len <= self.hop_bufs.len);
             var n: usize = 0;
+            // Ends: a pass that does not break consumes buffered bytes.
             while (n < out.len) {
                 switch (s.role) {
                     .unknown_uni, .unknown_bidi => {
                         var fbs = io.fixedBufferStream(s.slice());
                         const raw = wire.readVarInt(&fbs) catch break;
+                        assert(fbs.seek > 0);
                         if (s.role == .unknown_uni) {
                             const t = msg.DataType.fromInt(raw) orelse return Error.UnknownStreamType;
                             s.role = switch (t) {
@@ -467,30 +477,38 @@ pub fn Session(comptime Transport: type) type {
         /// optional event because some messages only advance state.
         fn next(self: *Self, stream_id: u64, s: *StreamState, hop_buf: *[msg.MAX_HOPS]u64) Error!?(?Event) {
             // Subscribe responses carry a type varint ahead of the length.
-            if (s.role == .subscribe_out) {
-                var fbs = io.fixedBufferStream(s.slice());
-                const raw = wire.readVarInt(&fbs) catch return null;
-                const kind = msg.ResponseType.fromInt(raw) orelse return Error.ProtocolViolation;
-                const f = (try msg.frame(s.slice()[fbs.seek..])) orelse return null;
-                const r = try msg.decodeSubscribeResponse(kind, f.body);
-                s.consume(fbs.seek + f.consumed);
-                s.started = true;
-                return Event{ .subscribe_response = .{ .stream_id = stream_id, .response = r } };
-            }
+            if (s.role == .subscribe_out) return nextSubscribeResponse(stream_id, s);
 
             const f = (try msg.frame(s.slice())) orelse return null;
-            const body = f.body;
-            const ev: ?Event = switch (s.role) {
-                .setup_in => blk: {
-                    self.peer_setup = try msg.decodeSetup(body);
-                    if (self.peer_setup.path) |path| {
-                        if (path.len > self.peer_path_buf.len) return Error.MessageTooLarge;
-                        @memcpy(self.peer_path_buf[0..path.len], path);
-                        self.peer_setup.path = self.peer_path_buf[0..path.len];
-                    }
-                    self.setup_received = true;
-                    break :blk Event{ .peer_setup = .{ .setup = self.peer_setup } };
-                },
+            assert(f.consumed > 0);
+            const ev: ?Event = try self.nextEvent(stream_id, s, f.body, hop_buf);
+            s.consume(f.consumed);
+            return ev;
+        }
+
+        fn nextSubscribeResponse(stream_id: u64, s: *StreamState) Error!?(?Event) {
+            assert(s.role == .subscribe_out);
+            var fbs = io.fixedBufferStream(s.slice());
+            const raw = wire.readVarInt(&fbs) catch return null;
+            const kind = msg.ResponseType.fromInt(raw) orelse return Error.ProtocolViolation;
+            const f = (try msg.frame(s.slice()[fbs.seek..])) orelse return null;
+            const r = try msg.decodeSubscribeResponse(kind, f.body);
+            s.consume(fbs.seek + f.consumed);
+            s.started = true;
+            return Event{ .subscribe_response = .{ .stream_id = stream_id, .response = r } };
+        }
+
+        /// The event the message `body` is on a stream of `s.role`, or null
+        /// for one that only advances state.
+        fn nextEvent(
+            self: *Self,
+            stream_id: u64,
+            s: *StreamState,
+            body: []const u8,
+            hop_buf: *[msg.MAX_HOPS]u64,
+        ) Error!?Event {
+            return switch (s.role) {
+                .setup_in => try self.nextSetup(body),
                 .group_in_header => blk: {
                     s.role = .group_in;
                     break :blk Event{ .group_start = .{
@@ -502,20 +520,7 @@ pub fn Session(comptime Transport: type) type {
                     .stream_id = stream_id,
                     .request = try msg.decodeAnnounceRequest(body),
                 } },
-                .announce_out => blk: {
-                    // ANNOUNCE_OK comes exactly once, first.
-                    if (!s.started) {
-                        s.started = true;
-                        break :blk Event{ .announce_ok = .{
-                            .stream_id = stream_id,
-                            .ok = try msg.decodeAnnounceOk(body),
-                        } };
-                    }
-                    break :blk Event{ .announce_broadcast = .{
-                        .stream_id = stream_id,
-                        .broadcast = try msg.decodeAnnounceBroadcast(body, hop_buf),
-                    } };
-                },
+                .announce_out => try nextAnnounceOut(stream_id, s, body, hop_buf),
                 .subscribe_in => blk: {
                     // SUBSCRIBE first, then any number of updates.
                     if (!s.started) {
@@ -555,8 +560,38 @@ pub fn Session(comptime Transport: type) type {
                 // These are handled before next() is reached.
                 .subscribe_out, .group_in, .unknown_uni, .unknown_bidi => null,
             };
-            s.consume(f.consumed);
-            return ev;
+        }
+
+        fn nextSetup(self: *Self, body: []const u8) Error!Event {
+            self.peer_setup = try msg.decodeSetup(body);
+            if (self.peer_setup.path) |path| {
+                if (path.len > self.peer_path_buf.len) return Error.MessageTooLarge;
+                @memcpy(self.peer_path_buf[0..path.len], path);
+                self.peer_setup.path = self.peer_path_buf[0..path.len];
+            }
+            self.setup_received = true;
+            return Event{ .peer_setup = .{ .setup = self.peer_setup } };
+        }
+
+        fn nextAnnounceOut(
+            stream_id: u64,
+            s: *StreamState,
+            body: []const u8,
+            hop_buf: *[msg.MAX_HOPS]u64,
+        ) Error!Event {
+            assert(s.role == .announce_out);
+            // ANNOUNCE_OK comes exactly once, first.
+            if (!s.started) {
+                s.started = true;
+                return Event{ .announce_ok = .{
+                    .stream_id = stream_id,
+                    .ok = try msg.decodeAnnounceOk(body),
+                } };
+            }
+            return Event{ .announce_broadcast = .{
+                .stream_id = stream_id,
+                .broadcast = try msg.decodeAnnounceBroadcast(body, hop_buf),
+            } };
         }
 
         pub fn isEstablished(self: *const Self) bool {
@@ -584,6 +619,8 @@ pub const FrameReader = struct {
     }
 
     pub fn push(self: *FrameReader, data: []const u8) error{Overflow}!void {
+        assert(self.pos <= self.len);
+        assert(self.len <= self.buf.len);
         if (self.pos > 0) {
             const rest = self.len - self.pos;
             @memmove(self.buf[0..rest], self.buf[self.pos..self.len]);
@@ -599,7 +636,10 @@ pub const FrameReader = struct {
 
     /// The next whole frame, or null when more bytes are needed.
     pub fn next(self: *FrameReader) msg.Error!?Item {
+        assert(self.pos <= self.len);
         const r = (try msg.readFrame(self.buf[self.pos..self.len])) orelse return null;
+        assert(r.consumed > 0);
+        assert(r.consumed <= self.len - self.pos);
         // Deltas summing past i64 are no timestamps a publisher could mean.
         self.timestamp = std.math.add(i64, self.timestamp, r.frame.timestamp_delta) catch return error.MalformedMessage;
         self.pos += r.consumed;

@@ -6,6 +6,7 @@ const flow_control = @import("flow_control.zig");
 const Frame = @import("frame.zig").Frame;
 const limits = @import("limits.zig");
 const ranges = @import("ranges.zig");
+const assert = std.debug.assert;
 
 /// Stream ID encoding per RFC 9000 Section 2.1:
 ///   Bit 0: initiator (0 = client, 1 = server)
@@ -220,30 +221,46 @@ pub const FrameSorter = struct {
             effective_data = data[@intCast(skip)..];
             effective_offset = self.read_pos;
         }
+        assert(effective_offset >= self.read_pos);
+        assert(effective_data.len > 0);
 
         // Fast path for the dominant receive case: new STREAM data appends at
         // or beyond the highest byte ever buffered. It cannot overlap an
         // existing chunk, and sorts after every one already held.
         if (effective_offset >= self.highest_buffered) {
-            var gap = false;
-            if (self.chunks.items.len > 0) {
-                const last = &self.chunks.items[self.chunks.items.len - 1];
-                if (last.end() == effective_offset and last.data.len + effective_data.len <= MAX_COALESCED) {
-                    try self.growChunk(last, effective_data);
-                    self.highest_buffered = last.end();
-                    return;
-                }
-                gap = last.end() != effective_offset;
-            }
-            if (gap) try self.checkHolesPlusOne();
-            const owned = try self.allocator.dupe(u8, effective_data);
-            errdefer self.allocator.free(owned);
-            try self.chunks.append(self.allocator, .{ .offset = effective_offset, .data = owned });
-            self.highest_buffered = effective_offset + owned.len;
-            if (gap) self.breaks += 1;
-            return;
+            return self.pushAppend(effective_offset, effective_data);
         }
+        return self.pushOverlapping(effective_offset, effective_data);
+    }
 
+    /// `data` at or past the highest byte ever buffered: onto the last chunk
+    /// where it abuts it, a new last chunk otherwise.
+    fn pushAppend(self: *FrameSorter, offset: u64, data: []const u8) !void {
+        assert(offset >= self.highest_buffered);
+        var gap = false;
+        if (self.chunks.items.len > 0) {
+            const last = &self.chunks.items[self.chunks.items.len - 1];
+            assert(last.end() <= offset);
+            if (last.end() == offset and last.data.len + data.len <= MAX_COALESCED) {
+                try self.growChunk(last, data);
+                self.highest_buffered = last.end();
+                return;
+            }
+            gap = last.end() != offset;
+        }
+        if (gap) try self.checkHolesPlusOne();
+        const owned = try self.allocator.dupe(u8, data);
+        errdefer self.allocator.free(owned);
+        try self.chunks.append(self.allocator, .{ .offset = offset, .data = owned });
+        self.highest_buffered = offset + owned.len;
+        if (gap) self.breaks += 1;
+    }
+
+    /// `data` below the highest byte buffered: only the parts of it not held
+    /// already go in.
+    fn pushOverlapping(self: *FrameSorter, offset: u64, data: []const u8) !void {
+        var effective_offset = offset;
+        var effective_data = data;
         // Chunks are sorted and disjoint, so only the run starting at the first
         // chunk ending past us can overlap this data.
         const new_end = effective_offset + effective_data.len;
@@ -294,7 +311,9 @@ pub const FrameSorter = struct {
         // half landed.
         const end_offset = effective_offset + effective_data.len;
         if (end_offset > self.highest_buffered) self.highest_buffered = end_offset;
-        self.breaks = self.breaks - breaks_before + self.breaksIn(self.lowerBound(span_lo), span_hi);
+        const breaks_after = self.breaksIn(self.lowerBound(span_lo), span_hi);
+        assert(self.breaks >= breaks_before);
+        self.breaks = self.breaks - breaks_before + breaks_after;
         try inserted;
         // Past the cap the data stays buffered; the error closes the connection.
         try self.checkHoles();
@@ -314,6 +333,8 @@ pub const FrameSorter = struct {
     /// from the back does not recopy the chunk behind it for each byte.
     fn insertMerged(self: *FrameSorter, i: usize, offset: u64, data: []const u8) !void {
         const items = self.chunks.items;
+        assert(i <= items.len);
+        assert(data.len > 0);
         const end = offset + data.len;
         const prev: ?*Chunk = if (i > 0 and items[i - 1].end() == offset and
             items[i - 1].data.len + data.len <= MAX_COALESCED) &items[i - 1] else null;
@@ -349,6 +370,7 @@ pub const FrameSorter = struct {
         const len = c.data.len;
         const need = head + len + bytes.len;
         var buf = c.allocation();
+        assert(head + len <= buf.len);
         if (need > buf.len) {
             const new_cap = @min(@max(need, buf.len * 2), head + MAX_COALESCED);
             buf = try self.allocator.realloc(buf, new_cap);
@@ -376,6 +398,7 @@ pub const FrameSorter = struct {
             buf = grown;
         }
         @memcpy(buf[start..][0..bytes.len], bytes);
+        assert(c.offset >= bytes.len); // `bytes` ends where `c` starts
         c.offset -= bytes.len;
         c.data = buf[start..][0 .. bytes.len + len];
         c.buf = buf;
@@ -391,7 +414,10 @@ pub const FrameSorter = struct {
         const first = self.chunks.items[0];
         if (first.offset > self.read_pos or first.end() <= self.read_pos) return null;
 
-        if (self.chunks.items.len > 1 and first.end() != self.chunks.items[1].offset) self.breaks -= 1;
+        if (self.chunks.items.len > 1 and first.end() != self.chunks.items[1].offset) {
+            assert(self.breaks > 0);
+            self.breaks -= 1;
+        }
         _ = self.chunks.orderedRemove(0);
         // A reordering burst can leave room for up to a thousand holes' worth
         // of chunks; hand it back once drained.
@@ -679,6 +705,11 @@ pub const ReceiveStream = struct {
 /// Maximum number of retransmit ranges per SendStream.
 const MAX_RETRANSMIT_RANGES: usize = 16;
 
+comptime {
+    assert(MAX_RETRANSMIT_RANGES <= std.math.maxInt(u8)); // SendStream.retransmit_count is a u8
+    assert(MAX_RETRANSMIT_RANGES >= 1);
+}
+
 /// A range of stream data that needs to be retransmitted.
 const RetransmitRange = struct {
     offset: u64,
@@ -721,6 +752,7 @@ pub const SendLedger = struct {
 
     /// A spare of at least `len` bytes, or null.
     fn takeSpare(self: *SendLedger, len: usize) ?[]u8 {
+        assert(self.spare_count <= MAX_SPARES);
         for (self.spares[0..self.spare_count], 0..) |b, i| {
             if (b.len < len) continue;
             self.spare_count -= 1;
@@ -732,6 +764,7 @@ pub const SendLedger = struct {
 
     /// Keep `buf` for a later stream; false when it isn't wanted.
     fn giveSpare(self: *SendLedger, buf: []u8) bool {
+        assert(self.spare_count <= MAX_SPARES);
         if (buf.len < SPARE_MIN or buf.len > SPARE_MAX or self.spare_count == MAX_SPARES) return false;
         self.spares[self.spare_count] = buf;
         self.spare_count += 1;
@@ -923,6 +956,7 @@ pub const SendStream = struct {
         // Clamped: ack_offset should never pass write_offset, but the value
         // comes from a peer's ACK ranges and the subtraction below would
         // underflow rather than fail politely.
+        assert(self.buf_base <= self.ack_offset);
         return @intCast(@min(self.ack_offset - self.buf_base, self.write_buffer.items.len));
     }
 
@@ -963,6 +997,7 @@ pub const SendStream = struct {
 
     fn dropPrefix(self: *SendStream, prefix: usize) void {
         const items = self.write_buffer.items;
+        assert(prefix <= items.len);
         const live = items.len - prefix;
         @memmove(items[0..live], items[prefix..]);
         self.write_buffer.items.len = live;
@@ -972,7 +1007,9 @@ pub const SendStream = struct {
     /// Move the bytes past `prefix` into a fresh `new_cap` allocation. False
     /// when that allocation fails; the buffer is then left as it was.
     fn shrinkTo(self: *SendStream, prefix: usize, new_cap: usize) bool {
+        assert(prefix <= self.write_buffer.items.len);
         const live = self.write_buffer.items[prefix..];
+        assert(live.len <= new_cap);
         const mem = self.allocator.alloc(u8, new_cap) catch return false;
         @memcpy(mem[0..live.len], live);
         self.write_buffer.deinit(self.allocator);
@@ -1015,6 +1052,7 @@ pub const SendStream = struct {
             var advanced = false;
             for (self.acked_ranges.getRanges()) |range| {
                 if (range.start <= self.ack_offset and self.ack_offset <= range.end) {
+                    assert(range.end + 1 > self.ack_offset); // each pass advances, so the loop ends
                     self.ack_offset = range.end + 1;
                     self.acked_ranges.removeBelow(self.ack_offset);
                     advanced = true;
@@ -1149,28 +1187,35 @@ pub const SendStream = struct {
             };
             self.retransmit_count += 1;
         } else {
-            // Queue overflow: coalesce to one broad retransmit range. Do not
-            // rewind send_offset: retransmitted bytes have already consumed
-            // connection-level flow-control credit and must stay on the
-            // retransmit path.
-            var min_offset = offset;
-            var max_end = offset + length;
-            var has_fin = fin;
-            for (self.retransmit_ranges[0..self.retransmit_count]) |r| {
-                min_offset = @min(min_offset, r.offset);
-                max_end = @max(max_end, r.offset + r.length);
-                if (r.fin) has_fin = true;
-            }
-            self.retransmit_ranges[0] = .{
-                .offset = min_offset,
-                .length = max_end - min_offset,
-                .fin = has_fin,
-            };
-            self.retransmit_count = 1;
-            if (has_fin) {
-                self.fin_lost = true;
-                self.fin_sent = false;
-            }
+            self.queueRetransmitCoalesced(offset, length, fin);
+        }
+    }
+
+    /// Queue overflow: coalesce to one broad retransmit range. Do not
+    /// rewind send_offset: retransmitted bytes have already consumed
+    /// connection-level flow-control credit and must stay on the
+    /// retransmit path.
+    fn queueRetransmitCoalesced(self: *SendStream, offset: u64, length: u64, fin: bool) void {
+        assert(self.retransmit_count == MAX_RETRANSMIT_RANGES);
+        assert(length > 0);
+        var min_offset = offset;
+        var max_end = offset + length;
+        var has_fin = fin;
+        for (self.retransmit_ranges[0..self.retransmit_count]) |r| {
+            min_offset = @min(min_offset, r.offset);
+            max_end = @max(max_end, r.offset + r.length);
+            if (r.fin) has_fin = true;
+        }
+        assert(max_end > min_offset);
+        self.retransmit_ranges[0] = .{
+            .offset = min_offset,
+            .length = max_end - min_offset,
+            .fin = has_fin,
+        };
+        self.retransmit_count = 1;
+        if (has_fin) {
+            self.fin_lost = true;
+            self.fin_sent = false;
         }
     }
 
@@ -1274,6 +1319,7 @@ pub const SendStream = struct {
         // Save the original offset before modifying the range
         const frame_offset = range.offset;
         const data = self.bufferedAt(frame_offset, data_len);
+        assert(data.len == data_len);
         // FIN should be set if this range had FIN and we're sending all of its data
         const fin = range.fin and (frame_offset + data_len == self.write_offset);
 
@@ -1325,6 +1371,8 @@ pub const SendStream = struct {
         if (data_len == 0 and !fin) return null;
 
         const data = self.bufferedAt(unsent_start, data_len);
+        // The buffer holds [buf_base, write_offset), and send_offset lies within it.
+        assert(data.len == data_len);
 
         self.send_offset += data_len;
         if (fin) self.fin_sent = true;
@@ -1346,6 +1394,7 @@ pub const SendStream = struct {
     fn removeRetransmitRange(self: *SendStream, idx: usize) void {
         if (idx >= self.retransmit_count) return;
         const count = self.retransmit_count;
+        assert(count <= MAX_RETRANSMIT_RANGES);
         // Shift remaining ranges down
         var i = idx;
         while (i + 1 < count) : (i += 1) {
@@ -1615,12 +1664,14 @@ pub const StreamsMap = struct {
     /// Open a new bidirectional stream. Returns error if stream limit reached.
     pub fn openBidiStream(self: *StreamsMap) !*Stream {
         // MAX_STREAMS is cumulative: check total streams opened, not concurrent count
-        if (self.next_bidi_stream_id / 4 >= self.max_bidi_streams) {
+        if (@divFloor(self.next_bidi_stream_id, 4) >= self.max_bidi_streams) {
             return error.StreamLimitError;
         }
 
         const ledger = try self.sendLedger();
         const id = self.next_bidi_stream_id;
+        assert(isBidi(id));
+        assert(isLocal(id, self.is_server));
         self.next_bidi_stream_id += 4;
         self.open_bidi_streams += 1;
 
@@ -1640,12 +1691,14 @@ pub const StreamsMap = struct {
     /// Open a new unidirectional send stream. Returns error if stream limit reached.
     pub fn openUniStream(self: *StreamsMap) !*SendStream {
         // MAX_STREAMS is cumulative: check total streams opened, not concurrent count
-        if (self.next_uni_stream_id / 4 >= self.max_uni_streams) {
+        if (@divFloor(self.next_uni_stream_id, 4) >= self.max_uni_streams) {
             return error.StreamLimitError;
         }
 
         const ledger = try self.sendLedger();
         const id = self.next_uni_stream_id;
+        assert(!isBidi(id));
+        assert(isLocal(id, self.is_server));
         self.next_uni_stream_id += 4;
         self.open_uni_streams += 1;
 
@@ -1727,6 +1780,7 @@ pub const StreamsMap = struct {
 
         // RFC 9000 §3.2: using a stream ID opens every lower one of the same
         // type. Materialising them is what makes the watermark above exact.
+        // Bounded like getOrCreateStream's: the caller checked MAX_STREAMS.
         var id = self.next_peer_uni_to_open;
         while (id < stream_id) : (id += 4) _ = try self.openPeerUniStream(id);
         self.next_peer_uni_to_open = stream_id + 4;
@@ -1812,6 +1866,20 @@ pub const StreamsMap = struct {
     /// by ID, once per packet, was the packer's hottest loop.
     const MAX_BACKFILL: usize = 3;
 
+    /// What one walk over the streams picks out for getScheduledStreams.
+    const ScheduledTiers = struct {
+        /// Tier 1: streams with a send order, written straight to `out`.
+        ordered_count: usize = 0,
+        /// Tier 2: the streams at `min_urgency`, the most urgent level seen.
+        min_urgency: u3 = 7,
+        urgency_count: usize = 0,
+        urgency_buf: [MAX_SCHEDULABLE]*Stream = undefined,
+        // The non-incremental streams at `min_urgency` with the lowest IDs,
+        // in ID order: the one whose turn it is, then its backfill.
+        sequential_count: usize = 0,
+        sequential_buf: [1 + MAX_BACKFILL]*Stream = undefined,
+    };
+
     /// Select bidi streams to send data on, respecting both WebTransport sendOrder
     /// and RFC 9218 priority. Two tiers:
     ///   Tier 1: streams with send_order set — sorted descending (higher = more urgent).
@@ -1827,16 +1895,42 @@ pub const StreamsMap = struct {
     /// packet GSO can't carry on past.
     /// Returns the count of streams written to `out`.
     pub fn getScheduledStreams(self: *StreamsMap, out: *[MAX_SCHEDULABLE]*Stream) usize {
-        // One walk fills both tiers: send_order streams (tier 1), and the
-        // RFC 9218 urgency selection among the rest (tier 2).
-        var ordered_count: usize = 0;
-        var min_urgency: u3 = 7;
-        var urgency_count: usize = 0;
-        var urgency_buf: [MAX_SCHEDULABLE]*Stream = undefined;
-        // The non-incremental streams at `min_urgency` with the lowest IDs,
-        // in ID order: the one whose turn it is, then its backfill.
-        var sequential_count: usize = 0;
-        var sequential_buf: [1 + MAX_BACKFILL]*Stream = undefined;
+        var t: ScheduledTiers = .{};
+        self.getScheduledStreamsCollect(out, &t);
+        assert(t.ordered_count <= MAX_SCHEDULABLE);
+        assert(t.urgency_count <= MAX_SCHEDULABLE);
+        assert(t.sequential_count <= t.sequential_buf.len);
+
+        // Sort tier 1 descending by send_order (higher first)
+        if (t.ordered_count > 1) {
+            sortStreamsBySendOrder(out[0..t.ordered_count]);
+        }
+
+        // The first non-incremental stream takes its turn with the incremental
+        // ones; the rest wait behind the whole set.
+        if (t.sequential_count > 0 and t.urgency_count < MAX_SCHEDULABLE) {
+            t.urgency_buf[t.urgency_count] = t.sequential_buf[0];
+            t.urgency_count += 1;
+        }
+
+        // Rotate tier 2 incremental streams for fairness
+        if (t.urgency_count > 1) {
+            getScheduledStreamsRotate(t.urgency_buf[0..t.urgency_count], self.rr_index);
+        }
+        if (t.urgency_count > 0) self.rr_index +%= 1;
+
+        const total = getScheduledStreamsMerge(out, &t);
+        assert(total <= MAX_SCHEDULABLE);
+        return total;
+    }
+
+    /// One walk fills both tiers: send_order streams (tier 1), and the
+    /// RFC 9218 urgency selection among the rest (tier 2).
+    fn getScheduledStreamsCollect(
+        self: *StreamsMap,
+        out: *[MAX_SCHEDULABLE]*Stream,
+        t: *ScheduledTiers,
+    ) void {
         var it = self.streams.valueIterator();
         while (it.next()) |sp| {
             const s = sp.*;
@@ -1847,65 +1941,59 @@ pub const StreamsMap = struct {
             // authoritative signal; closed_for_gc alone must not suppress it.
             if (!s.send.hasData()) continue;
             if (s.send.send_order != null) {
-                if (ordered_count >= MAX_SCHEDULABLE) continue;
-                out[ordered_count] = s;
-                ordered_count += 1;
+                if (t.ordered_count >= MAX_SCHEDULABLE) continue;
+                out[t.ordered_count] = s;
+                t.ordered_count += 1;
                 continue;
             }
 
-            if (s.send.urgency < min_urgency) {
-                min_urgency = s.send.urgency;
-                urgency_count = 0;
-                sequential_count = 0;
+            if (s.send.urgency < t.min_urgency) {
+                t.min_urgency = s.send.urgency;
+                t.urgency_count = 0;
+                t.sequential_count = 0;
             }
 
-            if (s.send.urgency != min_urgency) continue;
+            if (s.send.urgency != t.min_urgency) continue;
 
             if (!s.send.incremental) {
                 // Kept sorted as it fills; full, a higher ID has no place.
-                var at = sequential_count;
-                while (at > 0 and sequential_buf[at - 1].stream_id > s.stream_id) : (at -= 1) {}
-                if (at == sequential_buf.len) continue;
-                const keep: usize = @min(sequential_count, sequential_buf.len - 1);
+                var at = t.sequential_count;
+                while (at > 0 and t.sequential_buf[at - 1].stream_id > s.stream_id) : (at -= 1) {}
+                if (at == t.sequential_buf.len) continue;
+                const keep: usize = @min(t.sequential_count, t.sequential_buf.len - 1);
                 var k = keep;
-                while (k > at) : (k -= 1) sequential_buf[k] = sequential_buf[k - 1];
-                sequential_buf[at] = s;
-                sequential_count = keep + 1;
+                while (k > at) : (k -= 1) t.sequential_buf[k] = t.sequential_buf[k - 1];
+                t.sequential_buf[at] = s;
+                t.sequential_count = keep + 1;
             } else {
-                if (urgency_count >= MAX_SCHEDULABLE) continue;
-                urgency_buf[urgency_count] = s;
-                urgency_count += 1;
+                if (t.urgency_count >= MAX_SCHEDULABLE) continue;
+                t.urgency_buf[t.urgency_count] = s;
+                t.urgency_count += 1;
             }
         }
-        // Sort tier 1 descending by send_order (higher first)
-        if (ordered_count > 1) {
-            sortStreamsBySendOrder(out[0..ordered_count]);
-        }
+    }
 
-        // The first non-incremental stream takes its turn with the incremental
-        // ones; the rest wait behind the whole set.
-        if (sequential_count > 0 and urgency_count < MAX_SCHEDULABLE) {
-            urgency_buf[urgency_count] = sequential_buf[0];
-            urgency_count += 1;
-        }
-
-        // Rotate tier 2 incremental streams for fairness
-        if (urgency_count > 1) {
-            const rotation = self.rr_index % urgency_count;
-            if (rotation > 0) {
-                var tmp: [MAX_SCHEDULABLE]*Stream = undefined;
-                for (0..urgency_count) |i| {
-                    tmp[i] = urgency_buf[@intCast((i + rotation) % urgency_count)];
-                }
-                for (0..urgency_count) |i| {
-                    urgency_buf[i] = tmp[i];
-                }
+    /// Turns `streams` left by `rr_index`, so each send starts one further on.
+    fn getScheduledStreamsRotate(streams: []*Stream, rr_index: u64) void {
+        assert(streams.len > 1);
+        assert(streams.len <= MAX_SCHEDULABLE);
+        const urgency_count = streams.len;
+        const rotation = rr_index % urgency_count;
+        if (rotation > 0) {
+            var tmp: [MAX_SCHEDULABLE]*Stream = undefined;
+            for (0..urgency_count) |i| {
+                tmp[i] = streams[@intCast((i + rotation) % urgency_count)];
+            }
+            for (0..urgency_count) |i| {
+                streams[i] = tmp[i];
             }
         }
-        if (urgency_count > 0) self.rr_index +%= 1;
+    }
 
-        // Tier 2 and its backfill go after the positive send orders, ahead
-        // of the rest.
+    /// Tier 2 and its backfill go after the positive send orders, ahead
+    /// of the rest. Returns how many streams `out` then holds.
+    fn getScheduledStreamsMerge(out: *[MAX_SCHEDULABLE]*Stream, t: *const ScheduledTiers) usize {
+        const ordered_count = t.ordered_count;
         const positive = for (out[0..ordered_count], 0..) |s, i| {
             if (s.send.send_order.? <= 0) break i;
         } else ordered_count;
@@ -1913,13 +2001,13 @@ pub const StreamsMap = struct {
         const behind_count = ordered_count - positive;
         @memcpy(behind[0..behind_count], out[positive..ordered_count]);
         var total = positive;
-        for (urgency_buf[0..urgency_count]) |s| {
+        for (t.urgency_buf[0..t.urgency_count]) |s| {
             if (total >= MAX_SCHEDULABLE) break;
             out[total] = s;
             total += 1;
         }
-        if (sequential_count > 1) {
-            for (sequential_buf[1..sequential_count]) |s| {
+        if (t.sequential_count > 1) {
+            for (t.sequential_buf[1..t.sequential_count]) |s| {
                 if (total >= MAX_SCHEDULABLE) break;
                 out[total] = s;
                 total += 1;
@@ -2038,7 +2126,7 @@ pub const StreamsMap = struct {
 
     /// The same for one of our uni streams. O(1) and idempotent.
     pub fn disposeUniIfSettled(self: *StreamsMap, ss: *SendStream) void {
-        std.debug.assert(!isBidi(ss.stream_id));
+        assert(!isBidi(ss.stream_id));
         if (ss.disposal_queued or !ss.isDisposable()) return;
         ss.disposal_queued = self.queueDisposal(ss.stream_id);
         if (!ss.disposal_queued) self.send_disposal_overflow = true;
@@ -2073,6 +2161,7 @@ pub const StreamsMap = struct {
     /// where k = number of streams queued since last drain (typically 0-2).
     pub fn drainDisposalQueue(self: *StreamsMap) void {
         if (self.disposal_count == 0) return;
+        assert(self.disposal_count <= self.disposal_queue.len);
         for (self.disposal_queue[0..self.disposal_count]) |id| {
             if (self.streams.fetchRemove(id)) |kv| {
                 var s = kv.value;
@@ -2176,7 +2265,7 @@ pub const StreamsMap = struct {
 
         const highest = if (bidi) self.highest_peer_bidi_stream_id else self.highest_peer_uni_stream_id;
         const max_incoming = if (bidi) self.max_incoming_bidi_streams else self.max_incoming_uni_streams;
-        return if (highest) |id| (id / 4) + 1 >= max_incoming else false;
+        return if (highest) |id| @divFloor(id, 4) + 1 >= max_incoming else false;
     }
 
     pub fn getMaxStreamsUpdates(self: *StreamsMap) MaxStreamsUpdate {

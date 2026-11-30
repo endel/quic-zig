@@ -42,7 +42,7 @@ const MoqServerHandler = struct {
     setup_sent: bool = false,
     setup_received: bool = false,
     subscribers: [MAX_SUBSCRIBERS]Subscriber = @splat(.{}),
-    subscriber_count: usize = 0,
+    subscriber_count: u32 = 0,
     group_id: u64 = 0,
     last_tick_ns: i128 = 0,
 

@@ -1,11 +1,17 @@
 const std = @import("std");
 const sys = @import("../sys.zig");
 const crypto = std.crypto;
+const assert = std.debug.assert;
 const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
 const HkdfSha256 = crypto.kdf.hkdf.HkdfSha256;
 
 pub const TOKEN_LEN: usize = 16;
 pub const MIN_PACKET_LEN: usize = 21; // RFC 9000 §10.3: at least 1 byte header + 4 random + 16 token
+
+comptime {
+    assert(MIN_PACKET_LEN == 1 + 4 + TOKEN_LEN);
+    assert(TOKEN_LEN <= HmacSha256.mac_length);
+}
 
 // Compute a deterministic stateless reset token from a static key and connection ID.
 // HMAC-SHA256(static_key, conn_id), truncated to 16 bytes.
@@ -36,6 +42,9 @@ pub fn generatePacket(out: []u8, max_size: usize, static_key: [16]u8, conn_id: [
     const size = @min(max_size, out.len);
     if (size < MIN_PACKET_LEN) return 0;
 
+    assert(size <= out.len);
+    assert(size > TOKEN_LEN);
+
     // Fill entire packet with random bytes
     sys.randomBytes(out[0..size]);
 
@@ -50,6 +59,8 @@ pub fn generatePacket(out: []u8, max_size: usize, static_key: [16]u8, conn_id: [
     // Write the stateless reset token as the last 16 bytes
     const token = computeToken(static_key, conn_id);
     @memcpy(out[size - TOKEN_LEN .. size], &token);
+    // Still a short header after the token went in behind it.
+    assert(out[0] & 0xC0 == 0x40);
 
     return size;
 }

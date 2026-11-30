@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const parser = @import("parser.zig");
+const assert = std.debug.assert;
 
 /// RFC 6455 §1.3: appended to Sec-WebSocket-Key before hashing.
 pub const accept_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -113,6 +114,7 @@ pub fn acceptKey(key: []const u8) [28]u8 {
     var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
     sha1.final(&digest);
     var out: [28]u8 = undefined;
+    comptime assert(std.base64.standard.Encoder.calcSize(digest.len) == out.len);
     _ = std.base64.standard.Encoder.encode(&out, &digest);
     return out;
 }
@@ -133,6 +135,7 @@ pub fn protocolOffered(head: *const parser.RequestHead, protocol: []const u8) bo
 /// wants picked at random for each connection.
 pub fn clientKey(nonce: [16]u8) [24]u8 {
     var out: [24]u8 = undefined;
+    comptime assert(std.base64.standard.Encoder.calcSize(nonce.len) == out.len);
     _ = std.base64.standard.Encoder.encode(&out, &nonce);
     return out;
 }
@@ -229,6 +232,8 @@ pub const Header = struct {
 /// so an oversized frame is never buffered.
 pub fn parseFrame(buf: []u8, max_payload: usize) Error!?ParsedFrame {
     const h = try parseHeader(buf, max_payload) orelse return null;
+    assert(h.payload_start <= buf.len);
+    assert(h.key != null); // a client's frame, which parseHeader requires masked
     if (buf.len - h.payload_start < h.payload_len) return null;
     const payload = buf[h.payload_start..][0..h.payload_len];
     unmask(payload, h.key.?);
@@ -282,6 +287,9 @@ fn parseHeaderAs(role: Role, buf: []const u8, max_payload: usize) Error!?Header 
         return error.MessageTooBig;
     }
 
+    assert(pos <= buf.len);
+    if (opcode.isControl()) assert(len <= 125);
+    if (!opcode.isControl()) assert(len <= max_payload);
     if (!masked) return .{ .fin = fin, .opcode = opcode, .key = null, .payload_start = pos, .payload_len = @intCast(len) };
     if (buf.len < pos + 4) return null;
     return .{
@@ -298,6 +306,7 @@ fn parseHeaderAs(role: Role, buf: []const u8, max_payload: usize) Error!?Header 
 pub fn unmask(data: []u8, key: [4]u8) void {
     var i: usize = 0;
     inline for (.{ @max(16, std.simd.suggestVectorLength(u8) orelse 16), 16 }) |lanes| {
+        comptime assert(lanes % 4 == 0); // or the key would not restart at 0
         const V = @Vector(lanes, u8);
         const pattern: V = std.simd.repeat(lanes, key);
         while (i + lanes <= data.len) : (i += lanes) {
@@ -306,6 +315,8 @@ pub fn unmask(data: []u8, key: [4]u8) void {
         }
     }
     // `i` is a multiple of 4 here, so the key restarts at index 0.
+    assert(i % 4 == 0);
+    assert(i <= data.len);
     for (data[i..], 0..) |*b, j| b.* ^= key[j & 3];
 }
 
@@ -333,6 +344,8 @@ pub fn writeFrameHeader(buf: *[10]u8, opcode: Opcode, fin: bool, len: usize) []c
 /// Mask the payload with the same key (`mask`).
 pub fn writeMaskedFrameHeader(buf: *[14]u8, opcode: Opcode, fin: bool, len: usize, key: [4]u8) []const u8 {
     const h = writeFrameHeader(buf[0..10], opcode, fin, len);
+    assert(h.len >= 2);
+    assert(h.len + 4 <= buf.len);
     buf[1] |= 0x80;
     buf[h.len..][0..4].* = key;
     return buf[0 .. h.len + 4];
@@ -344,6 +357,8 @@ pub fn closePayload(buf: *[125]u8, code: u16, reason: []const u8) []const u8 {
     std.mem.writeInt(u16, buf[0..2], code, .big);
     var n = @min(reason.len, buf.len - 2);
     while (n < reason.len and n > 0 and reason[n] & 0xc0 == 0x80) n -= 1;
+    assert(n <= reason.len);
+    assert(2 + n <= buf.len);
     @memcpy(buf[2..][0..n], reason[0..n]);
     return buf[0 .. 2 + n];
 }
@@ -406,8 +421,11 @@ pub const Decoder = struct {
                 self.fragments.clearRetainingCapacity();
             }
         }
+        // Each fragment was admitted against the room left when it came.
+        assert(self.fragments.items.len <= self.max_message_size);
         const room = self.max_message_size - self.fragments.items.len;
         const h = try parseHeaderAs(self.role, buf, room) orelse return .{ .consumed = 0, .event = null };
+        assert(h.payload_start <= buf.len);
         const avail = buf[h.payload_start..];
         if (avail.len < h.payload_len) {
             try self.checkArriving(h, avail);
@@ -562,6 +580,7 @@ fn completeUtf8Prefix(buf: []const u8) usize {
     while (i > 0 and back < 4) {
         i -= 1;
         back += 1;
+        assert(i + back == buf.len);
         const c = buf[i];
         if (c & 0xc0 == 0x80) continue; // continuation byte
         const need: usize = if (c < 0x80) 1 else if (c & 0xe0 == 0xc0) 2 else if (c & 0xf0 == 0xe0) 3 else if (c & 0xf8 == 0xf0) 4 else 1;
@@ -573,6 +592,8 @@ fn completeUtf8Prefix(buf: []const u8) usize {
 fn parseClose(payload: []const u8) Error!Event {
     if (payload.len == 0) return .{ .close = .{ .code = null, .reason = "" } };
     if (payload.len == 1) return error.ProtocolError;
+    assert(payload.len >= 2);
+    assert(payload.len <= 125); // a control frame's
     const code = std.mem.readInt(u16, payload[0..2], .big);
     if (!isValidCloseCode(code)) return error.ProtocolError;
     const reason = payload[2..];

@@ -57,6 +57,19 @@ pub const MAX_STREAM_FRAMES_PER_PACKET: usize = 12;
 /// has used them all takes no more such frames; they wait for the next one.
 pub const MAX_CONTROL_FRAMES_PER_PACKET: usize = 4;
 
+comptime {
+    // SentPacket counts both in a u8.
+    assert(MAX_STREAM_FRAMES_PER_PACKET <= std.math.maxInt(u8));
+    assert(MAX_CONTROL_FRAMES_PER_PACKET <= std.math.maxInt(u8));
+    // nextPacketNumber draws from half a period: it must not be empty.
+    assert(SKIP_INITIAL_PERIOD >= 1);
+    assert(SKIP_MAX_PERIOD >= 2);
+    assert(SKIP_INITIAL_PERIOD <= SKIP_MAX_PERIOD);
+    assert(MAX_HANDSHAKE_PTO <= MAX_PTO);
+    assert(ACK_ALARM_LEAD < DEFAULT_MAX_ACK_DELAY);
+    assert(PACKET_THRESHOLD >= 1);
+}
+
 /// A control frame RFC 9000 13.3 has us repeat when its packet is lost. Flow
 /// control credit is recorded by kind only: on loss the current value is sent,
 /// never the stale one. RESET_STREAM keeps everything, because a reset uni
@@ -143,6 +156,7 @@ pub const SentPacket = struct {
     control_frame_count: u8 = 0,
 
     pub fn getControlFrames(self: *const SentPacket) []const SentControlFrame {
+        assert(self.control_frame_count <= MAX_CONTROL_FRAMES_PER_PACKET);
         return self.control_frames[0..self.control_frame_count];
     }
 
@@ -152,10 +166,12 @@ pub const SentPacket = struct {
             self.stream_frames[self.stream_frame_count] = info;
             self.stream_frame_count += 1;
         }
+        assert(self.stream_frame_count <= MAX_STREAM_FRAMES_PER_PACKET);
     }
 
     /// Get the recorded stream frames.
     pub fn getStreamFrames(self: *const SentPacket) []const StreamFrameInfo {
+        assert(self.stream_frame_count <= MAX_STREAM_FRAMES_PER_PACKET);
         return self.stream_frames[0..self.stream_frame_count];
     }
 };
@@ -217,6 +233,7 @@ pub const SentQueue = struct {
     }
 
     pub fn append(self: *SentQueue, allocator: Allocator, pkt: *SentPacket) !void {
+        assert(self.head <= self.entries.items.len);
         if (self.head > 0 and self.head * 2 >= self.entries.items.len) {
             const rest = self.entries.items[self.head..];
             std.mem.copyForwards(Entry, self.entries.items[0..rest.len], rest);
@@ -233,16 +250,20 @@ pub const SentQueue = struct {
             try self.entries.insert(allocator, at, .{ .pn = pkt.pn, .pkt = pkt });
         }
         self.live += 1;
+        assert(self.live <= self.entries.items.len - self.head);
     }
 
     /// Index of the first entry at or past `head` whose number is at least `pn`.
     fn lowerBound(self: *const SentQueue, pn: u64) usize {
         var lo = self.head;
         var hi = self.entries.items.len;
+        assert(lo <= hi);
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (self.entries.items[mid].pn < pn) lo = mid + 1 else hi = mid;
         }
+        assert(lo >= self.head);
+        assert(lo <= self.entries.items.len);
         return lo;
     }
 
@@ -259,10 +280,16 @@ pub const SentQueue = struct {
     /// walk by index can remove as it goes.
     fn takeAt(self: *SentQueue, i: usize) *SentPacket {
         const items = self.entries.items;
+        assert(i >= self.head);
+        assert(i < items.len);
+        assert(self.live > 0);
         const pkt = items[i].pkt.?;
+        assert(pkt.pn == items[i].pn);
         items[i].pkt = null;
         self.live -= 1;
         while (self.head < items.len and items[self.head].pkt == null) self.head += 1;
+        // Nothing left means the front has passed every hole.
+        if (self.live == 0) assert(self.head == items.len);
         return pkt;
     }
 
@@ -313,6 +340,7 @@ pub const AckResult = struct {
         if (self.owner) |t| {
             for (self.acked.constSlice()) |pkt| t.pool.destroy(pkt);
             for (self.lost.constSlice()) |pkt| t.pool.destroy(pkt);
+            assert(t.live >= self.acked.count() + self.lost.count());
             t.live -= self.acked.count() + self.lost.count();
         }
         self.owner = null;
@@ -374,6 +402,7 @@ pub const SentPacketTracker = struct {
     pub fn clear(self: *SentPacketTracker) void {
         var it = self.sent_packets.iterator();
         while (it.next()) |pkt| self.pool.destroy(pkt);
+        assert(self.live >= self.sent_packets.count());
         const live = self.live - self.sent_packets.count();
         self.sent_packets.deinit(self.allocator);
         const allocator = self.allocator;
@@ -397,6 +426,7 @@ pub const SentPacketTracker = struct {
         p.* = pkt;
         try self.sent_packets.append(self.allocator, p);
         self.live += 1;
+        assert(self.live >= self.sent_packets.count());
     }
 
     pub fn onAckReceived(
@@ -410,6 +440,8 @@ pub const SentPacketTracker = struct {
         result: *AckResult,
     ) !void {
         result.reset();
+        assert(result.acked.count() == 0);
+        assert(result.lost.count() == 0);
         result.owner = self;
 
         if (self.largest_acked == null or largest_ack > self.largest_acked.?) {
@@ -443,6 +475,9 @@ pub const SentPacketTracker = struct {
             // Reserved first, so a failed append can't leave a packet in neither place.
             try result.acked.items.ensureUnusedCapacity(self.allocator, 1);
             const pkt = q.takeAt(i);
+            assert(pkt.pn >= start);
+            assert(pkt.pn <= end);
+            assert(pkt.in_flight);
             if (pkt.ack_eliciting) {
                 self.ack_eliciting_in_flight -|= 1;
             }
@@ -459,6 +494,7 @@ pub const SentPacketTracker = struct {
         result.owner = self;
         self.loss_time = null;
         const loss_delay = rtt_stats.lossDelay();
+        assert(loss_delay > 0);
         const lost_send_time = now - loss_delay;
 
         // Track earliest and latest send times of lost ack-eliciting packets
@@ -484,6 +520,7 @@ pub const SentPacketTracker = struct {
             }
             try result.lost.items.ensureUnusedCapacity(self.allocator, 1);
             result.lost.items.appendAssumeCapacity(q.takeAt(i));
+            assert(pkt.pn <= largest_acked);
             if (pkt.ack_eliciting) {
                 if (earliest_lost_time == null or pkt.time_sent < earliest_lost_time.?) {
                     earliest_lost_time = pkt.time_sent;
@@ -498,6 +535,7 @@ pub const SentPacketTracker = struct {
         // exceeds the persistent congestion threshold (RFC 9002 §7.6.2)
         if (earliest_lost_time != null and latest_lost_time != null) {
             const span = latest_lost_time.? - earliest_lost_time.?;
+            assert(span >= 0);
             if (span > rtt_stats.persistentCongestionThreshold()) {
                 result.persistent_congestion = true;
             }
@@ -565,8 +603,11 @@ pub const ReceivedPacketTracker = struct {
         // bound. Packets in the gaps we forget read as duplicates from here on.
         const tracked = self.received.getRanges();
         if (tracked.len > MAX_RECEIVED_RANGES) {
+            // One packet adds at most one range.
+            assert(tracked.len == MAX_RECEIVED_RANGES + 1);
             self.pruneAckedRanges(tracked[MAX_RECEIVED_RANGES - 1].start);
         }
+        assert(self.received.len() <= MAX_RECEIVED_RANGES);
 
         const prev_largest = self.largest_received;
         if (self.largest_received == null or pn > self.largest_received.?) {
@@ -708,6 +749,9 @@ pub const ReceivedPacketTracker = struct {
         if (recv_ranges.len == 0) return null;
 
         const first_range = recv_ranges[0];
+        // The largest received is never pruned alone: ranges go oldest first.
+        assert(first_range.end == largest);
+        assert(first_range.start <= largest);
         const first_ack_range = largest - first_range.start;
 
         const ack_delay_ns = now - self.largest_received_time;
@@ -800,7 +844,9 @@ pub const PacketHandler = struct {
             self.next_pn[idx] += 1;
             self.skip_period = @min(self.skip_period * 2, SKIP_MAX_PERIOD);
             const half = self.skip_period / 2;
+            assert(half > 0);
             self.skip_pn = self.next_pn[idx] + half + sys.randomInt(u64) % half;
+            assert(self.skip_pn > self.next_pn[idx]);
         }
         const pn = self.next_pn[idx];
         self.next_pn[idx] += 1;
@@ -880,6 +926,7 @@ pub const PacketHandler = struct {
             now,
             result,
         );
+        assert(result.owner == &self.sent[idx]);
 
         // ACK-of-ACK pruning (RFC 9000 §13.2.4): when an acked packet contained
         // our ACK frame, prune received ranges below that ACK's largest_ack
@@ -950,6 +997,7 @@ pub const PacketHandler = struct {
     /// idle or its handshake not `confirmed`).
     /// RFC 9002 §6.2.2.1: handshake spaces arm PTO even with no packets in flight.
     pub fn spacePtoDeadline(self: *const PacketHandler, tracker: SentPacketTracker, idx: usize, confirmed: bool) ?i64 {
+        assert(idx < self.sent.len);
         const is_handshake_space = (idx != @backingInt(EncLevel.application));
         // RFC 9002 6.2.1: until then the peer may lack the keys to read a
         // probe, or we the keys to read its ACK.
@@ -974,6 +1022,7 @@ pub const PacketHandler = struct {
         pto_duration = pto_duration << shift;
         const max_pto = if (idx == @backingInt(EncLevel.application)) MAX_PTO else MAX_HANDSHAKE_PTO;
         pto_duration = @min(pto_duration, max_pto);
+        assert(pto_duration <= MAX_PTO);
 
         return base_time + pto_duration;
     }

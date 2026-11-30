@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const posix = std.posix;
 const builtin = @import("builtin");
 const log = std.log.scoped(.event_loop);
@@ -34,6 +35,13 @@ const Mailbox = @import("mailbox.zig").Mailbox;
 /// of a busy server's CPU; this keeps sent times, and so RTT samples, within
 /// microseconds of the wire. A flush is a syscall, so one is followed by a read.
 const packets_per_clock_read = 16;
+
+comptime {
+    assert(packets_per_clock_read > 0);
+    // A slot holds any Initial that may open a connection.
+    assert(MAX_RECV_DATAGRAM >= connection_manager.MIN_INITIAL_DATAGRAM);
+    assert(max_recv_per_pass > 0);
+}
 const h0 = @import("h0/connection.zig");
 const http1 = @import("http1/server.zig");
 const qpack = @import("h3/qpack.zig");
@@ -897,6 +905,13 @@ const Shutdown = struct {
     /// `DrainOptions.signal_peers` off.
     const drain_quietly: u8 = 4;
 
+    comptime {
+        // Flags of one byte, or-ed together by `post`.
+        assert(stop & drain == 0);
+        assert(stop & drain_quietly == 0);
+        assert(drain & drain_quietly == 0);
+    }
+
     pending: std.atomic.Value(u8) = .init(0),
     wakeup: xev.Async,
     completion: xev.Completion = .{},
@@ -939,6 +954,7 @@ fn beginDrain(entry: *ConnEntry, now: i64) void {
 fn drainSessions(entry: *ConnEntry) void {
     const wtc = entry.wt_conn orelse return;
     for (&wtc.sessions) |*sess| {
+        // Best effort: one that cannot be told still ends with its connection.
         if (sess.occupied and sess.state == .active) wtc.drainSession(sess.session_id) catch {};
     }
 }
@@ -1240,53 +1256,130 @@ pub fn Server(comptime Handler: type) type {
             batch: ecn_socket.SendBatch,
         };
 
+        /// What `init` has opened and built by the time it puts the server
+        /// together.
+        const InitParts = struct {
+            conn_mgr: connection_manager.ConnectionManager,
+            loop: xev.Loop,
+            timer: xev.Timer,
+            shutdown: Shutdown,
+            sockfd: posix.socket_t,
+            local_addr: net.Address,
+            recv_batch: ecn_socket.RecvBatch,
+            owned_tls: ?OwnedTlsMaterial,
+            preferred: *const ?PreferredSocket,
+            http1_server: ?http1.Server,
+        };
+
         pub fn init(alloc: std.mem.Allocator, handler: *Handler, config: Config) !Self {
             if (@hasDecl(Handler, "onWsUpgrade") and config.http1 == null) return error.WebSocketNeedsHttp1;
 
             // Determine TLS config: use advanced or build from cert/key paths
             var owned_tls: ?OwnedTlsMaterial = null;
-            const tls_config: tls13.TlsConfig = if (config.tls_config) |tc| tc else blk: {
-                // Read cert files
-                const server_cert_pem = try sys.readFileAlloc(alloc, config.cert_path, 8192);
-                const server_key_pem = try sys.readFileAlloc(alloc, config.key_path, 8192);
-
-                // Parse PEM -> DER (supports certificate chains, e.g. Let's Encrypt fullchain.pem)
-                const cert_chain = try tls13.parsePemCertChain(alloc, server_cert_pem);
-
-                var key_der_buf: [4096]u8 = undefined;
-                const key_der = try tls13.parsePemPrivateKey(server_key_pem, &key_der_buf);
-                const key = try tls13.extractPrivateKey(key_der);
-                const private_key = try alloc.dupe(u8, key.bytes);
-
-                const default_alpn = [_][]const u8{"h3"};
-                const alpn = try alloc.dupe([]const u8, config.alpn orelse &default_alpn);
-
-                var ticket_key: [16]u8 = undefined;
-                sys.randomBytes(&ticket_key);
-
-                owned_tls = .{
-                    .cert_pem = server_cert_pem,
-                    .key_pem = server_key_pem,
-                    .cert_chain = cert_chain,
-                    .private_key = private_key,
-                    .alpn = alpn,
-                };
-
-                break :blk .{
-                    .cert_chain_der = cert_chain,
-                    .private_key_bytes = private_key,
-                    .private_key_algorithm = key.algorithm,
-                    .alpn = alpn,
-                    .ticket_key = ticket_key,
-                };
-            };
+            const tls_config: tls13.TlsConfig = config.tls_config orelse
+                try initTls(alloc, &config, &owned_tls);
             errdefer if (owned_tls) |*o| o.deinit(alloc);
 
             var retry_token_key: [16]u8 = if (config.retry_token_key) |k| k else undefined;
             if (config.retry_token_key == null) sys.randomBytes(&retry_token_key);
 
             const shared_reset_key = config.static_reset_key != null or config.derive_reset_key;
+            const conn_config = try initConnConfig(&config, retry_token_key, shared_reset_key);
 
+            const sockfd, const local_addr = if (config.socket) |fd| .{ fd, try boundAddress(fd) } else try openUdpSocket(config, config.port);
+            errdefer if (config.socket == null) sys.close(sockfd);
+
+            // After binding: a derived key takes the port the socket got.
+            const static_reset_key = try initResetKey(&config, &tls_config, local_addr.getPort());
+
+            // A qlog run is a diagnostic run: stamp arrivals too, so the time a
+            // datagram spent queued can be told apart from the time spent
+            // answering it. Costs a cmsg per recvmsg, so it is not on otherwise.
+            if (conn_config.qlog_dir != null) ecn_socket.enableRxTimestamps(sockfd);
+
+            // Optional second socket for preferred_address (connectionmigration)
+            const preferred: ?PreferredSocket = try initPreferred(&config);
+            errdefer if (preferred) |p| sys.close(p.sockfd);
+            var recv_batch = try ecn_socket.RecvBatch.init(alloc, MAX_RECV_DATAGRAM);
+            errdefer recv_batch.deinit(alloc);
+
+            const conn_mgr = initConnMgr(alloc, &config, tls_config, conn_config, .{
+                .retry_token = retry_token_key,
+                .static_reset = static_reset_key,
+                .shared_reset = shared_reset_key,
+            });
+
+            // Init libxev
+            const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
+            const timer_handle = try xev.Timer.init();
+            var shutdown: Shutdown = if (config.loop == null) try Shutdown.init() else undefined;
+            errdefer if (config.loop == null) shutdown.deinit();
+
+            const http1_server = try initHttp1(alloc, &config, &tls_config, local_addr.getPort());
+
+            return initState(alloc, handler, &config, &.{
+                .conn_mgr = conn_mgr,
+                .loop = loop,
+                .timer = timer_handle,
+                .shutdown = shutdown,
+                .sockfd = sockfd,
+                .local_addr = local_addr,
+                .recv_batch = recv_batch,
+                .owned_tls = owned_tls,
+                .preferred = &preferred,
+                .http1_server = http1_server,
+            });
+        }
+
+        /// The TLS config for `config`'s certificate and key files. `owned`
+        /// gets what was read and allocated for it.
+        fn initTls(
+            alloc: std.mem.Allocator,
+            config: *const Config,
+            owned: *?OwnedTlsMaterial,
+        ) !tls13.TlsConfig {
+            // Read cert files
+            const server_cert_pem = try sys.readFileAlloc(alloc, config.cert_path, 8192);
+            const server_key_pem = try sys.readFileAlloc(alloc, config.key_path, 8192);
+
+            // Parse PEM -> DER (supports certificate chains, e.g. Let's Encrypt fullchain.pem)
+            const cert_chain = try tls13.parsePemCertChain(alloc, server_cert_pem);
+
+            var key_der_buf: [4096]u8 = undefined;
+            const key_der = try tls13.parsePemPrivateKey(server_key_pem, &key_der_buf);
+            const key = try tls13.extractPrivateKey(key_der);
+            const private_key = try alloc.dupe(u8, key.bytes);
+
+            const default_alpn = [_][]const u8{"h3"};
+            const alpn = try alloc.dupe([]const u8, config.alpn orelse &default_alpn);
+
+            var ticket_key: [16]u8 = undefined;
+            sys.randomBytes(&ticket_key);
+
+            owned.* = .{
+                .cert_pem = server_cert_pem,
+                .key_pem = server_key_pem,
+                .cert_chain = cert_chain,
+                .private_key = private_key,
+                .alpn = alpn,
+            };
+
+            return .{
+                .cert_chain_der = cert_chain,
+                .private_key_bytes = private_key,
+                .private_key_algorithm = key.algorithm,
+                .alpn = alpn,
+                .ticket_key = ticket_key,
+            };
+        }
+
+        /// The connections' config, the caller's or one built from `config`,
+        /// with its QUIC-LB settings checked against what steering needs.
+        fn initConnConfig(
+            config: *const Config,
+            retry_token_key: [16]u8,
+            shared_reset_key: bool,
+        ) !connection.ConnectionConfig {
             // Connection config
             var conn_config: connection.ConnectionConfig = if (config.conn_config) |cc| cc else blk: {
                 var cc: connection.ConnectionConfig = .{
@@ -1306,48 +1399,53 @@ pub fn Server(comptime Handler: type) type {
             if (conn_config.quic_lb) |*lb| try quic_lb.validate(lb);
             if (config.foreign_datagram != null and conn_config.quic_lb == null) return error.ForeignDatagramNeedsQuicLb;
             if (config.moved_cids != null and (config.foreign_datagram == null or !shared_reset_key)) return error.MovedCidsNeedsSteering;
+            return conn_config;
+        }
 
-            const sockfd, const local_addr = if (config.socket) |fd| .{ fd, try boundAddress(fd) } else try openUdpSocket(config, config.port);
-            errdefer if (config.socket == null) sys.close(sockfd);
-
-            // After binding: a derived key takes the port the socket got.
-            const static_reset_key: [16]u8 = config.static_reset_key orelse if (config.derive_reset_key) blk: {
+        /// The stateless reset key: the caller's, one derived from the
+        /// private key and `bound_port`, or a random one.
+        fn initResetKey(
+            config: *const Config,
+            tls_config: *const tls13.TlsConfig,
+            bound_port: u16,
+        ) ![16]u8 {
+            if (config.static_reset_key) |k| return k;
+            if (config.derive_reset_key) {
                 const pk = if (tls_config.certs.len > 0) tls_config.certs[0].cert.private_key_bytes else tls_config.private_key_bytes;
                 if (pk.len == 0) return error.ResetKeyNeedsPrivateKey;
-                break :blk stateless_reset.deriveKey(pk, local_addr.getPort());
-            } else blk: {
-                var k: [16]u8 = undefined;
-                sys.randomBytes(&k);
-                break :blk k;
+                return stateless_reset.deriveKey(pk, bound_port);
+            }
+            var k: [16]u8 = undefined;
+            sys.randomBytes(&k);
+            return k;
+        }
+
+        fn initPreferred(config: *const Config) !?PreferredSocket {
+            const pp = config.preferred_port orelse return null;
+            const pfd, const paddr = try openUdpSocket(config.*, pp);
+            return .{
+                .sockfd = pfd,
+                .local_addr = connection.sockaddrToStorage(&paddr.any),
+                .port = pp,
+                .file = xev.File.initFd(pfd),
+                .poll_completion = .{},
+                .batch = ecn_socket.SendBatch.init(pfd),
             };
+        }
 
-            // A qlog run is a diagnostic run: stamp arrivals too, so the time a
-            // datagram spent queued can be told apart from the time spent
-            // answering it. Costs a cmsg per recvmsg, so it is not on otherwise.
-            if (conn_config.qlog_dir != null) ecn_socket.enableRxTimestamps(sockfd);
-
-            // Optional second socket for preferred_address (connectionmigration)
-            const preferred: ?PreferredSocket = if (config.preferred_port) |pp| blk: {
-                const pfd, const paddr = try openUdpSocket(config, pp);
-                break :blk .{
-                    .sockfd = pfd,
-                    .local_addr = connection.sockaddrToStorage(&paddr.any),
-                    .port = pp,
-                    .file = xev.File.initFd(pfd),
-                    .poll_completion = .{},
-                    .batch = ecn_socket.SendBatch.init(pfd),
-                };
-            } else null;
-            errdefer if (preferred) |p| sys.close(p.sockfd);
-            var recv_batch = try ecn_socket.RecvBatch.init(alloc, MAX_RECV_DATAGRAM);
-            errdefer recv_batch.deinit(alloc);
-
+        fn initConnMgr(
+            alloc: std.mem.Allocator,
+            config: *const Config,
+            tls_config: tls13.TlsConfig,
+            conn_config: connection.ConnectionConfig,
+            keys: struct { retry_token: [16]u8, static_reset: [16]u8, shared_reset: bool },
+        ) connection_manager.ConnectionManager {
             var conn_mgr = connection_manager.ConnectionManager.init(
                 alloc,
                 tls_config,
                 conn_config,
-                retry_token_key,
-                static_reset_key,
+                keys.retry_token,
+                keys.static_reset,
             );
             conn_mgr.require_retry = config.require_retry;
             conn_mgr.retry_threshold = config.retry_threshold;
@@ -1360,42 +1458,48 @@ pub fn Server(comptime Handler: type) type {
             conn_mgr.moved = config.moved_cids;
             conn_mgr.can_hand_over = config.moved_cids != null and @hasDecl(Handler, "onHandover");
             conn_mgr.next_entry_id = config.id_base + 1;
-            conn_mgr.reset_unknown = !(config.reuse_port and shared_reset_key and config.foreign_datagram == null);
+            conn_mgr.reset_unknown = !(config.reuse_port and keys.shared_reset and config.foreign_datagram == null);
+            return conn_mgr;
+        }
 
-            // Init libxev
-            const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
-            const file_handle = xev.File.initFd(sockfd);
-            const timer_handle = try xev.Timer.init();
-            var shutdown: Shutdown = if (config.loop == null) try Shutdown.init() else undefined;
-            errdefer if (config.loop == null) shutdown.deinit();
-
-            const http1_server: ?http1.Server = if (config.http1) |h1cfg|
-                try http1.Server.init(alloc, h1cfg, .{
-                    .address = config.address,
-                    .ipv6 = config.ipv6,
-                    .quic_port = local_addr.getPort(), // the kernel's pick for port 0
-                    .reuse_port = config.reuse_port,
-                    .certs = .{
-                        .entries = tls_config.certs,
-                        .single = .{
-                            .cert_chain_der = tls_config.cert_chain_der,
-                            .private_key_bytes = tls_config.private_key_bytes,
-                            .private_key_algorithm = tls_config.private_key_algorithm,
-                        },
-                        .client_auth = tls_config.client_auth,
+        fn initHttp1(
+            alloc: std.mem.Allocator,
+            config: *const Config,
+            tls_config: *const tls13.TlsConfig,
+            quic_port: u16,
+        ) !?http1.Server {
+            const h1cfg = config.http1 orelse return null;
+            return try http1.Server.init(alloc, h1cfg, .{
+                .address = config.address,
+                .ipv6 = config.ipv6,
+                .quic_port = quic_port, // the kernel's pick for port 0
+                .reuse_port = config.reuse_port,
+                .certs = .{
+                    .entries = tls_config.certs,
+                    .single = .{
+                        .cert_chain_der = tls_config.cert_chain_der,
+                        .private_key_bytes = tls_config.private_key_bytes,
+                        .private_key_algorithm = tls_config.private_key_algorithm,
                     },
-                })
-            else
-                null;
+                    .client_auth = tls_config.client_auth,
+                },
+            });
+        }
 
+        fn initState(
+            alloc: std.mem.Allocator,
+            handler: *Handler,
+            config: *const Config,
+            parts: *const InitParts,
+        ) !Self {
             return .{
                 .allocator = alloc,
                 .handler = handler,
-                .conn_mgr = conn_mgr,
-                .own_loop = loop,
+                .conn_mgr = parts.conn_mgr,
+                .own_loop = parts.loop,
                 .shared_loop = config.loop,
-                .file = file_handle,
-                .timer = timer_handle,
+                .file = xev.File.initFd(parts.sockfd),
+                .timer = parts.timer,
                 .poll_completion = .{},
                 .timer_completion = .{},
                 .timer_cancel_completion = .{},
@@ -1410,17 +1514,17 @@ pub fn Server(comptime Handler: type) type {
                 .quic_poll_ids = .empty,
                 .halted = false,
                 .cancel_completions = .{ .{}, .{}, .{}, .{} },
-                .shutdown = shutdown,
-                .sockfd = sockfd,
-                .local_addr = connection.sockaddrToStorage(&local_addr.any),
-                .batch = ecn_socket.SendBatch.init(sockfd),
-                .recv_batch = recv_batch,
+                .shutdown = parts.shutdown,
+                .sockfd = parts.sockfd,
+                .local_addr = connection.sockaddrToStorage(&parts.local_addr.any),
+                .batch = ecn_socket.SendBatch.init(parts.sockfd),
+                .recv_batch = parts.recv_batch,
                 .qpack_scratch = undefined,
                 .qpack_headers = undefined,
                 .out_buf = undefined,
-                .owned_tls = owned_tls,
-                .preferred = preferred,
-                .http1_server = http1_server,
+                .owned_tls = parts.owned_tls,
+                .preferred = parts.preferred.*,
+                .http1_server = parts.http1_server,
                 .mailbox = if (comptime takes_heads) try Mailbox.init() else {},
                 .min_body_rate = config.min_body_rate,
                 .stall_timeout_ms = config.stall_timeout_ms,
@@ -1584,7 +1688,7 @@ pub fn Server(comptime Handler: type) type {
                 const conn = entry.conn;
                 if (conn.isClosed()) continue;
                 const batch = self.batchForConn(conn);
-                var send_count: usize = 0;
+                var send_count: u32 = 0;
                 conn.beginBurst();
                 defer conn.endBurst();
                 while (send_count < 1000) : (send_count += 1) {
@@ -1880,7 +1984,7 @@ pub fn Server(comptime Handler: type) type {
         ) xev.CallbackAction {
             const self = self_opt orelse return .disarm;
             self.wake_armed = false;
-            _ = r catch return .disarm;
+            _ = r catch return .disarm; // cancelled or failed: no pass is due
             if (self.halted) return .disarm;
             self.service();
             return .disarm;
@@ -1906,7 +2010,9 @@ pub fn Server(comptime Handler: type) type {
                     conn.state == .closing or conn.state == .draining) continue;
                 // Its requests' streams stay on this server: they end here.
                 self.dropStreams(entry.id);
+                assert(entry.mgr != null);
                 mgr.detach(entry, h.to);
+                assert(entry.mgr == null);
                 if (comptime @hasDecl(Handler, "onHandover")) self.handler.onHandover(.{ .entry = entry, .moved = mgr.moved.? });
             }
         }
@@ -1934,6 +2040,7 @@ pub fn Server(comptime Handler: type) type {
             if (!std.mem.eql(u8, &conn.static_reset_key, &self.conn_mgr.static_reset_key)) return error.ResetKeyMismatch;
             try self.conn_mgr.adopt(entry);
             errdefer unreachable; // adopted: nothing below fails
+            assert(entry.mgr == &self.conn_mgr);
             _ = conn.rotateLocalCids(self.conn_mgr.conn_config.quic_lb);
             self.conn_mgr.syncCids(entry);
 
@@ -1999,7 +2106,7 @@ pub fn Server(comptime Handler: type) type {
             // Before the result: a cancelled watch gets its error on some
             // backends, and rearming it would put the watch back.
             if (self.halted) return halted_poll_action;
-            _ = r catch return .rearm;
+            _ = r catch return .rearm; // a failed poll: keep watching the socket
             const began = sys.nanoTimestamp();
             self.in_callback = true;
 
@@ -2007,7 +2114,7 @@ pub fn Server(comptime Handler: type) type {
             // Loop to catch packets that arrive during processing (critical for
             // edge-triggered I/O where we'd otherwise miss them until the next
             // timer fires, causing ~30ms latency spikes).
-            var iterations: usize = 0;
+            var iterations: u32 = 0;
             while (iterations < 4) : (iterations += 1) {
                 const received = self.recvAllPackets();
                 self.processConnections();
@@ -2039,7 +2146,7 @@ pub fn Server(comptime Handler: type) type {
             _: *xev.Completion,
             r: xev.Timer.RunError!void,
         ) xev.CallbackAction {
-            _ = r catch return .disarm;
+            _ = r catch return .disarm; // cancelled or failed: no pass is due
             const self = self_opt orelse return .disarm;
             self.timer_armed = false;
             if (self.halted) return .disarm;
@@ -2205,6 +2312,7 @@ pub fn Server(comptime Handler: type) type {
             var i: usize = 0;
             while (i < list.items.len) : (i += 1) {
                 const entry = list.items[i];
+                assert(entry.mgr != null);
                 self.examined += 1;
                 // Due timers alone are tickAndSend's; events need a packet or the app.
                 if (!all and !entry.needs_visit and !entry.needs_poll) continue;
@@ -2260,6 +2368,7 @@ pub fn Server(comptime Handler: type) type {
 
             // Parse WT quarter_stream_id prefix inline
             var reader: std.Io.Reader = .fixed(data);
+            // A datagram too short to name its session is dropped.
             const quarter_id = packet.readVarInt(&reader) catch return;
             const session_id = quarter_id * 4;
 
@@ -2273,6 +2382,7 @@ pub fn Server(comptime Handler: type) type {
         }
 
         fn initProtocol(self: *Self, entry: *ConnEntry) void {
+            assert(!entry.h3_initialized);
             self.buildLayers(entry) catch |err| return self.setupFailed(entry, err);
 
             entry.wake_fn = wakeFromEntry;
@@ -2384,7 +2494,7 @@ pub fn Server(comptime Handler: type) type {
                     const dg_event = wtc.pollDatagrams() orelse break;
                     switch (dg_event) {
                         .datagram => |dg| self.handler.onDatagram(&session, dg.session_id, dg.data),
-                        else => unreachable,
+                        else => unreachable, // pollDatagrams yields nothing else
                     }
                 }
             }
@@ -2393,63 +2503,66 @@ pub fn Server(comptime Handler: type) type {
             while (!entry.handing_over) {
                 const event = wtc.poll() catch break;
                 if (event == null) break;
+                self.pollWtEventsDispatch(&session, &event.?);
+            }
+        }
 
-                switch (event.?) {
-                    .connect_request => |req| {
-                        self.dispatchConnectRequest(&session, req.session_id, req.path, req.headers);
-                    },
-                    .session_ready => |sr| {
-                        self.dispatchSessionReady(&session, sr.session_id, sr.headers);
-                    },
-                    .stream_data => |sd| {
-                        self.dispatchStreamData(&session, sd.stream_id, sd.data, sd.fin);
-                        if (sd.data.len > 0) self.allocator.free(sd.data);
-                    },
-                    .datagram => |dg| {
-                        if (@hasDecl(Handler, "onDatagram")) {
-                            self.handler.onDatagram(&session, dg.session_id, dg.data);
-                        }
-                    },
-                    .session_closed => |cls| {
-                        self.dispatchSessionClosed(&session, cls.session_id, cls.error_code, cls.reason, cls.abrupt);
-                    },
-                    .session_draining => |sd| {
-                        if (@hasDecl(Handler, "onSessionDraining")) {
-                            self.handler.onSessionDraining(&session, sd.session_id);
-                        }
-                    },
-                    .bidi_stream => |bs| {
-                        if (@hasDecl(Handler, "onBidiStream")) {
-                            self.handler.onBidiStream(&session, bs.session_id, bs.stream_id);
-                        }
-                    },
-                    .uni_stream => |us| {
-                        if (@hasDecl(Handler, "onUniStream")) {
-                            self.handler.onUniStream(&session, us.session_id, us.stream_id);
-                        }
-                    },
-                    .stream_reset => |rst| {
-                        if (@hasDecl(Handler, "onStreamReset")) {
-                            self.handler.onStreamReset(&session, rst.session_id, rst.stream_id, rst.error_code);
-                        }
-                    },
-                    .stream_stop_sending => |ss| {
-                        if (@hasDecl(Handler, "onStopSending")) {
-                            self.handler.onStopSending(&session, ss.session_id, ss.stream_id, ss.error_code);
-                        }
-                    },
-                    .writable => |w| {
-                        if (w.stream_id) |sid| if (self.streamWritable(&session, sid)) continue;
-                        if (@hasDecl(Handler, "onWritable")) {
-                            self.handler.onWritable(&session, w.session_id, w.stream_id);
-                        }
-                    },
-                    .session_rejected => {},
-                    .request => |req| self.dispatchRequest(&session, req.stream_id, req.headers),
-                    .request_data => |d| self.dispatchRequestData(&session, d.stream_id, d.data),
-                    .request_end => |sid| self.dispatchRequestEnd(&session, sid),
-                    .request_cancelled => |rc| self.dispatchRequestCancelled(&session, rc.stream_id, rc.error_code),
-                }
+        fn pollWtEventsDispatch(self: *Self, session: *Session, event: *const wt.WtEvent) void {
+            switch (event.*) {
+                .connect_request => |req| {
+                    self.dispatchConnectRequest(session, req.session_id, req.path, req.headers);
+                },
+                .session_ready => |sr| {
+                    self.dispatchSessionReady(session, sr.session_id, sr.headers);
+                },
+                .stream_data => |sd| {
+                    self.dispatchStreamData(session, sd.stream_id, sd.data, sd.fin);
+                    if (sd.data.len > 0) self.allocator.free(sd.data);
+                },
+                .datagram => |dg| {
+                    if (@hasDecl(Handler, "onDatagram")) {
+                        self.handler.onDatagram(session, dg.session_id, dg.data);
+                    }
+                },
+                .session_closed => |cls| {
+                    self.dispatchSessionClosed(session, cls.session_id, cls.error_code, cls.reason, cls.abrupt);
+                },
+                .session_draining => |sd| {
+                    if (@hasDecl(Handler, "onSessionDraining")) {
+                        self.handler.onSessionDraining(session, sd.session_id);
+                    }
+                },
+                .bidi_stream => |bs| {
+                    if (@hasDecl(Handler, "onBidiStream")) {
+                        self.handler.onBidiStream(session, bs.session_id, bs.stream_id);
+                    }
+                },
+                .uni_stream => |us| {
+                    if (@hasDecl(Handler, "onUniStream")) {
+                        self.handler.onUniStream(session, us.session_id, us.stream_id);
+                    }
+                },
+                .stream_reset => |rst| {
+                    if (@hasDecl(Handler, "onStreamReset")) {
+                        self.handler.onStreamReset(session, rst.session_id, rst.stream_id, rst.error_code);
+                    }
+                },
+                .stream_stop_sending => |ss| {
+                    if (@hasDecl(Handler, "onStopSending")) {
+                        self.handler.onStopSending(session, ss.session_id, ss.stream_id, ss.error_code);
+                    }
+                },
+                .writable => |w| {
+                    if (w.stream_id) |sid| if (self.streamWritable(session, sid)) return;
+                    if (@hasDecl(Handler, "onWritable")) {
+                        self.handler.onWritable(session, w.session_id, w.stream_id);
+                    }
+                },
+                .session_rejected => {},
+                .request => |req| self.dispatchRequest(session, req.stream_id, req.headers),
+                .request_data => |d| self.dispatchRequestData(session, d.stream_id, d.data),
+                .request_end => |sid| self.dispatchRequestEnd(session, sid),
+                .request_cancelled => |rc| self.dispatchRequestCancelled(session, rc.stream_id, rc.error_code),
             }
         }
 
@@ -2566,6 +2679,9 @@ pub fn Server(comptime Handler: type) type {
                     n += 1;
                 }
                 if (framing == .length) {
+                    assert(n < fields.len); // the loop above left it a slot
+                    const max_length = std.math.maxInt(@TypeOf(framing.length));
+                    comptime assert(std.fmt.count("{d}", .{max_length}) <= length_text.len);
                     fields[n] = .{ .name = "content-length", .value = std.fmt.bufPrint(&length_text, "{d}", .{framing.length}) catch unreachable };
                     n += 1;
                 }
@@ -2576,6 +2692,7 @@ pub fn Server(comptime Handler: type) type {
                 const self = of(ptr);
                 self.session.sendResponseData(self.stream_id, data) catch return error.Closed;
                 if ((self.session.streamBufferedBytes(self.stream_id) orelse 0) >= writable_mark) {
+                    // Unasked, the stall timeout ends it instead: see `sweepStreams`.
                     self.session.notifyWritable(0, self.stream_id, writable_mark) catch {};
                     if (self.stalled_ms == null) self.stalled_ms = nowMs();
                 }
@@ -2583,6 +2700,7 @@ pub fn Server(comptime Handler: type) type {
 
             fn end(ptr: *anyopaque) void {
                 const self = of(ptr);
+                // Fails once the stream is gone; the exchange is over either way.
                 self.session.finishResponse(self.stream_id, null) catch {};
                 self.release();
             }
@@ -2615,6 +2733,7 @@ pub fn Server(comptime Handler: type) type {
                 if (std.mem.eql(u8, h.name, ":path")) path = h.value;
                 first = i + 1;
             }
+            assert(first <= headers.len);
             if (method.len == 0 or path.len == 0) return session.resetRequest(stream_id, @backingInt(h3.H3Error.message_error));
             const st = self.allocator.create(H3Stream) catch return session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
             st.* = .{
@@ -2685,6 +2804,7 @@ pub fn Server(comptime Handler: type) type {
                     break;
                 }
             }
+            assert(n <= doomed.len);
             for (doomed[0..n]) |d| {
                 d.st.session.resetRequest(d.st.stream_id, @backingInt(d.code));
                 d.st.hearGone();
@@ -2699,7 +2819,9 @@ pub fn Server(comptime Handler: type) type {
                 const st = while (it.next()) |e| {
                     if (e.key_ptr.conn == conn) break e.value_ptr.*;
                 } else return;
+                const before = self.h3_streams.count();
                 st.hearGone();
+                assert(self.h3_streams.count() < before); // or this would not end
             }
         }
 
@@ -2777,6 +2899,7 @@ pub fn Server(comptime Handler: type) type {
                     .data => |d| {
                         if (comptime takes_heads or @hasDecl(Handler, "onData")) {
                             var body_buf: [8192]u8 = undefined;
+                            // Each turn takes buffered bytes, and ends once none are left.
                             while (true) {
                                 const n = h3c.recvBody(&body_buf);
                                 if (n == 0) break;
@@ -2851,6 +2974,7 @@ pub fn Server(comptime Handler: type) type {
             // withholding flow-control credit — until the peer sends again.
             const ids = &self.quic_poll_ids;
             ids.clearRetainingCapacity();
+            // Out of memory: what is readable stays so for the next poll.
             ids.ensureTotalCapacity(self.allocator, conn.streams.streams.count() + conn.streams.recv_streams.count()) catch return;
             var key_it = conn.streams.streams.keyIterator();
             while (key_it.next()) |k| ids.appendAssumeCapacity(k.*);
@@ -2919,6 +3043,9 @@ pub fn Server(comptime Handler: type) type {
             return @min(asked, self.wake_at orelse asked);
         }
 
+        /// The send clock of one pass; see `tickAndSend`.
+        const SendClock = struct { now_ns: i64, uses: u64 = 1 };
+
         fn tickAndSend(self: *Self) void {
             // What was written before this point goes out below.
             self.written_in_pass = false;
@@ -2928,8 +3055,7 @@ pub fn Server(comptime Handler: type) type {
             self.sweepStreams(pass_now_ns);
             // Send times share a read across connections too, refreshed every
             // `packets_per_clock_read` packets or connections with nothing to send.
-            var now_ns: i64 = pass_now_ns;
-            var clock_uses: usize = 1;
+            var clock: SendClock = .{ .now_ns = pass_now_ns };
             const all = self.visitsAll();
             if (!all) {
                 self.conn_mgr.queueDue(pass_now_ns);
@@ -2949,63 +3075,88 @@ pub fn Server(comptime Handler: type) type {
                     i += 1;
                     continue;
                 }
-
-                // fireTimers calls onTimeout() again while one of its deadlines
-                // has passed, to fire ALL expired PTO deadlines.
-                // quic-go fires PTO for each space independently; without this loop,
-                // we only fire the earliest space per tick, requiring separate timer
-                // events for each space. Under burst loss, coalescing all PTO fires
-                // sends more diverse packets in one burst.
-                // Only when a deadline has actually passed, or the connection is
-                // waiting to close once its streams drain: `close_when_idle` has
-                // no deadline of its own and relies on being looked at each pass.
-                // Otherwise onTimeout does nothing, and reaching it costs a call
-                // and a clock read for every connection on every pass.
-                if (due or entry.conn.close_when_idle) {
-                    _ = entry.conn.fireTimers() catch 0;
-                    now_ns = sys.nanoTimestamp();
-                }
-                if (entry.conn.isClosed()) {
-                    var session = Session{ .entry = entry };
-                    self.endConnection(&session);
-                    self.conn_mgr.removeConnection(entry);
-                    continue;
-                }
-
-                const conn = entry.conn;
-                if (entry.drain_goaway_due != null) sendDrainGoaway(entry, pass_now_ns);
-                if (entry.h3_conn) |h| if (h.shutdown_state != .active) advanceDrain(entry, pass_now_ns);
-                if (self.wt_settings.close_after_sessions) if (entry.wt_conn) |wtc| wtc.closeIfUnused();
-                const batch = self.batchForConn(conn);
-                const max_burst_packets = 1000;
-                var send_count: usize = 0;
-                conn.beginBurst();
-                defer conn.endBurst();
-                while (send_count < max_burst_packets) : (send_count += 1) {
-                    const buf = batch.reserve();
-                    // An empty batch mid-burst was just flushed, and the syscall took time.
-                    if (clock_uses % packets_per_clock_read == 0 or (send_count > 0 and batch.count == 0)) now_ns = sys.nanoTimestamp();
-                    clock_uses += 1;
-                    const bytes_written = conn.sendAt(buf, now_ns) catch break;
-                    if (bytes_written == 0) break;
-                    const send_addr = conn.peerAddress();
-                    batch.commit(
-                        bytes_written,
-                        @ptrCast(send_addr),
-                        connection.sockaddrLen(send_addr),
-                        conn.getEcnMark(),
-                    );
-                }
-
-                self.conn_mgr.setDeadline(entry, entryDeadline(entry, now_ns));
-                // close_when_idle waits on its streams with no deadline: keep looking.
-                entry.needs_visit = conn.close_when_idle;
-                i += 1;
+                // One that closed is removed, and another has its slot.
+                if (self.tickAndSendEntry(entry, due, pass_now_ns, &clock)) i += 1;
             }
             self.conn_mgr.settleVisits();
 
             self.batch.flush();
             if (self.preferred) |*p| p.batch.flush();
+        }
+
+        /// One entry's turn in `tickAndSend`: its timers if `due`, then what
+        /// it has to send. False when it had closed and was removed.
+        fn tickAndSendEntry(
+            self: *Self,
+            entry: *ConnEntry,
+            due: bool,
+            pass_now_ns: i64,
+            clock: *SendClock,
+        ) bool {
+            assert(entry.mgr != null);
+            // fireTimers calls onTimeout() again while one of its deadlines
+            // has passed, to fire ALL expired PTO deadlines.
+            // quic-go fires PTO for each space independently; without this loop,
+            // we only fire the earliest space per tick, requiring separate timer
+            // events for each space. Under burst loss, coalescing all PTO fires
+            // sends more diverse packets in one burst.
+            // Only when a deadline has actually passed, or the connection is
+            // waiting to close once its streams drain: `close_when_idle` has
+            // no deadline of its own and relies on being looked at each pass.
+            // Otherwise onTimeout does nothing, and reaching it costs a call
+            // and a clock read for every connection on every pass.
+            if (due or entry.conn.close_when_idle) {
+                // Only loss detection can fail there, and no handler waits on it.
+                _ = entry.conn.fireTimers() catch 0;
+                clock.now_ns = sys.nanoTimestamp();
+            }
+            if (entry.conn.isClosed()) {
+                var session = Session{ .entry = entry };
+                self.endConnection(&session);
+                self.conn_mgr.removeConnection(entry);
+                assert(entry.mgr == null);
+                return false;
+            }
+
+            const conn = entry.conn;
+            if (entry.drain_goaway_due != null) sendDrainGoaway(entry, pass_now_ns);
+            if (entry.h3_conn) |h| if (h.shutdown_state != .active) advanceDrain(entry, pass_now_ns);
+            if (self.wt_settings.close_after_sessions) if (entry.wt_conn) |wtc| wtc.closeIfUnused();
+            const batch = self.batchForConn(conn);
+            conn.beginBurst();
+            defer conn.endBurst();
+            tickAndSendBurst(conn, batch, clock);
+
+            self.conn_mgr.setDeadline(entry, entryDeadline(entry, clock.now_ns));
+            // close_when_idle waits on its streams with no deadline: keep looking.
+            entry.needs_visit = conn.close_when_idle;
+            return true;
+        }
+
+        /// Everything `conn` has to send now, into `batch`.
+        fn tickAndSendBurst(
+            conn: *connection.Connection,
+            batch: *ecn_socket.SendBatch,
+            clock: *SendClock,
+        ) void {
+            const max_burst_packets = 1000;
+            var send_count: u32 = 0;
+            while (send_count < max_burst_packets) : (send_count += 1) {
+                const buf = batch.reserve();
+                // An empty batch mid-burst was just flushed, and the syscall took time.
+                if (clock.uses % packets_per_clock_read == 0 or (send_count > 0 and batch.count == 0)) clock.now_ns = sys.nanoTimestamp();
+                clock.uses += 1;
+                const bytes_written = conn.sendAt(buf, clock.now_ns) catch break;
+                if (bytes_written == 0) break;
+                assert(bytes_written <= buf.len);
+                const send_addr = conn.peerAddress();
+                batch.commit(
+                    bytes_written,
+                    @ptrCast(send_addr),
+                    connection.sockaddrLen(send_addr),
+                    conn.getEcnMark(),
+                );
+            }
         }
 
         fn rescheduleTimer(self: *Self) void {
@@ -3087,6 +3238,7 @@ pub fn Server(comptime Handler: type) type {
             // Rounded up: a timer short of the deadline finds nothing due and
             // is re-armed at 0 ms, polling without waiting until it comes.
             const ms: u64 = @intCast(@divFloor(delta_ns - 1, std.time.ns_per_ms) + 1);
+            assert(ms >= 1);
             return if (floor) |f| @min(ms, f) else ms;
         }
     };
@@ -3117,6 +3269,7 @@ fn openUdpSocket(config: Config, port: u16) !struct { posix.socket_t, net.Addres
     if (config.send_buffer_size) |n| try setBufferSize(fd, .send, n);
 
     try sys.bind(fd, &addr.any, addr.getOsSockLen());
+    // ECN is optional: without it the connections run unmarked.
     ecn_socket.enableEcnRecv(fd) catch {};
     ecn_socket.setDontFragment(fd);
     return .{ fd, try boundAddress(fd) }; // port 0 is the kernel's pick
@@ -3132,6 +3285,7 @@ fn setBufferSize(fd: posix.socket_t, comptime which: enum { recv, send }, n: u32
     try sys.setsockopt(fd, posix.SOL.SOCKET, opt, std.mem.asBytes(&v));
     if (builtin.target.os.tag != .linux or bufferSize(fd, opt) >= n) return;
     const force: u32 = if (which == .recv) 33 else 32; // SO_RCVBUFFORCE, SO_SNDBUFFORCE
+    // Refused without CAP_NET_ADMIN: the warning below then says what was granted.
     posix.setsockopt(fd, posix.SOL.SOCKET, force, std.mem.asBytes(&v)) catch {};
     const got = bufferSize(fd, opt);
     // Linux reports twice what it grants: half of it is bookkeeping.
@@ -3710,72 +3864,20 @@ pub fn Client(comptime Handler: type) type {
             // Build TLS config
             var owned_alpn: ?[][]const u8 = null;
             var owned_ca: ?*Certificate.Bundle = null;
-            const tls_config: tls13.TlsConfig = if (config.tls_config) |tc| tc else blk: {
-                const alpn = try alloc.alloc([]const u8, @max(config.alpns.len, 1));
-                owned_alpn = alpn;
-                if (config.alpns.len > 0) {
-                    @memcpy(alpn, config.alpns);
-                } else alpn[0] = if (config.alpn) |a| a else switch (Handler.protocol) {
-                    .h3, .webtransport => "h3",
-                    .quic, .h0 => "h3", // default; override via config.alpn for custom protocols
-                };
+            const tls_config: tls13.TlsConfig = config.tls_config orelse
+                try initTls(alloc, &config, &owned_alpn, &owned_ca);
 
-                var anchors: ?*const Certificate.Bundle = null;
-                var pins: ?[]const [32]u8 = null;
-                if (!config.skip_cert_verify) switch (config.ca) {
-                    .system => anchors = try ca_bundle.system(),
-                    .file => |path| {
-                        // On the heap: init() returns by value, so a bundle
-                        // stored in the client would move out from under
-                        // this pointer.
-                        const b = try alloc.create(Certificate.Bundle);
-                        errdefer alloc.destroy(b);
-                        b.* = try ca_bundle.loadFile(alloc, path);
-                        owned_ca = b;
-                        anchors = b;
-                    },
-                    .pinned_hashes => |h| pins = h,
-                };
-
-                break :blk .{
-                    .cert_chain_der = &.{},
-                    .private_key_bytes = &.{},
-                    .alpn = alpn,
-                    .server_name = config.server_name,
-                    .skip_cert_verify = config.skip_cert_verify,
-                    .cert_hashes = pins,
-                    .ca_bundle = anchors,
-                };
-            };
-
-            // Connection config
-            const conn_config: connection.ConnectionConfig = if (config.conn_config) |cc| cc else cc_blk: {
-                var cc: connection.ConnectionConfig = .{};
-                if (Handler.protocol == .webtransport or Handler.protocol == .quic) {
-                    cc.max_datagram_frame_size = config.max_datagram_frame_size;
-                }
-                break :cc_blk cc;
-            };
-
-            // Heap-allocate for pointer stability, then build in place: the
-            // by-value connect() would stage all ~137 KB on the stack first.
             errdefer if (owned_alpn) |a| alloc.free(a);
             errdefer if (owned_ca) |b| {
                 b.deinit(alloc);
                 alloc.destroy(b);
             };
 
-            const conn_ptr = try alloc.create(connection.Connection);
-            errdefer alloc.destroy(conn_ptr);
-            try connection.connectInto(
-                conn_ptr,
-                alloc,
-                config.server_name,
-                conn_config,
-                tls_config,
-                null,
-            );
-            errdefer conn_ptr.deinit();
+            const conn_ptr = try initConnection(alloc, &config, tls_config);
+            errdefer {
+                conn_ptr.deinit();
+                alloc.destroy(conn_ptr);
+            }
 
             // Resolve remote address
             const remote_addr = if (config.ipv6) blk: {
@@ -3793,22 +3895,130 @@ pub fn Client(comptime Handler: type) type {
                 try net.Address.parseIp4("0.0.0.0", 0);
             const sockfd = try bindUdp(local_addr, .{});
             errdefer sys.close(sockfd);
+            // ECN is optional: without it the connection runs unmarked.
             ecn_socket.enableEcnRecv(sockfd) catch {};
             ecn_socket.setDontFragment(sockfd);
 
             // Init libxev
             const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
-            const file_handle = xev.File.initFd(sockfd);
             const timer_handle = try xev.Timer.init();
             const shutdown: Shutdown = if (config.loop == null) try Shutdown.init() else undefined;
 
+            return initState(alloc, handler, &config, &.{
+                .loop = loop,
+                .timer = timer_handle,
+                .shutdown = shutdown,
+                .sockfd = sockfd,
+                .local_addr = local_addr,
+                .conn = conn_ptr,
+                .remote_addr = remote_addr,
+                .owned_alpn = owned_alpn,
+                .owned_ca = owned_ca,
+            });
+        }
+
+        /// The TLS config `config` describes. `owned_alpn` and `owned_ca` get
+        /// what was allocated for it, as soon as it is.
+        fn initTls(
+            alloc: std.mem.Allocator,
+            config: *const ClientConfig,
+            owned_alpn: *?[][]const u8,
+            owned_ca: *?*Certificate.Bundle,
+        ) !tls13.TlsConfig {
+            const alpn = try alloc.alloc([]const u8, @max(config.alpns.len, 1));
+            owned_alpn.* = alpn;
+            if (config.alpns.len > 0) {
+                @memcpy(alpn, config.alpns);
+            } else alpn[0] = if (config.alpn) |a| a else switch (Handler.protocol) {
+                .h3, .webtransport => "h3",
+                .quic, .h0 => "h3", // default; override via config.alpn for custom protocols
+            };
+
+            var anchors: ?*const Certificate.Bundle = null;
+            var pins: ?[]const [32]u8 = null;
+            if (!config.skip_cert_verify) switch (config.ca) {
+                .system => anchors = try ca_bundle.system(),
+                .file => |path| {
+                    // On the heap: init() returns by value, so a bundle
+                    // stored in the client would move out from under
+                    // this pointer.
+                    const b = try alloc.create(Certificate.Bundle);
+                    errdefer alloc.destroy(b);
+                    b.* = try ca_bundle.loadFile(alloc, path);
+                    owned_ca.* = b;
+                    anchors = b;
+                },
+                .pinned_hashes => |h| pins = h,
+            };
+
+            return .{
+                .cert_chain_der = &.{},
+                .private_key_bytes = &.{},
+                .alpn = alpn,
+                .server_name = config.server_name,
+                .skip_cert_verify = config.skip_cert_verify,
+                .cert_hashes = pins,
+                .ca_bundle = anchors,
+            };
+        }
+
+        /// The client's connection, on the heap and built in place.
+        fn initConnection(
+            alloc: std.mem.Allocator,
+            config: *const ClientConfig,
+            tls_config: tls13.TlsConfig,
+        ) !*connection.Connection {
+            // Connection config
+            const conn_config: connection.ConnectionConfig = if (config.conn_config) |cc| cc else cc_blk: {
+                var cc: connection.ConnectionConfig = .{};
+                if (Handler.protocol == .webtransport or Handler.protocol == .quic) {
+                    cc.max_datagram_frame_size = config.max_datagram_frame_size;
+                }
+                break :cc_blk cc;
+            };
+
+            // Heap-allocate for pointer stability, then build in place: the
+            // by-value connect() would stage all ~137 KB on the stack first.
+            const conn_ptr = try alloc.create(connection.Connection);
+            errdefer alloc.destroy(conn_ptr);
+            try connection.connectInto(
+                conn_ptr,
+                alloc,
+                config.server_name,
+                conn_config,
+                tls_config,
+                null,
+            );
+            return conn_ptr;
+        }
+
+        /// What `init` has opened and built by the time it puts the client
+        /// together.
+        const InitParts = struct {
+            loop: xev.Loop,
+            timer: xev.Timer,
+            shutdown: Shutdown,
+            sockfd: posix.socket_t,
+            local_addr: net.Address,
+            conn: *connection.Connection,
+            remote_addr: posix.sockaddr.storage,
+            owned_alpn: ?[][]const u8,
+            owned_ca: ?*Certificate.Bundle,
+        };
+
+        fn initState(
+            alloc: std.mem.Allocator,
+            handler: *Handler,
+            config: *const ClientConfig,
+            parts: *const InitParts,
+        ) Self {
             return .{
                 .allocator = alloc,
                 .handler = handler,
-                .own_loop = loop,
+                .own_loop = parts.loop,
                 .shared_loop = config.loop,
-                .file = file_handle,
-                .timer = timer_handle,
+                .file = xev.File.initFd(parts.sockfd),
+                .timer = parts.timer,
                 .poll_completion = .{},
                 .timer_completion = .{},
                 .timer_cancel_completion = .{},
@@ -3820,15 +4030,15 @@ pub fn Client(comptime Handler: type) type {
                 .in_callback = false,
                 .halted = false,
                 .cancel_completions = .{ .{}, .{}, .{} },
-                .shutdown = shutdown,
-                .sockfd = sockfd,
-                .local_addr = connection.sockaddrToStorage(&local_addr.any),
-                .batch = ecn_socket.SendBatch.init(sockfd),
+                .shutdown = parts.shutdown,
+                .sockfd = parts.sockfd,
+                .local_addr = connection.sockaddrToStorage(&parts.local_addr.any),
+                .batch = ecn_socket.SendBatch.init(parts.sockfd),
                 .recv_buf = undefined,
                 .qpack_scratch = undefined,
                 .qpack_headers = undefined,
-                .conn = conn_ptr,
-                .remote_addr = remote_addr,
+                .conn = parts.conn,
+                .remote_addr = parts.remote_addr,
                 .h3_conn = null,
                 .wt_conn = null,
                 .protocol_initialized = false,
@@ -3840,8 +4050,8 @@ pub fn Client(comptime Handler: type) type {
                 .wt_credits = config.wt_credits,
                 .wt_advertise_credits = config.wt_advertise_credits,
                 .wt_close_after_sessions = config.wt_close_after_sessions,
-                .owned_alpn = owned_alpn,
-                .owned_ca = owned_ca,
+                .owned_alpn = parts.owned_alpn,
+                .owned_ca = parts.owned_ca,
             };
         }
 
@@ -3968,7 +4178,7 @@ pub fn Client(comptime Handler: type) type {
         ) xev.CallbackAction {
             const self = self_opt orelse return .disarm;
             self.wake_armed = false;
-            _ = r catch return .disarm;
+            _ = r catch return .disarm; // cancelled or failed: no pass is due
             if (self.halted) return .disarm;
             self.service();
             return .disarm;
@@ -3998,7 +4208,7 @@ pub fn Client(comptime Handler: type) type {
                 conn.peerAddress()
             else
                 &self.remote_addr;
-            var send_count: usize = 0;
+            var send_count: u32 = 0;
             conn.beginBurst();
             defer conn.endBurst();
             while (send_count < 1000) : (send_count += 1) {
@@ -4063,11 +4273,11 @@ pub fn Client(comptime Handler: type) type {
             // Before the result: a cancelled watch gets its error on some
             // backends, and rearming it would put the watch back.
             if (self.halted) return halted_poll_action;
-            _ = r catch return .rearm;
+            _ = r catch return .rearm; // a failed poll: keep watching the socket
             self.in_callback = true;
 
             // Process loop: catch packets arriving during processing
-            var iterations: usize = 0;
+            var iterations: u32 = 0;
             while (iterations < 4) : (iterations += 1) {
                 const received = self.recvAllPackets();
                 self.processConnection();
@@ -4092,7 +4302,7 @@ pub fn Client(comptime Handler: type) type {
             _: *xev.Completion,
             r: xev.Timer.RunError!void,
         ) xev.CallbackAction {
-            _ = r catch return .disarm;
+            _ = r catch return .disarm; // cancelled or failed: no pass is due
             const self = self_opt orelse return .disarm;
             self.timer_armed = false;
             if (self.halted) return .disarm;
@@ -4102,7 +4312,7 @@ pub fn Client(comptime Handler: type) type {
 
         fn recvAllPackets(self: *Self) bool {
             var received = false;
-            var n: usize = 0;
+            var n: u32 = 0;
             while (n < max_recv_per_pass) : (n += 1) {
                 const recv_result = ecn_socket.recvmsgEcn(self.sockfd, &self.recv_buf) catch |err| {
                     if (err == error.WouldBlock) break;
@@ -4176,6 +4386,7 @@ pub fn Client(comptime Handler: type) type {
                 return;
             };
             self.protocol_initialized = true;
+            if (Handler.protocol == .webtransport) assert(self.wt_conn != null);
         }
 
         /// A layer is the client's as soon as it is built, so a failure part
@@ -4231,70 +4442,78 @@ pub fn Client(comptime Handler: type) type {
                 self.handler.onPollComplete(&session);
             }
 
+            // Until the layer has no event left: each turn takes one.
             while (true) {
                 const event = wtc.poll() catch break;
                 if (event == null) break;
-
-                switch (event.?) {
-                    .session_ready => |sr| {
-                        self.dispatchSessionReady(&session, sr.session_id, sr.headers);
-                    },
-                    .session_rejected => |rej| {
-                        if (@hasDecl(Handler, "onSessionRejected")) {
-                            self.handler.onSessionRejected(&session, rej.session_id, rej.status);
-                        }
-                    },
-                    .stream_data => |sd| {
-                        self.dispatchStreamData(&session, sd.stream_id, sd.data, sd.fin);
-                        if (sd.data.len > 0) self.allocator.free(sd.data);
-                    },
-                    .datagram => |dg| {
-                        if (@hasDecl(Handler, "onDatagram")) {
-                            self.handler.onDatagram(&session, dg.session_id, dg.data);
-                        }
-                    },
-                    .session_closed => |cls| {
-                        self.dispatchSessionClosed(&session, cls.session_id, cls.error_code, cls.reason, cls.abrupt);
-                    },
-                    .session_draining => |drain| {
-                        if (@hasDecl(Handler, "onSessionDraining")) {
-                            self.handler.onSessionDraining(&session, drain.session_id);
-                        }
-                    },
-                    .bidi_stream => |bs| {
-                        if (@hasDecl(Handler, "onBidiStream")) {
-                            self.handler.onBidiStream(&session, bs.session_id, bs.stream_id);
-                        }
-                    },
-                    .uni_stream => |us| {
-                        if (@hasDecl(Handler, "onUniStream")) {
-                            self.handler.onUniStream(&session, us.session_id, us.stream_id);
-                        }
-                    },
-                    .stream_reset => |rst| {
-                        if (@hasDecl(Handler, "onStreamReset")) {
-                            self.handler.onStreamReset(&session, rst.session_id, rst.stream_id, rst.error_code);
-                        }
-                    },
-                    .stream_stop_sending => |ss| {
-                        if (@hasDecl(Handler, "onStopSending")) {
-                            self.handler.onStopSending(&session, ss.session_id, ss.stream_id, ss.error_code);
-                        }
-                    },
-                    .writable => |w| {
-                        if (@hasDecl(Handler, "onWritable")) {
-                            self.handler.onWritable(&session, w.session_id, w.stream_id);
-                        }
-                    },
-                    // Server-side only.
-                    .connect_request, .request, .request_data, .request_end, .request_cancelled => {},
-                }
+                self.pollWtEventsDispatch(&session, &event.?);
             }
 
             // The server's SETTINGS pick the CONNECT's upgrade token.
             if (self.session_id == null and wtc.h3.peer_settings_received and self.conn.isEstablished()) {
                 self.session_id = wtc.connectWithHeaders(self.server_name, self.path, self.connect_headers) catch
                     return self.conn.close(@backingInt(h3.H3Error.internal_error), "CONNECT failed");
+            }
+        }
+
+        fn pollWtEventsDispatch(
+            self: *Self,
+            session: *ClientSession,
+            event: *const wt.WtEvent,
+        ) void {
+            switch (event.*) {
+                .session_ready => |sr| {
+                    self.dispatchSessionReady(session, sr.session_id, sr.headers);
+                },
+                .session_rejected => |rej| {
+                    if (@hasDecl(Handler, "onSessionRejected")) {
+                        self.handler.onSessionRejected(session, rej.session_id, rej.status);
+                    }
+                },
+                .stream_data => |sd| {
+                    self.dispatchStreamData(session, sd.stream_id, sd.data, sd.fin);
+                    if (sd.data.len > 0) self.allocator.free(sd.data);
+                },
+                .datagram => |dg| {
+                    if (@hasDecl(Handler, "onDatagram")) {
+                        self.handler.onDatagram(session, dg.session_id, dg.data);
+                    }
+                },
+                .session_closed => |cls| {
+                    self.dispatchSessionClosed(session, cls.session_id, cls.error_code, cls.reason, cls.abrupt);
+                },
+                .session_draining => |drain| {
+                    if (@hasDecl(Handler, "onSessionDraining")) {
+                        self.handler.onSessionDraining(session, drain.session_id);
+                    }
+                },
+                .bidi_stream => |bs| {
+                    if (@hasDecl(Handler, "onBidiStream")) {
+                        self.handler.onBidiStream(session, bs.session_id, bs.stream_id);
+                    }
+                },
+                .uni_stream => |us| {
+                    if (@hasDecl(Handler, "onUniStream")) {
+                        self.handler.onUniStream(session, us.session_id, us.stream_id);
+                    }
+                },
+                .stream_reset => |rst| {
+                    if (@hasDecl(Handler, "onStreamReset")) {
+                        self.handler.onStreamReset(session, rst.session_id, rst.stream_id, rst.error_code);
+                    }
+                },
+                .stream_stop_sending => |ss| {
+                    if (@hasDecl(Handler, "onStopSending")) {
+                        self.handler.onStopSending(session, ss.session_id, ss.stream_id, ss.error_code);
+                    }
+                },
+                .writable => |w| {
+                    if (@hasDecl(Handler, "onWritable")) {
+                        self.handler.onWritable(session, w.session_id, w.stream_id);
+                    }
+                },
+                // Server-side only.
+                .connect_request, .request, .request_data, .request_end, .request_cancelled => {},
             }
         }
 
@@ -4354,6 +4573,7 @@ pub fn Client(comptime Handler: type) type {
                 self.handler.onPollComplete(&session);
             }
 
+            // Until the layer has no event left: each turn takes one.
             while (true) {
                 const event = h3c.poll() catch break;
                 if (event == null) break;
@@ -4422,6 +4642,7 @@ pub fn Client(comptime Handler: type) type {
             // Snapshot ids: see `quic_poll_ids`.
             const ids = &self.quic_poll_ids;
             ids.clearRetainingCapacity();
+            // Out of memory: what is readable stays so for the next poll.
             ids.ensureTotalCapacity(self.allocator, conn.streams.streams.count() + conn.streams.recv_streams.count()) catch return;
             var key_it = conn.streams.streams.keyIterator();
             while (key_it.next()) |k| ids.appendAssumeCapacity(k.*);
@@ -4468,7 +4689,7 @@ pub fn Client(comptime Handler: type) type {
                 &self.remote_addr;
 
             const max_burst_packets = 1000;
-            var send_count: usize = 0;
+            var send_count: u32 = 0;
             var now_ns: i64 = undefined;
             conn.beginBurst();
             defer conn.endBurst();
@@ -4477,6 +4698,7 @@ pub fn Client(comptime Handler: type) type {
                 if (send_count % packets_per_clock_read == 0 or self.batch.count == 0) now_ns = sys.nanoTimestamp();
                 const bytes_written = conn.sendAt(buf, now_ns) catch break;
                 if (bytes_written == 0) break;
+                assert(bytes_written <= buf.len);
                 self.batch.commit(
                     bytes_written,
                     @ptrCast(send_addr),
@@ -4531,6 +4753,7 @@ pub fn Client(comptime Handler: type) type {
             if (delta_ns <= 0) return 1;
             // Rounded up, as the server's: rounded down, it fires early, then again.
             const ms: u64 = @intCast(@divFloor(delta_ns - 1, std.time.ns_per_ms) + 1);
+            assert(ms >= 1);
             const clamped = if (floor) |f| @min(ms, f) else ms;
             return if (clamped == 0) 1 else clamped;
         }

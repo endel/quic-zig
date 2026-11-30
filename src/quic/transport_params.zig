@@ -138,35 +138,32 @@ pub const TransportParams = struct {
         return false;
     }
 
+    fn encodeParam(w: anytype, id: ParamId, value: u64) !void {
+        try packet.writeVarInt(w, @backingInt(id));
+        const len = packet.varIntLength(value);
+        try packet.writeVarInt(w, len);
+        try packet.writeVarInt(w, value);
+    }
+
+    fn encodeParamBytes(w: anytype, id: ParamId, data: []const u8) !void {
+        try packet.writeVarInt(w, @backingInt(id));
+        try packet.writeVarInt(w, data.len);
+        try w.writeAll(data);
+    }
+
+    fn encodeParamEmpty(w: anytype, id: ParamId) !void {
+        try packet.writeVarInt(w, @backingInt(id));
+        try packet.writeVarInt(w, 0);
+    }
+
     /// Encode transport parameters into a buffer.
     pub fn encode(self: *const TransportParams, writer: anytype) !void {
-        // Helper to write a single parameter
-        const Helper = struct {
-            fn writeParam(w: anytype, id: ParamId, value: u64) !void {
-                try packet.writeVarInt(w, @backingInt(id));
-                const len = packet.varIntLength(value);
-                try packet.writeVarInt(w, len);
-                try packet.writeVarInt(w, value);
-            }
-
-            fn writeParamBytes(w: anytype, id: ParamId, data: []const u8) !void {
-                try packet.writeVarInt(w, @backingInt(id));
-                try packet.writeVarInt(w, data.len);
-                try w.writeAll(data);
-            }
-
-            fn writeParamEmpty(w: anytype, id: ParamId) !void {
-                try packet.writeVarInt(w, @backingInt(id));
-                try packet.writeVarInt(w, 0);
-            }
-        };
-
         if (self.original_destination_connection_id) |*cid| {
-            try Helper.writeParamBytes(writer, .original_destination_connection_id, cid.slice());
+            try encodeParamBytes(writer, .original_destination_connection_id, cid.slice());
         }
 
         if (self.max_idle_timeout > 0) {
-            try Helper.writeParam(writer, .max_idle_timeout, self.max_idle_timeout);
+            try encodeParam(writer, .max_idle_timeout, self.max_idle_timeout);
         }
 
         if (self.stateless_reset_token) |token| {
@@ -176,111 +173,128 @@ pub const TransportParams = struct {
         }
 
         if (self.max_udp_payload_size != 65527) {
-            try Helper.writeParam(writer, .max_udp_payload_size, self.max_udp_payload_size);
+            try encodeParam(writer, .max_udp_payload_size, self.max_udp_payload_size);
         }
 
-        if (self.initial_max_data > 0) {
-            try Helper.writeParam(writer, .initial_max_data, self.initial_max_data);
-        }
-
-        if (self.initial_max_stream_data_bidi_local > 0) {
-            try Helper.writeParam(writer, .initial_max_stream_data_bidi_local, self.initial_max_stream_data_bidi_local);
-        }
-
-        if (self.initial_max_stream_data_bidi_remote > 0) {
-            try Helper.writeParam(writer, .initial_max_stream_data_bidi_remote, self.initial_max_stream_data_bidi_remote);
-        }
-
-        if (self.initial_max_stream_data_uni > 0) {
-            try Helper.writeParam(writer, .initial_max_stream_data_uni, self.initial_max_stream_data_uni);
-        }
-
-        if (self.initial_max_streams_bidi > 0) {
-            try Helper.writeParam(writer, .initial_max_streams_bidi, self.initial_max_streams_bidi);
-        }
-
-        if (self.initial_max_streams_uni > 0) {
-            try Helper.writeParam(writer, .initial_max_streams_uni, self.initial_max_streams_uni);
-        }
+        try self.encodeInitialLimits(writer);
 
         if (self.ack_delay_exponent != 3) {
-            try Helper.writeParam(writer, .ack_delay_exponent, self.ack_delay_exponent);
+            try encodeParam(writer, .ack_delay_exponent, self.ack_delay_exponent);
         }
 
         if (self.max_ack_delay != 25) {
-            try Helper.writeParam(writer, .max_ack_delay, self.max_ack_delay);
+            try encodeParam(writer, .max_ack_delay, self.max_ack_delay);
         }
 
         if (self.disable_active_migration) {
-            try Helper.writeParamEmpty(writer, .disable_active_migration);
+            try encodeParamEmpty(writer, .disable_active_migration);
         }
 
-        if (self.preferred_address) |pref| {
-            try packet.writeVarInt(writer, @backingInt(ParamId.preferred_address));
-            // Length: 4+2 + 16+2 + 1+cid_len + 16 = 41 + cid_len
-            const pref_len: u64 = 41 + @as(u64, pref.cid_len);
-            try packet.writeVarInt(writer, pref_len);
-            try writer.writeAll(&pref.ipv4_addr);
-            try writer.writeAll(&std.mem.toBytes(std.mem.nativeToBig(u16, pref.ipv4_port)));
-            try writer.writeAll(&pref.ipv6_addr);
-            try writer.writeAll(&std.mem.toBytes(std.mem.nativeToBig(u16, pref.ipv6_port)));
-            try writer.writeByte(pref.cid_len);
-            try writer.writeAll(pref.cid_buf[0..pref.cid_len]);
-            try writer.writeAll(&pref.stateless_reset_token);
+        if (self.preferred_address) |*pref| {
+            try encodePreferredAddress(pref, writer);
         }
 
         if (self.active_connection_id_limit != 2) {
-            try Helper.writeParam(writer, .active_connection_id_limit, self.active_connection_id_limit);
+            try encodeParam(writer, .active_connection_id_limit, self.active_connection_id_limit);
         }
 
         if (self.initial_source_connection_id) |*cid| {
-            try Helper.writeParamBytes(writer, .initial_source_connection_id, cid.slice());
+            try encodeParamBytes(writer, .initial_source_connection_id, cid.slice());
         }
 
         if (self.retry_source_connection_id) |*cid| {
-            try Helper.writeParamBytes(writer, .retry_source_connection_id, cid.slice());
+            try encodeParamBytes(writer, .retry_source_connection_id, cid.slice());
         }
 
         if (self.max_datagram_frame_size) |size| {
-            try Helper.writeParam(writer, .max_datagram_frame_size, size);
+            try encodeParam(writer, .max_datagram_frame_size, size);
         }
 
         if (self.min_ack_delay) |delay| {
-            try Helper.writeParam(writer, .min_ack_delay, delay);
+            try encodeParam(writer, .min_ack_delay, delay);
         }
 
         // Both codepoints while peers still ship the drafts-06/07 one, as
         // quic-go does.
         if (self.reset_stream_at) {
-            try Helper.writeParamEmpty(writer, .reset_stream_at);
-            try Helper.writeParamEmpty(writer, .reset_stream_at_legacy);
+            try encodeParamEmpty(writer, .reset_stream_at);
+            try encodeParamEmpty(writer, .reset_stream_at_legacy);
         }
 
-        // RFC 9000 §18.1: Transport parameter greasing — send a reserved parameter
-        // with ID of form 31*N+27 so peers learn to ignore unknown parameters.
-        {
-            var grease_entropy: [6]u8 = undefined;
-            sys.randomBytes(&grease_entropy);
-            // Pick N in [0..255], giving IDs like 27, 58, 89, ...
-            const n: u64 = @as(u64, grease_entropy[0]);
-            const grease_id: u64 = 31 * n + 27;
-            // Value: 1-4 random bytes
-            const grease_val_len: u64 = @as(u64, grease_entropy[1] & 0x03) + 1;
-            try packet.writeVarInt(writer, grease_id);
-            try packet.writeVarInt(writer, grease_val_len);
-            try writer.writeAll(grease_entropy[2..][0..@intCast(grease_val_len)]);
-        }
+        try encodeGrease(writer);
 
-        // RFC 9368: version_information
         if (self.version_info_chosen) |chosen| {
-            const n = self.version_info_available_count;
-            const param_len: u64 = 4 + @as(u64, n) * 4; // chosen(4) + available(n*4)
-            try packet.writeVarInt(writer, @backingInt(ParamId.version_information));
-            try packet.writeVarInt(writer, param_len);
-            try writer.writeInt(u32, chosen, .big);
-            for (0..n) |i| {
-                try writer.writeInt(u32, self.version_info_available[i], .big);
-            }
+            try self.encodeVersionInfo(writer, chosen);
+        }
+    }
+
+    /// The six initial_max_* limits, each omitted at its default of zero.
+    fn encodeInitialLimits(self: *const TransportParams, writer: anytype) !void {
+        if (self.initial_max_data > 0) {
+            try encodeParam(writer, .initial_max_data, self.initial_max_data);
+        }
+
+        if (self.initial_max_stream_data_bidi_local > 0) {
+            try encodeParam(writer, .initial_max_stream_data_bidi_local, self.initial_max_stream_data_bidi_local);
+        }
+
+        if (self.initial_max_stream_data_bidi_remote > 0) {
+            try encodeParam(writer, .initial_max_stream_data_bidi_remote, self.initial_max_stream_data_bidi_remote);
+        }
+
+        if (self.initial_max_stream_data_uni > 0) {
+            try encodeParam(writer, .initial_max_stream_data_uni, self.initial_max_stream_data_uni);
+        }
+
+        if (self.initial_max_streams_bidi > 0) {
+            try encodeParam(writer, .initial_max_streams_bidi, self.initial_max_streams_bidi);
+        }
+
+        if (self.initial_max_streams_uni > 0) {
+            try encodeParam(writer, .initial_max_streams_uni, self.initial_max_streams_uni);
+        }
+    }
+
+    fn encodePreferredAddress(pref: *const PreferredAddress, writer: anytype) !void {
+        try packet.writeVarInt(writer, @backingInt(ParamId.preferred_address));
+        // Length: 4+2 + 16+2 + 1+cid_len + 16 = 41 + cid_len
+        const pref_len: u64 = 41 + @as(u64, pref.cid_len);
+        try packet.writeVarInt(writer, pref_len);
+        try writer.writeAll(&pref.ipv4_addr);
+        try writer.writeAll(&std.mem.toBytes(std.mem.nativeToBig(u16, pref.ipv4_port)));
+        try writer.writeAll(&pref.ipv6_addr);
+        try writer.writeAll(&std.mem.toBytes(std.mem.nativeToBig(u16, pref.ipv6_port)));
+        try writer.writeByte(pref.cid_len);
+        try writer.writeAll(pref.cid_buf[0..pref.cid_len]);
+        try writer.writeAll(&pref.stateless_reset_token);
+    }
+
+    /// RFC 9000 §18.1: Transport parameter greasing — send a reserved parameter
+    /// with ID of form 31*N+27 so peers learn to ignore unknown parameters.
+    fn encodeGrease(writer: anytype) !void {
+        var grease_entropy: [6]u8 = undefined;
+        sys.randomBytes(&grease_entropy);
+        // Pick N in [0..255], giving IDs like 27, 58, 89, ...
+        const n: u64 = @as(u64, grease_entropy[0]);
+        const grease_id: u64 = 31 * n + 27;
+        // Value: 1-4 random bytes
+        const grease_val_len: u64 = @as(u64, grease_entropy[1] & 0x03) + 1;
+        std.debug.assert(grease_val_len >= 1);
+        std.debug.assert(grease_val_len <= grease_entropy.len - 2);
+        try packet.writeVarInt(writer, grease_id);
+        try packet.writeVarInt(writer, grease_val_len);
+        try writer.writeAll(grease_entropy[2..][0..@intCast(grease_val_len)]);
+    }
+
+    /// RFC 9368: version_information
+    fn encodeVersionInfo(self: *const TransportParams, writer: anytype, chosen: u32) !void {
+        const n = self.version_info_available_count;
+        const param_len: u64 = 4 + @as(u64, n) * 4; // chosen(4) + available(n*4)
+        try packet.writeVarInt(writer, @backingInt(ParamId.version_information));
+        try packet.writeVarInt(writer, param_len);
+        try writer.writeInt(u32, chosen, .big);
+        for (0..n) |i| {
+            try writer.writeInt(u32, self.version_info_available[i], .big);
         }
     }
 
@@ -291,17 +305,45 @@ pub const TransportParams = struct {
         return ConnectionId.init(bytes);
     }
 
+    /// RFC 9000 §7.4: each parameter we know at most once. Their IDs are
+    /// 0x00-0x11, 0x1d and 0x20, bar the two provisional ones.
+    const DecodeSeen = struct {
+        ids: std.bit_set.Static(0x21) = .empty,
+        min_ack_delay: bool = false,
+        reset_stream_at_legacy: bool = false,
+
+        comptime {
+            // Every ID mark() indexes the set with has to fit it.
+            std.debug.assert(@backingInt(ParamId.version_information) < 0x21);
+            std.debug.assert(@backingInt(ParamId.reset_stream_at) < 0x21);
+            std.debug.assert(@backingInt(ParamId.max_datagram_frame_size) < 0x21);
+        }
+
+        fn mark(seen: *DecodeSeen, param_id: u64) error{TransportParameterError}!void {
+            if (param_id == @backingInt(ParamId.min_ack_delay)) {
+                if (seen.min_ack_delay) return error.TransportParameterError;
+                seen.min_ack_delay = true;
+            } else if (param_id == @backingInt(ParamId.reset_stream_at_legacy)) {
+                if (seen.reset_stream_at_legacy) return error.TransportParameterError;
+                seen.reset_stream_at_legacy = true;
+            } else if (param_id <= @backingInt(ParamId.version_information) or
+                param_id == @backingInt(ParamId.reset_stream_at) or
+                param_id == @backingInt(ParamId.max_datagram_frame_size))
+            {
+                if (seen.ids.isSet(@intCast(param_id))) return error.TransportParameterError;
+                seen.ids.set(@intCast(param_id));
+            }
+        }
+    };
+
     pub fn decode(data: []const u8) !TransportParams {
         var params = TransportParams{};
         var fbs = io.fixedBufferStream(data);
         const reader = &fbs;
-        // RFC 9000 §7.4: each parameter we know at most once. Their IDs are
-        // 0x00-0x11 and 0x20, bar min_ack_delay's.
-        var seen = std.bit_set.Static(0x21).empty;
-        var seen_min_ack_delay = false;
-        var seen_reset_stream_at_legacy = false;
+        var seen: DecodeSeen = .{};
 
         while (fbs.seek < data.len) {
+            const seek_before = fbs.seek;
             const param_id = try packet.readVarInt(reader);
             // A parameter cannot extend past the buffer it was decoded from,
             // and its varint length has to survive a 32-bit usize.
@@ -311,73 +353,67 @@ pub const TransportParams = struct {
             // Each value is read from its own bytes and must fill them.
             const value = data[fbs.seek..][0..param_len];
             fbs.seek += param_len;
+            std.debug.assert(fbs.seek <= data.len);
+            std.debug.assert(fbs.seek > seek_before); // two varints consumed: the loop ends
 
-            if (param_id == @backingInt(ParamId.min_ack_delay)) {
-                if (seen_min_ack_delay) return error.TransportParameterError;
-                seen_min_ack_delay = true;
-            } else if (param_id == @backingInt(ParamId.reset_stream_at_legacy)) {
-                if (seen_reset_stream_at_legacy) return error.TransportParameterError;
-                seen_reset_stream_at_legacy = true;
-            } else if (param_id <= @backingInt(ParamId.version_information) or
-                param_id == @backingInt(ParamId.reset_stream_at) or
-                param_id == @backingInt(ParamId.max_datagram_frame_size))
-            {
-                if (seen.isSet(@intCast(param_id))) return error.TransportParameterError;
-                seen.set(@intCast(param_id));
-            }
-
-            switch (param_id) {
-                @backingInt(ParamId.original_destination_connection_id) => params.original_destination_connection_id = try readCid(value),
-                @backingInt(ParamId.max_idle_timeout) => params.max_idle_timeout = try readVarIntParam(value),
-                @backingInt(ParamId.stateless_reset_token) => {
-                    if (value.len != 16) return error.TransportParameterError;
-                    params.stateless_reset_token = value[0..16].*;
-                },
-                @backingInt(ParamId.max_udp_payload_size) => {
-                    params.max_udp_payload_size = try readVarIntParam(value);
-                    if (params.max_udp_payload_size < 1200) return error.TransportParameterError;
-                },
-                @backingInt(ParamId.initial_max_data) => params.initial_max_data = try readVarIntParam(value),
-                @backingInt(ParamId.initial_max_stream_data_bidi_local) => params.initial_max_stream_data_bidi_local = try readVarIntParam(value),
-                @backingInt(ParamId.initial_max_stream_data_bidi_remote) => params.initial_max_stream_data_bidi_remote = try readVarIntParam(value),
-                @backingInt(ParamId.initial_max_stream_data_uni) => params.initial_max_stream_data_uni = try readVarIntParam(value),
-                @backingInt(ParamId.initial_max_streams_bidi) => params.initial_max_streams_bidi = try readVarIntParam(value),
-                @backingInt(ParamId.initial_max_streams_uni) => params.initial_max_streams_uni = try readVarIntParam(value),
-                @backingInt(ParamId.ack_delay_exponent) => params.ack_delay_exponent = try readVarIntParam(value),
-                @backingInt(ParamId.max_ack_delay) => params.max_ack_delay = try readVarIntParam(value),
-                @backingInt(ParamId.disable_active_migration) => {
-                    if (value.len != 0) return error.TransportParameterError;
-                    params.disable_active_migration = true;
-                },
-                @backingInt(ParamId.preferred_address) => params.preferred_address = try readPreferredAddress(value),
-                @backingInt(ParamId.active_connection_id_limit) => {
-                    params.active_connection_id_limit = try readVarIntParam(value);
-                    if (params.active_connection_id_limit < 2) return error.TransportParameterError;
-                },
-                @backingInt(ParamId.initial_source_connection_id) => params.initial_source_connection_id = try readCid(value),
-                @backingInt(ParamId.retry_source_connection_id) => params.retry_source_connection_id = try readCid(value),
-                @backingInt(ParamId.max_datagram_frame_size) => params.max_datagram_frame_size = try readVarIntParam(value),
-                @backingInt(ParamId.min_ack_delay) => params.min_ack_delay = try readVarIntParam(value),
-                @backingInt(ParamId.reset_stream_at), @backingInt(ParamId.reset_stream_at_legacy) => {
-                    if (value.len != 0) return error.TransportParameterError;
-                    params.reset_stream_at = true;
-                },
-                @backingInt(ParamId.version_information) => {
-                    // A malformed one is skipped, as before; up to 8 versions kept.
-                    if (value.len >= 4 and value.len % 4 == 0) {
-                        params.version_info_chosen = std.mem.readInt(u32, value[0..4], .big);
-                        const n: u8 = @intCast(@min((value.len - 4) / 4, 8));
-                        for (0..n) |i| {
-                            params.version_info_available[i] = std.mem.readInt(u32, value[4 + 4 * i ..][0..4], .big);
-                        }
-                        params.version_info_available_count = n;
-                    }
-                },
-                else => {}, // unknown parameters are ignored (§7.4.2)
-            }
+            try seen.mark(param_id);
+            try decodeParam(&params, param_id, value);
         }
 
         return params;
+    }
+
+    /// Stores one parameter; `value` is exactly its bytes.
+    fn decodeParam(params: *TransportParams, param_id: u64, value: []const u8) !void {
+        switch (param_id) {
+            @backingInt(ParamId.original_destination_connection_id) => params.original_destination_connection_id = try readCid(value),
+            @backingInt(ParamId.max_idle_timeout) => params.max_idle_timeout = try readVarIntParam(value),
+            @backingInt(ParamId.stateless_reset_token) => {
+                if (value.len != 16) return error.TransportParameterError;
+                params.stateless_reset_token = value[0..16].*;
+            },
+            @backingInt(ParamId.max_udp_payload_size) => {
+                params.max_udp_payload_size = try readVarIntParam(value);
+                if (params.max_udp_payload_size < 1200) return error.TransportParameterError;
+            },
+            @backingInt(ParamId.initial_max_data) => params.initial_max_data = try readVarIntParam(value),
+            @backingInt(ParamId.initial_max_stream_data_bidi_local) => params.initial_max_stream_data_bidi_local = try readVarIntParam(value),
+            @backingInt(ParamId.initial_max_stream_data_bidi_remote) => params.initial_max_stream_data_bidi_remote = try readVarIntParam(value),
+            @backingInt(ParamId.initial_max_stream_data_uni) => params.initial_max_stream_data_uni = try readVarIntParam(value),
+            @backingInt(ParamId.initial_max_streams_bidi) => params.initial_max_streams_bidi = try readVarIntParam(value),
+            @backingInt(ParamId.initial_max_streams_uni) => params.initial_max_streams_uni = try readVarIntParam(value),
+            @backingInt(ParamId.ack_delay_exponent) => params.ack_delay_exponent = try readVarIntParam(value),
+            @backingInt(ParamId.max_ack_delay) => params.max_ack_delay = try readVarIntParam(value),
+            @backingInt(ParamId.disable_active_migration) => {
+                if (value.len != 0) return error.TransportParameterError;
+                params.disable_active_migration = true;
+            },
+            @backingInt(ParamId.preferred_address) => params.preferred_address = try readPreferredAddress(value),
+            @backingInt(ParamId.active_connection_id_limit) => {
+                params.active_connection_id_limit = try readVarIntParam(value);
+                if (params.active_connection_id_limit < 2) return error.TransportParameterError;
+            },
+            @backingInt(ParamId.initial_source_connection_id) => params.initial_source_connection_id = try readCid(value),
+            @backingInt(ParamId.retry_source_connection_id) => params.retry_source_connection_id = try readCid(value),
+            @backingInt(ParamId.max_datagram_frame_size) => params.max_datagram_frame_size = try readVarIntParam(value),
+            @backingInt(ParamId.min_ack_delay) => params.min_ack_delay = try readVarIntParam(value),
+            @backingInt(ParamId.reset_stream_at), @backingInt(ParamId.reset_stream_at_legacy) => {
+                if (value.len != 0) return error.TransportParameterError;
+                params.reset_stream_at = true;
+            },
+            @backingInt(ParamId.version_information) => {
+                // A malformed one is skipped, as before; up to 8 versions kept.
+                if (value.len >= 4 and value.len % 4 == 0) {
+                    params.version_info_chosen = std.mem.readInt(u32, value[0..4], .big);
+                    const n: u8 = @intCast(@min(@divExact(value.len - 4, 4), 8));
+                    for (0..n) |i| {
+                        params.version_info_available[i] = std.mem.readInt(u32, value[4 + 4 * i ..][0..4], .big);
+                    }
+                    params.version_info_available_count = n;
+                }
+            },
+            else => {}, // unknown parameters are ignored (§7.4.2)
+        }
     }
 
     /// A varint parameter's value must be exactly one varint.

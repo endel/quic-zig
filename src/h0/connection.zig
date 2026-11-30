@@ -10,6 +10,7 @@ const io = @import("../io_compat.zig");
 const fs = std.fs;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 
 const quic_connection = @import("../quic/connection.zig");
 const stream_mod = @import("../quic/stream.zig");
@@ -18,6 +19,11 @@ pub const ALPN = [_][]const u8{ "hq-interop", "hq-32", "hq-31", "hq-30", "hq-29"
 
 /// Maximum request line length (GET /path\r\n).
 const MAX_REQUEST_LINE = 4096;
+
+comptime {
+    // "GET " and CRLF around any path at all.
+    assert(MAX_REQUEST_LINE >= 6);
+}
 
 /// Maximum file size to serve (10MB).
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
@@ -105,6 +111,8 @@ pub const H0Connection = struct {
         pos += 1;
         req_buf[pos] = '\n';
         pos += 1;
+        assert(pos == path.len + 6);
+        assert(pos <= req_buf.len);
 
         try stream.send.writeData(req_buf[0..pos]);
         stream.send.close();
@@ -204,6 +212,7 @@ pub const H0Connection = struct {
                     continue;
                 }
                 const path = line[4..];
+                assert(path.len <= self.path_buf.len);
                 @memcpy(self.path_buf[0..path.len], path);
                 self.path_len = path.len;
                 // Mark as finished so subsequent polls skip this stream

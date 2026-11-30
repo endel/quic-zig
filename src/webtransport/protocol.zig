@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub const HEADER_AVAILABLE: []const u8 = "wt-available-protocols";
 pub const HEADER_SELECTED: []const u8 = "wt-protocol";
@@ -64,6 +65,7 @@ pub fn encodeList(protocols: []const []const u8, buf: []u8) ![]const u8 {
         buf[n] = '"';
         n += 1;
     }
+    assert(n <= buf.len);
     return buf[0..n];
 }
 
@@ -87,8 +89,7 @@ pub fn decodeList(value: []const u8, out: [][]const u8, scratch: []u8) ![][]cons
         i += 1;
 
         const start = used;
-        while (true) {
-            if (i >= value.len) return Error.MalformedStructuredField; // unterminated
+        while (i < value.len) {
             const c = value[i];
             if (c == '"') {
                 i += 1;
@@ -105,8 +106,10 @@ pub fn decodeList(value: []const u8, out: [][]const u8, scratch: []u8) ![][]cons
             scratch[used] = value[i];
             used += 1;
             i += 1;
-        }
+        } else return Error.MalformedStructuredField; // unterminated
 
+        assert(start <= used);
+        assert(used <= scratch.len);
         if (count >= out.len) return Error.TooManyProtocols;
         out[count] = scratch[start..used];
         count += 1;
@@ -117,6 +120,8 @@ pub fn decodeList(value: []const u8, out: [][]const u8, scratch: []u8) ![][]cons
         i += 1;
     }
 
+    assert(count <= out.len);
+    assert(i <= value.len);
     return out[0..count];
 }
 

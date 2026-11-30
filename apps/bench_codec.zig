@@ -43,10 +43,8 @@ fn reportOp(name: []const u8, iters: usize, elapsed_ns: i64) void {
     std.debug.print("{s:<32} {d:>8.2} ns/op  {d:>12} ops/s\n", .{ name, per_op_f, ops_per_sec });
 }
 
-pub fn main(_: std.process.Init.Minimal) !void {
-    std.debug.print("quic-zig codec microbench — {d} iterations/target\n\n", .{ITER});
-
-    // ── varint read ──────────────────────────────────────────────────────
+// ── varint read ──────────────────────────────────────────────────────
+fn benchVarIntRead() void {
     inline for ([_]struct { name: []const u8, bytes: []const u8 }{
         .{ .name = "readVarInt (1 byte)", .bytes = &[_]u8{0x25} },
         .{ .name = "readVarInt (2 byte)", .bytes = &[_]u8{ 0x7b, 0xbd } },
@@ -69,8 +67,10 @@ pub fn main(_: std.process.Init.Minimal) !void {
         sink +%= acc;
         reportOp(tc.name, ITER, elapsed);
     }
+}
 
-    // ── varint write ────────────────────────────────────────────────────
+// ── varint write ────────────────────────────────────────────────────
+fn benchVarIntWrite() void {
     inline for ([_]struct { name: []const u8, value: u64 }{
         .{ .name = "writeVarInt (1 byte)", .value = 37 },
         .{ .name = "writeVarInt (2 byte)", .value = 15293 },
@@ -83,14 +83,17 @@ pub fn main(_: std.process.Init.Minimal) !void {
         while (i < ITER) : (i += 1) {
             escape([8]u8, &buf);
             var fbs = io_compat.fixedBufferStream(&buf);
+            // 8 bytes fit any varint.
             packet.writeVarInt(&fbs, tc.value +% @as(u64, i & 0xff)) catch {};
             escape([8]u8, &buf);
         }
         const elapsed = now() - start;
         reportOp(tc.name, ITER, elapsed);
     }
+}
 
-    // ── QUIC frame parse (STREAM) ───────────────────────────────────────
+// ── QUIC frame parse (STREAM) ───────────────────────────────────────
+fn benchFrameParseStream() !void {
     var stream_frame_buf: [64]u8 = undefined;
     const stream_len = blk: {
         var fbs = io_compat.fixedBufferStream(&stream_frame_buf);
@@ -107,6 +110,7 @@ pub fn main(_: std.process.Init.Minimal) !void {
         var i: usize = 0;
         while (i < ITER) : (i += 1) {
             var scratch = stream_frame_buf;
+            // Parses what was serialized above.
             const f = frame_mod.Frame.parse(scratch[0..stream_len]) catch unreachable;
             acc +%= f.stream.offset;
         }
@@ -114,8 +118,10 @@ pub fn main(_: std.process.Init.Minimal) !void {
         sink +%= acc;
         reportOp("Frame.parse (STREAM)", ITER, elapsed);
     }
+}
 
-    // ── QUIC frame parse (ACK) ──────────────────────────────────────────
+// ── QUIC frame parse (ACK) ──────────────────────────────────────────
+fn benchFrameParseAck() !void {
     var ack_frame_buf: [16]u8 = undefined;
     const ack_len = blk: {
         var fbs = io_compat.fixedBufferStream(&ack_frame_buf);
@@ -132,6 +138,7 @@ pub fn main(_: std.process.Init.Minimal) !void {
         var i: usize = 0;
         while (i < ITER) : (i += 1) {
             var scratch = ack_frame_buf;
+            // Parses what was serialized above.
             const f = frame_mod.Frame.parse(scratch[0..ack_len]) catch unreachable;
             acc +%= f.ack.largest_ack;
         }
@@ -139,8 +146,10 @@ pub fn main(_: std.process.Init.Minimal) !void {
         sink +%= acc;
         reportOp("Frame.parse (ACK)", ITER, elapsed);
     }
+}
 
-    // ── QUIC frame serialize (STREAM) ───────────────────────────────────
+// ── QUIC frame serialize (STREAM) ───────────────────────────────────
+fn benchFrameWriteStream() !void {
     var stream_data: [16]u8 = @splat(0);
     const stream_frame: frame_mod.Frame = .{ .stream = .{
         .stream_id = 4,
@@ -162,8 +171,10 @@ pub fn main(_: std.process.Init.Minimal) !void {
         const elapsed = now() - start;
         reportOp("Frame.write (STREAM)", ITER, elapsed);
     }
+}
 
-    // ── H3 frame parse (DATA) ───────────────────────────────────────────
+// ── H3 frame parse (DATA) ───────────────────────────────────────────
+fn benchH3FrameParse() !void {
     var h3_buf: [64]u8 = undefined;
     const h3_len = blk: {
         var fbs = io_compat.fixedBufferStream(&h3_buf);
@@ -178,6 +189,7 @@ pub fn main(_: std.process.Init.Minimal) !void {
         var i: usize = 0;
         while (i < ITER) : (i += 1) {
             escape([64]u8, &h3_buf);
+            // Parses what was serialized above.
             const r = h3_frame.parse(h3_buf[0..h3_len]) catch unreachable;
             acc +%= r.consumed;
             escapeVal(acc);
@@ -186,8 +198,10 @@ pub fn main(_: std.process.Init.Minimal) !void {
         sink +%= acc;
         reportOp("H3 frame.parse (DATA)", ITER, elapsed);
     }
+}
 
-    // ── H3 frame write (DATA) ───────────────────────────────────────────
+// ── H3 frame write (DATA) ───────────────────────────────────────────
+fn benchH3FrameWrite() !void {
     var h3_data_bytes: [16]u8 = @splat(0);
     const h3_data = h3_frame.H3Frame{ .data = &h3_data_bytes };
     {
@@ -203,6 +217,18 @@ pub fn main(_: std.process.Init.Minimal) !void {
         const elapsed = now() - start;
         reportOp("H3 frame.write (DATA)", ITER, elapsed);
     }
+}
+
+pub fn main(_: std.process.Init.Minimal) !void {
+    std.debug.print("quic-zig codec microbench — {d} iterations/target\n\n", .{ITER});
+
+    benchVarIntRead();
+    benchVarIntWrite();
+    try benchFrameParseStream();
+    try benchFrameParseAck();
+    try benchFrameWriteStream();
+    try benchH3FrameParse();
+    try benchH3FrameWrite();
 
     std.debug.print("\n(sink = {x})\n", .{sink});
 }

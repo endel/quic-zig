@@ -48,6 +48,9 @@ fn benchNs(comptime f: anytype, args: anytype, iterations: u32) f64 {
     return @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iterations));
 }
 
+// The inputs are valid by construction (mainSetup, mainBenchRsaAndSign), so the
+// `catch unreachable`s in the timed functions below never fire.
+
 // ── ECDSA P-256 Sign ──
 
 fn ecdsaSign(key_pair: EcdsaP256Sha256.KeyPair, msg: *const [130]u8) EcdsaP256Sha256.Signature {
@@ -176,84 +179,105 @@ fn aesEcbEncrypt(ctx: @TypeOf(Aes128.initEnc(undefined)), sample: *const [16]u8)
     return out;
 }
 
-pub fn main() !void {
-    std.debug.print("═══════════════════════════════════════════════════════\n", .{});
-    std.debug.print("  Crypto Primitive Benchmark (Zig std.crypto)\n", .{});
-    std.debug.print("  Compare with: go run tools/bench_crypto.go\n", .{});
-    std.debug.print("═══════════════════════════════════════════════════════\n\n", .{});
+const N_SIGN: u32 = 1000;
+const N_VERIFY: u32 = 1000;
+const N_X25519: u32 = 5000;
+const N_AES: u32 = 100_000;
+const N_HKDF: u32 = 100_000;
+const N_HP: u32 = 500_000;
 
-    // Setup keys
-    var rng_buf: [128]u8 = undefined;
-    sys.randomBytes(&rng_buf);
+/// Keys and buffers the benchmarks run over.
+const Inputs = struct {
+    ecdsa_kp: EcdsaP256Sha256.KeyPair,
+    sign_content: [130]u8,
+    sig: EcdsaP256Sha256.Signature,
+    x25519_secret: [32]u8,
+    x25519_public: [32]u8,
+    aes_key: [16]u8,
+    aes_nonce: [12]u8,
+    plaintext: [1200]u8,
+    ciphertext: [1200]u8,
+    aes_tag: [16]u8,
+    ad: [20]u8,
+    hkdf_salt: [32]u8,
+    hkdf_ikm: [32]u8,
+    hkdf_info: [50]u8,
+    prk: [32]u8,
+    aes_ctx: @TypeOf(Aes128.initEnc(undefined)),
+    hp_sample: [16]u8,
+};
 
+/// ns/op of each benchmark, in the order they run.
+const Results = struct {
+    sign_ns: f64,
+    verify_ns: f64,
+    x25519_ns: f64,
+    enc_ns: f64,
+    dec_ns: f64,
+    ctx_enc_ns: f64,
+    ctx_dec_ns: f64,
+    extract_ns: f64,
+    expand_ns: f64,
+    hp_ns: f64,
+    ff_ns: f64,
+    mont_ns: f64,
+    sign_only_ns: f64,
+    sign_derive_ns: f64,
+    sign_table_ns: f64,
+};
+
+fn mainSetup(in: *Inputs) void {
     // ECDSA P-256
     var ecdsa_seed: [EcdsaP256Sha256.KeyPair.seed_length]u8 = undefined;
     sys.randomBytes(&ecdsa_seed);
-    const ecdsa_kp = EcdsaP256Sha256.KeyPair.generateDeterministic(ecdsa_seed) catch unreachable;
-    var sign_content: [130]u8 = undefined;
-    @memset(sign_content[0..64], 0x20);
-    @memcpy(sign_content[64..97], "TLS 1.3, server CertificateVerify");
-    sign_content[97] = 0x00;
-    @memset(sign_content[98..130], 0xAA); // fake transcript hash (32 bytes)
+    // Fails only for a seed that reduces to zero.
+    in.ecdsa_kp = EcdsaP256Sha256.KeyPair.generateDeterministic(ecdsa_seed) catch unreachable;
+    @memset(in.sign_content[0..64], 0x20);
+    @memcpy(in.sign_content[64..97], "TLS 1.3, server CertificateVerify");
+    in.sign_content[97] = 0x00;
+    @memset(in.sign_content[98..130], 0xAA); // fake transcript hash (32 bytes)
 
-    const sig = ecdsaSign(ecdsa_kp, &sign_content);
+    in.sig = ecdsaSign(in.ecdsa_kp, &in.sign_content);
 
     // X25519
-    var x25519_secret: [32]u8 = undefined;
-    var x25519_public: [32]u8 = undefined;
-    sys.randomBytes(&x25519_secret);
-    x25519_public = X25519.recoverPublicKey(x25519_secret);
+    sys.randomBytes(&in.x25519_secret);
+    in.x25519_public = X25519.recoverPublicKey(in.x25519_secret);
 
     // AES-128-GCM
-    var aes_key: [16]u8 = undefined;
-    var aes_nonce: [12]u8 = undefined;
-    var plaintext: [1200]u8 = undefined;
-    var ciphertext: [1200]u8 = undefined;
-    var aes_tag: [16]u8 = undefined;
-    var ad: [20]u8 = undefined;
-    sys.randomBytes(&aes_key);
-    sys.randomBytes(&aes_nonce);
-    sys.randomBytes(&plaintext);
-    sys.randomBytes(&ad);
-    Aes128Gcm.encrypt(&ciphertext, &aes_tag, &plaintext, &ad, aes_nonce, aes_key);
+    sys.randomBytes(&in.aes_key);
+    sys.randomBytes(&in.aes_nonce);
+    sys.randomBytes(&in.plaintext);
+    sys.randomBytes(&in.ad);
+    Aes128Gcm.encrypt(&in.ciphertext, &in.aes_tag, &in.plaintext, &in.ad, in.aes_nonce, in.aes_key);
 
     // HKDF
-    var hkdf_salt: [32]u8 = undefined;
-    var hkdf_ikm: [32]u8 = undefined;
-    var hkdf_info: [50]u8 = undefined;
-    sys.randomBytes(&hkdf_salt);
-    sys.randomBytes(&hkdf_ikm);
-    sys.randomBytes(&hkdf_info);
-    const prk = HkdfSha256.extract(&hkdf_salt, &hkdf_ikm);
+    sys.randomBytes(&in.hkdf_salt);
+    sys.randomBytes(&in.hkdf_ikm);
+    sys.randomBytes(&in.hkdf_info);
+    in.prk = HkdfSha256.extract(&in.hkdf_salt, &in.hkdf_ikm);
 
     // AES-128-ECB
-    const aes_ctx = Aes128.initEnc(aes_key);
-    var hp_sample: [16]u8 = undefined;
-    sys.randomBytes(&hp_sample);
+    in.aes_ctx = Aes128.initEnc(in.aes_key);
+    sys.randomBytes(&in.hp_sample);
+}
 
-    // ── Run benchmarks ──
-
-    const N_SIGN: u32 = 1000;
-    const N_VERIFY: u32 = 1000;
-    const N_X25519: u32 = 5000;
-    const N_AES: u32 = 100_000;
-    const N_HKDF: u32 = 100_000;
-    const N_HP: u32 = 500_000;
-
+fn mainBenchPrimitives(in: *Inputs, r: *Results) void {
     var dec_out: [1200]u8 = undefined;
 
-    const sign_ns = benchNs(ecdsaSign, .{ ecdsa_kp, &sign_content }, N_SIGN);
-    const verify_ns = benchNs(ecdsaVerify, .{ sig, &sign_content, ecdsa_kp.public_key }, N_VERIFY);
-    const x25519_ns = benchNs(x25519Scalarmult, .{ &x25519_secret, &x25519_public }, N_X25519);
-    const enc_ns = benchNs(aesGcmEncrypt, .{ &aes_key, &aes_nonce, &plaintext, &ad, &ciphertext, &aes_tag }, N_AES);
-    const dec_ns = benchNs(aesGcmDecrypt, .{ &aes_key, &aes_nonce, &ciphertext, &ad, &aes_tag, &dec_out }, N_AES);
-    const gcm_ctx = quic.aes_gcm.Ctx.init(aes_key);
-    const ctx_enc_ns = benchNs(aesGcmCtxEncrypt, .{ &gcm_ctx, &aes_nonce, &plaintext, &ad, &ciphertext, &aes_tag }, N_AES);
-    const ctx_dec_ns = benchNs(aesGcmCtxDecrypt, .{ &gcm_ctx, &aes_nonce, &ciphertext, &ad, &aes_tag, &dec_out }, N_AES);
-    const extract_ns = benchNs(hkdfExtract, .{ &hkdf_salt, &hkdf_ikm }, N_HKDF);
-    const expand_ns = benchNs(hkdfExpand, .{ &prk, &hkdf_info }, N_HKDF);
-    const hp_ns = benchNs(aesEcbEncrypt, .{ aes_ctx, &hp_sample }, N_HP);
+    r.sign_ns = benchNs(ecdsaSign, .{ in.ecdsa_kp, &in.sign_content }, N_SIGN);
+    r.verify_ns = benchNs(ecdsaVerify, .{ in.sig, &in.sign_content, in.ecdsa_kp.public_key }, N_VERIFY);
+    r.x25519_ns = benchNs(x25519Scalarmult, .{ &in.x25519_secret, &in.x25519_public }, N_X25519);
+    r.enc_ns = benchNs(aesGcmEncrypt, .{ &in.aes_key, &in.aes_nonce, &in.plaintext, &in.ad, &in.ciphertext, &in.aes_tag }, N_AES);
+    r.dec_ns = benchNs(aesGcmDecrypt, .{ &in.aes_key, &in.aes_nonce, &in.ciphertext, &in.ad, &in.aes_tag, &dec_out }, N_AES);
+    const gcm_ctx = quic.aes_gcm.Ctx.init(in.aes_key);
+    r.ctx_enc_ns = benchNs(aesGcmCtxEncrypt, .{ &gcm_ctx, &in.aes_nonce, &in.plaintext, &in.ad, &in.ciphertext, &in.aes_tag }, N_AES);
+    r.ctx_dec_ns = benchNs(aesGcmCtxDecrypt, .{ &gcm_ctx, &in.aes_nonce, &in.ciphertext, &in.ad, &in.aes_tag, &dec_out }, N_AES);
+    r.extract_ns = benchNs(hkdfExtract, .{ &in.hkdf_salt, &in.hkdf_ikm }, N_HKDF);
+    r.expand_ns = benchNs(hkdfExpand, .{ &in.prk, &in.hkdf_info }, N_HKDF);
+    r.hp_ns = benchNs(aesEcbEncrypt, .{ in.aes_ctx, &in.hp_sample }, N_HP);
+}
 
+fn mainBenchRsaAndSign(in: *Inputs, r: *Results) void {
     // ── RSA's CRT half: the old modexp against the new one ──
     // A random odd 1024-bit modulus stands in for a prime: the work depends on
     // the width, not on primality.
@@ -267,33 +291,36 @@ pub fn main() !void {
     var rsa_exp: [128]u8 = undefined;
     sys.randomBytes(&rsa_exp);
     var rsa_out: [128]u8 = undefined;
-    const ff_ns = benchNs(ffModexp, .{ &rsa_m, &rsa_base, &rsa_exp, &rsa_out }, 50);
-    const mont_ns = benchNs(montModexp, .{ &rsa_m, &rsa_base, &rsa_exp, &rsa_out }, 50);
+    r.ff_ns = benchNs(ffModexp, .{ &rsa_m, &rsa_base, &rsa_exp, &rsa_out }, 50);
+    r.mont_ns = benchNs(montModexp, .{ &rsa_m, &rsa_base, &rsa_exp, &rsa_out }, 50);
 
-    const sign_only_ns = benchNs(ecdsaSignNoPublicKey, .{ &ecdsa_kp.secret_key, &sign_content }, N_SIGN);
-    const sign_derive_ns = benchNs(ecdsaSignDerivingPublicKey, .{ &ecdsa_kp.secret_key, &sign_content }, N_SIGN);
-    const sign_table_ns = benchNs(ecdsaSignTable, .{ &ecdsa_kp.secret_key, &sign_content }, N_SIGN);
+    r.sign_only_ns = benchNs(ecdsaSignNoPublicKey, .{ &in.ecdsa_kp.secret_key, &in.sign_content }, N_SIGN);
+    r.sign_derive_ns = benchNs(ecdsaSignDerivingPublicKey, .{ &in.ecdsa_kp.secret_key, &in.sign_content }, N_SIGN);
+    r.sign_table_ns = benchNs(ecdsaSignTable, .{ &in.ecdsa_kp.secret_key, &in.sign_content }, N_SIGN);
+}
 
+fn mainPrintResults(r: *const Results) void {
     std.debug.print("  {s:<28} {s:>10}  {s:>10}\n", .{ "Operation", "ns/op", "ops/sec" });
     std.debug.print("  ────────────────────────── ──────────  ──────────\n", .{});
 
     const ops = [_]struct { name: []const u8, ns: f64 }{
-        .{ .name = "ECDSA P-256 Sign", .ns = sign_ns },
-        .{ .name = "ECDSA P-256 Verify", .ns = verify_ns },
-        .{ .name = "X25519 scalarmult", .ns = x25519_ns },
-        .{ .name = "AES-128-GCM encrypt (1200B)", .ns = enc_ns },
-        .{ .name = "AES-128-GCM decrypt (1200B)", .ns = dec_ns },
-        .{ .name = "  cached ctx, encrypt", .ns = ctx_enc_ns },
-        .{ .name = "  cached ctx, decrypt", .ns = ctx_dec_ns },
-        .{ .name = "HKDF-SHA256 extract", .ns = extract_ns },
-        .{ .name = "HKDF-SHA256 expand", .ns = expand_ns },
-        .{ .name = "AES-128-ECB (HP mask)", .ns = hp_ns },
-        .{ .name = "1024-bit modexp (std.ff)", .ns = ff_ns },
-        .{ .name = "1024-bit modexp (mont)", .ns = mont_ns },
-        .{ .name = "ECDSA sign, key prepared", .ns = sign_only_ns },
-        .{ .name = "ECDSA sign, deriving pubkey", .ns = sign_derive_ns },
-        .{ .name = "ECDSA sign, k·G off a table", .ns = sign_table_ns },
+        .{ .name = "ECDSA P-256 Sign", .ns = r.sign_ns },
+        .{ .name = "ECDSA P-256 Verify", .ns = r.verify_ns },
+        .{ .name = "X25519 scalarmult", .ns = r.x25519_ns },
+        .{ .name = "AES-128-GCM encrypt (1200B)", .ns = r.enc_ns },
+        .{ .name = "AES-128-GCM decrypt (1200B)", .ns = r.dec_ns },
+        .{ .name = "  cached ctx, encrypt", .ns = r.ctx_enc_ns },
+        .{ .name = "  cached ctx, decrypt", .ns = r.ctx_dec_ns },
+        .{ .name = "HKDF-SHA256 extract", .ns = r.extract_ns },
+        .{ .name = "HKDF-SHA256 expand", .ns = r.expand_ns },
+        .{ .name = "AES-128-ECB (HP mask)", .ns = r.hp_ns },
+        .{ .name = "1024-bit modexp (std.ff)", .ns = r.ff_ns },
+        .{ .name = "1024-bit modexp (mont)", .ns = r.mont_ns },
+        .{ .name = "ECDSA sign, key prepared", .ns = r.sign_only_ns },
+        .{ .name = "ECDSA sign, deriving pubkey", .ns = r.sign_derive_ns },
+        .{ .name = "ECDSA sign, k·G off a table", .ns = r.sign_table_ns },
     };
+    comptime std.debug.assert(ops.len == @typeInfo(Results).@"struct".field_names.len);
 
     for (ops) |op| {
         const ops_sec = 1_000_000_000.0 / op.ns;
@@ -301,8 +328,29 @@ pub fn main() !void {
     }
 
     std.debug.print("\n  Handshake estimate (sign + verify + x25519 + 4×HKDF):\n", .{});
-    const hs_ns = sign_ns + verify_ns + x25519_ns + 4 * (extract_ns + expand_ns);
+    const hs_ns = r.sign_ns + r.verify_ns + r.x25519_ns + 4 * (r.extract_ns + r.expand_ns);
     std.debug.print("  {d:.0}µs per handshake ({d:.0} handshakes/s)\n", .{ hs_ns / 1000.0, 1_000_000_000.0 / hs_ns });
+}
+
+pub fn main() !void {
+    std.debug.print("═══════════════════════════════════════════════════════\n", .{});
+    std.debug.print("  Crypto Primitive Benchmark (Zig std.crypto)\n", .{});
+    std.debug.print("  Compare with: go run tools/bench_crypto.go\n", .{});
+    std.debug.print("═══════════════════════════════════════════════════════\n\n", .{});
+
+    // Setup keys
+    var rng_buf: [128]u8 = undefined;
+    sys.randomBytes(&rng_buf);
+
+    var in: Inputs = undefined;
+    mainSetup(&in);
+
+    // ── Run benchmarks ──
+    var results: Results = undefined;
+    mainBenchPrimitives(&in, &results);
+    mainBenchRsaAndSign(&in, &results);
+
+    mainPrintResults(&results);
 
     std.debug.print("\n═══════════════════════════════════════════════════════\n", .{});
 }

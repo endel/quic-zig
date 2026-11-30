@@ -8,6 +8,7 @@
 //            [--rounds N] [--duration S] [--json]
 
 const std = @import("std");
+const assert = std.debug.assert;
 const posix = std.posix;
 const net = @import("quic").sockaddr;
 
@@ -66,7 +67,7 @@ fn createSocket() !struct { fd: posix.socket_t, addr: net.Address } {
     const fd = try sys.udpSocket(posix.AF.INET, .{});
     const addr = try net.Address.parseIp4("127.0.0.1", 0);
     try sys.bind(fd, &addr.any, addr.getOsSockLen());
-    ecn_socket.enableEcnRecv(fd) catch {};
+    ecn_socket.enableEcnRecv(fd) catch {}; // ECN is optional
     return .{ .fd = fd, .addr = addr };
 }
 
@@ -93,11 +94,11 @@ fn recvAll(
 
 fn flushSend(fd: posix.socket_t, conn: *Connection, remote: *const posix.sockaddr.storage, asz: posix.socklen_t) void {
     var out: [MAX_UDP]u8 = undefined;
-    var i: usize = 0;
+    var i: u32 = 0;
     while (i < 50) : (i += 1) {
         const n = conn.send(&out) catch break;
         if (n == 0) break;
-        ecn_socket.setEcnMark(fd, conn.getEcnMark()) catch {};
+        ecn_socket.setEcnMark(fd, conn.getEcnMark()) catch {}; // ECN marking is best effort
         _ = sys.sendto(fd, out[0..n], 0, @ptrCast(remote), asz) catch break;
     }
 }
@@ -110,13 +111,40 @@ fn ioTick(
     asz: *posix.socklen_t,
 ) void {
     recvAll(fd, conn, local, remote, asz);
-    conn.onTimeout() catch {};
+    conn.onTimeout() catch {}; // a failed connection shows as no progress
     flushSend(fd, conn, remote, asz.*);
 }
 
 // ════════════════════════════════════════════════════════
 // Full QUIC + H3 + WT session establishment
 // ════════════════════════════════════════════════════════
+
+fn establishSessionHandshake(
+    conn: *Connection,
+    fd: posix.socket_t,
+    local: net.Address,
+    remote: *posix.sockaddr.storage,
+    asz: *posix.socklen_t,
+) !void {
+    // QUIC handshake
+    var iter: u32 = 0;
+    while (conn.state != .connected and iter < 500) : (iter += 1) {
+        conn.onTimeout() catch {}; // a failed handshake shows as never connected
+        flushSend(fd, conn, remote, asz.*);
+        recvAll(fd, conn, local, remote, asz);
+        if (conn.state == .connected) break;
+        sys.sleepNs(200 * std.time.ns_per_us);
+    }
+    if (conn.state != .connected) return error.HandshakeFailed;
+
+    // Post-handshake flush
+    flushSend(fd, conn, remote, asz.*);
+    sys.sleepNs(2 * std.time.ns_per_ms);
+    recvAll(fd, conn, local, remote, asz);
+    conn.onTimeout() catch {}; // the session wait times out on a dead connection
+    flushSend(fd, conn, remote, asz.*);
+    remote.* = conn.peerAddress().*;
+}
 
 fn establishSession(
     alloc: std.mem.Allocator,
@@ -138,24 +166,7 @@ fn establishSession(
         .max_datagram_frame_size = 65536,
     }, tls_config, null);
 
-    // QUIC handshake
-    var iter: usize = 0;
-    while (conn.state != .connected and iter < 500) : (iter += 1) {
-        conn.onTimeout() catch {};
-        flushSend(fd, conn, remote, asz.*);
-        recvAll(fd, conn, local, remote, asz);
-        if (conn.state == .connected) break;
-        sys.sleepNs(200 * std.time.ns_per_us);
-    }
-    if (conn.state != .connected) return error.HandshakeFailed;
-
-    // Post-handshake flush
-    flushSend(fd, conn, remote, asz.*);
-    sys.sleepNs(2 * std.time.ns_per_ms);
-    recvAll(fd, conn, local, remote, asz);
-    conn.onTimeout() catch {};
-    flushSend(fd, conn, remote, asz.*);
-    remote.* = conn.peerAddress().*;
+    try establishSessionHandshake(conn, fd, local, remote, asz);
 
     // H3 init
     h3c.* = h3.H3Connection.init(alloc, conn, false);
@@ -172,13 +183,13 @@ fn establishSession(
     const sid = try wtc.connect("localhost", "/.well-known/webtransport");
 
     // Flush CONNECT request
-    var f: usize = 0;
+    var f: u32 = 0;
     while (f < 10) : (f += 1) {
         flushSend(fd, conn, remote, asz.*);
     }
 
     // Wait for session_ready
-    iter = 0;
+    var iter: u32 = 0;
     while (iter < 500) : (iter += 1) {
         sys.sleepNs(1 * std.time.ns_per_ms);
         ioTick(fd, conn, local, remote, asz);
@@ -196,6 +207,19 @@ fn establishSession(
     return error.SessionTimeout;
 }
 
+/// The client TLS config every benchmark connects with.
+fn benchTlsConfig(alloc: std.mem.Allocator) !tls13.TlsConfig {
+    const alpn = try alloc.alloc([]const u8, 1);
+    alpn[0] = "h3";
+    return .{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = alpn,
+        .server_name = "localhost",
+        .skip_cert_verify = true,
+    };
+}
+
 // ════════════════════════════════════════════════════════
 // Handshake Latency Benchmark
 // ════════════════════════════════════════════════════════
@@ -207,15 +231,7 @@ fn benchHandshake(alloc: std.mem.Allocator, config: Config) !void {
     var ok: u32 = 0;
     var fail: u32 = 0;
 
-    const alpn = try alloc.alloc([]const u8, 1);
-    alpn[0] = "h3";
-    const tls_config: tls13.TlsConfig = .{
-        .cert_chain_der = &.{},
-        .private_key_bytes = &.{},
-        .alpn = alpn,
-        .server_name = "localhost",
-        .skip_cert_verify = true,
-    };
+    const tls_config = try benchTlsConfig(alloc);
 
     var i: u32 = 0;
     while (i < config.handshake_n) : (i += 1) {
@@ -235,6 +251,7 @@ fn benchHandshake(alloc: std.mem.Allocator, config: Config) !void {
         if (establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &remote, &asz)) |_| {
             latencies[ok] = timestamp() - start;
             ok += 1;
+            assert(ok <= latencies.len);
             conn.close(0, "done");
             flushSend(sock.fd, &conn, &remote, asz);
         } else |_| {
@@ -266,21 +283,27 @@ fn benchHandshake(alloc: std.mem.Allocator, config: Config) !void {
 // Stream Throughput Benchmark
 // ════════════════════════════════════════════════════════
 
+fn benchStreamReport(config: Config, bytes_sent: u64, elapsed_ns: i64) void {
+    const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
+    const mbps = @as(f64, @floatFromInt(bytes_sent)) / (1024.0 * 1024.0) / elapsed_s;
+
+    std.debug.print("    Throughput: {d:.2} MB/s\n", .{mbps});
+    std.debug.print("    Elapsed:    {d:.3}s\n", .{elapsed_s});
+    std.debug.print("    Bytes:      {d}\n", .{bytes_sent});
+    std.debug.print("    (webtransport-bun threshold: >0.5 MB/s)\n", .{});
+
+    if (config.json) {
+        std.debug.print("{{\"name\":\"stream-throughput\",\"rounds\":{d},\"bytes\":{d},\"elapsed_s\":{d:.3},\"throughput_mbps\":{d:.2}}}\n", .{ config.stream_rounds, bytes_sent, elapsed_s, mbps });
+    }
+}
+
 fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
     std.debug.print("\n  Stream Throughput ({d} rounds x {d}B)\n  ──────────────────────────────────────\n", .{ config.stream_rounds, config.stream_payload });
 
     const sock = try createSocket();
     defer sys.close(sock.fd);
 
-    const alpn = try alloc.alloc([]const u8, 1);
-    alpn[0] = "h3";
-    const tls_config: tls13.TlsConfig = .{
-        .cert_chain_der = &.{},
-        .private_key_bytes = &.{},
-        .alpn = alpn,
-        .server_name = "localhost",
-        .skip_cert_verify = true,
-    };
+    const tls_config = try benchTlsConfig(alloc);
 
     var conn: Connection = undefined;
     var h3c: h3.H3Connection = undefined;
@@ -297,7 +320,7 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
     const stream_id = try wtc.openBidiStream(sid, null);
 
     var bytes_sent: u64 = 0;
-    var total_received: usize = 0;
+    var total_received: u64 = 0;
     const start = timestamp();
 
     var round: u32 = 0;
@@ -307,10 +330,10 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
         flushSend(sock.fd, &conn, &remote, asz);
 
         // Wait for echo (total received >= total sent)
-        var spin: usize = 0;
+        var spin: u32 = 0;
         while (total_received < bytes_sent and spin < 20000) : (spin += 1) {
             recvAll(sock.fd, &conn, sock.addr, &remote, &asz);
-            conn.onTimeout() catch {};
+            conn.onTimeout() catch {}; // a failed connection shows as no progress
             flushSend(sock.fd, &conn, &remote, asz);
 
             while (true) {
@@ -331,17 +354,7 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
     }
 
     const elapsed_ns = timestamp() - start;
-    const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
-    const mbps = @as(f64, @floatFromInt(bytes_sent)) / (1024.0 * 1024.0) / elapsed_s;
-
-    std.debug.print("    Throughput: {d:.2} MB/s\n", .{mbps});
-    std.debug.print("    Elapsed:    {d:.3}s\n", .{elapsed_s});
-    std.debug.print("    Bytes:      {d}\n", .{bytes_sent});
-    std.debug.print("    (webtransport-bun threshold: >0.5 MB/s)\n", .{});
-
-    if (config.json) {
-        std.debug.print("{{\"name\":\"stream-throughput\",\"rounds\":{d},\"bytes\":{d},\"elapsed_s\":{d:.3},\"throughput_mbps\":{d:.2}}}\n", .{ config.stream_rounds, bytes_sent, elapsed_s, mbps });
-    }
+    benchStreamReport(config, bytes_sent, elapsed_ns);
 
     conn.close(0, "done");
     flushSend(sock.fd, &conn, &remote, asz);
@@ -351,21 +364,35 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
 // Datagram Throughput Benchmark
 // ════════════════════════════════════════════════════════
 
+const DatagramCounts = struct {
+    sent: u64,
+    received: u64,
+    send_fail: u64,
+    payload_len: usize,
+};
+
+fn benchDatagramReport(config: Config, counts: DatagramCounts, elapsed_ns: i64) void {
+    const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
+    const throughput = @as(f64, @floatFromInt(counts.sent)) / elapsed_s;
+
+    std.debug.print("    Sent:       {d} dgrams\n", .{counts.sent});
+    std.debug.print("    Received:   {d} dgrams\n", .{counts.received});
+    if (counts.send_fail > 0) std.debug.print("    Send fail:  {d}\n", .{counts.send_fail});
+    std.debug.print("    Throughput: {d:.0} dgram/s\n", .{throughput});
+    std.debug.print("    Payload:    {d}B\n", .{counts.payload_len});
+
+    if (config.json) {
+        std.debug.print("{{\"name\":\"datagram-throughput\",\"duration_s\":{d},\"sent\":{d},\"received\":{d},\"throughput_dps\":{d:.0}}}\n", .{ config.datagram_duration_s, counts.sent, counts.received, throughput });
+    }
+}
+
 fn benchDatagram(alloc: std.mem.Allocator, config: Config) !void {
     std.debug.print("\n  Datagram Throughput ({d}s)\n  ─────────────────────────\n", .{config.datagram_duration_s});
 
     const sock = try createSocket();
     defer sys.close(sock.fd);
 
-    const alpn = try alloc.alloc([]const u8, 1);
-    alpn[0] = "h3";
-    const tls_config: tls13.TlsConfig = .{
-        .cert_chain_der = &.{},
-        .private_key_bytes = &.{},
-        .alpn = alpn,
-        .server_name = "localhost",
-        .skip_cert_verify = true,
-    };
+    const tls_config = try benchTlsConfig(alloc);
 
     var conn: Connection = undefined;
     var h3c: h3.H3Connection = undefined;
@@ -398,7 +425,7 @@ fn benchDatagram(alloc: std.mem.Allocator, config: Config) !void {
         // I/O cycle
         flushSend(sock.fd, &conn, &remote, asz);
         recvAll(sock.fd, &conn, sock.addr, &remote, &asz);
-        conn.onTimeout() catch {};
+        conn.onTimeout() catch {}; // a failed connection shows as no progress
         flushSend(sock.fd, &conn, &remote, asz);
 
         // Drain received datagrams
@@ -415,18 +442,12 @@ fn benchDatagram(alloc: std.mem.Allocator, config: Config) !void {
     }
 
     const elapsed_ns = timestamp() - start;
-    const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
-    const throughput = @as(f64, @floatFromInt(sent)) / elapsed_s;
-
-    std.debug.print("    Sent:       {d} dgrams\n", .{sent});
-    std.debug.print("    Received:   {d} dgrams\n", .{recv_count});
-    if (send_fail > 0) std.debug.print("    Send fail:  {d}\n", .{send_fail});
-    std.debug.print("    Throughput: {d:.0} dgram/s\n", .{throughput});
-    std.debug.print("    Payload:    {d}B\n", .{payload.len});
-
-    if (config.json) {
-        std.debug.print("{{\"name\":\"datagram-throughput\",\"duration_s\":{d},\"sent\":{d},\"received\":{d},\"throughput_dps\":{d:.0}}}\n", .{ config.datagram_duration_s, sent, recv_count, throughput });
-    }
+    benchDatagramReport(config, .{
+        .sent = sent,
+        .received = recv_count,
+        .send_fail = send_fail,
+        .payload_len = payload.len,
+    }, elapsed_ns);
 
     conn.close(0, "done");
     flushSend(sock.fd, &conn, &remote, asz);

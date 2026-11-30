@@ -58,6 +58,7 @@ pub const WsMessageKind = websocket.MessageKind;
 pub const WsCloseCode = websocket.CloseCode;
 pub const mimeType = conn_mod.mimeType;
 pub const Exchange = @import("../http/exchange.zig").Exchange;
+const assert = std.debug.assert;
 const Mailbox = @import("../mailbox.zig").Mailbox;
 
 pub const Config = struct {
@@ -188,7 +189,36 @@ pub const RawHandlers = struct {
 /// `onRawEnd(self, raw)`.
 pub fn handlersFor(comptime H: type, handler: *H) Handlers {
     comptime checkHeads(H);
-    const S = struct {
+    const S = HandlersForThunks(H);
+    return .{
+        .ctx = handler,
+        .upgrade = if (@hasDecl(H, "onWsUpgrade")) S.upgrade else null,
+        .message = S.message,
+        .close = S.close,
+        .handover = if (@hasDecl(H, "onWsHandover")) S.handover else null,
+        .request = if (@hasDecl(H, "onHttpRequest")) S.request else null,
+        .raw = if (@hasDecl(H, "onRawOpen")) .{
+            .open = S.rawOpen,
+            .data = S.rawData,
+            .close = S.rawClose,
+            .drain = if (@hasDecl(H, "onRawDrain")) S.rawDrain else null,
+            .end = if (@hasDecl(H, "onRawEnd")) S.rawEnd else null,
+        } else null,
+        .exchange = if (@hasDecl(H, "onHttpExchange")) .{ .offer = S.exchangeOffer, .gone = S.exchangeGone } else null,
+        .stream = if (@hasDecl(H, "onHttpHead")) .{
+            .head = S.httpHead,
+            .body = S.httpBody,
+            .end = S.httpEnd,
+            .gone = S.httpGone,
+            .writable = if (@hasDecl(H, "onHttpWritable")) S.httpWritable else null,
+        } else null,
+    };
+}
+
+/// `H`'s callbacks behind the type-erased signatures `Handlers` holds. One
+/// for a callback `H` lacks is never referenced, so never compiled.
+fn HandlersForThunks(comptime H: type) type {
+    return struct {
         fn upgrade(ctx: *anyopaque, req: *WsRequest, path: []const u8) void {
             H.onWsUpgrade(@ptrCast(@alignCast(ctx)), req, path);
         }
@@ -247,29 +277,6 @@ pub fn handlersFor(comptime H: type, handler: *H) Handlers {
         fn httpWritable(ctx: *anyopaque, ex: *Exchange) void {
             H.onHttpWritable(@ptrCast(@alignCast(ctx)), ex);
         }
-    };
-    return .{
-        .ctx = handler,
-        .upgrade = if (@hasDecl(H, "onWsUpgrade")) S.upgrade else null,
-        .message = S.message,
-        .close = S.close,
-        .handover = if (@hasDecl(H, "onWsHandover")) S.handover else null,
-        .request = if (@hasDecl(H, "onHttpRequest")) S.request else null,
-        .raw = if (@hasDecl(H, "onRawOpen")) .{
-            .open = S.rawOpen,
-            .data = S.rawData,
-            .close = S.rawClose,
-            .drain = if (@hasDecl(H, "onRawDrain")) S.rawDrain else null,
-            .end = if (@hasDecl(H, "onRawEnd")) S.rawEnd else null,
-        } else null,
-        .exchange = if (@hasDecl(H, "onHttpExchange")) .{ .offer = S.exchangeOffer, .gone = S.exchangeGone } else null,
-        .stream = if (@hasDecl(H, "onHttpHead")) .{
-            .head = S.httpHead,
-            .body = S.httpBody,
-            .end = S.httpEnd,
-            .gone = S.httpGone,
-            .writable = if (@hasDecl(H, "onHttpWritable")) S.httpWritable else null,
-        } else null,
     };
 }
 
@@ -351,7 +358,11 @@ pub const Server = struct {
         };
         if (config.ticket_key == null) sys.randomBytes(&self.ticket_key);
         if (config.alt_svc) {
+            // 21 bytes at most: it cannot fail, and conn.zig's fixed response
+            // buffers count on an Alt-Svc value this short.
             const v = std.fmt.bufPrint(&self.alt_svc_buf, "h3=\":{d}\"; ma=86400", .{opts.quic_port}) catch "";
+            assert(v.len > 0);
+            assert(v.len <= self.alt_svc_buf.len);
             self.alt_svc_len = @intCast(v.len);
         }
         return self;
@@ -518,11 +529,15 @@ pub const Server = struct {
 
     pub fn nextId(self: *Server) u64 {
         const id = self.next_id.*;
+        assert(id != std.math.maxInt(u64));
         self.next_id.* += 1;
         return id;
     }
 
     pub fn removeConn(self: *Server, c: *Conn) void {
+        assert(self.conn_count > 0);
+        // Unlinking one that is not on the list would cut the list at its head.
+        if (c.prev == null) assert(self.conns == c);
         if (c.prev) |p| p.next = c.next else self.conns = c.next;
         if (c.next) |n| n.prev = c.prev;
         c.prev = null;
@@ -561,6 +576,9 @@ pub const Server = struct {
     }
 
     fn link(self: *Server, c: *Conn) void {
+        assert(c.prev == null);
+        assert(c.next == null);
+        assert(self.conns != c);
         c.next = self.conns;
         if (self.conns) |h| h.prev = c;
         self.conns = c;
@@ -591,6 +609,7 @@ fn unixAddress(path: []const u8) !posix.sockaddr.un {
     // Past this `path` wouldn't end in the NUL `unlink` relies on.
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
+    assert(addr.path[path.len] == 0);
     return addr;
 }
 

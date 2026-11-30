@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 /// Timer granularity (1 ms) as nanoseconds.
@@ -6,6 +7,11 @@ const TIMER_GRANULARITY: i64 = 1_000_000;
 
 /// Default initial RTT (100 ms) as nanoseconds, per RFC 9002.
 const DEFAULT_INITIAL_RTT: i64 = 100_000_000;
+
+comptime {
+    assert(TIMER_GRANULARITY > 0);
+    assert(DEFAULT_INITIAL_RTT >= TIMER_GRANULARITY);
+}
 
 /// RTT statistics tracker following RFC 9002 Section 5.
 ///
@@ -48,11 +54,14 @@ pub const RttStats = struct {
             self.has_measurement = true;
             return;
         }
+        assert(self.min_rtt > 0);
+        assert(self.rtt_var >= 0);
 
         // Update minimum RTT
         if (send_delta < self.min_rtt) {
             self.min_rtt = send_delta;
         }
+        assert(self.min_rtt <= self.latest_rtt);
 
         // Adjust for ACK delay per RFC 9002 Section 5.3
         var adjusted_rtt = send_delta;
@@ -64,6 +73,8 @@ pub const RttStats = struct {
             }
         }
 
+        assert(adjusted_rtt > 0);
+
         // RFC 9002 Section 5.3: Exponentially-weighted moving average
         // rttvar = 3/4 * rttvar + 1/4 * |smoothed_rtt - adjusted_rtt|
         const rtt_diff = @as(i64, @intCast(@abs(self.smoothed_rtt - adjusted_rtt)));
@@ -71,6 +82,7 @@ pub const RttStats = struct {
 
         // smoothed_rtt = 7/8 * smoothed_rtt + 1/8 * adjusted_rtt
         self.smoothed_rtt = @divTrunc(7 * self.smoothed_rtt, 8) + @divTrunc(adjusted_rtt, 8);
+        assert(self.rtt_var >= 0);
     }
 
     /// Calculate the Probe Timeout (PTO) value per RFC 9002 Section 6.2.1.

@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const sys = @import("../sys.zig");
 const crypto = std.crypto;
 const Aes128 = crypto.core.aes.Aes128;
+const assert = std.debug.assert;
 
 /// QUIC-LB configuration for CID encoding.
 pub const Config = struct {
@@ -36,7 +37,7 @@ pub fn cidLength(config: *const Config) u8 {
 /// buf must be at least cidLength(config) bytes.
 pub fn generateCid(config: *const Config, buf: []u8) void {
     const total = cidLength(config);
-    std.debug.assert(buf.len >= total);
+    assert(buf.len >= total);
 
     // First octet: config_id in bits 7-5
     const config_bits: u8 = @as(u8, config.config_id) << 5;
@@ -114,6 +115,11 @@ pub fn extractConfigId(first_octet: u8) u3 {
 /// A classic BPF instruction (`struct sock_filter`).
 pub const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
 
+comptime {
+    // The kernel's `struct sock_filter`.
+    assert(@sizeOf(SockFilter) == 8);
+}
+
 const bpf = struct {
     const ld_len = 0x80; // BPF_LD | BPF_W | BPF_LEN
     const ldb = 0x30; // BPF_LD | BPF_B | BPF_ABS
@@ -130,6 +136,9 @@ const bpf = struct {
 
     /// A jump at `at` to `t` when true, `f` when false.
     fn jump(code: u16, k: u32, at: u8, t: u8, f: u8) SockFilter {
+        // Classic BPF only jumps forward.
+        assert(t > at);
+        assert(f > at);
         return .{ .code = code, .jt = t - at - 1, .jf = f - at - 1, .k = k };
     }
 };
@@ -155,6 +164,8 @@ pub fn reuseportProgram(config: *const Config, servers: usize) error{Unsteerable
     const long = 9;
     const by_id = 18;
     const hash = 19;
+    comptime assert(long < by_id);
+    comptime assert(by_id < hash);
     return .{
         bpf.op(bpf.ld_len, 0),
         bpf.jump(bpf.jge, short_id + 1, 1, 2, hash),
@@ -232,6 +243,8 @@ fn singlePassDecrypt(key: [16]u8, data: *[16]u8) void {
 pub fn feistelEncrypt(key: [16]u8, data: []u8, total_len: u8) void {
     const half_len: u8 = (total_len + 1) / 2; // ceil(N/2)
     const right_len: u8 = total_len - half_len;
+    assert(data.len >= total_len);
+    assert(right_len <= half_len);
 
     // Round 1: right ^= truncate(AES(expand(left, N, 1)), right_len)
     {
@@ -275,6 +288,8 @@ pub fn feistelEncrypt(key: [16]u8, data: []u8, total_len: u8) void {
 pub fn feistelDecrypt(key: [16]u8, data: []u8, total_len: u8) void {
     const half_len: u8 = (total_len + 1) / 2; // ceil(N/2)
     const right_len: u8 = total_len - half_len;
+    assert(data.len >= total_len);
+    assert(right_len <= half_len);
 
     // Undo Round 4: left ^= truncate(AES(expand(right, N, 4)), half_len)
     {
@@ -316,6 +331,11 @@ pub fn feistelDecrypt(key: [16]u8, data: []u8, total_len: u8) void {
 /// Build the 16-byte AES input block: [half_data | zero_padding | total_len | round]
 fn expandBlock(half: []const u8, half_len: u8, total_len: u8, round: u8) [16]u8 {
     var block: [16]u8 = @splat(0);
+    // The last two bytes are the length and the round.
+    assert(half_len <= 14);
+    assert(half.len >= half_len);
+    assert(round >= 1);
+    assert(round <= 4);
     @memcpy(block[0..half_len], half[0..half_len]);
     // Positions 14 and 15 hold total_len and round number
     block[14] = total_len;

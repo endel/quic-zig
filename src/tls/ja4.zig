@@ -17,6 +17,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 
+const assert = std.debug.assert;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Parser = common.Parser;
 const ext = common.ext;
@@ -30,6 +31,11 @@ pub const Ja4 = struct {
     c: [6]u8,
 
     pub const text_len = 36;
+
+    comptime {
+        // a, b and c in hex, and the two separators.
+        assert(text_len == 10 + 1 + 2 * 6 + 1 + 2 * 6);
+    }
 
     pub fn text(self: *const Ja4) [text_len]u8 {
         var out: [text_len]u8 = undefined;
@@ -88,11 +94,13 @@ const max_list = 128;
 
 const List = struct {
     items: [max_list]u16 = undefined,
-    len: usize = 0,
+    len: u32 = 0,
     /// Every value added, kept or not.
-    seen: usize = 0,
+    seen: u32 = 0,
 
     fn add(l: *List, v: u16) void {
+        assert(l.len <= max_list);
+        assert(l.len <= l.seen);
         l.seen += 1;
         if (l.len == max_list) return;
         l.items[l.len] = v;
@@ -100,9 +108,20 @@ const List = struct {
     }
 };
 
+/// What the extensions contribute to a fingerprint.
+const Extensions = struct {
+    hashed: List = .{},
+    sig_algs: List = .{},
+    count: u32 = 0,
+    sni: bool = false,
+    alpn: [2]u8 = "00".*,
+    /// The highest version offered, once supported_versions names one.
+    version: u16,
+};
+
 fn fingerprint(body: []const u8, transport: Transport) common.Error!Ja4 {
     var p: Parser = .{ .buf = body };
-    var version = try p.int(u16);
+    const version = try p.int(u16);
     _ = try p.take(32); // random
     _ = try p.vec(u8); // legacy_session_id
     var suites: Parser = .{ .buf = try p.vec(u16) };
@@ -117,41 +136,11 @@ fn fingerprint(body: []const u8, transport: Transport) common.Error!Ja4 {
         if (!isGrease(cs)) ciphers.add(cs);
     }
 
-    var hashed: List = .{};
-    var n_ext: usize = 0;
-    var sni = false;
-    var alpn: [2]u8 = "00".*;
-    var sig_algs: List = .{};
+    var seen: Extensions = .{ .version = version };
     while (exts.rest() > 0) {
-        const kind = try exts.int(u16);
-        var data: Parser = .{ .buf = try exts.vec(u16) };
-        if (isGrease(kind)) continue;
-        n_ext += 1;
-        if (kind != ext.server_name and kind != ext.alpn) hashed.add(kind);
-        switch (kind) {
-            ext.server_name => sni = true,
-            ext.alpn => {
-                var list: Parser = .{ .buf = try data.vec(u16) };
-                if (list.rest() > 0) alpn = alpnChars(try list.vec(u8));
-            },
-            ext.signature_algorithms => {
-                var list: Parser = .{ .buf = try data.vec(u16) };
-                while (list.rest() > 0) {
-                    const alg = try list.int(u16);
-                    if (!isGrease(alg)) sig_algs.add(alg);
-                }
-            },
-            ext.supported_versions => {
-                var list: Parser = .{ .buf = try data.vec(u8) };
-                var highest: u16 = 0;
-                while (list.rest() > 0) {
-                    const v = try list.int(u16);
-                    if (!isGrease(v)) highest = @max(highest, v);
-                }
-                if (highest != 0) version = highest;
-            },
-            else => {},
-        }
+        const rest_before = exts.rest();
+        try fingerprintExtension(&seen, &exts);
+        assert(exts.rest() < rest_before);
     }
 
     var fp: Ja4 = .{ .a = undefined, .b = @splat(0), .c = @splat(0) };
@@ -159,11 +148,11 @@ fn fingerprint(body: []const u8, transport: Transport) common.Error!Ja4 {
         .tcp => 't',
         .quic => 'q',
     };
-    fp.a[1..3].* = versionText(version);
-    fp.a[3] = if (sni) 'd' else 'i';
+    fp.a[1..3].* = versionText(seen.version);
+    fp.a[3] = if (seen.sni) 'd' else 'i';
     fp.a[4..6].* = twoDigits(ciphers.seen);
-    fp.a[6..8].* = twoDigits(n_ext);
-    fp.a[8..10].* = alpn;
+    fp.a[6..8].* = twoDigits(seen.count);
+    fp.a[8..10].* = seen.alpn;
 
     if (ciphers.len > 0) {
         var h: Sha256 = .init(.{});
@@ -171,12 +160,12 @@ fn fingerprint(body: []const u8, transport: Transport) common.Error!Ja4 {
         const d = h.finalResult();
         fp.b = d[0..6].*;
     }
-    if (hashed.len > 0) {
+    if (seen.hashed.len > 0) {
         var h: Sha256 = .init(.{});
-        hashSorted(&h, &hashed);
-        if (sig_algs.len > 0) {
+        hashSorted(&h, &seen.hashed);
+        if (seen.sig_algs.len > 0) {
             h.update("_");
-            hashList(&h, sig_algs.items[0..sig_algs.len]);
+            hashList(&h, seen.sig_algs.items[0..seen.sig_algs.len]);
         }
         const d = h.finalResult();
         fp.c = d[0..6].*;
@@ -184,11 +173,45 @@ fn fingerprint(body: []const u8, transport: Transport) common.Error!Ja4 {
     return fp;
 }
 
+/// Take one extension off `exts` and record what it adds.
+fn fingerprintExtension(seen: *Extensions, exts: *Parser) common.Error!void {
+    const kind = try exts.int(u16);
+    var data: Parser = .{ .buf = try exts.vec(u16) };
+    if (isGrease(kind)) return;
+    seen.count += 1;
+    if (kind != ext.server_name and kind != ext.alpn) seen.hashed.add(kind);
+    switch (kind) {
+        ext.server_name => seen.sni = true,
+        ext.alpn => {
+            var list: Parser = .{ .buf = try data.vec(u16) };
+            if (list.rest() > 0) seen.alpn = alpnChars(try list.vec(u8));
+        },
+        ext.signature_algorithms => {
+            var list: Parser = .{ .buf = try data.vec(u16) };
+            while (list.rest() > 0) {
+                const alg = try list.int(u16);
+                if (!isGrease(alg)) seen.sig_algs.add(alg);
+            }
+        },
+        ext.supported_versions => {
+            var list: Parser = .{ .buf = try data.vec(u8) };
+            var highest: u16 = 0;
+            while (list.rest() > 0) {
+                const v = try list.int(u16);
+                if (!isGrease(v)) highest = @max(highest, v);
+            }
+            if (highest != 0) seen.version = highest;
+        },
+        else => {},
+    }
+}
+
 fn isGrease(v: u16) bool {
     return v & 0x0f0f == 0x0a0a and v >> 8 == v & 0xff;
 }
 
 fn hashSorted(h: *Sha256, l: *List) void {
+    assert(l.len <= max_list);
     const items = l.items[0..l.len];
     std.mem.sort(u16, items, {}, std.sort.asc(u16));
     hashList(h, items);
@@ -208,7 +231,7 @@ fn versionText(v: u16) [2]u8 {
     return "00".*;
 }
 
-fn twoDigits(n: usize) [2]u8 {
+fn twoDigits(n: u32) [2]u8 {
     const v: u8 = @intCast(@min(n, 99));
     return .{ '0' + v / 10, '0' + v % 10 };
 }
