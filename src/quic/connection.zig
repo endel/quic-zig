@@ -2284,7 +2284,7 @@ pub const Connection = struct {
         // Notify congestion controller, track key update ACKs, and PMTUD
         var loss: LossSummary = .{};
         for (result.acked.constSlice()) |pkt| {
-            try self.processFrameAckPacket(pkt, enc_level, now, frame_type == .ack_ecn);
+            try self.processFrameAckPacket(pkt, enc_level, now);
         }
         for (result.lost.constSlice()) |pkt| self.onPacketLost(pkt, now, &loss, .ack);
         if (loss.non_probe) {
@@ -2312,7 +2312,6 @@ pub const Connection = struct {
         pkt: *const ack_handler.SentPacket,
         enc_level: ack_handler.EncLevel,
         now: i64,
-        comptime stops_handshake_done: bool,
     ) !void {
         // Check if this is an MTU probe ACK
         if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
@@ -2331,12 +2330,10 @@ pub const Connection = struct {
             else => {},
         };
 
-        if (stops_handshake_done) {
-            // Stop including HANDSHAKE_DONE once a packet containing it is ACKed
-            if (pkt.has_handshake_done) {
-                self.packer.send_handshake_done = false;
-                self.handshake_done_pending = false;
-            }
+        // Stop including HANDSHAKE_DONE once a packet containing it is ACKed
+        if (pkt.has_handshake_done) {
+            self.packer.send_handshake_done = false;
+            self.handshake_done_pending = false;
         }
 
         // Update stream ack_offset for ACKed stream frames

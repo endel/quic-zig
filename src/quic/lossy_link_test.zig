@@ -561,6 +561,18 @@ fn settledPair(p: *Pair, server_config: connection.ConnectionConfig, client_conf
     return sconn;
 }
 
+test "HANDSHAKE_DONE stops being resent once a plain ACK covers it" {
+    // RFC 9000 13.3: sent until acknowledged. No ECN marks here, so the
+    // client acknowledges with ACK frames, not ACK_ECN.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    const sconn = try settledPair(&p, .{}, .{});
+    defer p.deinit();
+    try testing.expect(!sconn.handshake_done_pending);
+    try testing.expect(!sconn.packer.send_handshake_done);
+}
+
 test "ACK_FREQUENCY: the packet that fills the server's window asks for its ACK at once" {
     // draft-ietf-quic-ack-frequency 8.1.1. The client waits for 11 packets,
     // more than the window holds: without IMMEDIATE_ACK the transfer would
