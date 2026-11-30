@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 const io = @import("../io_compat.zig");
 const packet = @import("../quic/packet.zig");
 
@@ -44,6 +45,8 @@ pub fn parse(data: []const u8) !struct { capsule: Capsule, consumed: usize } {
     const length = packet.readVarInt(reader) catch return error.BufferTooShort;
 
     const header_size = fbs.seek;
+    assert(header_size >= 2);
+    assert(header_size <= data.len);
     const total_size = header_size + length;
 
     if (data.len < total_size) return error.BufferTooShort;
@@ -93,12 +96,15 @@ pub const CapsuleIterator = struct {
             return error.MalformedCapsule;
         };
 
+        assert(result.consumed >= 2);
         self.pos += result.consumed;
+        assert(self.pos <= self.data.len);
         return result.capsule;
     }
 
     /// Returns the number of unprocessed bytes remaining.
     pub fn remaining(self: *const CapsuleIterator) usize {
+        assert(self.pos <= self.data.len);
         return self.data.len - self.pos;
     }
 };

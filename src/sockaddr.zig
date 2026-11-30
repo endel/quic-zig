@@ -12,6 +12,19 @@
 const std = @import("std");
 const mem = std.mem;
 const posix = std.posix;
+const assert = std.debug.assert;
+
+comptime {
+    // `Address` goes to the syscalls as any of its members: they must be the
+    // kernel's structs exactly, and share where the family sits.
+    assert(@sizeOf(Ip4Address) == @sizeOf(posix.sockaddr.in));
+    assert(@sizeOf(Ip6Address) == @sizeOf(posix.sockaddr.in6));
+    assert(@sizeOf(Address) >= @sizeOf(posix.sockaddr.in6));
+    assert(@offsetOf(posix.sockaddr.in, "family") == @offsetOf(posix.sockaddr, "family"));
+    assert(@offsetOf(posix.sockaddr.in6, "family") == @offsetOf(posix.sockaddr, "family"));
+    assert(@sizeOf(@FieldType(posix.sockaddr.in, "addr")) == 4);
+    assert(@sizeOf(@FieldType(posix.sockaddr.in6, "addr")) == 16);
+}
 
 pub const IPv4ParseError = error{
     Overflow,
@@ -98,6 +111,7 @@ pub const Ip4Address = extern struct {
             if (c == '.') {
                 if (!saw_any_digits) return error.InvalidCharacter;
                 if (index == 3) return error.InvalidEnd;
+                assert(index < 3);
                 out_ptr[index] = x;
                 index += 1;
                 x = 0;
@@ -164,21 +178,7 @@ pub const Ip6Address = extern struct {
         var abbrv = false;
         for (buf, 0..) |c, i| {
             if (scope_id) {
-                if (c >= '0' and c <= '9') {
-                    const digit = c - '0';
-                    {
-                        const ov = @mulWithOverflow(result.sa.scope_id, 10);
-                        if (ov[1] != 0) return error.Overflow;
-                        result.sa.scope_id = ov[0];
-                    }
-                    {
-                        const ov = @addWithOverflow(result.sa.scope_id, digit);
-                        if (ov[1] != 0) return error.Overflow;
-                        result.sa.scope_id = ov[0];
-                    }
-                } else {
-                    return error.InvalidCharacter;
-                }
+                result.sa.scope_id = try parseScopeDigit(result.sa.scope_id, c);
             } else if (c == ':') {
                 if (!saw_any_digits) {
                     if (abbrv) return error.InvalidCharacter;
@@ -189,6 +189,8 @@ pub const Ip6Address = extern struct {
                     continue;
                 }
                 if (index == 14) return error.InvalidEnd;
+                assert(index < 14);
+                assert(index % 2 == 0);
                 ip_slice[index] = @as(u8, @truncate(x >> 8));
                 index += 1;
                 ip_slice[index] = @as(u8, @truncate(x));
@@ -203,49 +205,75 @@ pub const Ip6Address = extern struct {
                 if (!abbrv or ip_slice[0] != 0xff or ip_slice[1] != 0xff) {
                     return error.InvalidIpv4Mapping;
                 }
-                const start_index = mem.lastIndexOfScalar(u8, buf[0..i], ':').? + 1;
-                const addr = (Ip4Address.parse(buf[start_index..], 0) catch {
-                    return error.InvalidIpv4Mapping;
-                }).sa.addr;
-                ip_slice = result.sa.addr[0..];
-                ip_slice[10] = 0xff;
-                ip_slice[11] = 0xff;
-                const ptr = mem.sliceAsBytes(@as(*const [1]u32, &addr)[0..]);
-                ip_slice[12] = ptr[0];
-                ip_slice[13] = ptr[1];
-                ip_slice[14] = ptr[2];
-                ip_slice[15] = ptr[3];
+                try parseMappedIp4(&result, buf, i);
                 return result;
             } else {
-                const digit = try std.fmt.charToDigit(c, 16);
-                {
-                    const ov = @mulWithOverflow(x, 16);
-                    if (ov[1] != 0) return error.Overflow;
-                    x = ov[0];
-                }
-                {
-                    const ov = @addWithOverflow(x, digit);
-                    if (ov[1] != 0) return error.Overflow;
-                    x = ov[0];
-                }
+                x = try parseHexDigit(x, c);
                 saw_any_digits = true;
             }
         }
 
         if (!saw_any_digits and !abbrv) return error.Incomplete;
         if (!abbrv and index < 14) return error.Incomplete;
+        parseLastGroup(&result, ip_slice, index, x);
+        return result;
+    }
 
+    /// One more decimal digit of a `%scope` suffix.
+    fn parseScopeDigit(scope: u32, c: u8) IPv6ParseError!u32 {
+        if (c < '0' or c > '9') return error.InvalidCharacter;
+        const digit = c - '0';
+        const mul = @mulWithOverflow(scope, 10);
+        if (mul[1] != 0) return error.Overflow;
+        const add = @addWithOverflow(mul[0], digit);
+        if (add[1] != 0) return error.Overflow;
+        return add[0];
+    }
+
+    /// One more hex digit of a 16-bit group.
+    fn parseHexDigit(x: u16, c: u8) IPv6ParseError!u16 {
+        const digit = try std.fmt.charToDigit(c, 16);
+        const mul = @mulWithOverflow(x, 16);
+        if (mul[1] != 0) return error.Overflow;
+        const add = @addWithOverflow(mul[0], digit);
+        if (add[1] != 0) return error.Overflow;
+        return add[0];
+    }
+
+    /// The dotted quad ending an IPv4-mapped address (`::ffff:1.2.3.4`),
+    /// which starts after the last colon before `dot`.
+    fn parseMappedIp4(result: *Ip6Address, buf: []const u8, dot: usize) IPv6ParseError!void {
+        assert(dot < buf.len);
+        // The caller saw "::", so a colon precedes the dot.
+        const start_index = mem.lastIndexOfScalar(u8, buf[0..dot], ':').? + 1;
+        const addr = (Ip4Address.parse(buf[start_index..], 0) catch {
+            return error.InvalidIpv4Mapping;
+        }).sa.addr;
+        const ip_slice: *[16]u8 = result.sa.addr[0..];
+        ip_slice[10] = 0xff;
+        ip_slice[11] = 0xff;
+        const ptr = mem.sliceAsBytes(@as(*const [1]u32, &addr)[0..]);
+        ip_slice[12] = ptr[0];
+        ip_slice[13] = ptr[1];
+        ip_slice[14] = ptr[2];
+        ip_slice[15] = ptr[3];
+    }
+
+    /// Stores the last group, and moves what followed a "::" (it was
+    /// collected apart, in `ip_slice`) to the end of the address.
+    fn parseLastGroup(result: *Ip6Address, ip_slice: *[16]u8, index_in: u8, x: u16) void {
+        var index = index_in;
+        assert(index <= 14);
+        assert(index % 2 == 0);
         if (index == 14) {
             ip_slice[14] = @as(u8, @truncate(x >> 8));
             ip_slice[15] = @as(u8, @truncate(x));
-            return result;
         } else {
             ip_slice[index] = @as(u8, @truncate(x >> 8));
             index += 1;
             ip_slice[index] = @as(u8, @truncate(x));
             index += 1;
             @memcpy(result.sa.addr[16 - index ..][0..index], ip_slice[0..index]);
-            return result;
         }
     }
 

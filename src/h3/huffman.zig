@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub const DecodeError = error{
     InvalidHuffmanEncoding,
@@ -341,6 +342,13 @@ fn buildDecodeTrie() DecodeTrie {
 
 const decode_trie = buildDecodeTrie();
 
+comptime {
+    assert(huffman_table.len == 257);
+    assert(decode_trie.count <= MAX_TRIE_NODES);
+    // A trie index must never collide with the sentinel.
+    assert(MAX_TRIE_NODES < UNALLOCATED);
+}
+
 // EOS symbol value
 const EOS_SYMBOL: u16 = 256;
 
@@ -474,38 +482,43 @@ fn decodeBitwise(encoded: []const u8, out_buf: []u8) DecodeError!usize {
     // should be valid padding (all 1s, at most 7 bits). Per RFC 7541 Section 5.2:
     // "padding consisting of the most significant bits of the code for the EOS symbol"
     // The EOS code is 0x3ffffffe (30 bits, all 1s except the last bit), so padding is all 1s.
-    if (node_idx != 0) {
-        // We have leftover bits. Check that:
-        // 1. There are at most 7 padding bits
-        // 2. The padding bits are all 1s (i.e., we only traversed '1' branches from root)
-        if (bits_in_current_code > 7) {
-            return DecodeError.InvalidPadding;
-        }
-        // Verify all accumulated bits since last symbol were 1s.
-        // We can check this by verifying we only went down '1' branches from root.
-        // The simplest check: walk the same path from root using all 1s and see if we
-        // reach the same node.
-        var check_idx: u16 = 0;
-        var i: u8 = 0;
-        while (i < bits_in_current_code) : (i += 1) {
-            if (decode_trie.nodes[check_idx].is_leaf[1]) {
-                // If we hit a leaf on a '1' path before consuming all padding bits,
-                // the padding is invalid (it would decode a symbol).
-                return DecodeError.InvalidPadding;
-            }
-            const child = decode_trie.nodes[check_idx].children[1];
-            if (child == UNALLOCATED) {
-                return DecodeError.InvalidPadding;
-            }
-            check_idx = child;
-        }
-        if (check_idx != node_idx) {
-            // The leftover bits are not all 1s
-            return DecodeError.InvalidPadding;
-        }
-    }
+    if (node_idx != 0) try decodeBitwisePadding(node_idx, bits_in_current_code);
 
     return out_pos;
+}
+
+/// Leftover bits must be at most 7, all 1s.
+fn decodeBitwisePadding(node_idx: u16, bits_in_current_code: u8) DecodeError!void {
+    assert(node_idx != 0);
+    assert(node_idx < decode_trie.count);
+    // We have leftover bits. Check that:
+    // 1. There are at most 7 padding bits
+    // 2. The padding bits are all 1s (i.e., we only traversed '1' branches from root)
+    if (bits_in_current_code > 7) {
+        return DecodeError.InvalidPadding;
+    }
+    // Verify all accumulated bits since last symbol were 1s.
+    // We can check this by verifying we only went down '1' branches from root.
+    // The simplest check: walk the same path from root using all 1s and see if we
+    // reach the same node.
+    var check_idx: u16 = 0;
+    var i: u8 = 0;
+    while (i < bits_in_current_code) : (i += 1) {
+        if (decode_trie.nodes[check_idx].is_leaf[1]) {
+            // If we hit a leaf on a '1' path before consuming all padding bits,
+            // the padding is invalid (it would decode a symbol).
+            return DecodeError.InvalidPadding;
+        }
+        const child = decode_trie.nodes[check_idx].children[1];
+        if (child == UNALLOCATED) {
+            return DecodeError.InvalidPadding;
+        }
+        check_idx = child;
+    }
+    if (check_idx != node_idx) {
+        // The leftover bits are not all 1s
+        return DecodeError.InvalidPadding;
+    }
 }
 
 /// Encode a byte slice using HPACK Huffman coding (RFC 7541 Appendix B).

@@ -17,11 +17,13 @@ const RawEchoHandler = struct {
 
     pub fn onStreamData(_: *RawEchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, _: bool) void {
         if (data.len == 0) return;
+        // Echo is best effort: the client counts what arrives.
         session.sendStreamData(stream_id, data) catch {};
         // Do NOT close stream - allows multi-round-trip benchmarks
     }
 
     pub fn onDatagram(_: *RawEchoHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
+        // Echo is best effort: the client counts what arrives.
         session.sendDatagram(session_id, data) catch {};
     }
 

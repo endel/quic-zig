@@ -6,6 +6,7 @@ const net = std.net;
 const posix = std.posix;
 const crypto = std.crypto;
 const tls = std.crypto.tls;
+const assert = std.debug.assert;
 
 const protocol = @import("protocol.zig");
 const packet = @import("packet.zig");
@@ -370,6 +371,10 @@ pub const DatagramQueue = struct {
     /// Each entry: u16 length, i64 push time, then the payload.
     const header_len = 10;
 
+    comptime {
+        assert(MAX_DATAGRAM_SIZE <= std.math.maxInt(u16)); // an entry's length field
+    }
+
     bytes: std.ArrayList(u8) = .empty,
     /// Where the oldest entry starts in `bytes`.
     head: usize = 0,
@@ -402,10 +407,12 @@ pub const DatagramQueue = struct {
     }
 
     fn headLen(self: *const DatagramQueue) usize {
+        assert(self.count > 0);
         return std.mem.readInt(u16, self.bytes.items[self.head..][0..2], .little);
     }
 
     fn headTime(self: *const DatagramQueue) i64 {
+        assert(self.count > 0);
         return std.mem.readInt(i64, self.bytes.items[self.head + 2 ..][0..8], .little);
     }
 
@@ -437,6 +444,7 @@ pub const DatagramQueue = struct {
             @memcpy(e[at..][0..p.len], p);
             at += p.len;
         }
+        assert(at == need);
         self.count += 1;
         return true;
     }
@@ -466,6 +474,7 @@ pub const DatagramQueue = struct {
             std.mem.writeInt(i64, self.bytes.items[at + 2 ..][0..8], now, .little);
             at += header_len + std.mem.readInt(u16, self.bytes.items[at..][0..2], .little);
         }
+        assert(at == self.bytes.items.len); // entries lie end to end
     }
 
     pub fn pop(self: *DatagramQueue, out: []u8) ?usize {
@@ -533,8 +542,10 @@ pub const DatagramQueue = struct {
     pub fn consume(self: *DatagramQueue) void {
         if (self.count == 0) return;
         self.head += header_len + self.headLen();
+        assert(self.head <= self.bytes.items.len);
         self.count -= 1;
         if (self.count == 0) {
+            assert(self.head == self.bytes.items.len);
             self.bytes.items.len = 0;
             self.head = 0;
             self.unstamped = 0;
@@ -683,6 +694,11 @@ fn msToNs(ms: u64) i64 {
     return std.math.mul(i64, std.math.cast(i64, ms) orelse std.math.maxInt(i64), std.time.ns_per_ms) catch std.math.maxInt(i64);
 }
 
+/// The payload type of one `Frame` variant.
+fn FramePayload(comptime tag: FrameType) type {
+    return @FieldType(Frame, @tagName(tag));
+}
+
 /// See `Connection.defaultDatagramMaxAge`.
 const DATAGRAM_MAX_AGE_FLOOR_NS: i64 = 20 * std.time.ns_per_ms;
 
@@ -715,8 +731,11 @@ const UndecryptablePackets = struct {
     /// Store a raw packet to replay later. Bounded; excess silently dropped
     /// (RFC 9001 §4.1.4 allows dropping when the buffer is full).
     fn push(self: *UndecryptablePackets, gpa: std.mem.Allocator, bytes: []const u8, rinfo: RecvInfo) void {
+        assert(self.used <= UNDECRYPTABLE_BUF_LEN);
+        if (self.count == 0) assert(self.used == 0);
         if (self.count >= UNDECRYPTABLE_MAX_PKTS) return;
         if (self.used + bytes.len > UNDECRYPTABLE_BUF_LEN) return;
+        // Out of memory: dropped, like a packet the buffer has no room for.
         const buf = self.buf orelse (gpa.create([UNDECRYPTABLE_BUF_LEN]u8) catch return);
         self.buf = buf;
         @memcpy(buf[self.used..][0..bytes.len], bytes);
@@ -727,6 +746,11 @@ const UndecryptablePackets = struct {
         self.count += 1;
     }
 };
+
+comptime {
+    assert(UNDECRYPTABLE_MAX_PKTS <= std.math.maxInt(u8)); // UndecryptablePackets.count
+    assert(UNDECRYPTABLE_BUF_LEN <= std.math.maxInt(u16)); // UndecryptablePackets.plen
+}
 
 /// This is the central state machine that manages the QUIC protocol.
 /// Following quic-go's architecture, the connection runs an event-driven
@@ -1014,9 +1038,42 @@ pub const Connection = struct {
             .crypto_streams = crypto_stream.CryptoStreamManager.init(allocator),
         };
 
-        // Set connection IDs:
-        // Server: dcid = client's SCID (for sending TO client), scid = our generated CID
-        // Client: dcid = header.dcid, scid = header.scid
+        conn.acceptIntoIds(&header, &config, is_server);
+        conn.local_params =
+            conn.acceptIntoLocalParams(&header, &config, is_server, odcid, retry_scid);
+        conn.applyAckConfig(config);
+        conn.initOptions(&config);
+
+        if (tls_config) |*tc| try conn.acceptIntoHandshake(allocator, tc, is_server);
+
+        try conn.acceptIntoKeys(allocator, &header, is_server);
+
+        // Register the preferred_address CID in local CID pool (RFC 9000 §5.1.1: seq=1)
+        if (is_server) {
+            if (config.preferred_address) |*pref| conn.acceptIntoPreferredCid(pref);
+        }
+
+        if (config.qlog_dir) |dir| conn.initQlog(dir, odcid orelse header.dcid, now);
+
+        // Set token key for NEW_TOKEN generation (server)
+        if (config.token_key) |tk| {
+            conn.token_key = tk;
+        }
+
+        conn.initLimits(&config);
+
+        conn.initDatagrams(&config);
+    }
+
+    /// Server: dcid = the client's SCID (for sending to it), scid = one we
+    /// generate. Client: both as the header names them. Then the reset key,
+    /// and the SCID as our first CID.
+    fn acceptIntoIds(
+        conn: *Connection,
+        header: *const packet.Header,
+        config: *const ConnectionConfig,
+        comptime is_server: bool,
+    ) void {
         if (is_server) {
             conn.dcid_len = @intCast(header.scid.len);
             @memcpy(conn.dcid[0..header.scid.len], header.scid);
@@ -1046,7 +1103,17 @@ pub const Connection = struct {
 
         // Register initial SCID in local CID pool with deterministic token
         conn.local_cid_pool.registerInitialCid(conn.scid[0..conn.scid_len], conn.static_reset_key);
+    }
 
+    /// Our transport parameters. Built once the CIDs are stored in `conn`.
+    fn acceptIntoLocalParams(
+        conn: *const Connection,
+        header: *const packet.Header,
+        config: *const ConnectionConfig,
+        comptime is_server: bool,
+        odcid: ?[]const u8,
+        retry_scid: ?[]const u8,
+    ) transport_params.TransportParams {
         // For Retry: use the original DCID (before Retry) for the transport param
         const tp_odcid: ?[]const u8 = odcid orelse (if (is_server) header.dcid else null);
 
@@ -1080,32 +1147,16 @@ pub const Connection = struct {
             local_params.version_info_available = .{ protocol.QUIC_V2, protocol.QUIC_V1, 0, 0, 0, 0, 0, 0 };
             local_params.version_info_available_count = 2;
         }
+        return local_params;
+    }
 
-        conn.local_params = local_params;
-        conn.applyAckConfig(config);
-        conn.enable_v2 = config.enable_v2;
-        conn.disable_pmtud = config.disable_pmtud;
-
-        // Compute keep-alive interval: clamp to idle_timeout/2
-        if (config.keep_alive_period > 0) {
-            const ka_ns: i64 = @intCast(config.keep_alive_period * 1_000_000);
-            conn.keep_alive_interval_ns = @min(ka_ns, @divTrunc(conn.idle_timeout_ns, 2));
-        }
-        conn.close_when_idle = config.close_when_idle;
-
-        // Initialize TLS 1.3 handshake if config provided
-        if (tls_config) |tc| {
-            var tc_versioned = tc;
-            tc_versioned.quic_version = conn.version;
-            const hs = try allocator.create(tls13.Tls13Handshake);
-            if (is_server)
-                tls13.Tls13Handshake.initServerInto(hs, tc_versioned, local_params)
-            else
-                tls13.Tls13Handshake.initClientInto(hs, tc_versioned, local_params);
-            hs.allocator = allocator;
-            conn.tls13_hs = hs;
-        }
-
+    /// Initial keys, from the DCID of the client's first packet, and the packer.
+    fn acceptIntoKeys(
+        conn: *Connection,
+        allocator: std.mem.Allocator,
+        header: *const packet.Header,
+        comptime is_server: bool,
+    ) !void {
         // Store the DCID used for initial key derivation (needed for v2 re-derivation)
         conn.initial_dcid_len = @intCast(header.dcid.len);
         @memcpy(conn.initial_dcid_buf[0..header.dcid.len], header.dcid);
@@ -1125,31 +1176,66 @@ pub const Connection = struct {
             conn.dcid[0..conn.dcid_len],
             header.version,
         );
+    }
 
-        // Register the preferred_address CID in local CID pool (RFC 9000 §5.1.1: seq=1)
-        if (is_server) {
-            if (config.preferred_address) |pref| {
-                const pref_cid = pref.getCid();
-                if (pref_cid.len > 0) {
-                    conn.local_cid_pool.registerPreferredCid(pref_cid, pref.stateless_reset_token);
-                }
-            }
+    fn acceptIntoPreferredCid(
+        conn: *Connection,
+        pref: *const transport_params.PreferredAddress,
+    ) void {
+        const pref_cid = pref.getCid();
+        if (pref_cid.len > 0) {
+            conn.local_cid_pool.registerPreferredCid(pref_cid, pref.stateless_reset_token);
         }
+    }
 
-        // Initialize QLOG if configured
-        if (config.qlog_dir) |dir| {
-            const qlog_odcid = if (odcid) |o| o else header.dcid;
-            conn.qlog_writer = qlog.QlogWriter.init(dir, qlog_odcid, is_server);
-            if (conn.qlog_writer != null) {
-                conn.qlog_writer.?.connectionStarted(now);
-            }
+    fn acceptIntoHandshake(
+        conn: *Connection,
+        allocator: std.mem.Allocator,
+        tc: *const tls13.TlsConfig,
+        comptime is_server: bool,
+    ) !void {
+        assert(conn.tls13_hs == null);
+        var tc_versioned = tc.*;
+        tc_versioned.quic_version = conn.version;
+        const hs = try allocator.create(tls13.Tls13Handshake);
+        if (is_server)
+            tls13.Tls13Handshake.initServerInto(hs, tc_versioned, conn.local_params)
+        else
+            tls13.Tls13Handshake.initClientInto(hs, tc_versioned, conn.local_params);
+        hs.allocator = allocator;
+        conn.tls13_hs = hs;
+    }
+
+    /// The flags and keep-alive interval a ConnectionConfig sets.
+    fn initOptions(conn: *Connection, config: *const ConnectionConfig) void {
+        conn.enable_v2 = config.enable_v2;
+        conn.disable_pmtud = config.disable_pmtud;
+
+        // Compute keep-alive interval: clamp to idle_timeout/2
+        if (config.keep_alive_period > 0) {
+            const ka_ns: i64 = @intCast(config.keep_alive_period * 1_000_000);
+            conn.keep_alive_interval_ns = @min(ka_ns, @divTrunc(conn.idle_timeout_ns, 2));
         }
+        conn.close_when_idle = config.close_when_idle;
+    }
 
-        // Set token key for NEW_TOKEN generation (server)
-        if (config.token_key) |tk| {
-            conn.token_key = tk;
+    fn initQlog(conn: *Connection, dir: []const u8, odcid: []const u8, now: i64) void {
+        conn.qlog_writer = qlog.QlogWriter.init(dir, odcid, conn.is_server);
+        if (conn.qlog_writer != null) {
+            conn.qlog_writer.?.connectionStarted(now);
         }
+    }
 
+    /// Needs the packer: call after `PacketPacker.init`.
+    fn initDatagrams(conn: *Connection, config: *const ConnectionConfig) void {
+        // Resize datagram queues if configured larger than default
+        conn.datagram_recv_queue.max_items = config.datagram_queue_capacity;
+        conn.datagram_send_queue.max_items = config.datagram_queue_capacity;
+        conn.packer.datagrams_first = config.datagrams_before_streams;
+    }
+
+    /// Stream limits, the initial send window and the two timeouts.
+    fn initLimits(conn: *Connection, config: *const ConnectionConfig) void {
         // Configure stream limits
         conn.streams.setMaxIncomingStreams(
             config.initial_max_streams_bidi,
@@ -1166,11 +1252,6 @@ pub const Connection = struct {
             conn.idle_timeout_ns = idleTimeoutNs(config.max_idle_timeout);
         }
         conn.handshake_timeout_ns = idleTimeoutNs(config.handshake_timeout);
-
-        // Resize datagram queues if configured larger than default
-        conn.datagram_recv_queue.max_items = config.datagram_queue_capacity;
-        conn.datagram_send_queue.max_items = config.datagram_queue_capacity;
-        conn.packer.datagrams_first = config.datagrams_before_streams;
     }
 
     /// Convenience wrapper for callers with stack to spare.
@@ -1260,7 +1341,7 @@ pub const Connection = struct {
         if (remaining < 4 or remaining % 4 != 0) return;
 
         const version_data = fbs.buffer[fbs.seek..];
-        const version_count = remaining / 4;
+        const version_count = @divExact(remaining, 4);
 
         // Check if any listed version is one we support (skip reserved versions)
         var has_supported = false;
@@ -1357,6 +1438,7 @@ pub const Connection = struct {
     /// Decrypt and process a single 0-RTT packet (early data). Caller must
     /// have `early_data_open` installed. Does not advance the handshake.
     fn processZeroRttPacket(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo) !void {
+        assert(self.early_data_open != null);
         std.log.debug("recv: processing 0-RTT packet (early data)", .{});
         // 0-RTT uses pkt_num_spaces[2] (application) for PN tracking
         var space = self.pkt_num_spaces[2];
@@ -1410,6 +1492,7 @@ pub const Connection = struct {
             }
             if (frame.isAckEliciting()) ack_eliciting = true;
             try self.processFrame(&frame, .application, now);
+            assert(frame_len > 0); // the frame type alone is a byte
             remaining = remaining[frame_len..];
         }
         try self.pkt_handler.onPacketReceived(.application, header.packet_number, ack_eliciting, now, info.ecn, payload.len);
@@ -1444,8 +1527,10 @@ pub const Connection = struct {
     /// from inside the handshake action loop. The `replaying_undecryptable`
     /// guard makes recv() drop (not re-queue) anything still undecryptable.
     fn replayUndecryptable(self: *Connection) void {
+        assert(!self.replaying_undecryptable);
         const n = self.undecryptable.count;
         if (n == 0) return;
+        assert(self.undecryptable.buf != null);
         std.log.debug("replaying {d} buffered undecryptable packet(s)", .{n});
         // Don't re-credit received bytes on replay (anti-amplification:
         // keeps the server conservative — RFC 9000 §8.1).
@@ -1461,6 +1546,7 @@ pub const Connection = struct {
         defer self.replaying_undecryptable = false;
         for (0..n) |i| {
             var rfbs = io.fixedBufferStream(held.buf.?[held.off[i]..][0..held.plen[i]]);
+            // A held packet that fails now is dropped, as it would have been on arrival.
             var h = packet.Header.parse(&rfbs, self.scid_len) catch continue;
             self.recv(&h, &rfbs, rinfo) catch continue;
         }
@@ -1479,38 +1565,16 @@ pub const Connection = struct {
     pub fn recv(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo) !void {
         // Guard: don't process packets in terminal states (RFC 9000 §10)
         if (self.state == .terminated) return;
-        if (self.state == .draining) {
-            self.last_packet_received_time = @intCast(sys.nanoTimestamp());
-            return;
-        }
-        if (self.state == .closing) {
-            // Still received from the peer: it earns the close's resends budget.
-            if (info.datagram_size > 0) self.paths[self.active_path_idx].bytes_received += info.datagram_size;
-            self.close_trigger_count += 1;
-            if (std.math.isPowerOfTwo(self.close_trigger_count)) self.needs_close_retransmit = true;
-            self.last_packet_received_time = @intCast(sys.nanoTimestamp());
-            return;
-        }
+        if (self.state == .draining or self.state == .closing) return self.recvClosed(&info);
 
         // RFC 9000 §9: a client initiates every migration, so a packet from a
         // server address other than the one it is using is not the server's.
         if (!self.is_server and self.path_initialized and
             !sockaddrEql(&info.from, &self.paths[self.active_path_idx].peer_addr)) return;
 
-        // Intercept Retry packets before normal processing (client only)
-        if (header.packet_type == .retry) {
-            if (!self.is_server) {
-                try self.handleRetryPacket(header, fbs.buffer[header.packet_start..fbs.buffer.len]);
-            }
-            return;
-        }
-
-        // RFC 9000 §6.2: Handle Version Negotiation packets (client only)
-        if (header.packet_type == .version_negotiation) {
-            if (!self.is_server and !self.handshake_confirmed) {
-                self.handleVersionNegotiation(header, fbs);
-            }
-            return;
+        // Retry and Version Negotiation carry no protected payload (client only)
+        if (header.packet_type == .retry or header.packet_type == .version_negotiation) {
+            return self.recvUnprotected(header, fbs);
         }
 
         const epoch = try packet.Epoch.fromPacketType(header.packet_type);
@@ -1534,18 +1598,7 @@ pub const Connection = struct {
         }
 
         // 0-RTT packets use the application PN space but with early data keys
-        if (epoch == packet.Epoch.zero_rtt) {
-            if (self.early_data_open == null) {
-                // Key not installed yet (e.g. multi-Initial ClientHello).
-                // Buffer rather than drop; replayed on early-data key install.
-                self.bufferUndecryptable(header, fbs, info, "0-RTT");
-                return;
-            }
-            try self.processZeroRttPacket(header, fbs, info);
-            try self.advanceHandshake();
-            self.drainUndecryptableIfPending();
-            return;
-        }
+        if (epoch == packet.Epoch.zero_rtt) return self.recvZeroRtt(header, fbs, &info);
 
         const enc_level = epochToEncLevel(epoch);
         const space_idx = @backingInt(enc_level);
@@ -1568,9 +1621,80 @@ pub const Connection = struct {
             return;
         }
 
+        const pkt = (try self.recvDecrypt(header, fbs, space, epoch)) orelse return;
+        opened = true;
+
+        return self.recvPayload(header, pkt.payload, pkt.generation, epoch, &info);
+    }
+
+    /// A packet for a connection that is closing or draining.
+    fn recvClosed(self: *Connection, info: *const RecvInfo) void {
+        assert(self.state == .draining or self.state == .closing);
+        if (self.state == .draining) {
+            self.last_packet_received_time = @intCast(sys.nanoTimestamp());
+            return;
+        }
+        if (self.state == .closing) {
+            // Still received from the peer: it earns the close's resends budget.
+            if (info.datagram_size > 0) self.paths[self.active_path_idx].bytes_received += info.datagram_size;
+            self.close_trigger_count += 1;
+            if (std.math.isPowerOfTwo(self.close_trigger_count)) self.needs_close_retransmit = true;
+            self.last_packet_received_time = @intCast(sys.nanoTimestamp());
+            return;
+        }
+    }
+
+    fn recvUnprotected(self: *Connection, header: *packet.Header, fbs: anytype) !void {
+        // Intercept Retry packets before normal processing (client only)
+        if (header.packet_type == .retry) {
+            if (!self.is_server) {
+                try self.handleRetryPacket(header, fbs.buffer[header.packet_start..fbs.buffer.len]);
+            }
+            return;
+        }
+
+        // RFC 9000 §6.2: Handle Version Negotiation packets (client only)
+        if (header.packet_type == .version_negotiation) {
+            if (!self.is_server and !self.handshake_confirmed) {
+                self.handleVersionNegotiation(header, fbs);
+            }
+            return;
+        }
+    }
+
+    fn recvZeroRtt(
+        self: *Connection,
+        header: *packet.Header,
+        fbs: anytype,
+        info: *const RecvInfo,
+    ) !void {
+        if (self.early_data_open == null) {
+            // Key not installed yet (e.g. multi-Initial ClientHello).
+            // Buffer rather than drop; replayed on early-data key install.
+            self.bufferUndecryptable(header, fbs, info.*, "0-RTT");
+            return;
+        }
+        try self.processZeroRttPacket(header, fbs, info.*);
+        try self.advanceHandshake();
+        self.drainUndecryptableIfPending();
+    }
+
+    /// A packet with its protection removed, and the keys that opened it.
+    const OpenedPacket = struct {
+        payload: []u8,
+        generation: quic_crypto.KeyUpdateManager.Generation = .current,
+    };
+
+    /// Remove packet protection. Null for a packet to drop silently;
+    /// error.UndecryptablePacket for one that may be a stateless reset.
+    fn recvDecrypt(
+        self: *Connection,
+        header: *packet.Header,
+        fbs: anytype,
+        space: *const packet.PacketNumSpace,
+        epoch: packet.Epoch,
+    ) !?OpenedPacket {
         // For 1-RTT packets with key update manager, use the appropriate key generation
-        var payload: []u8 = undefined;
-        var key_generation: quic_crypto.KeyUpdateManager.Generation = .current;
         if (epoch == .application and self.key_update != null) {
             // Decrypt using KeyUpdateManager: first do header unprotection with the
             // (unchanging) HP key, then select the right AEAD key based on key phase
@@ -1578,18 +1702,90 @@ pub const Connection = struct {
                 // Dropped (RFC 9001 §6.3); the error lets the caller test for a stateless reset.
                 return error.UndecryptablePacket;
             };
-            payload = result.payload;
-            key_generation = result.generation;
-        } else {
-            payload = packet.decrypt(header, fbs, space) catch {
-                std.log.debug("silently dropping packet enc_level={s}", .{@tagName(enc_level)});
-                // A short header ends the datagram, and may be a stateless reset.
-                if (header.packet_type == .one_rtt) return error.UndecryptablePacket;
-                return;
-            };
+            return .{ .payload = result.payload, .generation = result.generation };
         }
-        opened = true;
+        const payload = packet.decrypt(header, fbs, space) catch {
+            const enc_level = epochToEncLevel(epoch);
+            std.log.debug("silently dropping packet enc_level={s}", .{@tagName(enc_level)});
+            // A short header ends the datagram, and may be a stateless reset.
+            if (header.packet_type == .one_rtt) return error.UndecryptablePacket;
+            return null;
+        };
+        return .{ .payload = payload };
+    }
 
+    /// A packet whose protection came off: check it, process its frames, and
+    /// move the path, the handshake and the timers along.
+    fn recvPayload(
+        self: *Connection,
+        header: *packet.Header,
+        payload: []u8,
+        key_generation: quic_crypto.KeyUpdateManager.Generation,
+        epoch: packet.Epoch,
+        info: *const RecvInfo,
+    ) !void {
+        const enc_level = epochToEncLevel(epoch);
+        const space_idx = @backingInt(enc_level);
+
+        try self.recvPayloadCheck(header, payload);
+
+        const now: i64 = info.now orelse sys.nanoTimestamp();
+        if (!self.recvPayloadAdmit(header, key_generation, epoch, info, now)) return;
+
+        const seen = try self.recvFrames(header, payload, epoch, now);
+
+        // Record receipt for ACK generation
+        try self.pkt_handler.onPacketReceived(
+            enc_level,
+            header.packet_number,
+            seen.ack_eliciting,
+            now,
+            info.ecn,
+            payload.len,
+        );
+
+        // Update expected packet number for correct decoding of subsequent packets
+        // (critical for coalesced packets where multiple packets share a datagram)
+        if (header.packet_number + 1 > self.pkt_num_spaces[space_idx].next_packet_number) {
+            self.pkt_num_spaces[space_idx].next_packet_number = header.packet_number + 1;
+        }
+
+        // Initialize path on first received packet (client-side: connect() doesn't know server addr)
+        if (!self.path_initialized) {
+            self.paths[self.active_path_idx] = NetworkPath.init(info.to, info.from, true);
+            self.path_initialized = true;
+        }
+
+        // Detect connection migration (RFC 9000 Section 9)
+        // Only for 1-RTT packets after handshake is confirmed, with non-probing frames
+        // RFC 9000 §9.3: only the highest-numbered packet moves the path, so a
+        // reordered one from the old address does not move it back.
+        if (epoch == .application and self.handshake_confirmed and seen.has_non_probing and
+            self.largest_pn_received == header.packet_number)
+        {
+            self.recvMigration(info, now);
+        }
+
+        // Update connection state
+        if (self.state == .first_flight and epoch == .initial) {
+            self.state = .handshake;
+        }
+
+        // After processing crypto frames, try advancing the handshake
+        try self.advanceHandshake();
+
+        // If advanceHandshake() just installed a read key, replay any packets
+        // buffered before that key was available. Done here, after it returns,
+        // to avoid re-entering the handshake action loop where keys install.
+        self.drainUndecryptableIfPending();
+    }
+
+    /// What a decrypted packet must satisfy, whatever its frames.
+    fn recvPayloadCheck(
+        self: *Connection,
+        header: *const packet.Header,
+        payload: []const u8,
+    ) !void {
         if (payload.len == 0) {
             self.closeWithTransportError(@backingInt(TransportError.protocol_violation), 0, "empty packet payload");
             return error.InvalidPacket;
@@ -1600,9 +1796,20 @@ pub const Connection = struct {
             self.closeWithTransportError(@backingInt(TransportError.protocol_violation), 0, "reserved header bits are non-zero");
             return error.ProtocolViolation;
         }
+    }
 
-        const now: i64 = info.now orelse sys.nanoTimestamp();
-
+    /// Bookkeeping for a packet that decrypted, ahead of its frames: path
+    /// validation, key phase, spin bit, counters, timers and the peer's
+    /// SCID. False for a duplicate, or a long header naming another SCID.
+    fn recvPayloadAdmit(
+        self: *Connection,
+        header: *const packet.Header,
+        key_generation: quic_crypto.KeyUpdateManager.Generation,
+        epoch: packet.Epoch,
+        info: *const RecvInfo,
+        now: i64,
+    ) bool {
+        const enc_level = epochToEncLevel(epoch);
         // RFC 9000 §8.1: Receipt of a Handshake packet from the client confirms
         // address ownership (client derived keys → it processed our Initial).
         // Lift the anti-amplification limit immediately.
@@ -1610,41 +1817,11 @@ pub const Connection = struct {
             self.paths[self.active_path_idx].is_validated = true;
             std.log.debug("path validated via Handshake packet (amplification limit lifted)", .{});
         }
-
-        // Handle key phase change for 1-RTT packets (RFC 9001 Section 6)
         if (epoch == .application) {
-            if (self.key_update) |*ku| {
-                const pto_ns = self.pkt_handler.rtt_stats.pto();
-                switch (key_generation) {
-                    .previous => {},
-                    // Opened with the next keys: the peer updated, and our
-                    // send keys MUST follow before we acknowledge (§6.2).
-                    .next => {
-                        ku.rollKeys();
-                        self.packer.key_phase = ku.key_phase;
-                        std.log.debug("key update: peer-initiated, new key_phase={}", .{ku.key_phase});
-                        ku.onCurrentPacketOpened(header.packet_number, now, pto_ns);
-                    },
-                    .current => ku.onCurrentPacketOpened(header.packet_number, now, pto_ns),
-                }
-                ku.maybeDropPrevKeys(now);
-            }
-        }
-
-        // Spin bit handling (RFC 9000 §17.4) for 1-RTT packets only
-        if (epoch == .application) {
-            const is_new_largest = self.largest_pn_received == null or header.packet_number > self.largest_pn_received.?;
-            if (is_new_largest) {
-                self.largest_pn_received = header.packet_number;
-                if (self.is_server) {
-                    // Server: reflect the spin bit from the client
-                    self.spin_bit = header.spin_bit;
-                } else {
-                    // Client: invert the spin bit on each new largest PN
-                    self.spin_bit = !header.spin_bit;
-                }
-                self.packer.spin_bit = self.spin_bit;
-            }
+            // Handle key phase change for 1-RTT packets (RFC 9001 Section 6)
+            self.recvKeyPhase(header.packet_number, key_generation, now);
+            // Spin bit handling (RFC 9000 §17.4) for 1-RTT packets only
+            self.recvSpinBit(header);
         }
 
         // Update network path stats (only once per datagram, not per coalesced packet)
@@ -1655,7 +1832,7 @@ pub const Connection = struct {
 
         // Check for duplicate
         if (self.pkt_handler.recv[@backingInt(enc_level)].isDuplicate(header.packet_number)) {
-            return; // Duplicate, ignore
+            return false; // Duplicate, ignore
         }
         // RFC 9000 §10.1: only a packet processed restarts the idle timer; a
         // replay must not keep a dead connection alive.
@@ -1677,13 +1854,64 @@ pub const Connection = struct {
                 self.peer_initial_scid_len = @intCast(header.scid.len);
                 self.got_peer_conn_id = true;
             } else if (!std.mem.eql(u8, header.scid, self.peer_initial_scid[0..self.peer_initial_scid_len])) {
-                return;
+                return false;
             }
         }
 
         self.current_dcid_seq = null;
+        return true;
+    }
 
-        // Process all frames from the decrypted payload
+    fn recvKeyPhase(
+        self: *Connection,
+        packet_number: u64,
+        key_generation: quic_crypto.KeyUpdateManager.Generation,
+        now: i64,
+    ) void {
+        if (self.key_update) |*ku| {
+            const pto_ns = self.pkt_handler.rtt_stats.pto();
+            switch (key_generation) {
+                .previous => {},
+                // Opened with the next keys: the peer updated, and our
+                // send keys MUST follow before we acknowledge (§6.2).
+                .next => {
+                    ku.rollKeys();
+                    self.packer.key_phase = ku.key_phase;
+                    std.log.debug("key update: peer-initiated, new key_phase={}", .{ku.key_phase});
+                    ku.onCurrentPacketOpened(packet_number, now, pto_ns);
+                },
+                .current => ku.onCurrentPacketOpened(packet_number, now, pto_ns),
+            }
+            ku.maybeDropPrevKeys(now);
+        }
+    }
+
+    fn recvSpinBit(self: *Connection, header: *const packet.Header) void {
+        const is_new_largest = self.largest_pn_received == null or header.packet_number > self.largest_pn_received.?;
+        if (is_new_largest) {
+            self.largest_pn_received = header.packet_number;
+            if (self.is_server) {
+                // Server: reflect the spin bit from the client
+                self.spin_bit = header.spin_bit;
+            } else {
+                // Client: invert the spin bit on each new largest PN
+                self.spin_bit = !header.spin_bit;
+            }
+            self.packer.spin_bit = self.spin_bit;
+        }
+    }
+
+    /// What the frames of one packet amounted to.
+    const FramesSeen = struct { ack_eliciting: bool, has_non_probing: bool };
+
+    /// Process all frames from the decrypted payload
+    fn recvFrames(
+        self: *Connection,
+        header: *const packet.Header,
+        payload: []u8,
+        epoch: packet.Epoch,
+        now: i64,
+    ) !FramesSeen {
         var ack_eliciting = false;
         var has_non_probing = false;
         var remaining = payload;
@@ -1700,14 +1928,7 @@ pub const Connection = struct {
 
             var frame_len: usize = undefined;
             const frame = Frame.parseSized(remaining, &frame_len) catch |err| {
-                std.log.err("Failed to parse frame: {}", .{err});
-                // RFC 9000 §12.4: frame encoding errors
-                if (err == error.FrameEncodingError) {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), 0, "unknown or malformed frame type");
-                } else {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), 0, "frame encoding error");
-                }
-                return error.ProtocolViolation;
+                return self.recvFramesMalformed(err);
             };
 
             std.log.debug("recv: parsed frame type={s}", .{@tagName(frame)});
@@ -1734,12 +1955,10 @@ pub const Connection = struct {
 
             // Only this frame asks, so the scan isn't paid per packet.
             if (frame == .retire_connection_id and header.packet_type == .one_rtt) {
-                for (&self.local_cid_pool.entries) |*e| {
-                    if (e.occupied and std.mem.eql(u8, e.getCid(), header.dcid)) self.current_dcid_seq = e.seq_num;
-                }
+                self.recvFramesFindDcidSeq(header.dcid);
             }
             try self.processFrame(&frame, epoch, now);
-
+            assert(frame_len > 0); // the frame type alone is a byte
             remaining = remaining[frame_len..];
         }
 
@@ -1749,59 +1968,47 @@ pub const Connection = struct {
             const frames_len = qlog.QlogWriter.serializeFrames(qlog_frames[0..qlog_frame_count], &frames_buf);
             ql.packetReceived(now, qlog.packetTypeStr(header.packet_type), header.packet_number, payload.len, frames_buf[0..frames_len]);
         }
+        return .{ .ack_eliciting = ack_eliciting, .has_non_probing = has_non_probing };
+    }
 
-        // Record receipt for ACK generation
-        try self.pkt_handler.onPacketReceived(enc_level, header.packet_number, ack_eliciting, now, info.ecn, payload.len);
-
-        // Update expected packet number for correct decoding of subsequent packets
-        // (critical for coalesced packets where multiple packets share a datagram)
-        if (header.packet_number + 1 > self.pkt_num_spaces[space_idx].next_packet_number) {
-            self.pkt_num_spaces[space_idx].next_packet_number = header.packet_number + 1;
+    /// Close for a frame that would not parse (RFC 9000 §12.4).
+    fn recvFramesMalformed(self: *Connection, err: anyerror) error{ProtocolViolation} {
+        std.log.err("Failed to parse frame: {}", .{err});
+        // RFC 9000 §12.4: frame encoding errors
+        if (err == error.FrameEncodingError) {
+            self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), 0, "unknown or malformed frame type");
+        } else {
+            self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), 0, "frame encoding error");
         }
+        return error.ProtocolViolation;
+    }
 
-        // Initialize path on first received packet (client-side: connect() doesn't know server addr)
-        if (!self.path_initialized) {
-            self.paths[self.active_path_idx] = NetworkPath.init(info.to, info.from, true);
-            self.path_initialized = true;
+    /// Which of our CIDs the packet came on, for `current_dcid_seq`.
+    fn recvFramesFindDcidSeq(self: *Connection, dcid: []const u8) void {
+        for (&self.local_cid_pool.entries) |*e| {
+            if (e.occupied and std.mem.eql(u8, e.getCid(), dcid)) self.current_dcid_seq = e.seq_num;
         }
+    }
 
-        // Detect connection migration (RFC 9000 Section 9)
-        // Only for 1-RTT packets after handshake is confirmed, with non-probing frames
-        // RFC 9000 §9.3: only the highest-numbered packet moves the path, so a
-        // reordered one from the old address does not move it back.
-        if (epoch == .application and self.handshake_confirmed and has_non_probing and
-            self.largest_pn_received == header.packet_number)
-        {
-            const active_path = &self.paths[self.active_path_idx];
-            if (!sockaddrEql(&info.from, &active_path.peer_addr)) {
-                std.log.info("connection migration detected from new peer address", .{});
-                self.handleMigration(info.from, info.to, now);
-                // Credit this packet's bytes to the new path (already counted on old path above)
-                if (info.datagram_size > 0) {
-                    self.paths[self.active_path_idx].bytes_received += info.datagram_size;
-                }
-            } else if (!sockaddrEql(&info.to, &active_path.local_addr)) {
-                // Local address changed (e.g., client migrated to our preferred_address port).
-                // Treat as a path change: update local_addr and send PATH_CHALLENGE.
-                std.log.info("preferred_address migration: local address changed", .{});
-                active_path.local_addr = info.to;
-                const challenge = active_path.validator.startChallenge();
-                self.pending_frames.push(.{ .path_challenge = challenge });
+    /// The highest-numbered packet came from, or to, another address
+    /// (RFC 9000 §9): follow the peer, or validate our new local address.
+    fn recvMigration(self: *Connection, info: *const RecvInfo, now: i64) void {
+        const active_path = &self.paths[self.active_path_idx];
+        if (!sockaddrEql(&info.from, &active_path.peer_addr)) {
+            std.log.info("connection migration detected from new peer address", .{});
+            self.handleMigration(info.from, info.to, now);
+            // Credit this packet's bytes to the new path (already counted on old path above)
+            if (info.datagram_size > 0) {
+                self.paths[self.active_path_idx].bytes_received += info.datagram_size;
             }
+        } else if (!sockaddrEql(&info.to, &active_path.local_addr)) {
+            // Local address changed (e.g., client migrated to our preferred_address port).
+            // Treat as a path change: update local_addr and send PATH_CHALLENGE.
+            std.log.info("preferred_address migration: local address changed", .{});
+            active_path.local_addr = info.to;
+            const challenge = active_path.validator.startChallenge();
+            self.pending_frames.push(.{ .path_challenge = challenge });
         }
-
-        // Update connection state
-        if (self.state == .first_flight and epoch == .initial) {
-            self.state = .handshake;
-        }
-
-        // After processing crypto frames, try advancing the handshake
-        try self.advanceHandshake();
-
-        // If advanceHandshake() just installed a read key, replay any packets
-        // buffered before that key was available. Done here, after it returns,
-        // to avoid re-entering the handshake action loop where keys install.
-        self.drainUndecryptableIfPending();
     }
 
     /// Queue CRYPTO frame retransmission by resetting the crypto stream's send offset.
@@ -1836,7 +2043,7 @@ pub const Connection = struct {
             &nt_buf,
             self.paths[self.active_path_idx].peer_addr,
             self.token_key,
-        ) catch return null;
+        ) catch return null; // no token is sent: address validation falls back to Retry
         var pcf: frame_mod.PendingControlFrame = .{ .new_token = .{} };
         if (nt_len == 0 or nt_len > pcf.new_token.token_buf.len) return null;
         @memcpy(pcf.new_token.token_buf[0..nt_len], nt_buf[0..nt_len]);
@@ -1901,6 +2108,93 @@ pub const Connection = struct {
         }
     }
 
+    /// What one pass of loss detection found, for the congestion response.
+    /// A lost PMTU probe is not a sign of congestion and is left out.
+    const LossSummary = struct {
+        non_probe: bool = false,
+        earliest_sent: ?i64 = null,
+    };
+
+    /// What declared the loss: an ACK frame, or the loss timer in `onTimeout`.
+    const LossTrigger = enum { ack, loss_timer };
+
+    /// A packet declared lost: counted, and what it carried queued again.
+    /// Only the ACK path logs the loss, to the debug log and to qlog.
+    fn onPacketLost(
+        self: *Connection,
+        pkt: *const ack_handler.SentPacket,
+        now: i64,
+        loss: *LossSummary,
+        comptime trigger: LossTrigger,
+    ) void {
+        self.total_packets_lost += 1;
+        if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
+
+        // Check if this is an MTU probe loss — don't trigger CC
+        if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {
+            if (trigger == .ack) std.log.debug("PMTUD: probe lost pn={d}", .{pkt.pn});
+        } else {
+            loss.non_probe = true;
+            if (loss.earliest_sent == null or pkt.time_sent < loss.earliest_sent.?) {
+                loss.earliest_sent = pkt.time_sent;
+            }
+        }
+
+        // QLOG: packet_lost
+        if (trigger == .ack) {
+            if (self.qlog_writer) |*ql| {
+                const lost_type: []const u8 = switch (pkt.enc_level) {
+                    .initial => "initial",
+                    .handshake => "handshake",
+                    .application => "1RTT",
+                };
+                ql.packetLost(now, lost_type, pkt.pn, "time_threshold");
+            }
+        }
+
+        // Queue stream data retransmission for lost packets
+        self.queueStreamRetransmissions(pkt);
+        self.requeueLostControlFrames(pkt);
+
+        // Queue CRYPTO frame retransmission for lost packets (RFC 9002 §6.2)
+        if (pkt.has_crypto_data) {
+            self.queueCryptoRetransmission(pkt.enc_level);
+        }
+
+        // Re-arm HANDSHAKE_DONE if the lost packet carried it
+        if (pkt.has_handshake_done and self.handshake_done_pending) {
+            self.packer.send_handshake_done = true;
+        }
+    }
+
+    /// The congestion response to a pass that lost packets (RFC 9002 §7).
+    fn onLossCongestion(
+        self: *Connection,
+        loss: *const LossSummary,
+        persistent_congestion: bool,
+        now: i64,
+        comptime trigger: LossTrigger,
+    ) void {
+        assert(loss.non_probe);
+        assert(loss.earliest_sent != null);
+        if (persistent_congestion) {
+            // Only trigger persistent congestion if the lost packets
+            // are from outside the current recovery epoch. This prevents
+            // repeated resets when old packets are gradually declared lost
+            // across multiple ACK events after a blackhole.
+            if (loss.earliest_sent) |lost_time| {
+                if (!self.cc.inCongestionRecovery(lost_time)) {
+                    self.cc.onPersistentCongestion(now);
+                    std.log.info("persistent congestion detected{s}, window reduced to minimum", .{
+                        if (trigger == .loss_timer) " (loss timer)" else "",
+                    });
+                }
+            }
+        } else if (loss.earliest_sent) |lost_time| {
+            self.cc.onCongestionEvent(lost_time, now);
+        }
+    }
+
     /// Process a single frame.
     pub fn processFrame(self: *Connection, frame: *const Frame, epoch: packet.Epoch, now: i64) !void {
         switch (frame.*) { // see app_frames
@@ -1914,771 +2208,650 @@ pub const Connection = struct {
         switch (frame.*) {
             .padding => {},
             .ping => {},
+            .ack => |*ack| try self.processFrameAck(.ack, ack, epoch, now),
+            .ack_ecn => |*ack| try self.processFrameAck(.ack_ecn, ack, epoch, now),
+            .reset_stream => |*rs| try self.processFrameResetStream(rs),
+            .stop_sending => |*ss| try self.processFrameStopSending(ss),
+            .crypto => |*crypto_frame| try self.processFrameCrypto(crypto_frame, epoch),
+            .new_token => |token| try self.processFrameNewToken(token),
+            .stream => |*s| try self.processFrameStream(s),
+            .max_data => |max| self.conn_flow_ctrl.updateSendWindow(max),
+            .max_stream_data => |*msd| try self.processFrameMaxStreamData(msd),
+            .max_streams_bidi => |max| try self.processFrameMaxStreams(max, true),
+            .max_streams_uni => |max| try self.processFrameMaxStreams(max, false),
+            .data_blocked => |limit| self.processFrameDataBlocked(limit),
+            .stream_data_blocked => |*blocked| self.processFrameStreamDataBlocked(blocked),
+            .streams_blocked_bidi => |val| try self.processFrameStreamsBlocked(val, true),
+            .streams_blocked_uni => |val| try self.processFrameStreamsBlocked(val, false),
+            .new_connection_id => |*ncid| try self.processFrameNewConnectionId(ncid),
+            .retire_connection_id => |*rcid| try self.processFrameRetireConnectionId(rcid),
+            .path_challenge => |data| self.pending_frames.push(.{ .path_response = data }),
+            .path_response => |data| self.processFramePathResponse(data),
+            .connection_close => |*cc| self.processFrameConnectionClose(cc, now),
+            .application_close => |*ac| self.processFrameApplicationClose(ac, now),
+            .handshake_done => try self.processFrameHandshakeDone(),
+            .datagram => |*d| try self.processFrameDatagram(d.data),
+            .datagram_with_length => |*d| try self.processFrameDatagram(d.data),
+            .ack_frequency => |*af| try self.processFrameAckFrequency(af),
+            // draft-ietf-quic-ack-frequency: force immediate ACK
+            .immediate_ack => self.pkt_handler.recv[2].triggerImmediateAck(),
+        }
+    }
 
-            .ack => |ack| {
-                const enc_level = epochToEncLevel(epoch);
-                var ranges_buf: [frame_mod.MAX_ACK_RANGES]frame_mod.AckRange = undefined;
-                const ack_ranges = ack.ack_ranges.slice(&ranges_buf);
-                if (self.pkt_handler.acksUnsentPacket(enc_level, ack.largest_ack, ack.first_ack_range, ack_ranges)) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.ack), "ACK for unsent packet");
-                    return error.ProtocolViolation;
+    /// ACK and ACK_ECN (RFC 9000 §19.3), which differ in two things: only
+    /// ACK_ECN validates ECN counts, and only ACK_ECN stops HANDSHAKE_DONE
+    /// from being resent once a packet that carried it is acknowledged.
+    fn processFrameAck(
+        self: *Connection,
+        comptime frame_type: FrameType,
+        ack: *const FramePayload(frame_type),
+        epoch: packet.Epoch,
+        now: i64,
+    ) !void {
+        comptime assert(frame_type == .ack or frame_type == .ack_ecn);
+        const enc_level = epochToEncLevel(epoch);
+        var ranges_buf: [frame_mod.MAX_ACK_RANGES]frame_mod.AckRange = undefined;
+        const ack_ranges = ack.ack_ranges.slice(&ranges_buf);
+        if (self.pkt_handler.acksUnsentPacket(enc_level, ack.largest_ack, ack.first_ack_range, ack_ranges)) {
+            self.closeWithTransportError(
+                @backingInt(TransportError.protocol_violation),
+                @backingInt(frame_type),
+                "ACK for unsent packet",
+            );
+            return error.ProtocolViolation;
+        }
+        const peer_tp = self.peer_params orelse transport_params.TransportParams{};
+
+        // RFC 9002 §7.8: snapshot app_limited BEFORE processing ACKs,
+        // while bytes_in_flight still reflects the pre-ACK state.
+        // If checked after, bytes_in_flight is already decremented,
+        // making it appear app-limited even when the sender filled cwnd.
+        self.cc.app_limited = self.pkt_handler.bytes_in_flight < self.cc.sendWindow();
+
+        defer self.ack_result.release(self.allocator);
+        try self.pkt_handler.onAckReceived(
+            enc_level,
+            ack.largest_ack,
+            ack.ack_delay,
+            @intCast(peer_tp.ack_delay_exponent),
+            ack_ranges,
+            ack.first_ack_range,
+            now,
+            &self.ack_result,
+        );
+        const result = &self.ack_result;
+
+        // Notify congestion controller, track key update ACKs, and PMTUD
+        var loss: LossSummary = .{};
+        for (result.acked.constSlice()) |pkt| {
+            try self.processFrameAckPacket(pkt, enc_level, now, frame_type == .ack_ecn);
+        }
+        for (result.lost.constSlice()) |pkt| self.onPacketLost(pkt, now, &loss, .ack);
+        if (loss.non_probe) {
+            self.onLossCongestion(&loss, result.persistent_congestion, now, .ack);
+        }
+
+        // QLOG: metrics_updated after ACK processing
+        if (self.qlog_writer) |*ql| {
+            const rs = &self.pkt_handler.rtt_stats;
+            ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
+        }
+
+        if (frame_type == .ack_ecn) self.processFrameAckEcn(ack, enc_level, result, now);
+
+        self.maybeConfirmHandshake(enc_level, result.acked.count());
+
+        // Update pacer
+        self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
+    }
+
+    /// One newly acknowledged packet: the congestion controller, PMTUD, the
+    /// streams and control frames it carried, and key update tracking.
+    fn processFrameAckPacket(
+        self: *Connection,
+        pkt: *const ack_handler.SentPacket,
+        enc_level: ack_handler.EncLevel,
+        now: i64,
+        comptime stops_handshake_done: bool,
+    ) !void {
+        // Check if this is an MTU probe ACK
+        if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
+            // Probe succeeded — update packet size and congestion controller
+            const new_mtu = self.mtu_discoverer.current_mtu;
+            self.packer.max_packet_size = new_mtu;
+            self.cc.setMaxDatagramSize(new_mtu);
+            self.pacer.max_datagram_size = new_mtu;
+            std.log.debug("PMTUD: probe ACK'd, MTU raised to {d}", .{new_mtu});
+        }
+
+        self.cc.onPacketAcked(pkt.size, pkt.time_sent, now);
+        for (pkt.getControlFrames()) |cf| switch (cf) {
+            .retire_connection_id => |seq| self.onRetireCidAcked(seq),
+            .reset_stream_at => |id| self.onResetAtAcked(id),
+            else => {},
+        };
+
+        if (stops_handshake_done) {
+            // Stop including HANDSHAKE_DONE once a packet containing it is ACKed
+            if (pkt.has_handshake_done) {
+                self.packer.send_handshake_done = false;
+                self.handshake_done_pending = false;
+            }
+        }
+
+        // Update stream ack_offset for ACKed stream frames
+        for (pkt.getStreamFrames()) |sf| {
+            if (stream_mod.isBidi(sf.stream_id)) {
+                if (self.streams.getStream(sf.stream_id)) |s| {
+                    try s.send.onAck(sf.offset, sf.length, sf.fin);
+                    // The last ACK of a closed stream is the moment
+                    // it stops being needed for retransmission.
+                    self.streams.disposeIfSettled(s);
                 }
-                const peer_tp = self.peer_params orelse transport_params.TransportParams{};
-
-                // RFC 9002 §7.8: snapshot app_limited BEFORE processing ACKs,
-                // while bytes_in_flight still reflects the pre-ACK state.
-                // If checked after, bytes_in_flight is already decremented,
-                // making it appear app-limited even when the sender filled cwnd.
-                self.cc.app_limited = self.pkt_handler.bytes_in_flight < self.cc.sendWindow();
-
-                defer self.ack_result.release(self.allocator);
-                try self.pkt_handler.onAckReceived(
-                    enc_level,
-                    ack.largest_ack,
-                    ack.ack_delay,
-                    @intCast(peer_tp.ack_delay_exponent),
-                    ack_ranges,
-                    ack.first_ack_range,
-                    now,
-                    &self.ack_result,
-                );
-                const result = &self.ack_result;
-
-                // Notify congestion controller, track key update ACKs, and PMTUD
-                var has_non_probe_loss = false;
-                var earliest_lost_sent_time: ?i64 = null;
-                for (result.acked.constSlice()) |pkt| {
-                    // Check if this is an MTU probe ACK
-                    if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
-                        // Probe succeeded — update packet size and congestion controller
-                        const new_mtu = self.mtu_discoverer.current_mtu;
-                        self.packer.max_packet_size = new_mtu;
-                        self.cc.setMaxDatagramSize(new_mtu);
-                        self.pacer.max_datagram_size = new_mtu;
-                        std.log.debug("PMTUD: probe ACK'd, MTU raised to {d}", .{new_mtu});
-                    }
-
-                    self.cc.onPacketAcked(pkt.size, pkt.time_sent, now);
-                    for (pkt.getControlFrames()) |cf| switch (cf) {
-                        .retire_connection_id => |seq| self.onRetireCidAcked(seq),
-                        .reset_stream_at => |id| self.onResetAtAcked(id),
-                        else => {},
-                    };
-
-                    // Update stream ack_offset for ACKed stream frames
-                    for (pkt.getStreamFrames()) |sf| {
-                        if (stream_mod.isBidi(sf.stream_id)) {
-                            if (self.streams.getStream(sf.stream_id)) |s| {
-                                try s.send.onAck(sf.offset, sf.length, sf.fin);
-                                // The last ACK of a closed stream is the moment
-                                // it stops being needed for retransmission.
-                                self.streams.disposeIfSettled(s);
-                            }
-                        } else {
-                            if (self.streams.send_streams.get(sf.stream_id)) |s| {
-                                try s.onAck(sf.offset, sf.length, sf.fin);
-                                self.streams.disposeUniIfSettled(s);
-                            }
-                        }
-                    }
-
-                    // Track whether a packet sent with current keys has been ACKed
-                    if (enc_level == .application) {
-                        if (self.key_update) |*ku| {
-                            if (ku.first_sent_with_current) |first_pn| {
-                                if (pkt.pn >= first_pn) {
-                                    ku.first_acked_with_current = true;
-                                }
-                            }
-                        }
-                    }
+            } else {
+                if (self.streams.send_streams.get(sf.stream_id)) |s| {
+                    try s.onAck(sf.offset, sf.length, sf.fin);
+                    self.streams.disposeUniIfSettled(s);
                 }
+            }
+        }
 
-                for (result.lost.constSlice()) |pkt| {
-                    self.total_packets_lost += 1;
-                    if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
-
-                    // Check if this is an MTU probe loss — don't trigger CC
-                    if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {
-                        std.log.debug("PMTUD: probe lost pn={d}", .{pkt.pn});
-                    } else {
-                        has_non_probe_loss = true;
-                        if (earliest_lost_sent_time == null or pkt.time_sent < earliest_lost_sent_time.?) {
-                            earliest_lost_sent_time = pkt.time_sent;
-                        }
-                    }
-
-                    // QLOG: packet_lost
-                    if (self.qlog_writer) |*ql| {
-                        const lost_type: []const u8 = switch (pkt.enc_level) {
-                            .initial => "initial",
-                            .handshake => "handshake",
-                            .application => "1RTT",
-                        };
-                        ql.packetLost(now, lost_type, pkt.pn, "time_threshold");
-                    }
-
-                    // Queue stream data retransmission for lost packets
-                    self.queueStreamRetransmissions(pkt);
-                    self.requeueLostControlFrames(pkt);
-
-                    // Queue CRYPTO frame retransmission for lost packets (RFC 9002 §6.2)
-                    if (pkt.has_crypto_data) {
-                        self.queueCryptoRetransmission(pkt.enc_level);
-                    }
-
-                    // Re-arm HANDSHAKE_DONE if the lost packet carried it
-                    if (pkt.has_handshake_done and self.handshake_done_pending) {
-                        self.packer.send_handshake_done = true;
-                    }
-                }
-
-                if (has_non_probe_loss) {
-                    if (result.persistent_congestion) {
-                        // Only trigger persistent congestion if the lost packets
-                        // are from outside the current recovery epoch. This prevents
-                        // repeated resets when old packets are gradually declared lost
-                        // across multiple ACK events after a blackhole.
-                        if (earliest_lost_sent_time) |lost_time| {
-                            if (!self.cc.inCongestionRecovery(lost_time)) {
-                                self.cc.onPersistentCongestion(now);
-                                std.log.info("persistent congestion detected, window reduced to minimum", .{});
-                            }
-                        }
-                    } else if (earliest_lost_sent_time) |lost_time| {
-                        self.cc.onCongestionEvent(lost_time, now);
-                    }
-                }
-
-                // QLOG: metrics_updated after ACK processing
-                if (self.qlog_writer) |*ql| {
-                    const rs = &self.pkt_handler.rtt_stats;
-                    ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
-                }
-
-                self.maybeConfirmHandshake(enc_level, result.acked.count());
-
-                // Update pacer
-                self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
-            },
-
-            .ack_ecn => |ack| {
-                const enc_level = epochToEncLevel(epoch);
-                var ranges_buf: [frame_mod.MAX_ACK_RANGES]frame_mod.AckRange = undefined;
-                const ack_ranges = ack.ack_ranges.slice(&ranges_buf);
-                if (self.pkt_handler.acksUnsentPacket(enc_level, ack.largest_ack, ack.first_ack_range, ack_ranges)) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.ack_ecn), "ACK for unsent packet");
-                    return error.ProtocolViolation;
-                }
-                const space_idx = @backingInt(enc_level);
-                const peer_tp = self.peer_params orelse transport_params.TransportParams{};
-
-                // RFC 9002 §7.8: snapshot app_limited BEFORE processing ACKs
-                self.cc.app_limited = self.pkt_handler.bytes_in_flight < self.cc.sendWindow();
-
-                defer self.ack_result.release(self.allocator);
-                try self.pkt_handler.onAckReceived(
-                    enc_level,
-                    ack.largest_ack,
-                    ack.ack_delay,
-                    @intCast(peer_tp.ack_delay_exponent),
-                    ack_ranges,
-                    ack.first_ack_range,
-                    now,
-                    &self.ack_result,
-                );
-                const result = &self.ack_result;
-
-                // Notify congestion controller, track key update ACKs, and PMTUD
-                var has_non_probe_loss = false;
-                var earliest_lost_sent_time_ecn: ?i64 = null;
-                for (result.acked.constSlice()) |pkt| {
-                    if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
-                        const new_mtu = self.mtu_discoverer.current_mtu;
-                        self.packer.max_packet_size = new_mtu;
-                        self.cc.setMaxDatagramSize(new_mtu);
-                        self.pacer.max_datagram_size = new_mtu;
-                        std.log.debug("PMTUD: probe ACK'd, MTU raised to {d}", .{new_mtu});
-                    }
-                    self.cc.onPacketAcked(pkt.size, pkt.time_sent, now);
-                    for (pkt.getControlFrames()) |cf| switch (cf) {
-                        .retire_connection_id => |seq| self.onRetireCidAcked(seq),
-                        .reset_stream_at => |id| self.onResetAtAcked(id),
-                        else => {},
-                    };
-
-                    // Stop including HANDSHAKE_DONE once a packet containing it is ACKed
-                    if (pkt.has_handshake_done) {
-                        self.packer.send_handshake_done = false;
-                        self.handshake_done_pending = false;
-                    }
-
-                    // Update stream ack_offset for ACKed stream frames
-                    for (pkt.getStreamFrames()) |sf| {
-                        if (stream_mod.isBidi(sf.stream_id)) {
-                            if (self.streams.getStream(sf.stream_id)) |s| {
-                                try s.send.onAck(sf.offset, sf.length, sf.fin);
-                                // The last ACK of a closed stream is the moment
-                                // it stops being needed for retransmission.
-                                self.streams.disposeIfSettled(s);
-                            }
-                        } else {
-                            if (self.streams.send_streams.get(sf.stream_id)) |s| {
-                                try s.onAck(sf.offset, sf.length, sf.fin);
-                                self.streams.disposeUniIfSettled(s);
-                            }
-                        }
-                    }
-
-                    if (enc_level == .application) {
-                        if (self.key_update) |*ku| {
-                            if (ku.first_sent_with_current) |first_pn| {
-                                if (pkt.pn >= first_pn) {
-                                    ku.first_acked_with_current = true;
-                                }
-                            }
-                        }
+        // Track whether a packet sent with current keys has been ACKed
+        if (enc_level == .application) {
+            if (self.key_update) |*ku| {
+                if (ku.first_sent_with_current) |first_pn| {
+                    if (pkt.pn >= first_pn) {
+                        ku.first_acked_with_current = true;
                     }
                 }
+            }
+        }
+    }
 
-                for (result.lost.constSlice()) |pkt| {
-                    self.total_packets_lost += 1;
-                    if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
+    /// ECN validation (RFC 9000 §13.4.2.1) of the counts an ACK_ECN carries.
+    fn processFrameAckEcn(
+        self: *Connection,
+        ack: *const FramePayload(.ack_ecn),
+        enc_level: ack_handler.EncLevel,
+        result: *const ack_handler.AckResult,
+        now: i64,
+    ) void {
+        const space_idx = @backingInt(enc_level);
+        // Count how many newly-acked packets were ECN-marked
+        var newly_acked_ect0: u64 = 0;
+        for (result.acked.constSlice()) |pkt| {
+            if (pkt.ecn_marked) newly_acked_ect0 += 1;
+        }
 
-                    if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {
-                        std.log.debug("PMTUD: probe lost pn={d}", .{pkt.pn});
-                    } else {
-                        has_non_probe_loss = true;
-                        if (earliest_lost_sent_time_ecn == null or pkt.time_sent < earliest_lost_sent_time_ecn.?) {
-                            earliest_lost_sent_time_ecn = pkt.time_sent;
-                        }
-                    }
+        // Validate ECN counts from peer
+        const ecn_valid = self.ecn_validator.validate(
+            ack.ecn_ect0,
+            ack.ecn_ect1,
+            ack.ecn_ce,
+            self.peer_ecn_ect0[space_idx],
+            self.peer_ecn_ect1[space_idx],
+            self.peer_ecn_ce[space_idx],
+            newly_acked_ect0,
+        );
 
-                    // QLOG: packet_lost
-                    if (self.qlog_writer) |*ql| {
-                        const lost_type: []const u8 = switch (pkt.enc_level) {
-                            .initial => "initial",
-                            .handshake => "handshake",
-                            .application => "1RTT",
-                        };
-                        ql.packetLost(now, lost_type, pkt.pn, "time_threshold");
-                    }
+        // If valid and CE count increased, treat as congestion event
+        if (ecn_valid and ack.ecn_ce > self.peer_ecn_ce[space_idx]) {
+            std.log.debug("ECN: CE count increased {d} -> {d}, congestion signal", .{ self.peer_ecn_ce[space_idx], ack.ecn_ce });
+            self.cc.onCongestionEvent(now, now);
+        }
+        self.peer_ecn_ect0[space_idx] = ack.ecn_ect0;
+        self.peer_ecn_ect1[space_idx] = ack.ecn_ect1;
+        self.peer_ecn_ce[space_idx] = ack.ecn_ce;
+    }
 
-                    // Queue stream data retransmission for lost packets
-                    self.queueStreamRetransmissions(pkt);
-                    self.requeueLostControlFrames(pkt);
-
-                    // Queue CRYPTO frame retransmission for lost packets (RFC 9002 §6.2)
-                    if (pkt.has_crypto_data) {
-                        self.queueCryptoRetransmission(pkt.enc_level);
-                    }
-
-                    // Re-arm HANDSHAKE_DONE if the lost packet carried it
-                    if (pkt.has_handshake_done and self.handshake_done_pending) {
-                        self.packer.send_handshake_done = true;
-                    }
-                }
-
-                if (has_non_probe_loss) {
-                    if (result.persistent_congestion) {
-                        if (earliest_lost_sent_time_ecn) |lost_time| {
-                            if (!self.cc.inCongestionRecovery(lost_time)) {
-                                self.cc.onPersistentCongestion(now);
-                                std.log.info("persistent congestion detected, window reduced to minimum", .{});
-                            }
-                        }
-                    } else if (earliest_lost_sent_time_ecn) |lost_time| {
-                        self.cc.onCongestionEvent(lost_time, now);
-                    }
-                }
-
-                // QLOG: metrics_updated after ACK_ECN processing
-                if (self.qlog_writer) |*ql| {
-                    const rs = &self.pkt_handler.rtt_stats;
-                    ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
-                }
-
-                // ECN validation (RFC 9000 §13.4.2.1):
-                // Count how many newly-acked packets were ECN-marked
-                var newly_acked_ect0: u64 = 0;
-                for (result.acked.constSlice()) |pkt| {
-                    if (pkt.ecn_marked) newly_acked_ect0 += 1;
-                }
-
-                // Validate ECN counts from peer
-                const ecn_valid = self.ecn_validator.validate(
-                    ack.ecn_ect0,
-                    ack.ecn_ect1,
-                    ack.ecn_ce,
-                    self.peer_ecn_ect0[space_idx],
-                    self.peer_ecn_ect1[space_idx],
-                    self.peer_ecn_ce[space_idx],
-                    newly_acked_ect0,
-                );
-
-                // If valid and CE count increased, treat as congestion event
-                if (ecn_valid and ack.ecn_ce > self.peer_ecn_ce[space_idx]) {
-                    std.log.debug("ECN: CE count increased {d} -> {d}, congestion signal", .{ self.peer_ecn_ce[space_idx], ack.ecn_ce });
-                    self.cc.onCongestionEvent(now, now);
-                }
-                self.peer_ecn_ect0[space_idx] = ack.ecn_ect0;
-                self.peer_ecn_ect1[space_idx] = ack.ecn_ect1;
-                self.peer_ecn_ce[space_idx] = ack.ecn_ce;
-
-                self.maybeConfirmHandshake(enc_level, result.acked.count());
-
-                // Update pacer
-                self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
-            },
-
-            .reset_stream => |rs| {
-                // RFC 9000 §19.4: RESET_STREAM on a send-only stream, or on one of
-                // ours not yet opened, is STREAM_STATE_ERROR
-                if (stream_mod.isLocal(rs.stream_id, self.is_server) and
-                    (!stream_mod.isBidi(rs.stream_id) or self.streams.localNeverOpened(rs.stream_id)))
-                {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.reset_stream), "RESET_STREAM on send-only stream");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §3.2: RESET_STREAM opens a receive stream just as a
-                // STREAM frame does, so the same MAX_STREAMS bound applies.
-                if (!stream_mod.isLocal(rs.stream_id, self.is_server)) {
-                    const limit = if (stream_mod.isBidi(rs.stream_id))
-                        self.streams.max_incoming_bidi_streams
-                    else
-                        self.streams.max_incoming_uni_streams;
-                    if (rs.stream_id / 4 >= limit) {
-                        self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.reset_stream), "RESET_STREAM stream ID exceeds MAX_STREAMS limit");
-                        return error.ProtocolViolation;
-                    }
-                    // An unheard-of uni stream is opened by the reset itself;
-                    // without this its final size never reaches connection flow
-                    // control and the window is short by that much for good.
-                    if (!stream_mod.isBidi(rs.stream_id) and
-                        self.streams.recv_streams.get(rs.stream_id) == null)
-                    {
-                        _ = self.streams.getOrCreateRecvStream(rs.stream_id) catch |err| switch (err) {
-                            error.StreamAlreadyClosed => return, // already reclaimed
-                            else => return,
-                        };
-                    }
-                }
-                if (self.streams.getStream(rs.stream_id)) |s| {
-                    s.recv.handleResetStreamAt(rs.error_code, rs.final_size, rs.reliable_size) catch |err| return self.rejectResetStream(err);
-                    // RFC 9000 §4.5: the final size counts once; the credit
-                    // comes back when queueFlowControlUpdates harvests it.
-                    try self.chargeConnWindow(&s.recv, rs.final_size, .reset_stream);
-                    self.streams.closeIfDone(s);
-                } else if (self.streams.recv_streams.get(rs.stream_id)) |s| {
-                    // Peer-initiated uni stream. The peer counted final_size
-                    // against connection flow control when it sent the data, so
-                    // we have to release that credit here or the connection
-                    // stalls at the window even though the bytes never arrived.
-                    s.handleResetStreamAt(rs.error_code, rs.final_size, rs.reliable_size) catch |err| return self.rejectResetStream(err);
-                    try self.chargeConnWindow(s, rs.final_size, .reset_stream);
-                    if (!s.closed_counted) {
-                        s.closed_counted = true;
-                        self.streams.closeStream(rs.stream_id);
-                    }
-                }
-            },
-
-            .stop_sending => |ss| {
-                // RFC 9000 §19.5: STOP_SENDING for a receive-only stream is STREAM_STATE_ERROR
-                if (!stream_mod.isLocal(ss.stream_id, self.is_server) and !stream_mod.isBidi(ss.stream_id)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stop_sending), "STOP_SENDING on receive-only stream");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §19.5: STOP_SENDING for a locally-initiated stream not yet created
-                if (stream_mod.isLocal(ss.stream_id, self.is_server) and self.streams.localNeverOpened(ss.stream_id)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stop_sending), "STOP_SENDING for stream not yet created");
-                    return error.ProtocolViolation;
-                }
-                const sender: ?*stream_mod.SendStream = if (self.streams.getStream(ss.stream_id)) |s|
-                    &s.send
-                else
-                    self.streams.send_streams.get(ss.stream_id);
-                if (sender) |snd| {
-                    snd.reset(ss.error_code);
-                    snd.peer_stop_sending = ss.error_code;
-                }
-            },
-
-            .crypto => |crypto_frame| {
-                const level: u8 = @backingInt(epoch);
-                self.crypto_streams.handleCryptoFrame(level, crypto_frame.offset, crypto_frame.data) catch |err| switch (err) {
-                    // RFC 9000 7.5: an oversized or heavily fragmented flight is
-                    // refused rather than buffered for an unauthenticated peer.
-                    error.CryptoBufferExceeded, error.TooManyChunks => {
-                        self.closeWithTransportError(@backingInt(TransportError.crypto_buffer_exceeded), @backingInt(FrameType.crypto), "CRYPTO buffer exceeded");
-                        return error.ProtocolViolation;
-                    },
-                    else => return err,
+    fn processFrameResetStream(self: *Connection, rs: *const frame_mod.ResetStream) !void {
+        // RFC 9000 §19.4: RESET_STREAM on a send-only stream, or on one of
+        // ours not yet opened, is STREAM_STATE_ERROR
+        if (stream_mod.isLocal(rs.stream_id, self.is_server) and
+            (!stream_mod.isBidi(rs.stream_id) or self.streams.localNeverOpened(rs.stream_id)))
+        {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.reset_stream), "RESET_STREAM on send-only stream");
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §3.2: RESET_STREAM opens a receive stream just as a
+        // STREAM frame does, so the same MAX_STREAMS bound applies.
+        if (!stream_mod.isLocal(rs.stream_id, self.is_server)) {
+            const limit = if (stream_mod.isBidi(rs.stream_id))
+                self.streams.max_incoming_bidi_streams
+            else
+                self.streams.max_incoming_uni_streams;
+            if (@divFloor(rs.stream_id, 4) >= limit) {
+                self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.reset_stream), "RESET_STREAM stream ID exceeds MAX_STREAMS limit");
+                return error.ProtocolViolation;
+            }
+            // An unheard-of uni stream is opened by the reset itself;
+            // without this its final size never reaches connection flow
+            // control and the window is short by that much for good.
+            if (!stream_mod.isBidi(rs.stream_id) and
+                self.streams.recv_streams.get(rs.stream_id) == null)
+            {
+                _ = self.streams.getOrCreateRecvStream(rs.stream_id) catch |err| switch (err) {
+                    error.StreamAlreadyClosed => return, // already reclaimed
+                    else => return, // out of memory: the reset is dropped
                 };
-                // Handshake advancement happens after all frames are processed
-            },
+            }
+        }
+        if (self.streams.getStream(rs.stream_id)) |s| {
+            s.recv.handleResetStreamAt(rs.error_code, rs.final_size, rs.reliable_size) catch |err| return self.rejectResetStream(err);
+            // RFC 9000 §4.5: the final size counts once; the credit
+            // comes back when queueFlowControlUpdates harvests it.
+            try self.chargeConnWindow(&s.recv, rs.final_size, .reset_stream);
+            self.streams.closeIfDone(s);
+        } else if (self.streams.recv_streams.get(rs.stream_id)) |s| {
+            // Peer-initiated uni stream. The peer counted final_size
+            // against connection flow control when it sent the data, so
+            // we have to release that credit here or the connection
+            // stalls at the window even though the bytes never arrived.
+            s.handleResetStreamAt(rs.error_code, rs.final_size, rs.reliable_size) catch |err| return self.rejectResetStream(err);
+            try self.chargeConnWindow(s, rs.final_size, .reset_stream);
+            if (!s.closed_counted) {
+                s.closed_counted = true;
+                self.streams.closeStream(rs.stream_id);
+            }
+        }
+    }
 
-            .new_token => |token| {
-                // RFC 9000 §19.7: server MUST NOT send NEW_TOKEN; client receiving it is valid
-                if (self.is_server) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.new_token), "server received NEW_TOKEN");
-                    return error.ProtocolViolation;
-                }
-                if (token.len == 0) {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_token), "empty NEW_TOKEN");
-                    return error.ProtocolViolation;
-                }
-                if (token.len <= self.new_token_buf.len) {
-                    @memcpy(self.new_token_buf[0..token.len], token);
-                    self.new_token_len = @intCast(token.len);
-                    std.log.debug("stored NEW_TOKEN from server ({d} bytes)", .{token.len});
-                }
-            },
+    fn processFrameStopSending(self: *Connection, ss: *const FramePayload(.stop_sending)) !void {
+        // RFC 9000 §19.5: STOP_SENDING for a receive-only stream is STREAM_STATE_ERROR
+        if (!stream_mod.isLocal(ss.stream_id, self.is_server) and !stream_mod.isBidi(ss.stream_id)) {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stop_sending), "STOP_SENDING on receive-only stream");
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §19.5: STOP_SENDING for a locally-initiated stream not yet created
+        if (stream_mod.isLocal(ss.stream_id, self.is_server) and self.streams.localNeverOpened(ss.stream_id)) {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stop_sending), "STOP_SENDING for stream not yet created");
+            return error.ProtocolViolation;
+        }
+        const sender: ?*stream_mod.SendStream = if (self.streams.getStream(ss.stream_id)) |s|
+            &s.send
+        else
+            self.streams.send_streams.get(ss.stream_id);
+        if (sender) |snd| {
+            snd.reset(ss.error_code);
+            snd.peer_stop_sending = ss.error_code;
+        }
+    }
 
-            .stream => |s| {
-                // RFC 9000 §19.8: STREAM on send-only stream is STREAM_STATE_ERROR
-                if (stream_mod.isLocal(s.stream_id, self.is_server) and !stream_mod.isBidi(s.stream_id)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stream), "STREAM on send-only stream");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §19.8: STREAM for locally-initiated stream not yet created
-                if (stream_mod.isLocal(s.stream_id, self.is_server) and self.streams.localNeverOpened(s.stream_id)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stream), "STREAM for locally-initiated stream not yet created");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §4.6: stream ID exceeding peer's MAX_STREAMS limit
-                {
-                    const stream_seq = s.stream_id / 4;
-                    const limit = if (stream_mod.isBidi(s.stream_id)) self.streams.max_incoming_bidi_streams else self.streams.max_incoming_uni_streams;
-                    if (!stream_mod.isLocal(s.stream_id, self.is_server) and stream_seq >= limit) {
-                        self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.stream), "stream ID exceeds MAX_STREAMS limit");
-                        return error.ProtocolViolation;
-                    }
-                }
-                if (stream_mod.isBidi(s.stream_id)) {
-                    // Bidirectional stream
-                    const strm = self.streams.getOrCreateStream(s.stream_id) catch |err| switch (err) {
-                        // Retransmission of data we acked before reclaiming the
-                        // stream. Nothing to deliver, and no error to raise.
-                        error.StreamAlreadyClosed => return,
-                        else => {
-                            std.log.err("Failed to get/create stream {}: {}", .{ s.stream_id, err });
-                            return;
-                        },
-                    };
-                    try self.recvStreamFrame(&strm.recv, s.offset, s.data, s.fin);
-                    if (s.fin) self.streams.needs_gc_scan = true;
-
-                    // With the FIN ahead of a hole, the frame filling it closes.
-                    self.streams.closeIfDone(strm);
-                } else {
-                    // Unidirectional stream — route to recv_streams
-                    const recv_strm = self.streams.getOrCreateRecvStream(s.stream_id) catch |err| switch (err) {
-                        // Retransmission of data the consumer took before the
-                        // stream was reclaimed. Nothing to deliver.
-                        error.StreamAlreadyClosed => return,
-                        else => {
-                            std.log.err("Failed to get/create recv stream {}: {}", .{ s.stream_id, err });
-                            return;
-                        },
-                    };
-                    try self.recvStreamFrame(recv_strm, s.offset, s.data, s.fin);
-
-                    // For incoming uni streams, FIN means the stream is done.
-                    // A retransmitted FIN must not count against MAX_STREAMS twice.
-                    if (s.fin and !recv_strm.closed_counted) {
-                        recv_strm.closed_counted = true;
-                        self.streams.closeStream(s.stream_id);
-                    }
-                }
+    fn processFrameCrypto(
+        self: *Connection,
+        crypto_frame: *const FramePayload(.crypto),
+        epoch: packet.Epoch,
+    ) !void {
+        const level: u8 = @backingInt(epoch);
+        self.crypto_streams.handleCryptoFrame(level, crypto_frame.offset, crypto_frame.data) catch |err| switch (err) {
+            // RFC 9000 7.5: an oversized or heavily fragmented flight is
+            // refused rather than buffered for an unauthenticated peer.
+            error.CryptoBufferExceeded, error.TooManyChunks => {
+                self.closeWithTransportError(@backingInt(TransportError.crypto_buffer_exceeded), @backingInt(FrameType.crypto), "CRYPTO buffer exceeded");
+                return error.ProtocolViolation;
             },
+            else => return err,
+        };
+        // Handshake advancement happens after all frames are processed
+    }
 
-            .max_data => |max| {
-                self.conn_flow_ctrl.updateSendWindow(max);
-            },
+    fn processFrameNewToken(self: *Connection, token: []const u8) !void {
+        // RFC 9000 §19.7: server MUST NOT send NEW_TOKEN; client receiving it is valid
+        if (self.is_server) {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.new_token), "server received NEW_TOKEN");
+            return error.ProtocolViolation;
+        }
+        if (token.len == 0) {
+            self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_token), "empty NEW_TOKEN");
+            return error.ProtocolViolation;
+        }
+        comptime assert(packet.TOKEN_MAX_LEN <= std.math.maxInt(u8)); // new_token_len
+        if (token.len <= self.new_token_buf.len) {
+            @memcpy(self.new_token_buf[0..token.len], token);
+            self.new_token_len = @intCast(token.len);
+            std.log.debug("stored NEW_TOKEN from server ({d} bytes)", .{token.len});
+        }
+    }
 
-            .max_stream_data => |msd| {
-                // RFC 9000 §19.10: MAX_STREAM_DATA on receive-only stream is STREAM_STATE_ERROR
-                if (!stream_mod.isLocal(msd.stream_id, self.is_server) and !stream_mod.isBidi(msd.stream_id)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.max_stream_data), "MAX_STREAM_DATA on receive-only stream");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §19.10: MAX_STREAM_DATA for locally-initiated stream not yet created
-                if (stream_mod.isLocal(msd.stream_id, self.is_server) and self.streams.localNeverOpened(msd.stream_id)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.max_stream_data), "MAX_STREAM_DATA for stream not yet created");
-                    return error.ProtocolViolation;
-                }
-                // Update send window on bidi streams
-                if (self.streams.getStream(msd.stream_id)) |s| {
-                    s.send.updateSendWindow(msd.max);
-                }
-                // Update send window on uni send streams
-                if (self.streams.send_streams.get(msd.stream_id)) |s| {
-                    s.updateSendWindow(msd.max);
-                }
-            },
-
-            .max_streams_bidi => |max| {
-                // RFC 9000 §19.11: MAX_STREAMS must not exceed 2^60
-                if (max > (1 << 60)) {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.max_streams_bidi), "MAX_STREAMS_BIDI exceeds 2^60");
-                    return error.ProtocolViolation;
-                }
-                self.streams.setMaxStreams(max, self.streams.max_uni_streams);
-            },
-
-            .max_streams_uni => |max| {
-                // RFC 9000 §19.11: MAX_STREAMS must not exceed 2^60
-                if (max > (1 << 60)) {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.max_streams_uni), "MAX_STREAMS_UNI exceeds 2^60");
-                    return error.ProtocolViolation;
-                }
-                self.streams.setMaxStreams(self.streams.max_bidi_streams, max);
-            },
-
-            .data_blocked => |limit| {
-                // If the peer is blocked on connection credit, immediately
-                // re-advertise our current receive limit. MAX_DATA is
-                // idempotent, and blocked frames are the peer's explicit
-                // signal that a previous update might not have arrived.
-                // No stream walk here: two bytes of frame would buy one, and
-                // the send path runs it before packing anyway.
-                const current = self.conn_flow_ctrl.base.receive_window;
-                if (current > limit) {
-                    self.pending_frames.push(.{ .max_data = current });
-                }
-            },
-            .stream_data_blocked => |blocked| {
-                // Same logic for per-stream credit. For bidi streams, the
-                // receive side carries the limit we advertise to the peer.
-                if (self.streams.getRecvStream(blocked.stream_id)) |rs| {
-                    const current = rs.receive_window;
-                    if (rs.receive_window_size > 0 and current > blocked.limit) {
-                        self.pending_frames.push(.{ .max_stream_data = .{
-                            .stream_id = blocked.stream_id,
-                            .max = current,
-                        } });
-                    }
-                }
-            },
-            .streams_blocked_bidi => |val| {
-                // RFC 9000 §19.14: STREAMS_BLOCKED must not exceed 2^60
-                if (val > (1 << 60)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.streams_blocked_bidi), "STREAMS_BLOCKED_BIDI exceeds 2^60");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §4.6: the peer wants streams it has no credit for.
-                // Echoing the limit it is already sitting at unblocks nothing —
-                // grant what its closed streams have earned. With nothing to
-                // grant, our last MAX_STREAMS was probably lost, so resend it.
-                if (self.streams.flushMaxStreams(true)) |new_max| {
-                    self.pending_frames.push(.{ .max_streams_bidi = new_max });
-                } else if (val < self.streams.max_incoming_bidi_streams) {
-                    self.pending_frames.push(.{ .max_streams_bidi = self.streams.max_incoming_bidi_streams });
-                }
-            },
-            .streams_blocked_uni => |val| {
-                // RFC 9000 §19.14: STREAMS_BLOCKED must not exceed 2^60
-                if (val > (1 << 60)) {
-                    self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.streams_blocked_uni), "STREAMS_BLOCKED_UNI exceeds 2^60");
-                    return error.ProtocolViolation;
-                }
-                // Same as the bidi case above.
-                if (self.streams.flushMaxStreams(false)) |new_max| {
-                    self.pending_frames.push(.{ .max_streams_uni = new_max });
-                } else if (val < self.streams.max_incoming_uni_streams) {
-                    self.pending_frames.push(.{ .max_streams_uni = self.streams.max_incoming_uni_streams });
-                }
-            },
-
-            .new_connection_id => |ncid| {
-                // RFC 9000 §19.15: Retire_Prior_To must not exceed Sequence_Number
-                if (ncid.retire_prior_to > ncid.seq_num) {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_connection_id), "NEW_CONNECTION_ID: retire_prior_to > seq_num");
-                    return error.ProtocolViolation;
-                }
-                // RFC 9000 §19.15: CID length of 0 is invalid (except for initial)
-                if (ncid.conn_id.len == 0) {
-                    self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_connection_id), "NEW_CONNECTION_ID: 0-byte connection ID");
-                    return error.ProtocolViolation;
-                }
-                if (ncid.seq_num > self.peer_max_cid_seq) {
-                    self.peer_max_cid_seq = ncid.seq_num;
-                }
-
-                // RFC 9000 19.15: a CID arriving already below Retire Prior To
-                // is retired straight away, never used.
-                if (ncid.seq_num < self.active_cid_seq) {
-                    try self.retirePeerCid(ncid.seq_num);
+    fn processFrameStream(self: *Connection, s: *const FramePayload(.stream)) !void {
+        // RFC 9000 §19.8: STREAM on send-only stream is STREAM_STATE_ERROR
+        if (stream_mod.isLocal(s.stream_id, self.is_server) and !stream_mod.isBidi(s.stream_id)) {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stream), "STREAM on send-only stream");
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §19.8: STREAM for locally-initiated stream not yet created
+        if (stream_mod.isLocal(s.stream_id, self.is_server) and self.streams.localNeverOpened(s.stream_id)) {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stream), "STREAM for locally-initiated stream not yet created");
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §4.6: stream ID exceeding peer's MAX_STREAMS limit
+        {
+            const stream_seq = @divFloor(s.stream_id, 4);
+            const limit = if (stream_mod.isBidi(s.stream_id)) self.streams.max_incoming_bidi_streams else self.streams.max_incoming_uni_streams;
+            if (!stream_mod.isLocal(s.stream_id, self.is_server) and stream_seq >= limit) {
+                self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.stream), "stream ID exceeds MAX_STREAMS limit");
+                return error.ProtocolViolation;
+            }
+        }
+        if (stream_mod.isBidi(s.stream_id)) {
+            // Bidirectional stream
+            const strm = self.streams.getOrCreateStream(s.stream_id) catch |err| switch (err) {
+                // Retransmission of data we acked before reclaiming the
+                // stream. Nothing to deliver, and no error to raise.
+                error.StreamAlreadyClosed => return,
+                else => {
+                    std.log.err("Failed to get/create stream {}: {}", .{ s.stream_id, err });
                     return;
+                },
+            };
+            try self.recvStreamFrame(&strm.recv, s.offset, s.data, s.fin);
+            if (s.fin) self.streams.needs_gc_scan = true;
+
+            // With the FIN ahead of a hole, the frame filling it closes.
+            self.streams.closeIfDone(strm);
+        } else {
+            // Unidirectional stream — route to recv_streams
+            const recv_strm = self.streams.getOrCreateRecvStream(s.stream_id) catch |err| switch (err) {
+                // Retransmission of data the consumer took before the
+                // stream was reclaimed. Nothing to deliver.
+                error.StreamAlreadyClosed => return,
+                else => {
+                    std.log.err("Failed to get/create recv stream {}: {}", .{ s.stream_id, err });
+                    return;
+                },
+            };
+            try self.recvStreamFrame(recv_strm, s.offset, s.data, s.fin);
+
+            // For incoming uni streams, FIN means the stream is done.
+            // A retransmitted FIN must not count against MAX_STREAMS twice.
+            if (s.fin and !recv_strm.closed_counted) {
+                recv_strm.closed_counted = true;
+                self.streams.closeStream(s.stream_id);
+            }
+        }
+    }
+
+    fn processFrameMaxStreamData(
+        self: *Connection,
+        msd: *const FramePayload(.max_stream_data),
+    ) !void {
+        // RFC 9000 §19.10: MAX_STREAM_DATA on receive-only stream is STREAM_STATE_ERROR
+        if (!stream_mod.isLocal(msd.stream_id, self.is_server) and !stream_mod.isBidi(msd.stream_id)) {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.max_stream_data), "MAX_STREAM_DATA on receive-only stream");
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §19.10: MAX_STREAM_DATA for locally-initiated stream not yet created
+        if (stream_mod.isLocal(msd.stream_id, self.is_server) and self.streams.localNeverOpened(msd.stream_id)) {
+            self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.max_stream_data), "MAX_STREAM_DATA for stream not yet created");
+            return error.ProtocolViolation;
+        }
+        // Update send window on bidi streams
+        if (self.streams.getStream(msd.stream_id)) |s| {
+            s.send.updateSendWindow(msd.max);
+        }
+        // Update send window on uni send streams
+        if (self.streams.send_streams.get(msd.stream_id)) |s| {
+            s.updateSendWindow(msd.max);
+        }
+    }
+
+    fn processFrameMaxStreams(self: *Connection, max: u64, comptime bidi: bool) !void {
+        const frame_type: FrameType = if (bidi) .max_streams_bidi else .max_streams_uni;
+        // RFC 9000 §19.11: MAX_STREAMS must not exceed 2^60
+        if (max > (1 << 60)) {
+            self.closeWithTransportError(
+                @backingInt(TransportError.frame_encoding_error),
+                @backingInt(frame_type),
+                "MAX_STREAMS_" ++ (if (bidi) "BIDI" else "UNI") ++ " exceeds 2^60",
+            );
+            return error.ProtocolViolation;
+        }
+        if (bidi) {
+            self.streams.setMaxStreams(max, self.streams.max_uni_streams);
+        } else {
+            self.streams.setMaxStreams(self.streams.max_bidi_streams, max);
+        }
+    }
+
+    fn processFrameDataBlocked(self: *Connection, limit: u64) void {
+        // If the peer is blocked on connection credit, immediately
+        // re-advertise our current receive limit. MAX_DATA is
+        // idempotent, and blocked frames are the peer's explicit
+        // signal that a previous update might not have arrived.
+        // No stream walk here: two bytes of frame would buy one, and
+        // the send path runs it before packing anyway.
+        const current = self.conn_flow_ctrl.base.receive_window;
+        if (current > limit) {
+            self.pending_frames.push(.{ .max_data = current });
+        }
+    }
+
+    fn processFrameStreamDataBlocked(
+        self: *Connection,
+        blocked: *const FramePayload(.stream_data_blocked),
+    ) void {
+        // Same logic for per-stream credit. For bidi streams, the
+        // receive side carries the limit we advertise to the peer.
+        if (self.streams.getRecvStream(blocked.stream_id)) |rs| {
+            const current = rs.receive_window;
+            if (rs.receive_window_size > 0 and current > blocked.limit) {
+                self.pending_frames.push(.{ .max_stream_data = .{
+                    .stream_id = blocked.stream_id,
+                    .max = current,
+                } });
+            }
+        }
+    }
+
+    fn processFrameStreamsBlocked(self: *Connection, val: u64, comptime bidi: bool) !void {
+        const frame_type: FrameType = if (bidi) .streams_blocked_bidi else .streams_blocked_uni;
+        // RFC 9000 §19.14: STREAMS_BLOCKED must not exceed 2^60
+        if (val > (1 << 60)) {
+            self.closeWithTransportError(
+                @backingInt(TransportError.stream_limit_error),
+                @backingInt(frame_type),
+                "STREAMS_BLOCKED_" ++ (if (bidi) "BIDI" else "UNI") ++ " exceeds 2^60",
+            );
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §4.6: the peer wants streams it has no credit for.
+        // Echoing the limit it is already sitting at unblocks nothing —
+        // grant what its closed streams have earned. With nothing to
+        // grant, our last MAX_STREAMS was probably lost, so resend it.
+        if (self.streams.flushMaxStreams(bidi)) |new_max| {
+            self.pending_frames.push(if (bidi)
+                .{ .max_streams_bidi = new_max }
+            else
+                .{ .max_streams_uni = new_max });
+        } else if (bidi) {
+            if (val < self.streams.max_incoming_bidi_streams) {
+                self.pending_frames.push(.{ .max_streams_bidi = self.streams.max_incoming_bidi_streams });
+            }
+        } else {
+            if (val < self.streams.max_incoming_uni_streams) {
+                self.pending_frames.push(.{ .max_streams_uni = self.streams.max_incoming_uni_streams });
+            }
+        }
+    }
+
+    fn processFrameNewConnectionId(
+        self: *Connection,
+        ncid: *const FramePayload(.new_connection_id),
+    ) !void {
+        // RFC 9000 §19.15: Retire_Prior_To must not exceed Sequence_Number
+        if (ncid.retire_prior_to > ncid.seq_num) {
+            self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_connection_id), "NEW_CONNECTION_ID: retire_prior_to > seq_num");
+            return error.ProtocolViolation;
+        }
+        // RFC 9000 §19.15: CID length of 0 is invalid (except for initial)
+        if (ncid.conn_id.len == 0) {
+            self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_connection_id), "NEW_CONNECTION_ID: 0-byte connection ID");
+            return error.ProtocolViolation;
+        }
+        if (ncid.seq_num > self.peer_max_cid_seq) {
+            self.peer_max_cid_seq = ncid.seq_num;
+        }
+
+        // RFC 9000 19.15: a CID arriving already below Retire Prior To
+        // is retired straight away, never used.
+        if (ncid.seq_num < self.active_cid_seq) {
+            try self.retirePeerCid(ncid.seq_num);
+            return;
+        }
+
+        // Retire only the CIDs we actually hold: the jump itself can
+        // be as large as 2^62.
+        if (ncid.retire_prior_to > self.active_cid_seq) {
+            if (self.active_cid_seq == 0 and !self.peer_cid_pool.contains(0)) {
+                try self.retirePeerCid(0); // the handshake DCID, never pooled on this side
+            }
+            for (&self.peer_cid_pool.entries) |*entry| {
+                if (entry.occupied and entry.seq_num < ncid.retire_prior_to) {
+                    try self.retirePeerCid(entry.seq_num);
                 }
+            }
+            self.active_cid_seq = ncid.retire_prior_to;
+            self.peer_cid_pool.retirePriorTo(ncid.retire_prior_to);
+        }
 
-                // Retire only the CIDs we actually hold: the jump itself can
-                // be as large as 2^62.
-                if (ncid.retire_prior_to > self.active_cid_seq) {
-                    if (self.active_cid_seq == 0 and !self.peer_cid_pool.contains(0)) {
-                        try self.retirePeerCid(0); // the handshake DCID, never pooled on this side
-                    }
-                    for (&self.peer_cid_pool.entries) |*entry| {
-                        if (entry.occupied and entry.seq_num < ncid.retire_prior_to) {
-                            try self.retirePeerCid(entry.seq_num);
-                        }
-                    }
-                    self.active_cid_seq = ncid.retire_prior_to;
-                    self.peer_cid_pool.retirePriorTo(ncid.retire_prior_to);
+        // A retransmitted frame repeats a CID we already hold.
+        if (!self.peer_cid_pool.contains(ncid.seq_num)) {
+            self.peer_cid_pool.addPeerCid(ncid.seq_num, ncid.conn_id, ncid.stateless_reset_token);
+            std.log.debug("stored peer CID in pool from NEW_CONNECTION_ID seq={d}, pool_size={d}", .{ ncid.seq_num, self.peer_cid_pool.count() });
+        }
+
+        // RFC 9000 §5.1.1: what is left active must fit the limit we
+        // advertised. The handshake DCID counts until it is retired.
+        const active = self.peer_cid_pool.count() +
+            @intFromBool(self.active_cid_seq == 0 and !self.peer_cid_pool.contains(0));
+        if (active > self.local_params.active_connection_id_limit) {
+            self.closeWithTransportError(@backingInt(TransportError.connection_id_limit_error), @backingInt(FrameType.new_connection_id), "more active connection IDs than our limit");
+            return error.ProtocolViolation;
+        }
+
+        // §5.1.2: keep the DCID in use until Retire Prior To takes it.
+        // Switching early moved our Handshake Finished onto a CID
+        // imquic does not route long headers by, so it never arrived.
+        if (self.dcid_seq < self.active_cid_seq) self.replaceRetiredDcid();
+    }
+
+    fn processFrameRetireConnectionId(
+        self: *Connection,
+        rcid: *const FramePayload(.retire_connection_id),
+    ) !void {
+        // RFC 9000 §19.16: only a CID we issued, and not the one this
+        // very packet came on.
+        if (rcid.seq_num >= self.local_cid_pool.next_seq_num or self.current_dcid_seq == rcid.seq_num) {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.retire_connection_id), "RETIRE_CONNECTION_ID for a CID not ours to retire");
+            return error.ProtocolViolation;
+        }
+        std.log.debug("peer retired connection ID seq={d}", .{rcid.seq_num});
+        self.local_cid_pool.retireBySeq(rcid.seq_num);
+
+        // Issue a replacement CID to stay at the peer's limit
+        if (self.local_cid_pool.liveCount() < self.wantedLocalCids()) {
+            if (self.issueLocalCid()) |entry| {
+                self.pushReliable(self.newConnectionIdFrame(entry));
+                std.log.debug("issued replacement NEW_CONNECTION_ID seq={d}", .{entry.seq_num});
+            }
+        }
+    }
+
+    fn processFramePathResponse(self: *Connection, data: [8]u8) void {
+        for (&self.paths) |*path| {
+            if (path.validator.handleResponse(data)) {
+                path.is_validated = true;
+                std.log.debug("path validated via PATH_RESPONSE", .{});
+                break;
+            }
+        }
+    }
+
+    fn processFrameConnectionClose(
+        self: *Connection,
+        cc: *const FramePayload(.connection_close),
+        now: i64,
+    ) void {
+        // The reason is the peer's bytes: escaped, so they cannot forge log lines.
+        std.log.warn("peer CONNECTION_CLOSE: error_code=0x{x}, frame_type=0x{x}, reason_len={d}, reason=\"{f}\"", .{
+            cc.error_code,
+            cc.frame_type,
+            cc.reason.len,
+            std.zig.fmtString(cc.reason[0..@min(cc.reason.len, ConnectionError.max_reason)]),
+        });
+        self.state = .draining;
+        self.closing_start_time = now;
+        self.local_err = .init(false, cc.error_code, cc.reason);
+    }
+
+    fn processFrameApplicationClose(
+        self: *Connection,
+        ac: *const FramePayload(.application_close),
+        now: i64,
+    ) void {
+        std.log.debug("peer APPLICATION_CLOSE: error_code=0x{x}, reason_len={d}", .{ ac.error_code, ac.reason.len });
+        self.state = .draining;
+        self.closing_start_time = now;
+        self.local_err = .init(true, ac.error_code, ac.reason);
+    }
+
+    fn processFrameHandshakeDone(self: *Connection) !void {
+        // RFC 9000 §19.20: only server sends HANDSHAKE_DONE
+        if (self.is_server) {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.handshake_done), "server received HANDSHAKE_DONE");
+            return error.ProtocolViolation;
+        }
+        self.handshake_confirmed = true;
+        self.state = .connected;
+        self.ecn_validator.start();
+
+        // Drop Initial and Handshake packet number spaces and encryption keys
+        self.pkt_handler.dropSpace(.initial);
+        self.pkt_handler.dropSpace(.handshake);
+        self.pkt_num_spaces[0].crypto_open = null;
+        self.pkt_num_spaces[0].crypto_seal = null;
+        self.pkt_num_spaces[1].crypto_open = null;
+        self.pkt_num_spaces[1].crypto_seal = null;
+    }
+
+    fn processFrameDatagram(self: *Connection, data: []const u8) !void {
+        try self.checkDatagramAllowed(data.len);
+        if (self.datagrams_enabled) {
+            if (self.datagram_recv_callback) |cb| {
+                cb(data, self.datagram_recv_ctx);
+            } else {
+                if (!self.datagram_recv_queue.push(self.allocator, data)) {
+                    self.datagrams_dropped_incoming += 1;
                 }
+            }
+        }
+    }
 
-                // A retransmitted frame repeats a CID we already hold.
-                if (!self.peer_cid_pool.contains(ncid.seq_num)) {
-                    self.peer_cid_pool.addPeerCid(ncid.seq_num, ncid.conn_id, ncid.stateless_reset_token);
-                    std.log.debug("stored peer CID in pool from NEW_CONNECTION_ID seq={d}, pool_size={d}", .{ ncid.seq_num, self.peer_cid_pool.count() });
-                }
-
-                // RFC 9000 §5.1.1: what is left active must fit the limit we
-                // advertised. The handshake DCID counts until it is retired.
-                const active = self.peer_cid_pool.count() +
-                    @intFromBool(self.active_cid_seq == 0 and !self.peer_cid_pool.contains(0));
-                if (active > self.local_params.active_connection_id_limit) {
-                    self.closeWithTransportError(@backingInt(TransportError.connection_id_limit_error), @backingInt(FrameType.new_connection_id), "more active connection IDs than our limit");
-                    return error.ProtocolViolation;
-                }
-
-                // §5.1.2: keep the DCID in use until Retire Prior To takes it.
-                // Switching early moved our Handshake Finished onto a CID
-                // imquic does not route long headers by, so it never arrived.
-                if (self.dcid_seq < self.active_cid_seq) self.replaceRetiredDcid();
-            },
-
-            .retire_connection_id => |rcid| {
-                // RFC 9000 §19.16: only a CID we issued, and not the one this
-                // very packet came on.
-                if (rcid.seq_num >= self.local_cid_pool.next_seq_num or self.current_dcid_seq == rcid.seq_num) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.retire_connection_id), "RETIRE_CONNECTION_ID for a CID not ours to retire");
-                    return error.ProtocolViolation;
-                }
-                std.log.debug("peer retired connection ID seq={d}", .{rcid.seq_num});
-                self.local_cid_pool.retireBySeq(rcid.seq_num);
-
-                // Issue a replacement CID to stay at the peer's limit
-                if (self.local_cid_pool.liveCount() < self.wantedLocalCids()) {
-                    if (self.issueLocalCid()) |entry| {
-                        self.pushReliable(self.newConnectionIdFrame(entry));
-                        std.log.debug("issued replacement NEW_CONNECTION_ID seq={d}", .{entry.seq_num});
-                    }
-                }
-            },
-
-            .path_challenge => |data| {
-                self.pending_frames.push(.{ .path_response = data });
-            },
-
-            .path_response => |data| {
-                for (&self.paths) |*path| {
-                    if (path.validator.handleResponse(data)) {
-                        path.is_validated = true;
-                        std.log.debug("path validated via PATH_RESPONSE", .{});
-                        break;
-                    }
-                }
-            },
-
-            .connection_close => |cc| {
-                // The reason is the peer's bytes: escaped, so they cannot forge log lines.
-                std.log.warn("peer CONNECTION_CLOSE: error_code=0x{x}, frame_type=0x{x}, reason_len={d}, reason=\"{f}\"", .{
-                    cc.error_code,
-                    cc.frame_type,
-                    cc.reason.len,
-                    std.zig.fmtString(cc.reason[0..@min(cc.reason.len, ConnectionError.max_reason)]),
-                });
-                self.state = .draining;
-                self.closing_start_time = now;
-                self.local_err = .init(false, cc.error_code, cc.reason);
-            },
-
-            .application_close => |ac| {
-                std.log.debug("peer APPLICATION_CLOSE: error_code=0x{x}, reason_len={d}", .{ ac.error_code, ac.reason.len });
-                self.state = .draining;
-                self.closing_start_time = now;
-                self.local_err = .init(true, ac.error_code, ac.reason);
-            },
-
-            .handshake_done => {
-                // RFC 9000 §19.20: only server sends HANDSHAKE_DONE
-                if (self.is_server) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.handshake_done), "server received HANDSHAKE_DONE");
-                    return error.ProtocolViolation;
-                }
-                self.handshake_confirmed = true;
-                self.state = .connected;
-                self.ecn_validator.start();
-
-                // Drop Initial and Handshake packet number spaces and encryption keys
-                self.pkt_handler.dropSpace(.initial);
-                self.pkt_handler.dropSpace(.handshake);
-                self.pkt_num_spaces[0].crypto_open = null;
-                self.pkt_num_spaces[0].crypto_seal = null;
-                self.pkt_num_spaces[1].crypto_open = null;
-                self.pkt_num_spaces[1].crypto_seal = null;
-            },
-
-            .datagram => |d| {
-                try self.checkDatagramAllowed(d.data.len);
-                if (self.datagrams_enabled) {
-                    if (self.datagram_recv_callback) |cb| {
-                        cb(d.data, self.datagram_recv_ctx);
-                    } else {
-                        if (!self.datagram_recv_queue.push(self.allocator, d.data)) {
-                            self.datagrams_dropped_incoming += 1;
-                        }
-                    }
-                }
-            },
-
-            .datagram_with_length => |d| {
-                try self.checkDatagramAllowed(d.data.len);
-                if (self.datagrams_enabled) {
-                    if (self.datagram_recv_callback) |cb| {
-                        cb(d.data, self.datagram_recv_ctx);
-                    } else {
-                        if (!self.datagram_recv_queue.push(self.allocator, d.data)) {
-                            self.datagrams_dropped_incoming += 1;
-                        }
-                    }
-                }
-            },
-
-            .ack_frequency => |af| {
-                // draft-ietf-quic-ack-frequency 3: allowed by OUR min_ack_delay,
-                // whether or not the peer advertised its own.
-                if (self.local_params.min_ack_delay == null) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), 0xaf, "ACK_FREQUENCY not negotiated");
-                    return error.ProtocolViolation;
-                }
-                // draft-ietf-quic-ack-frequency 4: under our min_ack_delay, or
-                // 2^14 ms or more (RFC 9000 18.2's limit), is invalid.
-                if (af.request_max_ack_delay < (self.local_params.min_ack_delay orelse 0) or
-                    af.request_max_ack_delay >= (1 << 14) * std.time.us_per_ms)
-                {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), 0xaf, "ACK_FREQUENCY delay out of range");
-                    return error.ProtocolViolation;
-                }
-                const applied = self.pkt_handler.recv[2].applyAckFrequency(
-                    af.sequence_number,
-                    af.ack_eliciting_threshold,
-                    af.request_max_ack_delay,
-                    af.reordering_threshold,
-                );
-                if (applied) {
-                    std.log.debug("ACK_FREQUENCY applied: seq={d} threshold={d} max_delay={d}µs reorder={d}", .{
-                        af.sequence_number, af.ack_eliciting_threshold, af.request_max_ack_delay, af.reordering_threshold,
-                    });
-                }
-            },
-
-            .immediate_ack => {
-                // draft-ietf-quic-ack-frequency: force immediate ACK
-                self.pkt_handler.recv[2].triggerImmediateAck();
-            },
+    fn processFrameAckFrequency(self: *Connection, af: *const FramePayload(.ack_frequency)) !void {
+        // draft-ietf-quic-ack-frequency 3: allowed by OUR min_ack_delay,
+        // whether or not the peer advertised its own.
+        if (self.local_params.min_ack_delay == null) {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), 0xaf, "ACK_FREQUENCY not negotiated");
+            return error.ProtocolViolation;
+        }
+        // draft-ietf-quic-ack-frequency 4: under our min_ack_delay, or
+        // 2^14 ms or more (RFC 9000 18.2's limit), is invalid.
+        if (af.request_max_ack_delay < (self.local_params.min_ack_delay orelse 0) or
+            af.request_max_ack_delay >= (1 << 14) * std.time.us_per_ms)
+        {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), 0xaf, "ACK_FREQUENCY delay out of range");
+            return error.ProtocolViolation;
+        }
+        const applied = self.pkt_handler.recv[2].applyAckFrequency(
+            af.sequence_number,
+            af.ack_eliciting_threshold,
+            af.request_max_ack_delay,
+            af.reordering_threshold,
+        );
+        if (applied) {
+            std.log.debug("ACK_FREQUENCY applied: seq={d} threshold={d} max_delay={d}µs reorder={d}", .{
+                af.sequence_number, af.ack_eliciting_threshold, af.request_max_ack_delay, af.reordering_threshold,
+            });
         }
     }
 
@@ -2710,41 +2883,7 @@ pub const Connection = struct {
         const hs = self.tls13_hs orelse return;
 
         // If handshake is confirmed, only feed application-level crypto data for NST
-        if (self.handshake_confirmed) {
-            const cs = self.crypto_streams.getStream(3); // application level
-            var got_data = false;
-            while (cs.read()) |data| {
-                defer self.allocator.free(data);
-                hs.provideData(data);
-                got_data = true;
-            }
-            if (got_data) {
-                var nst_iters: usize = 0;
-                while (nst_iters < 10) : (nst_iters += 1) {
-                    const action = hs.step() catch |err| {
-                        // RFC 9001 §4.8: post-handshake TLS errors
-                        const tls_alert: u64 = @backingInt(switch (err) {
-                            error.UnexpectedMessage => tls.Alert.Description.unexpected_message,
-                            else => tls.Alert.Description.internal_error,
-                        });
-                        self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "post-handshake TLS error");
-                        return;
-                    };
-                    switch (action) {
-                        .complete => {
-                            if (hs.received_ticket) |ticket| {
-                                self.session_ticket = ticket;
-                                std.log.debug("stored session ticket from server (lifetime={d}s)", .{ticket.lifetime});
-                            }
-                            break;
-                        },
-                        ._continue => continue,
-                        else => break,
-                    }
-                }
-            }
-            return;
-        }
+        if (self.handshake_confirmed) return self.advanceHandshakePost(hs);
 
         std.log.debug("advanceHandshake: state={}, iterations starting", .{@backingInt(hs.state)});
 
@@ -2754,37 +2893,10 @@ pub const Connection = struct {
         _ = self.feedCrypto(hs, level);
 
         // Drive the state machine until it needs more data or completes
-        var iterations: usize = 0;
+        var iterations: u8 = 0;
         while (iterations < 50) {
             iterations += 1;
-            const action = hs.step() catch |err| {
-                // The peer's doing, such as a certificate we don't trust.
-                std.log.warn("TLS 1.3 handshake error: {}", .{err});
-                // RFC 9000 §7.4: TransportParameterError is a QUIC transport error, not TLS
-                if (err == error.TransportParameterError) {
-                    self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "transport parameter error");
-                    return;
-                }
-                // RFC 9001 §4.8: map TLS errors to CRYPTO_ERROR (0x100 + TLS alert code)
-                const tls_alert: u64 = @backingInt(switch (err) {
-                    error.BadCertificate => tls.Alert.Description.bad_certificate,
-                    error.BadCertificateVerify => tls.Alert.Description.decrypt_error,
-                    error.UnexpectedMessage => tls.Alert.Description.unexpected_message,
-                    error.DecodeError => tls.Alert.Description.decode_error,
-                    error.BadFinished => tls.Alert.Description.decrypt_error,
-                    error.NoKeyShare => tls.Alert.Description.handshake_failure,
-                    error.NoApplicationProtocol => tls.Alert.Description.no_application_protocol,
-                    error.MissingExtension => tls.Alert.Description.missing_extension,
-                    error.HandshakeFailure => tls.Alert.Description.handshake_failure,
-                    error.UnknownCa => tls.Alert.Description.unknown_ca,
-                    error.CertificateExpired => tls.Alert.Description.certificate_expired,
-                    error.CertificateRequired => tls.Alert.Description.certificate_required,
-                    error.IllegalParameter => tls.Alert.Description.illegal_parameter,
-                    else => tls.Alert.Description.internal_error,
-                });
-                self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "TLS handshake failure");
-                return;
-            };
+            const action = hs.step() catch |err| return self.advanceHandshakeFailed(err);
             std.log.debug("advanceHandshake: step {d} produced action={s}", .{ iterations, @tagName(action) });
 
             // Moving to a new level: nothing may be left of the old one.
@@ -2799,257 +2911,374 @@ pub const Connection = struct {
             }
 
             switch (action) {
-                .send_data => |sd| {
-                    // Write the TLS handshake data to the appropriate crypto stream
-                    const cs_level: u8 = @backingInt(sd.level);
-                    const cs = self.crypto_streams.getStream(cs_level);
-                    // Log hash of data being written to crypto stream for corruption debugging
-                    var data_hash: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(sd.data, &data_hash, .{});
-                    std.log.debug("advanceHandshake: writing {d} bytes to level {}, first4={x:0>2}{x:0>2}{x:0>2}{x:0>2}, sha256={x}", .{
-                        sd.data.len,
-                        cs_level,
-                        sd.data[0],
-                        if (sd.data.len > 1) sd.data[1] else @as(u8, 0),
-                        if (sd.data.len > 2) sd.data[2] else @as(u8, 0),
-                        if (sd.data.len > 3) sd.data[3] else @as(u8, 0),
-                        data_hash,
-                    });
-                    try cs.writeData(sd.data);
-                    // A HelloRetryRequest rejects 0-RTT (RFC 8446 4.2.10): stop
-                    // sending it; completion resends what was sent as 1-RTT.
-                    if (!self.is_server and hs.hrr_seen) self.early_data_seal = null;
-                },
-                .install_keys => |ik| {
-                    switch (ik.level) {
-                        .early_data => {
-                            if (self.is_server) {
-                                self.early_data_open = ik.open;
-                                self.pending_replay_undecryptable = true;
-                                std.log.debug("installed 0-RTT decrypt keys (server)", .{});
-                            } else {
-                                self.early_data_seal = ik.seal;
-                                // RFC 9000 §7.4.1: restore remembered transport params for 0-RTT
-                                if (self.remembered_params) |rp| {
-                                    self.streams.setMaxStreams(rp.initial_max_streams_bidi, rp.initial_max_streams_uni);
-                                    self.streams.setPeerInitialMaxStreamData(
-                                        rp.initial_max_stream_data_bidi_local,
-                                        rp.initial_max_stream_data_bidi_remote,
-                                        rp.initial_max_stream_data_uni,
-                                    );
-                                    self.conn_flow_ctrl.base.send_window = rp.initial_max_data;
-                                    std.log.debug("installed 0-RTT keys (client), restored remembered params: max_bidi={d}, max_uni={d}, max_data={d}", .{
-                                        rp.initial_max_streams_bidi, rp.initial_max_streams_uni, rp.initial_max_data,
-                                    });
-                                } else {
-                                    self.streams.setMaxStreams(100, 100);
-                                    std.log.debug("installed 0-RTT encrypt keys (client), default stream limits", .{});
-                                }
-                            }
-                            if (self.qlog_writer) |*ql| {
-                                const now_ql: i64 = @intCast(sys.nanoTimestamp());
-                                ql.keyUpdated(now_ql, "tls", if (self.is_server) "server_0rtt_secret" else "client_0rtt_secret");
-                            }
-                        },
-                        .handshake => {
-                            self.installHandshakeKeys(ik.open, ik.seal);
-                            self.pending_replay_undecryptable = true;
-                            // RFC 9001 §4.9.1: client stops sending Initial packets after
-                            // receiving the first Handshake packet (which installs these keys).
-                            // Drop the Initial seal to prevent the packer from generating
-                            // Initial packets with the (now shorter) DCID.
-                            if (!self.is_server) {
-                                self.pkt_num_spaces[0].crypto_seal = null;
-                            }
-                            if (self.qlog_writer) |*ql| {
-                                const now_ql: i64 = @intCast(sys.nanoTimestamp());
-                                ql.keyUpdated(now_ql, "tls", "server_handshake_secret");
-                                ql.keyUpdated(now_ql, "tls", "client_handshake_secret");
-                            }
-                            if (self.is_server and self.enable_v2) {
-                                if (hs.config.quic_version != self.version) {
-                                    try self.switchVersion(hs.config.quic_version);
-                                }
-                            }
-                        },
-                        .application => {
-                            self.installAppKeys(ik.open, ik.seal);
-                            self.pending_replay_undecryptable = true;
-                            // Ahead of `.complete`: a server's 0.5-RTT data goes out under them.
-                            if (hs.peer_transport_params) |tp| try self.applyPeerParams(tp);
-                            if (self.qlog_writer) |*ql| {
-                                const now_ql: i64 = @intCast(sys.nanoTimestamp());
-                                ql.keyUpdated(now_ql, "tls", "server_1rtt_secret");
-                                ql.keyUpdated(now_ql, "tls", "client_1rtt_secret");
-                            }
-                        },
-                        else => {},
-                    }
-                },
+                .send_data => |sd| try self.advanceHandshakeSendData(hs, sd),
+                .install_keys => |*ik| try self.advanceHandshakeInstallKeys(hs, ik),
                 .wait_for_data => if (!self.feedCrypto(hs, level)) break,
                 .complete => {
                     // Skip if already connected (duplicate .complete from post-handshake messages)
                     if (self.state == .connected) break;
-
-                    self.state = .connected;
-                    self.ecn_validator.start();
-                    self.paths[self.active_path_idx].is_validated = true;
-
-                    // Drop Initial space and keys (both client and server)
-                    self.pkt_handler.dropSpace(.initial);
-                    self.pkt_num_spaces[0].crypto_open = null;
-                    self.pkt_num_spaces[0].crypto_seal = null;
-
-                    // Clear early data keys (0-RTT period is over)
-                    self.early_data_open = null;
-                    self.early_data_seal = null;
-                    // Handshake done. A server replays the 1-RTT packets it
-                    // held for this; anything else still buffered is dropped
-                    // (RFC 9001 §4.1.4 — peers retransmit if needed).
-                    if (self.is_server) {
-                        self.pending_replay_undecryptable = true;
-                    } else {
-                        self.undecryptable.reset(self.allocator);
-                        self.pending_replay_undecryptable = false;
-                    }
-
-                    // Handle 0-RTT rejection (RFC 9001 §4.1.2):
-                    // When the server rejects 0-RTT, the client must retransmit all
-                    // 0-RTT data as 1-RTT. Queue retransmission of all in-flight
-                    // application-space packets that carried stream data.
-                    if (!self.is_server and !hs.zero_rtt_accepted) {
-                        const app_tracker = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
-                        var pkt_it = app_tracker.sent_packets.iterator();
-                        while (pkt_it.next()) |pkt| {
-                            if (pkt.getStreamFrames().len > 0) {
-                                self.queueStreamRetransmissions(pkt);
-                            }
-                        }
-                    }
-
-                    if (self.is_server) {
-                        // Server confirms handshake immediately and clears Handshake keys
-                        self.handshake_confirmed = true;
-                        self.pkt_handler.dropSpace(.handshake);
-                        self.pkt_num_spaces[1].crypto_open = null;
-                        self.pkt_num_spaces[1].crypto_seal = null;
-
-                        // Server must send HANDSHAKE_DONE to the client (RFC 9001 Section 4.1.2)
-                        self.packer.send_handshake_done = true;
-                        self.handshake_done_pending = true;
-                    }
-                    // Client: Keep Handshake keys until HANDSHAKE_DONE received (RFC 9001 §4.9.2)
-                    // This allows the client to ACK server's Handshake retransmissions under loss
-
-                    // Store received session ticket if any
-                    if (hs.received_ticket) |ticket| {
-                        self.session_ticket = ticket;
-                        std.log.debug("stored session ticket (lifetime={d}s)", .{ticket.lifetime});
-                    }
-
-                    // Initialize KeyUpdateManager from TLS traffic secrets (RFC 9001 Section 6)
-                    if (hs.key_schedule.computed_app) {
-                        const recv_secret = if (self.is_server)
-                            hs.key_schedule.client_app_traffic_secret
-                        else
-                            hs.key_schedule.server_app_traffic_secret;
-                        const send_secret = if (self.is_server)
-                            hs.key_schedule.server_app_traffic_secret
-                        else
-                            hs.key_schedule.client_app_traffic_secret;
-
-                        // Get HP keys from current app-level Open/Seal (they never change)
-                        const app_open = self.pkt_num_spaces[2].crypto_open.?;
-                        const app_seal = self.pkt_num_spaces[2].crypto_seal.?;
-
-                        self.key_update = quic_crypto.KeyUpdateManager.initFull(
-                            recv_secret,
-                            send_secret,
-                            app_open.hp_key,
-                            app_seal.hp_key,
-                            hs.negotiated_cipher_suite,
-                            self.version,
-                        );
-                        std.log.debug("KeyUpdateManager initialized for 1-RTT key rotation", .{});
-                    }
-
-                    if (self.peer_params) |peer_tp| {
-                        // draft-ietf-quic-ack-frequency, if the peer supports it
-                        if (self.ack_freq_wanted) self.requestAckFrequency();
-
-                        // Client: migrate to server's preferred address (RFC 9000 §9.6)
-                        if (!self.is_server) {
-                            if (peer_tp.preferred_address) |pref| {
-                                if (!peer_tp.disable_active_migration) {
-                                    // Store preferred CID + reset token in peer CID pool
-                                    self.peer_cid_pool.addPeerCid(1, pref.getCid(), pref.stateless_reset_token);
-
-                                    // Pick preferred address of the OTHER family to ensure a real path change.
-                                    // Detects IPv4-mapped IPv6 (::ffff:x.x.x.x) as effectively IPv4.
-                                    const current_is_v4 = isEffectivelyV4(&self.paths[self.active_path_idx].peer_addr);
-                                    const pref_addr = if (current_is_v4)
-                                        (if (pref.hasIpv6()) pref.toSockaddrV6() else pref.toSockaddrV4())
-                                    else
-                                        (if (pref.hasIpv4()) pref.toSockaddrV4() else pref.toSockaddrV6());
-
-                                    // Set up candidate path
-                                    const candidate_idx: u8 = 1 - self.active_path_idx;
-                                    self.paths[candidate_idx] = NetworkPath.init(
-                                        self.paths[self.active_path_idx].local_addr,
-                                        pref_addr,
-                                        false,
-                                    );
-
-                                    // Switch active path
-                                    self.active_path_idx = candidate_idx;
-
-                                    // Update packer DCID to preferred CID
-                                    if (self.peer_cid_pool.consumeUnused()) |entry| {
-                                        self.useDcid(entry);
-                                        std.log.info("preferred_address: using CID seq={d}", .{entry.seq_num});
-                                    }
-
-                                    // Start PATH_CHALLENGE
-                                    const challenge = self.paths[candidate_idx].validator.startChallenge();
-                                    self.pending_frames.push(.{ .path_challenge = challenge });
-
-                                    self.resetPathEstimates();
-
-                                    const migrating_to_v4 = !current_is_v4 and pref.hasIpv4();
-                                    std.log.info("preferred_address: migrating from {s} to {s} port {d}", .{
-                                        if (current_is_v4) "IPv4" else "IPv6",
-                                        if (migrating_to_v4) "IPv4" else "IPv6",
-                                        if (migrating_to_v4) pref.ipv4_port else pref.ipv6_port,
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    // Issue NEW_CONNECTION_ID frames up to peer's active_connection_id_limit (RFC 9000 §5.1)
-                    while (self.local_cid_pool.liveCount() < self.wantedLocalCids()) {
-                        const entry = self.issueLocalCid() orelse break; // pool full
-                        self.pushReliable(self.newConnectionIdFrame(entry));
-                        std.log.debug("issued NEW_CONNECTION_ID seq={d}, cid_len={d}", .{ entry.seq_num, entry.cid_len });
-                    }
-
-                    // Server: issue NEW_TOKEN for client address validation (RFC 9000 §8.1.3)
-                    if (self.is_server) {
-                        if (self.newTokenFrame()) |pcf| {
-                            self.pushReliable(pcf);
-                            std.log.debug("issued NEW_TOKEN ({d} bytes)", .{pcf.new_token.token_len});
-                        }
-                    }
-
-                    // Start PMTUD now that the handshake is complete
-                    if (!self.disable_pmtud) self.mtu_discoverer.start();
-
-                    if (self.is_server) self.releaseHandshake();
+                    self.advanceHandshakeComplete(hs);
                     break;
                 },
                 ._continue => continue,
             }
         }
+    }
+
+    /// Past the handshake, TLS reads only 1-RTT CRYPTO data: NewSessionTicket.
+    fn advanceHandshakePost(self: *Connection, hs: *tls13.Tls13Handshake) void {
+        assert(self.handshake_confirmed);
+        const cs = self.crypto_streams.getStream(3); // application level
+        var got_data = false;
+        while (cs.read()) |data| {
+            defer self.allocator.free(data);
+            hs.provideData(data);
+            got_data = true;
+        }
+        if (got_data) {
+            var nst_iters: u8 = 0;
+            while (nst_iters < 10) : (nst_iters += 1) {
+                const action = hs.step() catch |err| {
+                    // RFC 9001 §4.8: post-handshake TLS errors
+                    const tls_alert: u64 = @backingInt(switch (err) {
+                        error.UnexpectedMessage => tls.Alert.Description.unexpected_message,
+                        else => tls.Alert.Description.internal_error,
+                    });
+                    self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "post-handshake TLS error");
+                    return;
+                };
+                switch (action) {
+                    .complete => {
+                        if (hs.received_ticket) |ticket| {
+                            self.session_ticket = ticket;
+                            std.log.debug("stored session ticket from server (lifetime={d}s)", .{ticket.lifetime});
+                        }
+                        break;
+                    },
+                    ._continue => continue,
+                    else => break,
+                }
+            }
+        }
+    }
+
+    /// Close for an error from the TLS state machine.
+    fn advanceHandshakeFailed(self: *Connection, err: anyerror) void {
+        // The peer's doing, such as a certificate we don't trust.
+        std.log.warn("TLS 1.3 handshake error: {}", .{err});
+        // RFC 9000 §7.4: TransportParameterError is a QUIC transport error, not TLS
+        if (err == error.TransportParameterError) {
+            self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "transport parameter error");
+            return;
+        }
+        // RFC 9001 §4.8: map TLS errors to CRYPTO_ERROR (0x100 + TLS alert code)
+        const tls_alert: u64 = @backingInt(switch (err) {
+            error.BadCertificate => tls.Alert.Description.bad_certificate,
+            error.BadCertificateVerify => tls.Alert.Description.decrypt_error,
+            error.UnexpectedMessage => tls.Alert.Description.unexpected_message,
+            error.DecodeError => tls.Alert.Description.decode_error,
+            error.BadFinished => tls.Alert.Description.decrypt_error,
+            error.NoKeyShare => tls.Alert.Description.handshake_failure,
+            error.NoApplicationProtocol => tls.Alert.Description.no_application_protocol,
+            error.MissingExtension => tls.Alert.Description.missing_extension,
+            error.HandshakeFailure => tls.Alert.Description.handshake_failure,
+            error.UnknownCa => tls.Alert.Description.unknown_ca,
+            error.CertificateExpired => tls.Alert.Description.certificate_expired,
+            error.CertificateRequired => tls.Alert.Description.certificate_required,
+            error.IllegalParameter => tls.Alert.Description.illegal_parameter,
+            else => tls.Alert.Description.internal_error,
+        });
+        self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "TLS handshake failure");
+    }
+
+    fn advanceHandshakeSendData(
+        self: *Connection,
+        hs: *const tls13.Tls13Handshake,
+        sd: tls13.SendData,
+    ) !void {
+        // Write the TLS handshake data to the appropriate crypto stream
+        const cs_level: u8 = @backingInt(sd.level);
+        const cs = self.crypto_streams.getStream(cs_level);
+        // Log hash of data being written to crypto stream for corruption debugging
+        var data_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(sd.data, &data_hash, .{});
+        std.log.debug("advanceHandshake: writing {d} bytes to level {}, first4={x:0>2}{x:0>2}{x:0>2}{x:0>2}, sha256={x}", .{
+            sd.data.len,
+            cs_level,
+            sd.data[0],
+            if (sd.data.len > 1) sd.data[1] else @as(u8, 0),
+            if (sd.data.len > 2) sd.data[2] else @as(u8, 0),
+            if (sd.data.len > 3) sd.data[3] else @as(u8, 0),
+            data_hash,
+        });
+        try cs.writeData(sd.data);
+        // A HelloRetryRequest rejects 0-RTT (RFC 8446 4.2.10): stop
+        // sending it; completion resends what was sent as 1-RTT.
+        if (!self.is_server and hs.hrr_seen) self.early_data_seal = null;
+    }
+
+    fn advanceHandshakeInstallKeys(
+        self: *Connection,
+        hs: *const tls13.Tls13Handshake,
+        ik: *const tls13.InstallKeys,
+    ) !void {
+        switch (ik.level) {
+            .early_data => {
+                if (self.is_server) {
+                    self.early_data_open = ik.open;
+                    self.pending_replay_undecryptable = true;
+                    std.log.debug("installed 0-RTT decrypt keys (server)", .{});
+                } else {
+                    self.early_data_seal = ik.seal;
+                    self.advanceHandshakeRestoreRemembered();
+                }
+                if (self.qlog_writer) |*ql| {
+                    const now_ql: i64 = @intCast(sys.nanoTimestamp());
+                    ql.keyUpdated(now_ql, "tls", if (self.is_server) "server_0rtt_secret" else "client_0rtt_secret");
+                }
+            },
+            .handshake => {
+                self.installHandshakeKeys(ik.open, ik.seal);
+                self.pending_replay_undecryptable = true;
+                // RFC 9001 §4.9.1: client stops sending Initial packets after
+                // receiving the first Handshake packet (which installs these keys).
+                // Drop the Initial seal to prevent the packer from generating
+                // Initial packets with the (now shorter) DCID.
+                if (!self.is_server) {
+                    self.pkt_num_spaces[0].crypto_seal = null;
+                }
+                if (self.qlog_writer) |*ql| {
+                    const now_ql: i64 = @intCast(sys.nanoTimestamp());
+                    ql.keyUpdated(now_ql, "tls", "server_handshake_secret");
+                    ql.keyUpdated(now_ql, "tls", "client_handshake_secret");
+                }
+                if (self.is_server and self.enable_v2) {
+                    if (hs.config.quic_version != self.version) {
+                        try self.switchVersion(hs.config.quic_version);
+                    }
+                }
+            },
+            .application => {
+                self.installAppKeys(ik.open, ik.seal);
+                self.pending_replay_undecryptable = true;
+                // Ahead of `.complete`: a server's 0.5-RTT data goes out under them.
+                if (hs.peer_transport_params) |tp| try self.applyPeerParams(tp);
+                if (self.qlog_writer) |*ql| {
+                    const now_ql: i64 = @intCast(sys.nanoTimestamp());
+                    ql.keyUpdated(now_ql, "tls", "server_1rtt_secret");
+                    ql.keyUpdated(now_ql, "tls", "client_1rtt_secret");
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// RFC 9000 §7.4.1: restore remembered transport params for 0-RTT
+    fn advanceHandshakeRestoreRemembered(self: *Connection) void {
+        assert(!self.is_server);
+        if (self.remembered_params) |rp| {
+            self.streams.setMaxStreams(rp.initial_max_streams_bidi, rp.initial_max_streams_uni);
+            self.streams.setPeerInitialMaxStreamData(
+                rp.initial_max_stream_data_bidi_local,
+                rp.initial_max_stream_data_bidi_remote,
+                rp.initial_max_stream_data_uni,
+            );
+            self.conn_flow_ctrl.base.send_window = rp.initial_max_data;
+            std.log.debug("installed 0-RTT keys (client), restored remembered params: max_bidi={d}, max_uni={d}, max_data={d}", .{
+                rp.initial_max_streams_bidi, rp.initial_max_streams_uni, rp.initial_max_data,
+            });
+        } else {
+            self.streams.setMaxStreams(100, 100);
+            std.log.debug("installed 0-RTT encrypt keys (client), default stream limits", .{});
+        }
+    }
+
+    /// The TLS handshake is complete: the connection is established.
+    fn advanceHandshakeComplete(self: *Connection, hs: *tls13.Tls13Handshake) void {
+        self.advanceHandshakeConnected(hs);
+
+        // Initialize KeyUpdateManager from TLS traffic secrets (RFC 9001 Section 6)
+        if (hs.key_schedule.computed_app) {
+            self.advanceHandshakeInitKeyUpdate(hs);
+        }
+
+        if (self.peer_params) |peer_tp| {
+            // draft-ietf-quic-ack-frequency, if the peer supports it
+            if (self.ack_freq_wanted) self.requestAckFrequency();
+
+            // Client: migrate to server's preferred address (RFC 9000 §9.6)
+            if (!self.is_server) {
+                if (peer_tp.preferred_address) |*pref| {
+                    if (!peer_tp.disable_active_migration) {
+                        self.advanceHandshakeMigrateToPreferred(pref);
+                    }
+                }
+            }
+        }
+
+        // Issue NEW_CONNECTION_ID frames up to peer's active_connection_id_limit (RFC 9000 §5.1)
+        var issued: u8 = 0;
+        while (self.local_cid_pool.liveCount() < self.wantedLocalCids()) : (issued += 1) {
+            assert(issued < LocalCidPool.MAX_POOL_SIZE); // each one takes a free slot
+            const entry = self.issueLocalCid() orelse break; // pool full
+            self.pushReliable(self.newConnectionIdFrame(entry));
+            std.log.debug("issued NEW_CONNECTION_ID seq={d}, cid_len={d}", .{ entry.seq_num, entry.cid_len });
+        }
+
+        // Server: issue NEW_TOKEN for client address validation (RFC 9000 §8.1.3)
+        if (self.is_server) {
+            if (self.newTokenFrame()) |pcf| {
+                self.pushReliable(pcf);
+                std.log.debug("issued NEW_TOKEN ({d} bytes)", .{pcf.new_token.token_len});
+            }
+        }
+
+        // Start PMTUD now that the handshake is complete
+        if (!self.disable_pmtud) self.mtu_discoverer.start();
+
+        if (self.is_server) self.releaseHandshake();
+    }
+
+    /// Enter `.connected`: drop what the handshake no longer needs, and
+    /// confirm it at once on a server.
+    fn advanceHandshakeConnected(self: *Connection, hs: *const tls13.Tls13Handshake) void {
+        self.state = .connected;
+        self.ecn_validator.start();
+        self.paths[self.active_path_idx].is_validated = true;
+
+        // Drop Initial space and keys (both client and server)
+        self.pkt_handler.dropSpace(.initial);
+        self.pkt_num_spaces[0].crypto_open = null;
+        self.pkt_num_spaces[0].crypto_seal = null;
+
+        // Clear early data keys (0-RTT period is over)
+        self.early_data_open = null;
+        self.early_data_seal = null;
+        // Handshake done. A server replays the 1-RTT packets it
+        // held for this; anything else still buffered is dropped
+        // (RFC 9001 §4.1.4 — peers retransmit if needed).
+        if (self.is_server) {
+            self.pending_replay_undecryptable = true;
+        } else {
+            self.undecryptable.reset(self.allocator);
+            self.pending_replay_undecryptable = false;
+        }
+
+        // Handle 0-RTT rejection (RFC 9001 §4.1.2):
+        // When the server rejects 0-RTT, the client must retransmit all
+        // 0-RTT data as 1-RTT. Queue retransmission of all in-flight
+        // application-space packets that carried stream data.
+        if (!self.is_server and !hs.zero_rtt_accepted) {
+            self.advanceHandshakeResendZeroRtt();
+        }
+
+        if (self.is_server) {
+            // Server confirms handshake immediately and clears Handshake keys
+            self.handshake_confirmed = true;
+            self.pkt_handler.dropSpace(.handshake);
+            self.pkt_num_spaces[1].crypto_open = null;
+            self.pkt_num_spaces[1].crypto_seal = null;
+
+            // Server must send HANDSHAKE_DONE to the client (RFC 9001 Section 4.1.2)
+            self.packer.send_handshake_done = true;
+            self.handshake_done_pending = true;
+        }
+        // Client: Keep Handshake keys until HANDSHAKE_DONE received (RFC 9001 §4.9.2)
+        // This allows the client to ACK server's Handshake retransmissions under loss
+
+        // Store received session ticket if any
+        if (hs.received_ticket) |ticket| {
+            self.session_ticket = ticket;
+            std.log.debug("stored session ticket (lifetime={d}s)", .{ticket.lifetime});
+        }
+    }
+
+    /// Queue retransmission of all in-flight application-space packets
+    /// that carried stream data: the server rejected 0-RTT.
+    fn advanceHandshakeResendZeroRtt(self: *Connection) void {
+        const app_tracker = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
+        var pkt_it = app_tracker.sent_packets.iterator();
+        while (pkt_it.next()) |pkt| {
+            if (pkt.getStreamFrames().len > 0) {
+                self.queueStreamRetransmissions(pkt);
+            }
+        }
+    }
+
+    /// Initialize KeyUpdateManager from TLS traffic secrets (RFC 9001 Section 6)
+    fn advanceHandshakeInitKeyUpdate(self: *Connection, hs: *const tls13.Tls13Handshake) void {
+        assert(hs.key_schedule.computed_app);
+        const recv_secret = if (self.is_server)
+            hs.key_schedule.client_app_traffic_secret
+        else
+            hs.key_schedule.server_app_traffic_secret;
+        const send_secret = if (self.is_server)
+            hs.key_schedule.server_app_traffic_secret
+        else
+            hs.key_schedule.client_app_traffic_secret;
+
+        // Get HP keys from current app-level Open/Seal (they never change)
+        const app_open = self.pkt_num_spaces[2].crypto_open.?;
+        const app_seal = self.pkt_num_spaces[2].crypto_seal.?;
+
+        self.key_update = quic_crypto.KeyUpdateManager.initFull(
+            recv_secret,
+            send_secret,
+            app_open.hp_key,
+            app_seal.hp_key,
+            hs.negotiated_cipher_suite,
+            self.version,
+        );
+        std.log.debug("KeyUpdateManager initialized for 1-RTT key rotation", .{});
+    }
+
+    /// Client: migrate to server's preferred address (RFC 9000 §9.6)
+    fn advanceHandshakeMigrateToPreferred(
+        self: *Connection,
+        pref: *const transport_params.PreferredAddress,
+    ) void {
+        assert(!self.is_server);
+        assert(self.active_path_idx <= 1);
+        // Store preferred CID + reset token in peer CID pool
+        self.peer_cid_pool.addPeerCid(1, pref.getCid(), pref.stateless_reset_token);
+
+        // Pick preferred address of the OTHER family to ensure a real path change.
+        // Detects IPv4-mapped IPv6 (::ffff:x.x.x.x) as effectively IPv4.
+        const current_is_v4 = isEffectivelyV4(&self.paths[self.active_path_idx].peer_addr);
+        const pref_addr = if (current_is_v4)
+            (if (pref.hasIpv6()) pref.toSockaddrV6() else pref.toSockaddrV4())
+        else
+            (if (pref.hasIpv4()) pref.toSockaddrV4() else pref.toSockaddrV6());
+
+        // Set up candidate path
+        const candidate_idx: u8 = 1 - self.active_path_idx;
+        self.paths[candidate_idx] = NetworkPath.init(
+            self.paths[self.active_path_idx].local_addr,
+            pref_addr,
+            false,
+        );
+
+        // Switch active path
+        self.active_path_idx = candidate_idx;
+
+        // Update packer DCID to preferred CID
+        if (self.peer_cid_pool.consumeUnused()) |entry| {
+            self.useDcid(entry);
+            std.log.info("preferred_address: using CID seq={d}", .{entry.seq_num});
+        }
+
+        // Start PATH_CHALLENGE
+        const challenge = self.paths[candidate_idx].validator.startChallenge();
+        self.pending_frames.push(.{ .path_challenge = challenge });
+
+        self.resetPathEstimates();
+
+        const migrating_to_v4 = !current_is_v4 and pref.hasIpv4();
+        std.log.info("preferred_address: migrating from {s} to {s} port {d}", .{
+            if (current_is_v4) "IPv4" else "IPv6",
+            if (migrating_to_v4) "IPv4" else "IPv6",
+            if (migrating_to_v4) pref.ipv4_port else pref.ipv6_port,
+        });
     }
 
     /// Store the peer's transport parameters and apply what they set: stream
@@ -3338,24 +3567,8 @@ pub const Connection = struct {
         // skipping the walk saves one of this function's per-datagram scans of
         // every stream. When `takeConnCredit` was not called at all, every
         // received byte was credited already and no stream can read more.
-        if (credit > 0 or self.window_scan_pending) scan: {
-            self.window_scan_pending = false;
-            var stream_it = self.streams.streams.valueIterator();
-            while (stream_it.next()) |s_ptr| {
-                if (!self.queueWindowUpdate(&s_ptr.*.recv)) {
-                    self.window_scan_pending = true;
-                    break :scan;
-                }
-            }
-            // Peer-initiated uni streams carry H3 control, QPACK, WT and MoQ
-            // data; without this they stall once the initial window is spent.
-            var recv_it = self.streams.recv_streams.valueIterator();
-            while (recv_it.next()) |rs_ptr| {
-                if (!self.queueWindowUpdate(rs_ptr.*)) {
-                    self.window_scan_pending = true;
-                    break :scan;
-                }
-            }
+        if (credit > 0 or self.window_scan_pending) {
+            self.window_scan_pending = !self.queueFlowControlUpdatesWindows();
         }
 
         // DATA_BLOCKED: signal peer when connection-level flow control blocks sending (RFC 9000 §4.1)
@@ -3367,6 +3580,28 @@ pub const Connection = struct {
         // where a stream raises `frames_due`; one the queue turns away
         // raises it again.
         if (!frames_due) return;
+        self.queueFlowControlUpdatesFrames();
+    }
+
+    /// MAX_STREAM_DATA for every stream whose consumer freed window. False
+    /// when the frame queue filled before the walk was over.
+    fn queueFlowControlUpdatesWindows(self: *Connection) bool {
+        var stream_it = self.streams.streams.valueIterator();
+        while (stream_it.next()) |s_ptr| {
+            if (!self.queueWindowUpdate(&s_ptr.*.recv)) return false;
+        }
+        // Peer-initiated uni streams carry H3 control, QPACK, WT and MoQ
+        // data; without this they stall once the initial window is spent.
+        var recv_it = self.streams.recv_streams.valueIterator();
+        while (recv_it.next()) |rs_ptr| {
+            if (!self.queueWindowUpdate(rs_ptr.*)) return false;
+        }
+        return true;
+    }
+
+    /// RESET_STREAM, STOP_SENDING and STREAM_DATA_BLOCKED, for the streams
+    /// that have one due.
+    fn queueFlowControlUpdatesFrames(self: *Connection) void {
         {
             // One walk of the bidi streams for both directions' frames.
             var stream_it = self.streams.streams.valueIterator();
@@ -3455,7 +3690,7 @@ pub const Connection = struct {
         self.quic_lb_config = lb;
         const pool = &self.local_cid_pool;
         const first = pool.next_seq_num;
-        var issued: usize = 0;
+        var issued: u8 = 0;
         while (issued < self.wantedLocalCids()) : (issued += 1) {
             _ = self.issueLocalCid() orelse break;
         }
@@ -3636,61 +3871,7 @@ pub const Connection = struct {
         self.packer.half_rtt = self.halfRtt();
 
         // Closing: retransmit saved close packet on each incoming packet (RFC 9000 §10.2.1)
-        if (self.state == .closing) {
-            if (self.close_pkt_len > 0) {
-                // Already built the close packet
-                if (self.needs_close_retransmit) {
-                    // Retransmit saved close packet
-                    self.needs_close_retransmit = false;
-                    const len = self.close_pkt_len;
-                    const room = self.amplificationLimit(out_buf) orelse return 0;
-                    if (len > room.len) return 0;
-                    @memcpy(room[0..len], self.close_pkt_buf[0..len]);
-                    self.paths[self.active_path_idx].bytes_sent += len;
-                    return len;
-                }
-                // Not triggered by incoming packet — just waiting for timeout
-                return 0;
-            }
-
-            // First time: build close packet at best available encryption level
-            self.packer.window_left = null;
-            const app_seal = self.appSeal();
-            const handshake_seal = self.levelSeal(1);
-            const initial_seal = self.levelSeal(0);
-
-            // Try 1-RTT, then Handshake, then Initial
-            const seal = app_seal orelse handshake_seal orelse initial_seal;
-            if (seal != null) {
-                // During closing, send at ALL available encryption levels
-                // so the peer can decrypt at whatever level they've reached.
-                // Include Initial/Handshake crypto data so the peer can
-                // derive keys before seeing the CONNECTION_CLOSE.
-                const room = self.amplificationLimit(out_buf) orelse return 0;
-                const bytes_written = try self.packer.packCoalesced(
-                    room[0..@min(room.len, self.close_pkt_buf.len)],
-                    &self.pkt_handler,
-                    &self.crypto_streams,
-                    &self.streams,
-                    &self.pending_frames,
-                    initial_seal,
-                    null,
-                    handshake_seal,
-                    app_seal,
-                    now,
-                    null,
-                    false, // not ack_only — sending CONNECTION_CLOSE
-                );
-                if (bytes_written > 0) {
-                    // Saved whole for retransmission
-                    @memcpy(self.close_pkt_buf[0..bytes_written], out_buf[0..bytes_written]);
-                    self.close_pkt_len = @intCast(bytes_written);
-                    self.paths[self.active_path_idx].bytes_sent += bytes_written;
-                }
-                return bytes_written;
-            }
-            return 0;
-        }
+        if (self.state == .closing) return self.sendAtClosing(out_buf, now);
 
         // Before the window can hold them back: that wait is what the age counts.
         if (self.datagram_send_queue.count > 0) self.datagram_send_queue.stamp(now, self.defaultDatagramMaxAge());
@@ -3721,24 +3902,8 @@ pub const Connection = struct {
         if (self.mtu_discoverer.shouldProbe(now, self.pkt_handler.rtt_stats.smoothedRttOrDefault()) and
             (!self.is_server or self.paths[self.active_path_idx].is_validated))
         {
-            if (self.probeSeal()) |seal| {
-                const probe_size: usize = self.mtu_discoverer.nextProbeSize();
-                if (out_buf.len >= probe_size) {
-                    const result = try self.packer.packMtuProbe(
-                        out_buf,
-                        probe_size,
-                        &self.pkt_handler,
-                        seal,
-                        now,
-                    );
-                    if (result.bytes_written > 0) {
-                        self.mtu_discoverer.onProbeSent(result.pn, @intCast(probe_size), now);
-                        self.paths[self.active_path_idx].bytes_sent += result.bytes_written;
-                        self.total_packets_sent += 1;
-                        return result.bytes_written;
-                    }
-                }
-            }
+            const probe_len = try self.sendAtMtuProbe(out_buf, now);
+            if (probe_len > 0) return probe_len;
         }
 
         // Check if pacer allows sending
@@ -3752,8 +3917,93 @@ pub const Connection = struct {
         }
 
         self.queueControlForPacket();
+        self.sendAtKeyUpdate();
 
-        // Check if we should proactively initiate a key update (RFC 9001 Section 6)
+        return self.sendAtPacket(out_buf, now);
+    }
+
+    /// The close packet: built once, at every encryption level we have keys
+    /// for, then resent from the saved copy when `recv` asks for it.
+    fn sendAtClosing(self: *Connection, out_buf: []u8, now: i64) !usize {
+        assert(self.state == .closing);
+        if (self.close_pkt_len > 0) {
+            // Already built the close packet
+            if (self.needs_close_retransmit) {
+                // Retransmit saved close packet
+                self.needs_close_retransmit = false;
+                const len = self.close_pkt_len;
+                const room = self.amplificationLimit(out_buf) orelse return 0;
+                if (len > room.len) return 0;
+                @memcpy(room[0..len], self.close_pkt_buf[0..len]);
+                self.paths[self.active_path_idx].bytes_sent += len;
+                return len;
+            }
+            // Not triggered by incoming packet — just waiting for timeout
+            return 0;
+        }
+
+        // First time: build close packet at best available encryption level
+        self.packer.window_left = null;
+        const app_seal = self.appSeal();
+        const handshake_seal = self.levelSeal(1);
+        const initial_seal = self.levelSeal(0);
+
+        // Try 1-RTT, then Handshake, then Initial
+        const seal = app_seal orelse handshake_seal orelse initial_seal;
+        if (seal != null) {
+            // During closing, send at ALL available encryption levels
+            // so the peer can decrypt at whatever level they've reached.
+            // Include Initial/Handshake crypto data so the peer can
+            // derive keys before seeing the CONNECTION_CLOSE.
+            const room = self.amplificationLimit(out_buf) orelse return 0;
+            const bytes_written = try self.packer.packCoalesced(
+                room[0..@min(room.len, self.close_pkt_buf.len)],
+                &self.pkt_handler,
+                &self.crypto_streams,
+                &self.streams,
+                &self.pending_frames,
+                initial_seal,
+                null,
+                handshake_seal,
+                app_seal,
+                now,
+                null,
+                false, // not ack_only — sending CONNECTION_CLOSE
+            );
+            assert(bytes_written <= self.close_pkt_buf.len);
+            if (bytes_written > 0) {
+                // Saved whole for retransmission
+                @memcpy(self.close_pkt_buf[0..bytes_written], out_buf[0..bytes_written]);
+                self.close_pkt_len = @intCast(bytes_written);
+                self.paths[self.active_path_idx].bytes_sent += bytes_written;
+            }
+            return bytes_written;
+        }
+        return 0;
+    }
+
+    /// One PMTU probe, as its own datagram. Zero when none could be built.
+    fn sendAtMtuProbe(self: *Connection, out_buf: []u8, now: i64) !usize {
+        const seal = self.probeSeal() orelse return 0;
+        const probe_size: usize = self.mtu_discoverer.nextProbeSize();
+        if (out_buf.len < probe_size) return 0;
+        const result = try self.packer.packMtuProbe(
+            out_buf,
+            probe_size,
+            &self.pkt_handler,
+            seal,
+            now,
+        );
+        if (result.bytes_written > 0) {
+            self.mtu_discoverer.onProbeSent(result.pn, @intCast(probe_size), now);
+            self.paths[self.active_path_idx].bytes_sent += result.bytes_written;
+            self.total_packets_sent += 1;
+        }
+        return result.bytes_written;
+    }
+
+    /// Check if we should proactively initiate a key update (RFC 9001 Section 6)
+    fn sendAtKeyUpdate(self: *Connection) void {
         if (self.key_update) |*ku| {
             if (ku.shouldInitiateUpdate() and ku.canUpdate()) {
                 ku.rollKeys();
@@ -3764,6 +4014,14 @@ pub const Connection = struct {
                 });
             }
         }
+    }
+
+    /// Pack one coalesced datagram at every level with keys, within the
+    /// amplification limit, and account for it.
+    fn sendAtPacket(self: *Connection, out_buf: []u8, now: i64) !usize {
+        assert(self.state != .closing);
+        assert(self.state != .draining);
+        assert(self.state != .terminated);
 
         const send_buf = self.amplificationLimit(out_buf) orelse return 0;
 
@@ -3806,6 +4064,7 @@ pub const Connection = struct {
             dq,
             false, // ack_only
         );
+        assert(bytes_written <= send_buf.len);
 
         // Always consume PTO probe slots, even if nothing was packed.
         // Without this, an empty second probe leaves pto_probe_pending=1 forever,
@@ -3813,57 +4072,62 @@ pub const Connection = struct {
         if (bytes_written == 0 and self.pto_probe_pending > 0) {
             self.pto_probe_pending -|= 1;
         }
+        if (bytes_written > 0) self.sendAtSent(bytes_written, app_seal != null, now);
 
-        if (bytes_written > 0) {
-            self.pto_probe_pending -|= 1;
-            self.paths[self.active_path_idx].bytes_sent += bytes_written;
-            self.total_packets_sent += 1;
-            self.pacer.onPacketSent(bytes_written, now);
-            self.last_packet_sent_time = now;
-            if (self.idle_restart_sent == null and self.sentAckElicitingAt(now)) self.idle_restart_sent = now;
+        return bytes_written;
+    }
 
-            // If more PTO probes are pending, re-queue stream data + crypto data
-            // so the next probe ALSO carries the retransmission (not just a PING).
-            // Under burst-3 loss, both probes carrying data doubles the delivery chance.
-            if (self.pto_probe_pending > 0) {
-                // Re-queue crypto retransmissions
-                if (self.pkt_num_spaces[0].crypto_seal != null and self.pkt_handler.cryptoInFlight(.initial)) {
-                    self.queueCryptoRetransmission(.initial);
-                }
-                if (self.pkt_num_spaces[1].crypto_seal != null and self.pkt_handler.cryptoInFlight(.handshake)) {
-                    self.queueCryptoRetransmission(.handshake);
-                }
-                _ = self.queueStreamPtoRetransmissions();
+    /// Bookkeeping for a datagram that went out: the path, the pacer, the
+    /// idle timer, the probes still owed, and the key update and ECN counts
+    /// when it carried a 1-RTT packet.
+    fn sendAtSent(self: *Connection, bytes_written: usize, has_app_seal: bool, now: i64) void {
+        assert(bytes_written > 0);
+        self.pto_probe_pending -|= 1;
+        self.paths[self.active_path_idx].bytes_sent += bytes_written;
+        self.total_packets_sent += 1;
+        self.pacer.onPacketSent(bytes_written, now);
+        self.last_packet_sent_time = now;
+        if (self.idle_restart_sent == null and self.sentAckElicitingAt(now)) self.idle_restart_sent = now;
+
+        // If more PTO probes are pending, re-queue stream data + crypto data
+        // so the next probe ALSO carries the retransmission (not just a PING).
+        // Under burst-3 loss, both probes carrying data doubles the delivery chance.
+        if (self.pto_probe_pending > 0) {
+            // Re-queue crypto retransmissions
+            if (self.pkt_num_spaces[0].crypto_seal != null and self.pkt_handler.cryptoInFlight(.initial)) {
+                self.queueCryptoRetransmission(.initial);
             }
-
-            // Client: auto-clear Handshake keys once Finished has been sent AND acknowledged
-            // RFC 9001 §4.9.2: "A client MUST NOT discard keys for the Handshake packet
-            // number space until ... its HANDSHAKE packets have been acknowledged."
-            if (!self.is_server and self.handshake_confirmed and self.pkt_num_spaces[1].crypto_seal != null) {
-                if (!self.crypto_streams.getStream(1).hasData()) {
-                    const hs_tracker = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.handshake)];
-                    if (hs_tracker.ack_eliciting_in_flight == 0) {
-                        self.dropHandshakeKeys();
-                    }
-                }
+            if (self.pkt_num_spaces[1].crypto_seal != null and self.pkt_handler.cryptoInFlight(.handshake)) {
+                self.queueCryptoRetransmission(.handshake);
             }
+            _ = self.queueStreamPtoRetransmissions();
+        }
 
-            // Track packets sent with current keys for key update
-            if (self.key_update) |*ku| {
-                if (app_seal != null) {
-                    const app_idx = @backingInt(ack_handler.EncLevel.application);
-                    const pn = self.pkt_handler.next_pn[app_idx];
-                    if (pn > 0) ku.onPacketSent(pn - 1);
+        // Client: auto-clear Handshake keys once Finished has been sent AND acknowledged
+        // RFC 9001 §4.9.2: "A client MUST NOT discard keys for the Handshake packet
+        // number space until ... its HANDSHAKE packets have been acknowledged."
+        if (!self.is_server and self.handshake_confirmed and self.pkt_num_spaces[1].crypto_seal != null) {
+            if (!self.crypto_streams.getStream(1).hasData()) {
+                const hs_tracker = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.handshake)];
+                if (hs_tracker.ack_eliciting_in_flight == 0) {
+                    self.dropHandshakeKeys();
                 }
-            }
-
-            // Track ECN marking for sent packets
-            if (self.ecn_validator.shouldMark() and app_seal != null) {
-                self.ecn_validator.onPacketSent();
             }
         }
 
-        return bytes_written;
+        // Track packets sent with current keys for key update
+        if (self.key_update) |*ku| {
+            if (has_app_seal) {
+                const app_idx = @backingInt(ack_handler.EncLevel.application);
+                const pn = self.pkt_handler.next_pn[app_idx];
+                if (pn > 0) ku.onPacketSent(pn - 1);
+            }
+        }
+
+        // Track ECN marking for sent packets
+        if (self.ecn_validator.shouldMark() and has_app_seal) {
+            self.ecn_validator.onPacketSent();
+        }
     }
 
     /// Send ACK-only packets (when congestion limited).
@@ -3882,6 +4146,7 @@ pub const Connection = struct {
         const send_buf = self.amplificationLimit(out_buf) orelse return 0;
         self.pto_probe_pending -|= 1;
         const n = try self.packer.packBarePing(send_buf, &self.pkt_handler, seal, now);
+        assert(n <= send_buf.len);
         if (n > 0) {
             self.paths[self.active_path_idx].bytes_sent += n;
             self.total_packets_sent += 1;
@@ -3923,6 +4188,7 @@ pub const Connection = struct {
             null, // no datagrams
             true, // ack_only
         );
+        assert(bytes_written <= send_buf.len);
 
         if (bytes_written > 0) {
             self.pto_probe_pending -|= 1;
@@ -3945,6 +4211,7 @@ pub const Connection = struct {
         }
 
         // Set up candidate path at the alternate index
+        assert(self.active_path_idx <= 1);
         const candidate_idx: u8 = 1 - self.active_path_idx;
         self.paths[candidate_idx] = NetworkPath.init(local_addr, new_peer_addr, false);
 
@@ -4045,238 +4312,237 @@ pub const Connection = struct {
             self.state = .terminated;
             return;
         }
-        // Auto-close: when close_when_idle is set and all stream data has been
-        // sent (FIN queued, no pending retransmissions), close the connection.
-        // Don't wait for control frame ACKs (HANDSHAKE_DONE, NEW_CONNECTION_ID)
-        // which can take multiple RTTs under loss.
-        // Auto-close: when close_when_idle is set, close the connection once all
-        // stream data has been queued for sending (FIN queued, no pending retransmissions).
-        // This triggers close BEFORE the data is necessarily ACKed — the CONNECTION_CLOSE
-        // is coalesced with or sent after the data, so the peer receives both. Under loss,
-        // if the data packet is lost, the CONNECTION_CLOSE packet still reaches the peer,
-        // which then closes its side. The server's draining period handles retransmission
-        // of the close frame.
+
         if (self.close_when_idle and self.handshake_confirmed and self.state == .connected) {
-            if (self.streams.streams.count() > 0) {
-                var all_streams_done = true;
-                var stream_it = self.streams.streams.valueIterator();
-                while (stream_it.next()) |s_ptr| {
-                    if (s_ptr.*.send.hasData() or !s_ptr.*.send.fin_queued) {
-                        all_streams_done = false;
-                        break;
-                    }
-                }
-                if (all_streams_done) {
-                    self.close(0, "");
-                    return;
-                }
+            if (self.onTimeoutAllStreamsSent()) {
+                self.close(0, "");
+                return;
             }
         }
 
         // Loss detection timer: check loss_time BEFORE PTO (RFC 9002 §6.2.1).
         // Loss timers don't increment pto_count — they run loss detection directly.
         if (self.pkt_handler.getExpiredLossTime(now)) |loss_level| {
-            var loss_result: ack_handler.AckResult = .{};
-            defer loss_result.deinit(self.allocator);
-            try self.pkt_handler.detectLossesForSpace(loss_level, now, &loss_result);
-            var has_non_probe_loss_lt = false;
-            var earliest_lost_sent_time_lt: ?i64 = null;
-            for (loss_result.lost.constSlice()) |pkt| {
-                self.total_packets_lost += 1;
-                if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
-
-                if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {} else {
-                    has_non_probe_loss_lt = true;
-                    if (earliest_lost_sent_time_lt == null or pkt.time_sent < earliest_lost_sent_time_lt.?) {
-                        earliest_lost_sent_time_lt = pkt.time_sent;
-                    }
-                }
-                self.queueStreamRetransmissions(pkt);
-                self.requeueLostControlFrames(pkt);
-                if (pkt.has_crypto_data) {
-                    self.queueCryptoRetransmission(pkt.enc_level);
-                }
-                if (pkt.has_handshake_done and self.handshake_done_pending) {
-                    self.packer.send_handshake_done = true;
-                }
-            }
-            if (has_non_probe_loss_lt) {
-                if (loss_result.persistent_congestion) {
-                    if (earliest_lost_sent_time_lt) |lost_time| {
-                        if (!self.cc.inCongestionRecovery(lost_time)) {
-                            self.cc.onPersistentCongestion(now);
-                            std.log.info("persistent congestion detected (loss timer), window reduced to minimum", .{});
-                        }
-                    }
-                } else if (earliest_lost_sent_time_lt) |lost_time| {
-                    self.cc.onCongestionEvent(lost_time, now);
-                }
-            }
-            self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
+            try self.onTimeoutLossTimer(loss_level, now);
         }
 
         // Check PTO — fire when any space has an expired deadline.
         // Loss detection and PTO can both fire in the same onTimeout() call.
         if (self.pkt_handler.getPtoTimeout(self.handshake_confirmed)) |pto_time| {
-            if (now >= pto_time) {
-                self.pkt_handler.pto_count += 1;
-                // Increment per-space PTO count for the space that triggered
-                if (self.pkt_handler.getPtoSpace(self.handshake_confirmed)) |pto_space| {
-                    const tracker = &self.pkt_handler.sent[@backingInt(pto_space)];
-                    tracker.pto_count += 1;
-                    tracker.pto_fired_at = now;
-                }
-
-                // Force-arm ACKs so probes include acknowledgements.
-                // When a PTO fires, our previous packets (which carried ACK frames) likely
-                // never reached the peer. getAckFrame() clears ack_queued on first call,
-                // so without re-arming, PTO probes go out without ACKs. This is critical
-                // for amplification-limited handshakes: the server needs ACKs to know the
-                // client received its data, and the client needs ACKs in its probes to
-                // give the server enough anti-amplification credit.
-                //
-                // Force-arm ALL spaces (not just the PTO space), because:
-                // - Initial PTO should include Handshake ACKs (coalesced packets)
-                // - The server needs Handshake ACKs to lift the amplification limit
-                for (&self.pkt_handler.recv) |*recv_tracker| {
-                    if (recv_tracker.largest_received != null) {
-                        recv_tracker.ack_queued = true;
-                    }
-                }
-
-                // Queue retransmission for ALL spaces with outstanding data.
-                // quic-go fires PTO for each space separately, sending 2 probes per
-                // space. This maximizes the chance of at least one packet getting
-                // through burst loss (burst_to_client=3 drops 3 consecutive packets).
-                var has_data = false;
-
-                // Handshake spaces: resend CRYPTO only while it is in flight;
-                // without, the probe is a PING — the client's anti-deadlock
-                // probe (RFC 9002 §6.2.2.1).
-                {
-                    // A client with Handshake keys has had its ClientHello
-                    // answered; a server has them as soon as it sends its
-                    // ServerHello, which the client may never have seen.
-                    const has_hs_keys = self.pkt_num_spaces[1].crypto_seal != null;
-                    if ((self.is_server or !has_hs_keys) and self.pkt_num_spaces[0].crypto_seal != null and self.pkt_handler.cryptoInFlight(.initial)) {
-                        self.queueCryptoRetransmission(.initial);
-                    }
-                    if (self.pkt_num_spaces[1].crypto_seal != null and self.pkt_handler.cryptoInFlight(.handshake)) {
-                        self.queueCryptoRetransmission(.handshake);
-                    }
-                    if (self.crypto_streams.getStream(0).hasData() or
-                        self.crypto_streams.getStream(2).hasData())
-                    {
-                        has_data = true;
-                    }
-                }
-
-                // Application space — always process, not just when it's the earliest.
-                // quic-go fires PTO for each space independently; we process all
-                // spaces in a single onTimeout() to maximize packet diversity.
-                {
-                    {
-                        // Client: also retransmit Handshake Finished when Application
-                        // PTO fires but the handshake is not yet confirmed.
-                        if (!self.is_server and !self.handshake_confirmed and self.pkt_handler.cryptoInFlight(.handshake)) {
-                            self.queueCryptoRetransmission(.handshake);
-                            if (self.crypto_streams.getStream(2).hasData()) {
-                                has_data = true;
-                            }
-                        }
-                        // Check application-level crypto stream (e.g. NewSessionTicket)
-                        if (self.crypto_streams.getStream(3).hasData()) {
-                            has_data = true;
-                        }
-                        // HANDSHAKE_DONE: re-arm for retransmission on PTO
-                        if (self.handshake_done_pending) {
-                            self.packer.send_handshake_done = true;
-                            has_data = true;
-                        }
-                        // Check if any stream has data to send
-                        {
-                            var stream_it = self.streams.streams.valueIterator();
-                            while (stream_it.next()) |s_ptr| {
-                                if (s_ptr.*.send.hasData()) {
-                                    has_data = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (self.queueStreamPtoRetransmissions()) has_data = true;
-                    }
-                }
-
-                // RFC 9002 §6.2.4: "An endpoint MUST send at least one
-                // ack-eliciting packet in the packet number space..."
-                // Always push a PING so the second probe (pto_probe_pending=2)
-                // has content even after the first probe consumed crypto data.
-                // For has_data=false, only push if there's stream data in flight
-                // (to allow idle timeout when all data is delivered).
-                if (has_data) {
-                    // PING for second probe (first probe has crypto/stream data)
-                    self.pending_frames.push(.{ .ping = {} });
-                    self.idle_pto_count = 0;
-                } else {
-                    var has_stream_in_flight = false;
-                    const app_tracker2 = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
-                    var pkt_it2 = app_tracker2.sent_packets.iterator();
-                    while (pkt_it2.next()) |pkt| {
-                        if (pkt.in_flight and pkt.getStreamFrames().len > 0) {
-                            has_stream_in_flight = true;
-                            break;
-                        }
-                    }
-                    // A PTO in a handshake space must produce an ack-eliciting
-                    // probe even with nothing to resend (RFC 9002 §6.2.4).
-                    // Sending nothing leaves last_ack_eliciting_sent_time — what
-                    // the deadline is measured from — where it was, so the
-                    // deadline stays expired and the PTO re-fires on every tick
-                    // without ever probing: 22365 fires in 10 s of
-                    // handshakecorruption. Letting the app space stay quiet is
-                    // deliberate, so that a delivered connection can idle out.
-                    const in_handshake_space = if (self.pkt_handler.getPtoSpace(self.handshake_confirmed)) |sp|
-                        sp != .application
-                    else
-                        false;
-                    if (in_handshake_space or has_stream_in_flight) {
-                        self.pending_frames.push(.{ .ping = {} });
-                    }
-                    self.idle_pto_count += 1;
-                }
-                // RFC 9002 §6.2.4: "An endpoint MUST send at least one ack-eliciting
-                // packet in the packet number space..." — quic-go sends 2 probes per
-                // PTO fire for burst loss resilience. With burst_to_client=3, a single
-                // probe can be wiped; 2 probes double the chance of getting through.
-                self.pto_probe_pending = 2;
-                if (self.pkt_handler.getPtoSpace(self.handshake_confirmed)) |space| {
-                    std.log.debug("PTO fired: count={d}, space={s}, has_data={}", .{ self.pkt_handler.pto_count, @tagName(space), has_data });
-                }
-            }
+            if (now >= pto_time) self.onTimeoutPto(now);
         }
 
         // Keep-alive PING: send a PING after keep_alive_interval_ns of silence
         // to prevent the connection from hitting the idle timeout (RFC 9000 §10.1.2).
         if (self.keep_alive_interval_ns > 0 and self.handshake_confirmed and !self.keep_alive_ping_sent) {
-            const pto_ns = self.pkt_handler.rtt_stats.pto();
-            const interval = @max(self.keep_alive_interval_ns, pto_ns + @divTrunc(pto_ns, 2)); // floor at 1.5×PTO
-            const silence = now - self.last_packet_received_time;
-            if (silence >= interval) {
-                self.pending_frames.push(.{ .ping = {} });
-                self.keep_alive_ping_sent = true;
+            self.onTimeoutKeepAlive(now);
+        }
+
+        self.onTimeoutPaths(now);
+    }
+
+    /// Auto-close: when close_when_idle is set and all stream data has been
+    /// sent (FIN queued, no pending retransmissions), close the connection.
+    /// Don't wait for control frame ACKs (HANDSHAKE_DONE, NEW_CONNECTION_ID)
+    /// which can take multiple RTTs under loss.
+    /// Auto-close: when close_when_idle is set, close the connection once all
+    /// stream data has been queued for sending (FIN queued, no pending retransmissions).
+    /// This triggers close BEFORE the data is necessarily ACKed — the CONNECTION_CLOSE
+    /// is coalesced with or sent after the data, so the peer receives both. Under loss,
+    /// if the data packet is lost, the CONNECTION_CLOSE packet still reaches the peer,
+    /// which then closes its side. The server's draining period handles retransmission
+    /// of the close frame.
+    fn onTimeoutAllStreamsSent(self: *Connection) bool {
+        if (self.streams.streams.count() == 0) return false;
+        var stream_it = self.streams.streams.valueIterator();
+        while (stream_it.next()) |s_ptr| {
+            if (s_ptr.*.send.hasData() or !s_ptr.*.send.fin_queued) return false;
+        }
+        return true;
+    }
+
+    /// The loss timer of `loss_level` has expired: run loss detection now.
+    fn onTimeoutLossTimer(self: *Connection, loss_level: ack_handler.EncLevel, now: i64) !void {
+        var loss_result: ack_handler.AckResult = .{};
+        defer loss_result.deinit(self.allocator);
+        try self.pkt_handler.detectLossesForSpace(loss_level, now, &loss_result);
+        var loss: LossSummary = .{};
+        for (loss_result.lost.constSlice()) |pkt| self.onPacketLost(pkt, now, &loss, .loss_timer);
+        if (loss.non_probe) {
+            self.onLossCongestion(&loss, loss_result.persistent_congestion, now, .loss_timer);
+        }
+        self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
+    }
+
+    /// A PTO has expired: count it, arm the ACKs, queue what is outstanding
+    /// again and schedule two probes.
+    fn onTimeoutPto(self: *Connection, now: i64) void {
+        assert(self.state != .closing);
+        assert(self.state != .draining);
+        assert(self.state != .terminated);
+        self.pkt_handler.pto_count += 1;
+        // Increment per-space PTO count for the space that triggered
+        if (self.pkt_handler.getPtoSpace(self.handshake_confirmed)) |pto_space| {
+            const tracker = &self.pkt_handler.sent[@backingInt(pto_space)];
+            tracker.pto_count += 1;
+            tracker.pto_fired_at = now;
+        }
+
+        // Force-arm ACKs so probes include acknowledgements.
+        // When a PTO fires, our previous packets (which carried ACK frames) likely
+        // never reached the peer. getAckFrame() clears ack_queued on first call,
+        // so without re-arming, PTO probes go out without ACKs. This is critical
+        // for amplification-limited handshakes: the server needs ACKs to know the
+        // client received its data, and the client needs ACKs in its probes to
+        // give the server enough anti-amplification credit.
+        //
+        // Force-arm ALL spaces (not just the PTO space), because:
+        // - Initial PTO should include Handshake ACKs (coalesced packets)
+        // - The server needs Handshake ACKs to lift the amplification limit
+        for (&self.pkt_handler.recv) |*recv_tracker| {
+            if (recv_tracker.largest_received != null) {
+                recv_tracker.ack_queued = true;
             }
         }
 
-        // Check path validation timeouts
-        {
-            const pto_ns = self.pkt_handler.rtt_stats.pto();
-            for (&self.paths) |*path| {
-                if (path.validator.needsRetry(now, pto_ns)) {
-                    path.validator.retry();
-                    self.pending_frames.push(.{ .path_challenge = path.validator.challenge_data });
-                }
-                path.validator.checkTimeout(now, pto_ns);
+        // Queue retransmission for ALL spaces with outstanding data.
+        // quic-go fires PTO for each space separately, sending 2 probes per
+        // space. This maximizes the chance of at least one packet getting
+        // through burst loss (burst_to_client=3 drops 3 consecutive packets).
+        var has_data = self.onTimeoutPtoHandshakeSpaces();
+        if (self.onTimeoutPtoAppSpace()) has_data = true;
+
+        // RFC 9002 §6.2.4: "An endpoint MUST send at least one
+        // ack-eliciting packet in the packet number space..."
+        // Always push a PING so the second probe (pto_probe_pending=2)
+        // has content even after the first probe consumed crypto data.
+        // For has_data=false, only push if there's stream data in flight
+        // (to allow idle timeout when all data is delivered).
+        if (has_data) {
+            // PING for second probe (first probe has crypto/stream data)
+            self.pending_frames.push(.{ .ping = {} });
+            self.idle_pto_count = 0;
+        } else {
+            if (self.onTimeoutPtoNeedsPing()) {
+                self.pending_frames.push(.{ .ping = {} });
             }
+            self.idle_pto_count += 1;
+        }
+        // RFC 9002 §6.2.4: "An endpoint MUST send at least one ack-eliciting
+        // packet in the packet number space..." — quic-go sends 2 probes per
+        // PTO fire for burst loss resilience. With burst_to_client=3, a single
+        // probe can be wiped; 2 probes double the chance of getting through.
+        self.pto_probe_pending = 2;
+        if (self.pkt_handler.getPtoSpace(self.handshake_confirmed)) |space| {
+            std.log.debug("PTO fired: count={d}, space={s}, has_data={}", .{ self.pkt_handler.pto_count, @tagName(space), has_data });
+        }
+    }
+
+    /// Handshake spaces: resend CRYPTO only while it is in flight; without,
+    /// the probe is a PING — the client's anti-deadlock probe (RFC 9002
+    /// §6.2.2.1). Returns whether CRYPTO data is waiting to go out.
+    fn onTimeoutPtoHandshakeSpaces(self: *Connection) bool {
+        // A client with Handshake keys has had its ClientHello
+        // answered; a server has them as soon as it sends its
+        // ServerHello, which the client may never have seen.
+        const has_hs_keys = self.pkt_num_spaces[1].crypto_seal != null;
+        if ((self.is_server or !has_hs_keys) and self.pkt_num_spaces[0].crypto_seal != null and self.pkt_handler.cryptoInFlight(.initial)) {
+            self.queueCryptoRetransmission(.initial);
+        }
+        if (self.pkt_num_spaces[1].crypto_seal != null and self.pkt_handler.cryptoInFlight(.handshake)) {
+            self.queueCryptoRetransmission(.handshake);
+        }
+        return self.crypto_streams.getStream(0).hasData() or
+            self.crypto_streams.getStream(2).hasData();
+    }
+
+    /// Application space — always process, not just when it's the earliest.
+    /// quic-go fires PTO for each space independently; we process all
+    /// spaces in a single onTimeout() to maximize packet diversity.
+    /// Returns whether there is anything to send.
+    fn onTimeoutPtoAppSpace(self: *Connection) bool {
+        var has_data = false;
+        // Client: also retransmit Handshake Finished when Application
+        // PTO fires but the handshake is not yet confirmed.
+        if (!self.is_server and !self.handshake_confirmed and self.pkt_handler.cryptoInFlight(.handshake)) {
+            self.queueCryptoRetransmission(.handshake);
+            if (self.crypto_streams.getStream(2).hasData()) {
+                has_data = true;
+            }
+        }
+        // Check application-level crypto stream (e.g. NewSessionTicket)
+        if (self.crypto_streams.getStream(3).hasData()) {
+            has_data = true;
+        }
+        // HANDSHAKE_DONE: re-arm for retransmission on PTO
+        if (self.handshake_done_pending) {
+            self.packer.send_handshake_done = true;
+            has_data = true;
+        }
+        // Check if any stream has data to send
+        {
+            var stream_it = self.streams.streams.valueIterator();
+            while (stream_it.next()) |s_ptr| {
+                if (s_ptr.*.send.hasData()) {
+                    has_data = true;
+                    break;
+                }
+            }
+        }
+        if (self.queueStreamPtoRetransmissions()) has_data = true;
+        return has_data;
+    }
+
+    /// With nothing to resend, whether the probe still needs a PING: only
+    /// if there's stream data in flight (to allow idle timeout when all
+    /// data is delivered), or in a handshake space.
+    fn onTimeoutPtoNeedsPing(self: *Connection) bool {
+        var has_stream_in_flight = false;
+        const app_tracker2 = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
+        var pkt_it2 = app_tracker2.sent_packets.iterator();
+        while (pkt_it2.next()) |pkt| {
+            if (pkt.in_flight and pkt.getStreamFrames().len > 0) {
+                has_stream_in_flight = true;
+                break;
+            }
+        }
+        // A PTO in a handshake space must produce an ack-eliciting
+        // probe even with nothing to resend (RFC 9002 §6.2.4).
+        // Sending nothing leaves last_ack_eliciting_sent_time — what
+        // the deadline is measured from — where it was, so the
+        // deadline stays expired and the PTO re-fires on every tick
+        // without ever probing: 22365 fires in 10 s of
+        // handshakecorruption. Letting the app space stay quiet is
+        // deliberate, so that a delivered connection can idle out.
+        const in_handshake_space = if (self.pkt_handler.getPtoSpace(self.handshake_confirmed)) |sp|
+            sp != .application
+        else
+            false;
+        return in_handshake_space or has_stream_in_flight;
+    }
+
+    /// Queue a PING once the peer has been silent for the keep-alive interval.
+    fn onTimeoutKeepAlive(self: *Connection, now: i64) void {
+        assert(self.keep_alive_interval_ns > 0);
+        assert(!self.keep_alive_ping_sent);
+        const pto_ns = self.pkt_handler.rtt_stats.pto();
+        const interval = @max(self.keep_alive_interval_ns, pto_ns + @divTrunc(pto_ns, 2)); // floor at 1.5×PTO
+        const silence = now - self.last_packet_received_time;
+        if (silence >= interval) {
+            self.pending_frames.push(.{ .ping = {} });
+            self.keep_alive_ping_sent = true;
+        }
+    }
+
+    /// Check path validation timeouts
+    fn onTimeoutPaths(self: *Connection, now: i64) void {
+        const pto_ns = self.pkt_handler.rtt_stats.pto();
+        for (&self.paths) |*path| {
+            if (path.validator.needsRetry(now, pto_ns)) {
+                path.validator.retry();
+                self.pending_frames.push(.{ .path_challenge = path.validator.challenge_data });
+            }
+            path.validator.checkTimeout(now, pto_ns);
         }
     }
 
@@ -4319,6 +4585,42 @@ pub const Connection = struct {
 
     /// Validate peer transport parameters (RFC 9000 §7.3, §7.4, §18.2).
     fn validatePeerTransportParams(self: *Connection, peer_tp: *const transport_params.TransportParams) !void {
+        try self.validatePeerTransportParamsCommon(peer_tp);
+        if (self.is_server) {
+            try self.validatePeerTransportParamsServer(peer_tp);
+        } else {
+            try self.validatePeerTransportParamsClient(peer_tp);
+        }
+
+        // RFC 9000 §7.4.1: if 0-RTT was used, validate that server's new
+        // transport params are not less than the remembered values.
+        if (self.remembered_params != null and self.early_data_seal != null) {
+            const rp = self.remembered_params.?;
+            if (peer_tp.initial_max_data < rp.initial_max_data or
+                peer_tp.initial_max_stream_data_bidi_local < rp.initial_max_stream_data_bidi_local or
+                peer_tp.initial_max_stream_data_bidi_remote < rp.initial_max_stream_data_bidi_remote or
+                peer_tp.initial_max_stream_data_uni < rp.initial_max_stream_data_uni or
+                peer_tp.initial_max_streams_bidi < rp.initial_max_streams_bidi or
+                peer_tp.initial_max_streams_uni < rp.initial_max_streams_uni or
+                peer_tp.active_connection_id_limit < rp.active_connection_id_limit)
+            {
+                self.closeWithTransportError(
+                    @backingInt(TransportError.transport_parameter_error),
+                    0,
+                    "0-RTT transport params reduced",
+                );
+                return error.TransportParameterError;
+            }
+            // Clear remembered params after successful validation
+            self.remembered_params = null;
+        }
+    }
+
+    /// What either side must send, and the numeric ranges (RFC 9000 §7.3, §7.4, §18.2).
+    fn validatePeerTransportParamsCommon(
+        self: *Connection,
+        peer_tp: *const transport_params.TransportParams,
+    ) !void {
         // RFC 9000 §7.3: initial_source_connection_id names the SCID the
         // peer's packets carried, or someone rewrote them in flight.
         const iscid = peer_tp.initial_source_connection_id orelse {
@@ -4348,90 +4650,75 @@ pub const Connection = struct {
             self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "min_ack_delay above max_ack_delay");
             return error.TransportParameterError;
         }
+    }
 
-        // Client-side: validate ODCID and retry_scid transport params (RFC 9000 §7.3)
-        if (!self.is_server) {
-            // original_destination_connection_id must match the DCID we initially sent
-            if (peer_tp.original_destination_connection_id) |*peer_odcid| {
-                if (!std.mem.eql(u8, peer_odcid.slice(), self.odcid_buf[0..self.odcid_len])) {
-                    self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "ODCID mismatch");
-                    return error.TransportParameterError;
-                }
-            } else {
-                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "server must send ODCID");
+    /// Client-side: validate ODCID and retry_scid transport params (RFC 9000 §7.3)
+    fn validatePeerTransportParamsClient(
+        self: *Connection,
+        peer_tp: *const transport_params.TransportParams,
+    ) !void {
+        assert(!self.is_server);
+        // original_destination_connection_id must match the DCID we initially sent
+        if (peer_tp.original_destination_connection_id) |*peer_odcid| {
+            if (!std.mem.eql(u8, peer_odcid.slice(), self.odcid_buf[0..self.odcid_len])) {
+                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "ODCID mismatch");
                 return error.TransportParameterError;
             }
-
-            // If Retry was used, retry_source_connection_id must be present
-            // If not, it must be absent
-            if (self.retry_received) {
-                const rscid = peer_tp.retry_source_connection_id orelse {
-                    self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid missing after Retry");
-                    return error.TransportParameterError;
-                };
-                if (!std.mem.eql(u8, rscid.slice(), self.retry_scid[0..self.retry_scid_len])) {
-                    self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid mismatch");
-                    return error.TransportParameterError;
-                }
-            } else {
-                if (peer_tp.retry_source_connection_id != null) {
-                    self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid present without Retry");
-                    return error.TransportParameterError;
-                }
-            }
-
-            // RFC 9368 §4: TLS authenticates the Chosen Version and not the
-            // long header, so this is what catches a forged Version field.
-            // The version in use is always one we offered.
-            if (peer_tp.version_info_chosen) |chosen| {
-                if (chosen != self.version) {
-                    self.closeWithTransportError(@backingInt(TransportError.version_negotiation_error), @backingInt(FrameType.crypto), "Chosen Version differs from the negotiated one");
-                    return error.VersionNegotiationError;
-                }
-            }
+        } else {
+            self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "server must send ODCID");
+            return error.TransportParameterError;
         }
 
-        // Server-side: reject server-only params from client (RFC 9000 §18.2)
-        if (self.is_server) {
-            if (peer_tp.original_destination_connection_id != null) {
-                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent original_destination_connection_id");
+        // If Retry was used, retry_source_connection_id must be present
+        // If not, it must be absent
+        if (self.retry_received) {
+            const rscid = peer_tp.retry_source_connection_id orelse {
+                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid missing after Retry");
+                return error.TransportParameterError;
+            };
+            if (!std.mem.eql(u8, rscid.slice(), self.retry_scid[0..self.retry_scid_len])) {
+                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid mismatch");
                 return error.TransportParameterError;
             }
-            if (peer_tp.preferred_address != null) {
-                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent preferred_address");
-                return error.TransportParameterError;
-            }
+        } else {
             if (peer_tp.retry_source_connection_id != null) {
-                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent retry_source_connection_id");
-                return error.TransportParameterError;
-            }
-            if (peer_tp.stateless_reset_token != null) {
-                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent stateless_reset_token");
+                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid present without Retry");
                 return error.TransportParameterError;
             }
         }
 
-        // RFC 9000 §7.4.1: if 0-RTT was used, validate that server's new
-        // transport params are not less than the remembered values.
-        if (self.remembered_params != null and self.early_data_seal != null) {
-            const rp = self.remembered_params.?;
-            if (peer_tp.initial_max_data < rp.initial_max_data or
-                peer_tp.initial_max_stream_data_bidi_local < rp.initial_max_stream_data_bidi_local or
-                peer_tp.initial_max_stream_data_bidi_remote < rp.initial_max_stream_data_bidi_remote or
-                peer_tp.initial_max_stream_data_uni < rp.initial_max_stream_data_uni or
-                peer_tp.initial_max_streams_bidi < rp.initial_max_streams_bidi or
-                peer_tp.initial_max_streams_uni < rp.initial_max_streams_uni or
-                peer_tp.active_connection_id_limit < rp.active_connection_id_limit)
-            {
-                self.closeWithTransportError(
-                    @backingInt(TransportError.transport_parameter_error),
-                    0,
-                    "0-RTT transport params reduced",
-                );
-                return error.TransportParameterError;
+        // RFC 9368 §4: TLS authenticates the Chosen Version and not the
+        // long header, so this is what catches a forged Version field.
+        // The version in use is always one we offered.
+        if (peer_tp.version_info_chosen) |chosen| {
+            if (chosen != self.version) {
+                self.closeWithTransportError(@backingInt(TransportError.version_negotiation_error), @backingInt(FrameType.crypto), "Chosen Version differs from the negotiated one");
+                return error.VersionNegotiationError;
             }
-            // Clear remembered params after successful validation
-            self.remembered_params = null;
+        }
+    }
+
+    /// Server-side: reject server-only params from client (RFC 9000 §18.2)
+    fn validatePeerTransportParamsServer(
+        self: *Connection,
+        peer_tp: *const transport_params.TransportParams,
+    ) !void {
+        assert(self.is_server);
+        if (peer_tp.original_destination_connection_id != null) {
+            self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent original_destination_connection_id");
+            return error.TransportParameterError;
+        }
+        if (peer_tp.preferred_address != null) {
+            self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent preferred_address");
+            return error.TransportParameterError;
+        }
+        if (peer_tp.retry_source_connection_id != null) {
+            self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent retry_source_connection_id");
+            return error.TransportParameterError;
+        }
+        if (peer_tp.stateless_reset_token != null) {
+            self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "client sent stateless_reset_token");
+            return error.TransportParameterError;
         }
     }
 
@@ -4786,19 +5073,9 @@ pub const Connection = struct {
         // handshake spaces per RFC 9002 §6.2.2.1.
         // Clamp past deadlines to avoid spinning on stale handshake spaces
         // (client waiting for HANDSHAKE_DONE after TLS completion).
-        {
-            var pto_earliest: ?i64 = null;
-            for (self.pkt_handler.sent, 0..) |tracker, idx| {
-                if (tracker.loss_time != null) continue; // handled above
-                const deadline = self.pkt_handler.spacePtoDeadline(tracker, idx, self.handshake_confirmed) orelse continue;
-                if (pto_earliest == null or deadline < pto_earliest.?) {
-                    pto_earliest = deadline;
-                }
-            }
-            if (pto_earliest) |pto_deadline| {
-                if (earliest == null or pto_deadline < earliest.?) {
-                    earliest = pto_deadline;
-                }
+        if (self.nextOnTimeoutNsPto()) |pto_deadline| {
+            if (earliest == null or pto_deadline < earliest.?) {
+                earliest = pto_deadline;
             }
         }
 
@@ -4807,6 +5084,19 @@ pub const Connection = struct {
         // the loss detection timer + send loop handles retransmissions.
 
         return earliest;
+    }
+
+    /// The earliest PTO deadline among the spaces with no loss timer set.
+    fn nextOnTimeoutNsPto(self: *const Connection) ?i64 {
+        var pto_earliest: ?i64 = null;
+        for (self.pkt_handler.sent, 0..) |tracker, idx| {
+            if (tracker.loss_time != null) continue; // handled above
+            const deadline = self.pkt_handler.spacePtoDeadline(tracker, idx, self.handshake_confirmed) orelse continue;
+            if (pto_earliest == null or deadline < pto_earliest.?) {
+                pto_earliest = deadline;
+            }
+        }
+        return pto_earliest;
     }
 
     /// `onTimeout` until none of its deadlines has passed, so the PTOs of
@@ -4963,7 +5253,10 @@ pub const Connection = struct {
     }
 
     fn useDcid(self: *Connection, entry: *const ConnectionIdEntry) void {
+        const CidBuf = @FieldType(ConnectionIdEntry, "cid_buf");
+        comptime assert(@sizeOf(CidBuf) <= packet.CONNECTION_ID_MAX_SIZE);
         const cid = entry.getCid();
+        assert(cid.len <= self.dcid.len);
         self.packer.updateDcid(cid);
         self.dcid_len = @intCast(cid.len);
         @memcpy(self.dcid[0..cid.len], cid);
@@ -5053,6 +5346,7 @@ pub const Connection = struct {
             if (bytes[fbs.seek] & 0x40 == 0) break;
 
             const pkt_start = fbs.seek;
+            // Not a header we can read: the rest of the datagram is dropped.
             var header = packet.Header.parse(&fbs, self.scid_len) catch break;
             // Clamped: a Length past the datagram would wrap a 32-bit usize.
             const full_size = @min(fbs.seek - pkt_start +| header.remainder_len, bytes.len - pkt_start);
@@ -5069,6 +5363,7 @@ pub const Connection = struct {
 
             const next_pos = pkt_start + full_size;
             if (fbs.seek < next_pos) fbs.seek = next_pos;
+            assert(fbs.seek > pkt_start); // a parsed header is at least a byte
         }
     }
 };
@@ -5180,27 +5475,7 @@ pub fn connectInto(
     generateConnectionId(&scid);
     generateConnectionId(&dcid);
 
-    var local_params: transport_params.TransportParams = .{
-        .max_idle_timeout = config.max_idle_timeout,
-        .initial_max_data = config.initial_max_data,
-        .initial_max_stream_data_bidi_local = config.initial_max_stream_data_bidi_local,
-        .initial_max_stream_data_bidi_remote = config.initial_max_stream_data_bidi_remote,
-        .initial_max_stream_data_uni = config.initial_max_stream_data_uni,
-        .initial_max_streams_bidi = config.initial_max_streams_bidi,
-        .initial_max_streams_uni = config.initial_max_streams_uni,
-        .max_datagram_frame_size = config.max_datagram_frame_size,
-        .reset_stream_at = true,
-        .max_ack_delay = config.max_ack_delay,
-        .min_ack_delay = minAckDelayUs(config.max_ack_delay),
-        .initial_source_connection_id = .init(&scid),
-    };
-
-    // RFC 9368: Include version_information when v2 is enabled
-    if (config.enable_v2) {
-        local_params.version_info_chosen = protocol.QUIC_V1; // Client starts with v1
-        local_params.version_info_available = .{ protocol.QUIC_V2, protocol.QUIC_V1, 0, 0, 0, 0, 0, 0 };
-        local_params.version_info_available_count = 2;
-    }
+    const local_params = connectIntoLocalParams(&config, &scid);
 
     conn.* = Connection{
         .allocator = allocator,
@@ -5224,36 +5499,9 @@ pub fn connectInto(
     conn.pkt_handler.is_client = true;
     conn.applyAckConfig(config);
 
-    // Set connection IDs
-    conn.scid_len = 8;
-    @memcpy(conn.scid[0..8], &scid);
-    conn.dcid_len = 8;
-    @memcpy(conn.dcid[0..8], &dcid);
-
-    // Save the initial DCID as the Original Destination CID (needed for Retry handling)
-    conn.odcid_len = 8;
-    @memcpy(conn.odcid_buf[0..8], &dcid);
-
-    // Store DCID for v2 re-derivation and enable_v2 flag
-    conn.initial_dcid_len = 8;
-    @memcpy(conn.initial_dcid_buf[0..8], &dcid);
-    conn.enable_v2 = config.enable_v2;
-    conn.disable_pmtud = config.disable_pmtud;
-
-    // Compute keep-alive interval: clamp to idle_timeout/2
-    if (config.keep_alive_period > 0) {
-        const ka_ns: i64 = @intCast(config.keep_alive_period * 1_000_000);
-        conn.keep_alive_interval_ns = @min(ka_ns, @divTrunc(conn.idle_timeout_ns, 2));
-    }
-    conn.close_when_idle = config.close_when_idle;
-
-    // Initialize QLOG if configured
-    if (config.qlog_dir) |dir| {
-        conn.qlog_writer = qlog.QlogWriter.init(dir, &dcid, false);
-        if (conn.qlog_writer != null) {
-            conn.qlog_writer.?.connectionStarted(now);
-        }
-    }
+    connectIntoIds(conn, &scid, &dcid);
+    conn.initOptions(&config);
+    if (config.qlog_dir) |dir| conn.initQlog(dir, &dcid, now);
 
     // Generate static reset key and register initial SCID with deterministic token
     sys.randomBytes(&conn.static_reset_key);
@@ -5261,9 +5509,68 @@ pub fn connectInto(
 
     std.log.debug("connection.connect: dcid={any}, scid={any}", .{ dcid, scid });
 
+    try connectIntoKeys(conn, allocator, &dcid);
+
+    if (initial_token) |token| connectIntoToken(conn, token);
+    conn.initLimits(&config);
+
+    if (tls_config) |*tc| {
+        try connectIntoHandshake(conn, allocator, server_name, tc, &local_params);
+    } else {
+        try connectIntoPlaceholder(conn);
+    }
+
+    conn.initDatagrams(&config);
+}
+
+fn connectIntoLocalParams(
+    config: *const ConnectionConfig,
+    scid: *const [8]u8,
+) transport_params.TransportParams {
+    var local_params: transport_params.TransportParams = .{
+        .max_idle_timeout = config.max_idle_timeout,
+        .initial_max_data = config.initial_max_data,
+        .initial_max_stream_data_bidi_local = config.initial_max_stream_data_bidi_local,
+        .initial_max_stream_data_bidi_remote = config.initial_max_stream_data_bidi_remote,
+        .initial_max_stream_data_uni = config.initial_max_stream_data_uni,
+        .initial_max_streams_bidi = config.initial_max_streams_bidi,
+        .initial_max_streams_uni = config.initial_max_streams_uni,
+        .max_datagram_frame_size = config.max_datagram_frame_size,
+        .reset_stream_at = true,
+        .max_ack_delay = config.max_ack_delay,
+        .min_ack_delay = minAckDelayUs(config.max_ack_delay),
+        .initial_source_connection_id = .init(scid),
+    };
+
+    // RFC 9368: Include version_information when v2 is enabled
+    if (config.enable_v2) {
+        local_params.version_info_chosen = protocol.QUIC_V1; // Client starts with v1
+        local_params.version_info_available = .{ protocol.QUIC_V2, protocol.QUIC_V1, 0, 0, 0, 0, 0, 0 };
+        local_params.version_info_available_count = 2;
+    }
+    return local_params;
+}
+
+fn connectIntoIds(conn: *Connection, scid: *const [8]u8, dcid: *const [8]u8) void {
+    // Set connection IDs
+    conn.scid_len = 8;
+    @memcpy(conn.scid[0..8], scid);
+    conn.dcid_len = 8;
+    @memcpy(conn.dcid[0..8], dcid);
+
+    // Save the initial DCID as the Original Destination CID (needed for Retry handling)
+    conn.odcid_len = 8;
+    @memcpy(conn.odcid_buf[0..8], dcid);
+
+    // Store DCID for v2 re-derivation and enable_v2 flag
+    conn.initial_dcid_len = 8;
+    @memcpy(conn.initial_dcid_buf[0..8], dcid);
+}
+
+fn connectIntoKeys(conn: *Connection, allocator: std.mem.Allocator, dcid: *const [8]u8) !void {
     // Derive Initial encryption keys from the DCID we chose
     try conn.pkt_num_spaces[@backingInt(packet.Epoch.initial)].setupInitial(
-        &dcid,
+        dcid,
         conn.version,
         false, // client-side
     );
@@ -5276,65 +5583,51 @@ pub fn connectInto(
         conn.dcid[0..conn.dcid_len],
         conn.version,
     );
+}
 
-    // If a token from NEW_TOKEN was provided, include it in the Initial packet
-    if (initial_token) |token| {
-        const len = @min(token.len, conn.retry_token_buf.len);
-        @memcpy(conn.retry_token_buf[0..len], token[0..len]);
-        conn.retry_token_len = @intCast(len);
-        conn.packer.initial_token = conn.retry_token_buf[0..len];
-        std.log.debug("using NEW_TOKEN from previous connection ({d} bytes)", .{len});
+/// A token from NEW_TOKEN, for the Initial packet; cut to what the buffer holds.
+fn connectIntoToken(conn: *Connection, token: []const u8) void {
+    const len = @min(token.len, conn.retry_token_buf.len);
+    @memcpy(conn.retry_token_buf[0..len], token[0..len]);
+    conn.retry_token_len = @intCast(len);
+    conn.packer.initial_token = conn.retry_token_buf[0..len];
+    std.log.debug("using NEW_TOKEN from previous connection ({d} bytes)", .{len});
+}
+
+/// The TLS 1.3 handshake, stepped once to produce the ClientHello.
+fn connectIntoHandshake(
+    conn: *Connection,
+    allocator: std.mem.Allocator,
+    server_name: []const u8,
+    tc: *const tls13.TlsConfig,
+    local_params: *const transport_params.TransportParams,
+) !void {
+    assert(conn.tls13_hs == null);
+    var tc_with_sni = tc.*;
+    tc_with_sni.server_name = server_name;
+    tc_with_sni.quic_version = conn.version;
+
+    // RFC 9000 §7.4.1: remember transport params from session ticket for 0-RTT
+    if (tc.session_ticket) |ticket| {
+        conn.remembered_params = ticket.*;
     }
 
-    // Configure stream limits
-    conn.streams.setMaxIncomingStreams(
-        config.initial_max_streams_bidi,
-        config.initial_max_streams_uni,
-    );
-    conn.streams.local_max_stream_data_bidi_local = config.initial_max_stream_data_bidi_local;
-    conn.streams.local_max_stream_data_bidi_remote = config.initial_max_stream_data_bidi_remote;
-    conn.streams.local_max_stream_data_uni = config.initial_max_stream_data_uni;
+    const hs = try allocator.create(tls13.Tls13Handshake);
+    tls13.Tls13Handshake.initClientInto(hs, tc_with_sni, local_params.*);
+    conn.tls13_hs = hs;
 
-    conn.conn_flow_ctrl.base.send_window = config.initial_max_data;
+    // Step the handshake to generate the ClientHello
+    try conn.advanceHandshake();
+}
 
-    if (config.max_idle_timeout > 0) {
-        conn.idle_timeout_ns = idleTimeoutNs(config.max_idle_timeout);
-    }
-    conn.handshake_timeout_ns = idleTimeoutNs(config.handshake_timeout);
-
-    // Initialize TLS 1.3 handshake and generate ClientHello
-    if (tls_config) |tc| {
-        var tc_with_sni = tc;
-        tc_with_sni.server_name = server_name;
-        tc_with_sni.quic_version = conn.version;
-
-        // RFC 9000 §7.4.1: remember transport params from session ticket for 0-RTT
-        if (tc.session_ticket) |ticket| {
-            conn.remembered_params = ticket.*;
-        }
-
-        const hs = try allocator.create(tls13.Tls13Handshake);
-        tls13.Tls13Handshake.initClientInto(hs, tc_with_sni, local_params);
-        conn.tls13_hs = hs;
-
-        // Step the handshake to generate the ClientHello
-        try conn.advanceHandshake();
-    } else {
-        // Legacy: queue transport parameters as placeholder crypto data
-        var tp_buf: [256]u8 = undefined;
-        var tp_fbs = io.fixedBufferStream(&tp_buf);
-        try conn.local_params.encode(&tp_fbs);
-        const tp_data = tp_fbs.buffered();
-        const cs = conn.crypto_streams.getStream(0); // Initial level
-        try cs.writeData(tp_data);
-    }
-
-    // Resize datagram queues if configured larger than default
-    conn.datagram_recv_queue.max_items = config.datagram_queue_capacity;
-    conn.datagram_send_queue.max_items = config.datagram_queue_capacity;
-    conn.packer.datagrams_first = config.datagrams_before_streams;
-
-    return;
+/// Legacy: transport parameters queued as placeholder crypto data.
+fn connectIntoPlaceholder(conn: *Connection) !void {
+    var tp_buf: [256]u8 = undefined;
+    var tp_fbs = io.fixedBufferStream(&tp_buf);
+    try conn.local_params.encode(&tp_fbs);
+    const tp_data = tp_fbs.buffered();
+    const cs = conn.crypto_streams.getStream(0); // Initial level
+    try cs.writeData(tp_data);
 }
 
 /// Convenience wrapper for callers with stack to spare. Prefer connectInto

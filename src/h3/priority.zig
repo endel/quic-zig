@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 /// Stream priority parameters per RFC 9218 (Extensible Prioritization Scheme for HTTP).
 /// urgency: 0 (highest) to 7 (lowest), default 3
@@ -17,6 +18,8 @@ pub fn parse(value: []const u8) StreamPriority {
 
     var rest = value;
     while (rest.len > 0) {
+        const len_before = rest.len;
+        defer assert(rest.len < len_before);
         // Trim leading whitespace and commas
         rest = trimLeading(rest);
         if (rest.len == 0) break;
@@ -94,6 +97,7 @@ pub fn serialize(prio: StreamPriority, buf: []u8) usize {
         pos += 1;
     }
 
+    assert(pos <= buf.len);
     return pos;
 }
 

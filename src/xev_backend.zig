@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const xev_mod = @import("xev");
+const assert = std.debug.assert;
 
 // Default backend: epoll on Linux, kqueue on macOS.
 // io_uring init fails in some containers used by the interop runner.
@@ -99,18 +100,20 @@ pub const PortWatch = struct {
     }
 
     pub fn rearm(self: *PortWatch) void {
-        _ = SetEvent(self.rearmed);
+        _ = SetEvent(self.rearmed); // fails only for a handle `start` did not make
     }
 
     /// Returns with the thread gone, so no `wake` follows.
     pub fn stop(self: *PortWatch) void {
-        _ = SetEvent(self.stopped);
+        _ = SetEvent(self.stopped); // as in `rearm`
         self.thread.join();
+        // Nothing to do for a handle that will not close.
         _ = CloseHandle(self.rearmed);
         _ = CloseHandle(self.stopped);
     }
 
     fn run(self: *PortWatch) void {
+        // Runs until `stop` signals: either wait then returns false.
         while (self.waitFor(self.port)) {
             self.wake(self.ctx);
             if (!self.waitFor(self.rearmed)) return;
@@ -144,7 +147,10 @@ pub fn nextTimerMs(loop: *xev.Loop) ?u64 {
     else
         (@as(i128, t.next.sec) - now.sec) * std.time.ns_per_s + (t.next.nsec - now.nsec);
     if (ns <= 0) return 0;
-    return @intCast(@divFloor(ns - 1, std.time.ns_per_ms) + 1);
+    const ms = @divFloor(ns - 1, std.time.ns_per_ms) + 1; // rounds up
+    assert(ms >= 1);
+    assert(ms * std.time.ns_per_ms >= ns);
+    return @intCast(ms);
 }
 
 const testing = std.testing;

@@ -10,6 +10,8 @@ const h3_frame = @import("../h3/frame.zig");
 const qpack = @import("../h3/qpack.zig");
 const fc_mod = @import("flow_control.zig");
 
+const assert = std.debug.assert;
+
 /// WebTransport stream type prefixes (draft-ietf-webtrans-http3).
 const WT_UNI_STREAM_TYPE: u64 = 0x54;
 const WT_BIDI_STREAM_TYPE: u64 = 0x41;
@@ -26,6 +28,8 @@ fn truncateReason(reason: []const u8) []const u8 {
     if (reason.len <= max_close_reason) return reason;
     var n: usize = max_close_reason;
     while (n > 0 and reason[n] & 0xC0 == 0x80) n -= 1; // back off continuation bytes
+    assert(n <= max_close_reason);
+    assert(n < reason.len);
     return reason[0..n];
 }
 
@@ -78,12 +82,21 @@ fn upgradeToken(peer: h3_frame.Settings) []const u8 {
 /// 1024 bytes.
 const MAX_CAPSULE_PAYLOAD: u64 = 4096;
 
+comptime {
+    // A close capsule is an error code and a reason; it must never be skipped.
+    assert(MAX_CAPSULE_PAYLOAD >= 4 + max_close_reason);
+    assert(MAX_HELD_STREAMS > 0);
+    assert(MAX_SESSIONS > 0);
+}
+
 /// The type and payload length at the front of a capsule, without needing the
 /// payload itself to have arrived.
 fn peekCapsuleHeader(data: []const u8) ?struct { frame_type: u64, length: u64, header_len: usize } {
     var fbs = io.fixedBufferStream(data);
     const frame_type = packet.readVarInt(&fbs) catch return null;
     const length = packet.readVarInt(&fbs) catch return null;
+    assert(fbs.seek >= 2); // two varints
+    assert(fbs.seek <= data.len);
     return .{ .frame_type = frame_type, .length = length, .header_len = fbs.seek };
 }
 
@@ -330,6 +343,7 @@ pub const WebTransportConnection = struct {
     fn allocateSession(self: *WebTransportConnection, session_id: u64, state: SessionState) ?*Session {
         for (&self.sessions) |*s| {
             if (!s.occupied) {
+                assert(state != .closed);
                 self.carried_session = true;
                 self.allocator.free(s.close_reason);
                 s.* = .{
@@ -424,6 +438,7 @@ pub const WebTransportConnection = struct {
         const session_id = try self.h3.sendConnectRequestWithHeaders(upgradeToken(self.h3.peer_settings), authority, path, extra_headers);
         _ = self.allocateSession(session_id, .connecting) orelse return error.TooManySessions;
         self.active_session_count += 1;
+        assert(self.active_session_count <= MAX_SESSIONS);
         return session_id;
     }
 
@@ -442,6 +457,7 @@ pub const WebTransportConnection = struct {
         try self.h3.sendConnectResponseWithHeaders(session_id, "200", extra_headers);
         s.state = .active;
         // Accepted after our GOAWAY: it drains like the rest.
+        // drainSession has no failing path.
         if (self.h3.shutdown_state != .active) self.drainSession(session_id) catch {};
     }
 
@@ -468,6 +484,8 @@ pub const WebTransportConnection = struct {
         // The slot goes either way: a CONNECT we could not answer is no session.
         defer self.finalizeSession(s);
         var digits: [3]u8 = undefined;
+        assert(status >= 100); // exactly three digits, with the check above
+        assert(status <= 999);
         _ = std.fmt.bufPrint(&digits, "{d}", .{status}) catch unreachable;
         try self.h3.sendConnectResponse(session_id, &digits);
         const stream = self.quic.streams.getStream(session_id) orelse return;
@@ -732,6 +750,8 @@ pub const WebTransportConnection = struct {
         const stream = self.quic.streams.getStream(session_id) orelse return;
         var hdr_buf: [16]u8 = undefined;
         var hdr = io.fixedBufferStream(&hdr_buf);
+        // Two varints fit 16 bytes; the stream writes fail only out of
+        // memory, and then the capsule is lost.
         packet.writeVarInt(&hdr, @backingInt(h3_frame.H3FrameType.data)) catch return;
         packet.writeVarInt(&hdr, capsule.len) catch return;
         stream.send.writeData(hdr.buffered()) catch return;
@@ -740,6 +760,7 @@ pub const WebTransportConnection = struct {
 
     /// Close a WebTransport session with error code 0 and no reason.
     pub fn closeSession(self: *WebTransportConnection, session_id: u64) void {
+        // Fails only when a refusal's response cannot be sent; the slot goes anyway.
         self.closeSessionWithError(session_id, 0, "") catch {};
     }
 
@@ -773,11 +794,14 @@ pub const WebTransportConnection = struct {
 
         // Send CLOSE_WEBTRANSPORT_SESSION capsule on the CONNECT stream, then FIN.
         var frame_buf: [1100]u8 = undefined;
+        // Type and length varints, the code, the longest reason.
+        comptime assert(frame_buf.len >= 8 + 8 + 4 + max_close_reason);
+        assert(truncated_reason.len <= max_close_reason);
         var fbs = io.fixedBufferStream(&frame_buf);
         h3_frame.write(.{ .close_webtransport_session = .{
             .error_code = error_code,
             .reason = truncated_reason,
-        } }, &fbs) catch {};
+        } }, &fbs) catch {}; // cannot overflow: sized above
         self.writeCapsule(session_id, fbs.buffered());
         if (self.quic.streams.getStream(session_id)) |stream| stream.send.close();
 
@@ -802,7 +826,7 @@ pub const WebTransportConnection = struct {
 
         var frame_buf: [16]u8 = undefined;
         var fbs = io.fixedBufferStream(&frame_buf);
-        h3_frame.write(.{ .drain_webtransport_session = {} }, &fbs) catch {};
+        h3_frame.write(.{ .drain_webtransport_session = {} }, &fbs) catch {}; // two varints fit
         self.writeCapsule(session_id, fbs.buffered());
     }
 
@@ -983,7 +1007,7 @@ pub const WebTransportConnection = struct {
         if (!quic.sendsSettled()) return;
         if (self.is_server and self.h3.local_goaway_id == null) {
             const next = if (quic.streams.highest_peer_bidi_stream_id) |id| id + 4 else 0;
-            self.h3.sendGoaway(next) catch {};
+            self.h3.sendGoaway(next) catch {}; // unsent, it is tried again next pass
             return; // closes once the GOAWAY is acked too
         }
         for (self.sessions) |s| if (s.occupied) return; // a CONNECT stream the peer hasn't ended
@@ -1000,6 +1024,8 @@ pub const WebTransportConnection = struct {
 
     /// Mark a session as fully closed and release its slot.
     fn finalizeSession(self: *WebTransportConnection, session: *Session) void {
+        assert(session.occupied);
+        assert(session.state != .closed);
         if (self.stream_bufs.fetchRemove(session.session_id)) |kv| {
             var buf = kv.value;
             buf.deinit(self.allocator);
@@ -1018,6 +1044,7 @@ pub const WebTransportConnection = struct {
     /// request nor a stream type for H3.
     fn cleanupSessionStreams(self: *WebTransportConnection, session_id: u64) void {
         // Removed in batches: the maps cannot change while iterated.
+        // Ends: every pass removes at least one stream of the session.
         while (true) {
             var batch: [64]u64 = undefined;
             var n: usize = 0;
@@ -1030,16 +1057,20 @@ pub const WebTransportConnection = struct {
                 }
             }
             if (n == 0) break;
+            assert(n <= batch.len);
             for (batch[0..n]) |sid| {
-                _ = self.wt_bidi_streams.remove(sid);
+                const removed = self.wt_bidi_streams.remove(sid);
+                assert(removed);
                 if (self.quic.streams.getStream(sid)) |st| {
                     self.abortSend(&st.send, session_id);
                     abortRecv(&st.recv);
+                    // OOM: a write to it then fails as StreamNotFound, not SessionGone.
                     self.gone_streams.put(self.allocator, sid, {}) catch {};
                 }
                 self.dropStreamState(sid);
             }
         }
+        // Ends as the loop above does.
         while (true) {
             var batch: [64]u64 = undefined;
             var n: usize = 0;
@@ -1052,10 +1083,13 @@ pub const WebTransportConnection = struct {
                 }
             }
             if (n == 0) break;
+            assert(n <= batch.len);
             for (batch[0..n]) |sid| {
-                _ = self.wt_uni_streams.remove(sid);
+                const removed = self.wt_uni_streams.remove(sid);
+                assert(removed);
                 if (self.quic.streams.send_streams.get(sid)) |send_stream| {
                     self.abortSend(send_stream, session_id);
+                    // OOM: as for a bidi stream above.
                     self.gone_streams.put(self.allocator, sid, {}) catch {};
                 }
                 if (self.quic.streams.recv_streams.get(sid)) |recv_stream| {
@@ -1094,6 +1128,7 @@ pub const WebTransportConnection = struct {
     /// O(k) where k = number of streams just disposed (typically 0-2 per cycle).
     pub fn drainDisposalQueue(self: *WebTransportConnection) void {
         self.h3.drainDisposalQueue();
+        assert(self.quic.streams.disposal_count <= self.quic.streams.disposal_queue.len);
         const disposed = self.quic.streams.disposal_queue[0..self.quic.streams.disposal_count];
         for (disposed) |id| {
             _ = self.wt_bidi_streams.remove(id);
@@ -1293,6 +1328,9 @@ pub const WebTransportConnection = struct {
     /// capsules — which is what every peer we have met writes — so unwrapping is
     /// just dropping the frame header.
     fn consumeCapsules(self: *WebTransportConnection, session: *Session) ?WtEvent {
+        assert(session.occupied);
+        // Ends: a pass that does not return takes bytes from the buffer, or
+        // spends `capsule_skip`.
         while (true) {
             const buf = self.stream_bufs.getPtr(session.session_id) orelse return null;
 
@@ -1300,6 +1338,7 @@ pub const WebTransportConnection = struct {
             if (session.capsule_skip > 0) {
                 const n = @min(session.capsule_skip, buf.items.len);
                 h3_frame.consumeFromBuf(buf, n);
+                assert(session.capsule_skip >= n);
                 session.capsule_skip -= n;
                 if (session.capsule_skip > 0) return null;
                 continue;
@@ -1307,6 +1346,8 @@ pub const WebTransportConnection = struct {
             if (buf.items.len == 0) return null;
 
             const header = peekCapsuleHeader(buf.items) orelse return null;
+            assert(header.header_len > 0);
+            assert(header.header_len <= buf.items.len);
 
             // A DATA frame is the RFC 9297 container, not a capsule: drop the
             // header and what follows is the capsule stream itself.
@@ -1329,6 +1370,7 @@ pub const WebTransportConnection = struct {
             if (buf.items.len < header.header_len + header.length) return null; // more to come
 
             const result = h3_frame.parse(buf.items) catch return self.malformedCapsule(session);
+            assert(result.consumed > 0);
             const sid = session.session_id;
 
             // Act before consuming: a capsule's payload points into the buffer.
@@ -1466,7 +1508,7 @@ pub const WebTransportConnection = struct {
                     .streams_blocked_uni => |n| .{ .wt_streams_blocked_uni = n },
                     .data_blocked => |n| .{ .wt_data_blocked = n },
                 };
-                h3_frame.write(frame, &fbs) catch continue;
+                h3_frame.write(frame, &fbs) catch continue; // three varints fit 32 bytes
                 self.writeCapsule(session.session_id, fbs.buffered());
             }
         }
@@ -1484,6 +1526,8 @@ pub const WebTransportConnection = struct {
         var fbs = io.fixedBufferStream(dgram);
         const reader = &fbs;
         const quarter_id = packet.readVarInt(reader) catch return null;
+        assert(fbs.seek > 0);
+        assert(fbs.seek <= dgram.len);
         const session_id = quarter_id * 4;
 
         if (self.sessionActive(session_id)) {
@@ -1551,6 +1595,7 @@ pub const WebTransportConnection = struct {
                 if (self.getSession(session_id)) |session| session.fc.uni.peerOpened();
 
                 // Buffer remaining data after the type prefix
+                assert(fbs.seek <= data.len);
                 if (fbs.seek < data.len) {
                     const buf = try self.streamBuf(stream_id);
                     buf.appendSlice(self.allocator, data[fbs.seek..]) catch {};
@@ -1600,6 +1645,7 @@ pub const WebTransportConnection = struct {
         // Type and session ID: two varints, 16 bytes at most.
         var pre: [16]u8 = undefined;
         const n = stream.recv.peek(&pre);
+        assert(n <= pre.len);
         var fbs = io.fixedBufferStream(pre[0..n]);
         const ended = stream.recv.reset_err != null or stream.recv.allReceived();
         const stream_type = packet.readVarInt(&fbs) catch
@@ -1624,10 +1670,13 @@ pub const WebTransportConnection = struct {
         // for pollWtStreamData, after .bidi_stream lets the application
         // register the stream.
         var left = fbs.seek;
+        assert(left >= 2); // two varints
+        assert(left <= n);
         while (left > 0) {
             const data = stream.recv.read() orelse break;
             defer self.allocator.free(data);
             const take = @min(left, data.len);
+            assert(take <= left);
             left -= take;
             if (take < data.len) {
                 const buf = try self.streamBuf(stream_id);
@@ -1663,6 +1712,7 @@ pub const WebTransportConnection = struct {
             .pending => {
                 if (self.held_streams.count() < MAX_HELD_STREAMS) {
                     try self.held_streams.put(self.allocator, stream_id, {});
+                    assert(self.held_streams.count() <= MAX_HELD_STREAMS);
                 } else {
                     self.refuseStream(stream_id, WEBTRANSPORT_BUFFERED_STREAM_REJECTED);
                 }
@@ -1703,7 +1753,9 @@ pub const WebTransportConnection = struct {
     /// Surface held streams whose session is now established; refuse those
     /// whose session will not be.
     fn pollHeldStreams(self: *WebTransportConnection) ?WtEvent {
-        while (true) {
+        // A pass that does not return refuses one held stream.
+        var passes = self.held_streams.count();
+        while (passes > 0) : (passes -= 1) {
             var settled: ?struct { id: u64, session: u64, to: Association } = null;
             var it = self.held_streams.keyIterator();
             while (it.next()) |id| {
@@ -1723,7 +1775,10 @@ pub const WebTransportConnection = struct {
                 return self.streamEvent(s.id, s.session);
             }
             self.refuseStream(s.id, WEBTRANSPORT_SESSION_GONE);
+            assert(!self.held_streams.contains(s.id));
         }
+        assert(self.held_streams.count() == 0);
+        return null;
     }
 
     /// Not a WT stream: H3 reads it from here on.
@@ -1758,46 +1813,8 @@ pub const WebTransportConnection = struct {
         while (bidi_it.next()) |entry| {
             const stream_id = entry.key_ptr.*;
             if (self.paused_streams.contains(stream_id) or self.held_streams.contains(stream_id)) continue;
-
-            // First check WT buffer for data left over from prefix parsing
-            if (self.stream_bufs.getPtr(stream_id)) |buf| {
-                if (buf.items.len > 0) {
-                    const data_slice = self.allocator.dupe(u8, buf.items) catch {
-                        std.log.err("WT bidi stream data alloc failed (OOM)", .{});
-                        continue;
-                    };
-                    buf.items.len = 0;
-                    const fin = if (self.quic.streams.getStream(stream_id)) |stream|
-                        stream.recv.finished or stream.recv.sorter.isComplete()
-                    else
-                        false;
-                    if (fin) self.fin_delivered.put(stream_id, {}) catch {};
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = data_slice,
-                        .fin = fin,
-                    } };
-                }
-            }
-
-            if (self.quic.streams.getStream(stream_id)) |stream| {
-                if (stream.recv.read()) |data| {
-                    const fin = stream.recv.finished or stream.recv.sorter.isComplete();
-                    if (fin) self.fin_delivered.put(stream_id, {}) catch {};
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = data,
-                        .fin = fin,
-                    } };
-                } else if (stream.recv.finished and !self.fin_delivered.contains(stream_id)) {
-                    self.fin_delivered.put(stream_id, {}) catch {};
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = &[_]u8{},
-                        .fin = true,
-                    } };
-                }
-            }
+            const recv = if (self.quic.streams.getStream(stream_id)) |stream| &stream.recv else null;
+            if (self.readWtStreamDataFrom(stream_id, recv, false)) |ev| return ev;
         }
 
         // Check uni recv streams
@@ -1805,55 +1822,56 @@ pub const WebTransportConnection = struct {
         while (uni_it.next()) |entry| {
             const stream_id = entry.key_ptr.*;
             if (self.paused_streams.contains(stream_id) or self.held_streams.contains(stream_id)) continue;
+            const recv = self.quic.streams.recv_streams.get(stream_id);
+            if (self.readWtStreamDataFrom(stream_id, recv, true)) |ev| return ev;
+        }
 
-            // First check WT buffer
-            if (self.stream_bufs.getPtr(stream_id)) |buf| {
-                if (buf.items.len > 0) {
-                    const data_slice = self.allocator.dupe(u8, buf.items) catch {
-                        std.log.err("WT uni stream data alloc failed (OOM)", .{});
-                        continue;
-                    };
-                    buf.items.len = 0;
-                    const fin = if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream|
-                        recv_stream.finished or recv_stream.sorter.isComplete()
-                    else
-                        false;
-                    if (fin) {
-                        self.fin_delivered.put(stream_id, {}) catch {};
-                        self.quic.streams.releaseRecvStream(stream_id);
-                    }
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = data_slice,
-                        .fin = fin,
-                    } };
-                }
-            }
+        return null;
+    }
 
-            if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream| {
-                if (recv_stream.read()) |data| {
-                    const fin = recv_stream.finished or recv_stream.sorter.isComplete();
-                    if (fin) {
-                        self.fin_delivered.put(stream_id, {}) catch {};
-                        self.quic.streams.releaseRecvStream(stream_id);
-                    }
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = data,
-                        .fin = fin,
-                    } };
-                } else if (recv_stream.finished and !self.fin_delivered.contains(stream_id)) {
+    /// The next `stream_data` of one stream: what was buffered past its
+    /// header first, then QUIC's bytes, then a bare FIN. `recv` is null once
+    /// QUIC has reclaimed the stream. A uni stream is released to QUIC with
+    /// its FIN; a bidi stream still has a send side.
+    fn readWtStreamDataFrom(
+        self: *WebTransportConnection,
+        stream_id: u64,
+        recv: ?*stream_mod.ReceiveStream,
+        is_uni: bool,
+    ) ?WtEvent {
+        // `fin_delivered.put` failing (OOM) only lets the FIN be reported twice.
+
+        // First check WT buffer for data left over from prefix parsing
+        if (self.stream_bufs.getPtr(stream_id)) |buf| {
+            if (buf.items.len > 0) {
+                const data_slice = self.allocator.dupe(u8, buf.items) catch {
+                    const kind: []const u8 = if (is_uni) "uni" else "bidi";
+                    std.log.err("WT {s} stream data alloc failed (OOM)", .{kind});
+                    return null;
+                };
+                buf.items.len = 0;
+                const fin = if (recv) |r| r.finished or r.sorter.isComplete() else false;
+                if (fin) {
                     self.fin_delivered.put(stream_id, {}) catch {};
-                    self.quic.streams.releaseRecvStream(stream_id);
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = &[_]u8{},
-                        .fin = true,
-                    } };
+                    if (is_uni) self.quic.streams.releaseRecvStream(stream_id);
                 }
+                return .{ .stream_data = .{ .stream_id = stream_id, .data = data_slice, .fin = fin } };
             }
         }
 
+        const r = recv orelse return null;
+        if (r.read()) |data| {
+            const fin = r.finished or r.sorter.isComplete();
+            if (fin) {
+                self.fin_delivered.put(stream_id, {}) catch {};
+                if (is_uni) self.quic.streams.releaseRecvStream(stream_id);
+            }
+            return .{ .stream_data = .{ .stream_id = stream_id, .data = data, .fin = fin } };
+        } else if (r.finished and !self.fin_delivered.contains(stream_id)) {
+            self.fin_delivered.put(stream_id, {}) catch {};
+            if (is_uni) self.quic.streams.releaseRecvStream(stream_id);
+            return .{ .stream_data = .{ .stream_id = stream_id, .data = &[_]u8{}, .fin = true } };
+        }
         return null;
     }
 
@@ -1899,6 +1917,7 @@ pub const WebTransportConnection = struct {
         send_err: ?u64,
     ) ?WtEvent {
         if (recv_err == null and send_err == null) return null;
+        // OOM: unreported for now, and looked at again on the next poll.
         const gop = self.reset_delivered.getOrPut(stream_id) catch return null;
         if (!gop.found_existing) gop.value_ptr.* = .{};
 
@@ -1931,6 +1950,7 @@ pub const WebTransportConnection = struct {
         var i: usize = 0;
         while (i < self.writable_waits.items.len) {
             const w = self.writable_waits.items[i];
+            assert(w.min_bytes > 0);
             const cap = self.waitCapacity(w) orelse {
                 _ = self.writable_waits.swapRemove(i);
                 continue;
@@ -1966,59 +1986,8 @@ pub const WebTransportConnection = struct {
     /// nothing more, as a server polls again only when something new arrives.
     fn pollH3Events(self: *WebTransportConnection) !?WtEvent {
         while (try self.h3.poll()) |event| switch (event) {
-            .connect_request => |req| {
-                if (isWebTransportProtocol(req.protocol)) {
-                    // Register as a connecting session; past our slots the
-                    // request is refused before the application sees it.
-                    if (self.allocateSession(req.stream_id, .connecting) == null) {
-                        if (self.quic.streams.getStream(req.stream_id)) |st| {
-                            st.send.reset(@backingInt(h3_conn.H3Error.request_rejected));
-                            st.recv.stopSending(@backingInt(h3_conn.H3Error.request_rejected));
-                        }
-                        try self.h3.excluded_streams.put(req.stream_id, {});
-                        continue;
-                    }
-                    self.active_session_count += 1;
-                    // Exclude this stream from H3 bidi processing
-                    try self.h3.excluded_streams.put(req.stream_id, {});
-                    try self.adoptConnectStream(req.stream_id);
-                    return .{ .connect_request = .{
-                        .session_id = req.stream_id,
-                        .protocol = req.protocol,
-                        .authority = req.authority,
-                        .path = req.path,
-                        .headers = req.headers,
-                    } };
-                }
-                if (self.is_server) return .{ .request = .{ .stream_id = req.stream_id, .headers = req.headers } };
-            },
-            .headers => |hdr| {
-                // Client: check if this is a response to our CONNECT
-                if (self.getSession(hdr.stream_id)) |session| {
-                    if (session.state == .connecting) {
-                        // Check status code
-                        for (hdr.headers) |h_item| {
-                            if (std.mem.eql(u8, h_item.name, ":status")) {
-                                if (std.mem.eql(u8, h_item.value, "200")) {
-                                    session.state = .active;
-                                    // Exclude CONNECT stream from H3 — WT layer owns it now
-                                    self.h3.excluded_streams.put(hdr.stream_id, {}) catch {};
-                                    try self.adoptConnectStream(hdr.stream_id);
-                                    return .{ .session_ready = .{ .session_id = hdr.stream_id, .headers = hdr.headers } };
-                                } else {
-                                    self.finalizeSession(session);
-                                    return .{ .session_rejected = .{
-                                        .session_id = hdr.stream_id,
-                                        .status = h_item.value,
-                                    } };
-                                }
-                            }
-                        }
-                    }
-                } else if (self.is_server) {
-                    return .{ .request = .{ .stream_id = hdr.stream_id, .headers = hdr.headers } };
-                }
-            },
+            .connect_request => |req| if (try self.pollH3EventsConnect(req)) |ev| return ev,
+            .headers => |hdr| if (try self.pollH3EventsHeaders(hdr)) |ev| return ev,
             .settings => {
                 // §5.5 credits arrive with the peer's SETTINGS, once per
                 // connection — a session opened before they landed is holding
@@ -2033,9 +2002,11 @@ pub const WebTransportConnection = struct {
                     self.request_body.clearRetainingCapacity();
                     try self.request_body.resize(self.allocator, d.len);
                     const n = self.h3.recvBody(self.request_body.items);
+                    assert(n <= self.request_body.items.len);
                     return .{ .request_data = .{ .stream_id = d.stream_id, .data = self.request_body.items[0..n] } };
                 }
                 var sink: [4096]u8 = undefined;
+                // Ends: each pass takes bytes H3 has already buffered.
                 while (self.h3.recvBody(&sink) > 0) {}
             },
             .finished => |stream_id| {
@@ -2067,6 +2038,74 @@ pub const WebTransportConnection = struct {
             },
             .writable => |sid| return .{ .writable = .{ .session_id = sid, .stream_id = sid } },
         };
+        return null;
+    }
+
+    /// An Extended CONNECT: a session offered to the application, or an
+    /// ordinary request. Null when it was refused or means nothing here.
+    fn pollH3EventsConnect(
+        self: *WebTransportConnection,
+        req: @FieldType(h3_conn.H3Event, "connect_request"),
+    ) !?WtEvent {
+        if (isWebTransportProtocol(req.protocol)) {
+            // Register as a connecting session; past our slots the
+            // request is refused before the application sees it.
+            if (self.allocateSession(req.stream_id, .connecting) == null) {
+                if (self.quic.streams.getStream(req.stream_id)) |st| {
+                    st.send.reset(@backingInt(h3_conn.H3Error.request_rejected));
+                    st.recv.stopSending(@backingInt(h3_conn.H3Error.request_rejected));
+                }
+                try self.h3.excluded_streams.put(req.stream_id, {});
+                return null;
+            }
+            self.active_session_count += 1;
+            assert(self.active_session_count <= MAX_SESSIONS);
+            // Exclude this stream from H3 bidi processing
+            try self.h3.excluded_streams.put(req.stream_id, {});
+            try self.adoptConnectStream(req.stream_id);
+            return .{ .connect_request = .{
+                .session_id = req.stream_id,
+                .protocol = req.protocol,
+                .authority = req.authority,
+                .path = req.path,
+                .headers = req.headers,
+            } };
+        }
+        if (self.is_server) return .{ .request = .{ .stream_id = req.stream_id, .headers = req.headers } };
+        return null;
+    }
+
+    /// HEADERS: the answer to a CONNECT of ours, or a server's ordinary
+    /// request. Null when neither.
+    fn pollH3EventsHeaders(
+        self: *WebTransportConnection,
+        hdr: @FieldType(h3_conn.H3Event, "headers"),
+    ) !?WtEvent {
+        // Client: check if this is a response to our CONNECT
+        if (self.getSession(hdr.stream_id)) |session| {
+            if (session.state == .connecting) {
+                // Check status code
+                for (hdr.headers) |h_item| {
+                    if (std.mem.eql(u8, h_item.name, ":status")) {
+                        if (std.mem.eql(u8, h_item.value, "200")) {
+                            session.state = .active;
+                            // Exclude CONNECT stream from H3 — WT layer owns it now
+                            self.h3.excluded_streams.put(hdr.stream_id, {}) catch {};
+                            try self.adoptConnectStream(hdr.stream_id);
+                            return .{ .session_ready = .{ .session_id = hdr.stream_id, .headers = hdr.headers } };
+                        } else {
+                            self.finalizeSession(session);
+                            return .{ .session_rejected = .{
+                                .session_id = hdr.stream_id,
+                                .status = h_item.value,
+                            } };
+                        }
+                    }
+                }
+            }
+        } else if (self.is_server) {
+            return .{ .request = .{ .stream_id = hdr.stream_id, .headers = hdr.headers } };
+        }
         return null;
     }
 };

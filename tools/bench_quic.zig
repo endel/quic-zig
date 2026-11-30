@@ -150,6 +150,7 @@ const Pair = struct {
         sys.test_clock.? += tick_ns;
         const now = sys.test_clock.?;
         for ([_]*connection.Connection{ self.client, sconn }) |conn| {
+            // A dead connection fails the delivery check.
             if (conn.nextTimeoutNs()) |t| if (t <= now) conn.onTimeout() catch {};
         }
     }
@@ -255,7 +256,7 @@ const Echo = struct {
         var reply: [64]u8 = @splat(7);
         for (0..7) |i| {
             reply[0] = @intCast(i);
-            s.sendQuicDatagram(&reply) catch {};
+            s.sendQuicDatagram(&reply) catch {}; // the client counts what arrives
         }
     }
 };
@@ -269,6 +270,7 @@ fn loopbackSocket() !struct { posix.socket_t, posix.sockaddr.storage } {
     const any = addr(0);
     try sys.bind(fd, @ptrCast(&any), @sizeOf(posix.sockaddr.in));
     const rcvbuf: c_int = 4 << 20;
+    // A smaller buffer only drops more.
     sys.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&rcvbuf)) catch {};
     var bound: posix.sockaddr.storage = undefined;
     var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
@@ -338,6 +340,7 @@ const Clients = struct {
         }
         const now = sys.nanoTimestamp();
         for (self.live.items) |c| {
+            // A dead connection fails the delivery check.
             if (c.nextTimeoutNs()) |t| if (t <= now) c.onTimeout() catch {};
         }
         self.sendAll();
@@ -349,6 +352,7 @@ const Clients = struct {
             while (true) {
                 const n = c.send(&buf) catch break;
                 if (n == 0) break;
+                // UDP send is best effort.
                 _ = sys.sendto(self.fd, buf[0..n], 0, @ptrCast(&self.server), @sizeOf(posix.sockaddr.in)) catch {};
             }
         }
@@ -449,7 +453,6 @@ fn idleScenario(idle: usize) !void {
     try active.sendDatagram(&dgram);
     try clients.pump(0);
     thread.join();
-
 
     try testing.expectEqual(@as(u64, loop_rounds * 7), delivered);
     var line: [160]u8 = undefined;

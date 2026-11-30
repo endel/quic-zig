@@ -46,3 +46,25 @@ pub const qpack_table_capacity: usize = 4096;
 /// peer flight.
 pub const tls_handshake_out: usize = 32 * 1024;
 pub const tls_handshake_in: usize = 16 * 1024;
+
+comptime {
+    const std = @import("std");
+    const assert = std.debug.assert;
+    assert(datagram_queue_items > 0);
+    // `UndecryptablePackets` counts in a u8 and keeps offsets in a u32, and a
+    // packet has to fit at all.
+    assert(undecryptable_max_pkts > 0);
+    assert(undecryptable_max_pkts <= std.math.maxInt(u8));
+    assert(undecryptable_buf_len <= std.math.maxInt(u32));
+    assert(undecryptable_buf_len >= 1200);
+    // `PendingFrameQueue.len` is a u8, and its heap block takes over 16 inline slots.
+    assert(pending_frames <= std.math.maxInt(u8));
+    assert(pending_frames > 16);
+    assert(max_reassembly_chunks > 0);
+    // Buffering CRYPTO past what the handshake can stage would be wasted.
+    assert(max_crypto_stream_offset <= tls_handshake_in);
+    // A TLS handshake message's length is 24 bits.
+    assert(tls_handshake_in < 1 << 24);
+    assert(tls_handshake_out < 1 << 24);
+    assert(qpack_table_capacity > 0);
+}

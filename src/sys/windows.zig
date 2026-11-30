@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const posix = std.posix;
 const Io = std.Io;
 const sys = @import("../sys.zig");
+const assert = std.debug.assert;
 
 const socket_t = posix.socket_t;
 const fd_t = posix.fd_t;
@@ -201,6 +202,7 @@ pub fn tcpSocket(family: u32) sys.SocketError!socket_t {
 
 pub fn setNonBlocking(s: socket_t) void {
     var nonblocking: u32 = 1;
+    // Fails only for a handle that is not a socket: the caller's next call says so.
     _ = ws2.ioctlsocket(s, FIONBIO, &nonblocking);
 }
 
@@ -228,7 +230,7 @@ pub fn send(s: socket_t, bytes: []const u8) isize {
 
 pub fn sendVec(s: socket_t, parts: []const []const u8) isize {
     var bufs: [4]WSABUF = undefined;
-    std.debug.assert(parts.len <= bufs.len);
+    assert(parts.len <= bufs.len);
     for (parts, 0..) |part, i| bufs[i] = .{ .len = @intCast(part.len), .buf = part.ptr };
     var sent: u32 = 0;
     if (ws2.WSASend(s, &bufs, @intCast(parts.len), &sent, 0, null, null) != 0) return -1;
@@ -238,12 +240,14 @@ pub fn sendVec(s: socket_t, parts: []const []const u8) isize {
 /// Unlike POSIX, shutdown leaves an overlapped read pending: it would hold
 /// the socket's close until the peer sent something.
 pub fn shutdown(s: socket_t, how: sys.ShutdownHow) void {
+    // Ignored: WSAENOTCONN, the usual failure, means it is already down.
     _ = ws2.shutdown(s, switch (how) {
         .send => 1,
         .receive => 0,
         .both => 2,
     });
-    // An overlapped read doesn't wake on shutdown alone.
+    // An overlapped read doesn't wake on shutdown alone. With none pending
+    // the cancel fails, and there was nothing to wake.
     if (how != .send) _ = CancelIoEx(s, null);
 }
 
@@ -252,7 +256,7 @@ pub fn getpeername(s: socket_t, addr: *sockaddr, addrlen: *socklen_t) sys.GetSoc
 }
 
 pub fn close(s: socket_t) void {
-    _ = ws2.closesocket(s);
+    _ = ws2.closesocket(s); // as with close(2), nothing to do about a failure
 }
 
 pub fn bind(s: socket_t, addr: *const sockaddr, len: socklen_t) sys.BindError!void {
@@ -409,7 +413,7 @@ pub fn sleepNs(ns: u64) void {
         while (nanoTimestamp() < until) _ = SwitchToThread();
         return;
     }
-    io().sleep(.fromNanoseconds(ns), .awake) catch {};
+    io().sleep(.fromNanoseconds(ns), .awake) catch {}; // only a cancel: waking early is fine
 }
 
 pub fn realtimeSeconds() i64 {
@@ -436,6 +440,7 @@ pub fn randomBytes(buf: []u8) void {
 /// configuration at startup.
 pub fn getenv(name: [*:0]const u8) ?[:0]const u8 {
     const gpa = std.heap.page_allocator;
+    // Out of memory, or a name that is not WTF-8, reads as unset.
     const key = std.unicode.wtf8ToWtf16LeAllocZ(gpa, std.mem.span(name)) catch return null;
     defer gpa.free(key);
     const env: std.process.Environ = .{ .block = .global };

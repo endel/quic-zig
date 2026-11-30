@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub const Error = error{
     MissingScheme,
@@ -101,12 +102,16 @@ pub fn parse(url: []const u8) Error!Locator {
             break;
         }
     }
+    assert(authority_end <= path_start);
+    assert(path_start <= rest.len);
     var path = rest[path_start..];
     if (std.mem.indexOfScalar(u8, path, '#')) |hash| path = path[0..hash];
     if (path.len == 0 or path[0] == '?') {
         // "moqt://host" and "moqt://host?x" both mean the root path.
         path = if (path.len == 0) "/" else path; // a bare query keeps its '?'
     }
+    assert(path.len > 0);
+    assert(path[0] == '/' or path[0] == '?');
 
     const authority_str = rest[0..authority_end];
     if (authority_str.len == 0) return Error.MissingHost;
@@ -116,6 +121,7 @@ pub fn parse(url: []const u8) Error!Locator {
     var port: u16 = DEFAULT_PORT;
     if (authority_str[0] == '[') {
         const close = std.mem.indexOfScalar(u8, authority_str, ']') orelse return Error.MissingHost;
+        assert(close < authority_str.len);
         host = authority_str[0 .. close + 1];
         const after = authority_str[close + 1 ..];
         if (after.len > 0) {

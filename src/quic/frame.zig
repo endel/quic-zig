@@ -1,6 +1,7 @@
 const std = @import("std");
 const io = @import("../io_compat.zig");
 
+const assert = std.debug.assert;
 const packet = @import("packet.zig");
 
 /// Length of the run of PADDING (zero) bytes at the start of `bytes`.
@@ -102,6 +103,10 @@ pub const AckRange = @import("ranges.zig").Range;
 /// Most ranges past the first that an ACK frame carries or is read for.
 pub const MAX_ACK_RANGES: usize = 32;
 
+comptime {
+    assert(MAX_ACK_RANGES <= std.math.maxInt(u8)); // AckRanges.wire.count is a u8
+}
+
 /// An ACK frame's ranges past the first, largest first. Held by reference,
 /// not inline, so that a `Frame` stays small enough to copy for free.
 pub const AckRanges = union(enum) {
@@ -123,9 +128,11 @@ pub const AckRanges = union(enum) {
         switch (self) {
             .list => |l| return l,
             .wire => |w| {
+                assert(w.count <= MAX_ACK_RANGES);
                 var stream = io.fixedBufferStream(w.bytes);
                 var smallest = w.below;
                 for (buf[0..w.count]) |*r| {
+                    // parseSizedAck read every range of `bytes` before handing it out.
                     const gap = packet.readVarInt(&stream) catch unreachable;
                     const len = packet.readVarInt(&stream) catch unreachable;
                     r.end = smallest - gap - 2;
@@ -264,10 +271,19 @@ pub const Frame = union(FrameType) {
     /// Wire lengths are u64 varints, so this is also where they narrow to
     /// usize (RFC 9000 12.4: a violation is FRAME_ENCODING_ERROR).
     fn body(bytes: []u8, seek: *usize, len: u64) ![]u8 {
+        assert(seek.* <= bytes.len);
         if (len > bytes.len - seek.*) return error.FrameEncodingError;
         defer seek.* += @intCast(len);
         return bytes[seek.*..][0..@intCast(len)];
     }
+
+    /// A body behind its varint length.
+    fn lengthPrefixed(bytes: []u8, reader: *Reader) ![]u8 {
+        const len = try packet.readVarInt(reader);
+        return body(bytes, &reader.seek, len);
+    }
+
+    const Reader = io.FixedBufferStream([]u8);
 
     /// Parse a single frame from a byte buffer.
     pub fn parse(bytes: []u8) !Frame {
@@ -279,8 +295,11 @@ pub const Frame = union(FrameType) {
     /// next frame starts at `bytes[size..]`.
     pub fn parseSized(bytes: []u8, size: *usize) !Frame {
         var stream = io.fixedBufferStream(bytes);
-        var reader = &stream;
-        defer size.* = stream.seek;
+        const reader = &stream;
+        defer {
+            assert(stream.seek <= bytes.len);
+            size.* = stream.seek;
+        }
 
         const frame_type = try packet.readVarInt(reader);
         // RFC 9000 §12.4: shortest encoding only.
@@ -288,151 +307,144 @@ pub const Frame = union(FrameType) {
 
         return switch (frame_type) {
             // padding
-            0x00 => .{
-                .padding = blk: {
-                    const len = paddingLen(bytes);
-                    stream.seek = len;
-                    break :blk len;
-                },
+            0x00 => blk: {
+                stream.seek = paddingLen(bytes);
+                break :blk .{ .padding = stream.seek };
             },
-
             // ping
-            0x01 => .{
-                .ping = {},
-            },
-
+            0x01 => .{ .ping = {} },
             // ack (0x02) and ack_ecn (0x03)
-            0x02, 0x03 => blk: {
-                const is_ecn = (frame_type == 0x03);
-                const largest_ack = try packet.readVarInt(reader);
-                const ack_delay = try packet.readVarInt(reader);
-                const ack_range_count = try packet.readVarInt(reader);
-                const first_ack_range = try packet.readVarInt(reader);
-
-                // RFC 9000 19.3.1: a range reaching below packet number 0 is
-                // FRAME_ENCODING_ERROR, not something to clamp into range.
-                if (first_ack_range > largest_ack) return error.FrameEncodingError;
-
-                // Validate every range, including the ones past our cap;
-                // AckRanges.slice decodes them again unchecked.
-                const below = largest_ack - first_ack_range;
-                const ranges_start = stream.seek;
-                var smallest = below;
-                var i: u64 = 0;
-                while (i < ack_range_count) : (i += 1) {
-                    const gap = try packet.readVarInt(reader);
-                    const ack_range_len = try packet.readVarInt(reader);
-                    if (smallest < gap +| 2) return error.FrameEncodingError;
-                    const range_largest = smallest - gap - 2;
-                    if (ack_range_len > range_largest) return error.FrameEncodingError;
-                    smallest = range_largest - ack_range_len;
-                }
-                const additional_ranges: AckRanges = .{ .wire = .{
-                    .bytes = bytes[ranges_start..stream.seek],
-                    .count = @intCast(@min(ack_range_count, MAX_ACK_RANGES)),
-                    .below = below,
-                } };
-
-                var ecn_ect0: u64 = 0;
-                var ecn_ect1: u64 = 0;
-                var ecn_ce: u64 = 0;
-                if (is_ecn) {
-                    ecn_ect0 = try packet.readVarInt(reader);
-                    ecn_ect1 = try packet.readVarInt(reader);
-                    ecn_ce = try packet.readVarInt(reader);
-                }
-
-                if (is_ecn) {
-                    break :blk .{
-                        .ack_ecn = .{
-                            .largest_ack = largest_ack,
-                            .ack_delay = ack_delay,
-                            .first_ack_range = first_ack_range,
-                            .ack_ranges = additional_ranges,
-                            .ecn_ect0 = ecn_ect0,
-                            .ecn_ect1 = ecn_ect1,
-                            .ecn_ce = ecn_ce,
-                        },
-                    };
-                } else {
-                    break :blk .{
-                        .ack = .{
-                            .largest_ack = largest_ack,
-                            .ack_delay = ack_delay,
-                            .first_ack_range = first_ack_range,
-                            .ack_ranges = additional_ranges,
-                        },
-                    };
-                }
-            },
-
-            // reset_stream, and reset_stream_at: §4, a Reliable Size past the
-            // Final Size is FRAME_ENCODING_ERROR
-            0x04, RESET_STREAM_AT => blk: {
-                var rs: ResetStream = .{
-                    .stream_id = try packet.readVarInt(reader),
-                    .error_code = try packet.readVarInt(reader),
-                    .final_size = try packet.readVarInt(reader),
-                };
-                if (frame_type == RESET_STREAM_AT) {
-                    rs.reliable_size = try packet.readVarInt(reader);
-                    if (rs.reliable_size > rs.final_size) return error.FrameEncodingError;
-                }
-                break :blk .{ .reset_stream = rs };
-            },
-
+            0x02, 0x03 => parseSizedAck(bytes, reader, frame_type == 0x03),
+            0x04, RESET_STREAM_AT => parseSizedResetStream(reader, frame_type == RESET_STREAM_AT),
             // stop_sending
-            0x05 => .{
-                .stop_sending = .{
-                    .stream_id = try packet.readVarInt(reader),
-                    .error_code = try packet.readVarInt(reader),
-                },
-            },
-
+            0x05 => .{ .stop_sending = .{
+                .stream_id = try packet.readVarInt(reader),
+                .error_code = try packet.readVarInt(reader),
+            } },
             // crypto
-            0x06 => {
-                const offset = try packet.readVarInt(reader);
-                const length = try packet.readVarInt(reader);
-
-                return .{
-                    .crypto = .{
-                        .offset = offset,
-                        .data = try body(bytes, &stream.seek, length),
-                    },
-                };
-            },
-
+            0x06 => .{ .crypto = .{
+                .offset = try packet.readVarInt(reader),
+                .data = try lengthPrefixed(bytes, reader),
+            } },
             // new token
-            0x07 => {
-                const len = try packet.readVarInt(reader);
-                return .{
-                    .new_token = try body(bytes, &stream.seek, len),
-                };
-            },
-
+            0x07 => .{ .new_token = try lengthPrefixed(bytes, reader) },
             // stream frame (0x08 - 0x0f)
-            0x08...0x0f => blk: {
-                const type_byte: u8 = @intCast(frame_type);
-                const has_offset = (type_byte & 0x04) != 0;
-                const has_length = (type_byte & 0x02) != 0;
-                const has_fin = (type_byte & 0x01) != 0;
+            0x08...0x0f => parseSizedStream(bytes, reader, @intCast(frame_type)),
+            0x10...0x17 => parseSizedFlowControl(reader, frame_type),
+            // new connection id
+            0x18 => parseSizedNewConnectionId(bytes, reader),
+            // retire connection id
+            0x19 => .{ .retire_connection_id = .{ .seq_num = try packet.readVarInt(reader) } },
+            // path challenge
+            0x1a => .{ .path_challenge = (try reader.takeArray(8)).* },
+            // path response
+            0x1b => .{ .path_response = (try reader.takeArray(8)).* },
+            0x1c, 0x1d => parseSizedClose(bytes, reader, frame_type == 0x1d),
+            // handshake done
+            0x1e => .{ .handshake_done = {} },
+            // immediate ack (draft-ietf-quic-ack-frequency)
+            0x1f => .{ .immediate_ack = {} },
+            // datagram without length (0x30) — data is rest of packet
+            0x30 => .{ .datagram = .{
+                .data = try body(bytes, &stream.seek, bytes.len - stream.seek),
+            } },
+            // datagram with length (0x31) — varint length prefix
+            0x31 => .{ .datagram_with_length = .{ .data = try lengthPrefixed(bytes, reader) } },
+            0xaf => parseSizedAckFrequency(reader),
+            else => return error.FrameEncodingError,
+        };
+    }
 
-                const stream_id = try packet.readVarInt(reader);
-                const offset: u64 = if (has_offset) try packet.readVarInt(reader) else 0;
-                const data_length: u64 = if (has_length)
-                    try packet.readVarInt(reader)
-                else
-                    bytes.len - stream.seek;
+    /// ack (0x02) and ack_ecn (0x03)
+    fn parseSizedAck(bytes: []u8, reader: *Reader, is_ecn: bool) !Frame {
+        const largest_ack = try packet.readVarInt(reader);
+        const ack_delay = try packet.readVarInt(reader);
+        const ack_range_count = try packet.readVarInt(reader);
+        const first_ack_range = try packet.readVarInt(reader);
 
-                break :blk .{ .stream = .{
-                    .stream_id = stream_id,
-                    .offset = offset,
-                    .length = data_length,
-                    .fin = has_fin,
-                    .data = try body(bytes, &stream.seek, data_length),
-                } };
-            },
+        // RFC 9000 19.3.1: a range reaching below packet number 0 is
+        // FRAME_ENCODING_ERROR, not something to clamp into range.
+        if (first_ack_range > largest_ack) return error.FrameEncodingError;
 
+        // Validate every range, including the ones past our cap;
+        // AckRanges.slice decodes them again unchecked.
+        const below = largest_ack - first_ack_range;
+        const ranges_start = reader.seek;
+        var smallest = below;
+        var i: u64 = 0;
+        // Each range takes two bytes or more, so `bytes` bounds the count.
+        while (i < ack_range_count) : (i += 1) {
+            const gap = try packet.readVarInt(reader);
+            const ack_range_len = try packet.readVarInt(reader);
+            if (smallest < gap +| 2) return error.FrameEncodingError;
+            const range_largest = smallest - gap - 2;
+            if (ack_range_len > range_largest) return error.FrameEncodingError;
+            smallest = range_largest - ack_range_len;
+        }
+        const additional_ranges: AckRanges = .{ .wire = .{
+            .bytes = bytes[ranges_start..reader.seek],
+            .count = @intCast(@min(ack_range_count, MAX_ACK_RANGES)),
+            .below = below,
+        } };
+
+        if (!is_ecn) return .{ .ack = .{
+            .largest_ack = largest_ack,
+            .ack_delay = ack_delay,
+            .first_ack_range = first_ack_range,
+            .ack_ranges = additional_ranges,
+        } };
+        return .{ .ack_ecn = .{
+            .largest_ack = largest_ack,
+            .ack_delay = ack_delay,
+            .first_ack_range = first_ack_range,
+            .ack_ranges = additional_ranges,
+            .ecn_ect0 = try packet.readVarInt(reader),
+            .ecn_ect1 = try packet.readVarInt(reader),
+            .ecn_ce = try packet.readVarInt(reader),
+        } };
+    }
+
+    /// reset_stream, and reset_stream_at: §4, a Reliable Size past the
+    /// Final Size is FRAME_ENCODING_ERROR
+    fn parseSizedResetStream(reader: *Reader, reliable: bool) !Frame {
+        var rs: ResetStream = .{
+            .stream_id = try packet.readVarInt(reader),
+            .error_code = try packet.readVarInt(reader),
+            .final_size = try packet.readVarInt(reader),
+        };
+        if (reliable) {
+            rs.reliable_size = try packet.readVarInt(reader);
+            if (rs.reliable_size > rs.final_size) return error.FrameEncodingError;
+        }
+        return .{ .reset_stream = rs };
+    }
+
+    /// stream frame (0x08 - 0x0f)
+    fn parseSizedStream(bytes: []u8, reader: *Reader, type_byte: u8) !Frame {
+        assert(type_byte & 0xf8 == 0x08);
+        const has_offset = (type_byte & 0x04) != 0;
+        const has_length = (type_byte & 0x02) != 0;
+        const has_fin = (type_byte & 0x01) != 0;
+
+        const stream_id = try packet.readVarInt(reader);
+        const offset: u64 = if (has_offset) try packet.readVarInt(reader) else 0;
+        const data_length: u64 = if (has_length)
+            try packet.readVarInt(reader)
+        else
+            bytes.len - reader.seek;
+
+        return .{ .stream = .{
+            .stream_id = stream_id,
+            .offset = offset,
+            .length = data_length,
+            .fin = has_fin,
+            .data = try body(bytes, &reader.seek, data_length),
+        } };
+    }
+
+    /// MAX_DATA through STREAMS_BLOCKED (0x10 - 0x17).
+    fn parseSizedFlowControl(reader: *Reader, frame_type: u64) !Frame {
+        return switch (frame_type) {
             // max data
             0x10 => .{
                 .max_data = try packet.readVarInt(reader),
@@ -479,97 +491,78 @@ pub const Frame = union(FrameType) {
                 .streams_blocked_uni = try packet.readVarInt(reader),
             },
 
-            // new connection id
-            0x18 => {
-                var conn_id_len: u8 = undefined;
-
-                return .{
-                    .new_connection_id = .{
-                        .seq_num = try packet.readVarInt(reader),
-                        .retire_prior_to = try packet.readVarInt(reader),
-                        .conn_id = blk: {
-                            conn_id_len = try reader.takeByte();
-
-                            if (conn_id_len < 1 or conn_id_len > 20) {
-                                return error.FrameEncodingError;
-                            }
-
-                            break :blk try body(bytes, &stream.seek, conn_id_len);
-                        },
-                        .stateless_reset_token = (try reader.takeArray(16)).*,
-                    },
-                };
-            },
-
-            // retire connection id
-            0x19 => .{
-                .retire_connection_id = .{
-                    .seq_num = try packet.readVarInt(reader),
-                },
-            },
-
-            // path challenge
-            0x1a => .{
-                .path_challenge = (try reader.takeArray(8)).*,
-            },
-
-            // path response
-            0x1b => .{
-                .path_response = (try reader.takeArray(8)).*,
-            },
-
-            // connection close
-            0x1c => .{
-                .connection_close = .{
-                    .error_code = try packet.readVarInt(reader),
-                    .frame_type = try packet.readVarInt(reader),
-                    .reason = blk: {
-                        const len = try packet.readVarInt(reader);
-                        break :blk try body(bytes, &stream.seek, len);
-                    },
-                },
-            },
-
-            // application close
-            0x1d => .{
-                .application_close = .{
-                    .error_code = try packet.readVarInt(reader),
-                    .reason = blk: {
-                        const len = try packet.readVarInt(reader);
-                        break :blk try body(bytes, &stream.seek, len);
-                    },
-                },
-            },
-
-            // handshake done
-            0x1e => .{ .handshake_done = {} },
-
-            // immediate ack (draft-ietf-quic-ack-frequency)
-            0x1f => .{ .immediate_ack = {} },
-
-            // datagram without length (0x30) — data is rest of packet
-            0x30 => .{ .datagram = .{
-                .data = try body(bytes, &stream.seek, bytes.len - stream.seek),
-            } },
-
-            // datagram with length (0x31) — varint length prefix
-            0x31 => blk: {
-                const length = try packet.readVarInt(reader);
-                break :blk .{ .datagram_with_length = .{
-                    .data = try body(bytes, &stream.seek, length),
-                } };
-            },
-
-            // ack frequency (draft-ietf-quic-ack-frequency)
-            0xaf => .{ .ack_frequency = .{
-                .sequence_number = try packet.readVarInt(reader),
-                .ack_eliciting_threshold = try packet.readVarInt(reader),
-                .request_max_ack_delay = try packet.readVarInt(reader),
-                .reordering_threshold = try packet.readVarInt(reader),
-            } },
-
-            else => return error.FrameEncodingError,
+            else => unreachable, // the caller's switch sends only 0x10 - 0x17
         };
+    }
+
+    /// new connection id
+    fn parseSizedNewConnectionId(bytes: []u8, reader: *Reader) !Frame {
+        var conn_id_len: u8 = undefined;
+
+        return .{
+            .new_connection_id = .{
+                .seq_num = try packet.readVarInt(reader),
+                .retire_prior_to = try packet.readVarInt(reader),
+                .conn_id = blk: {
+                    conn_id_len = try reader.takeByte();
+
+                    if (conn_id_len < 1 or conn_id_len > 20) {
+                        return error.FrameEncodingError;
+                    }
+
+                    break :blk try body(bytes, &reader.seek, conn_id_len);
+                },
+                .stateless_reset_token = (try reader.takeArray(16)).*,
+            },
+        };
+    }
+
+    /// connection close (0x1c) and application close (0x1d)
+    fn parseSizedClose(bytes: []u8, reader: *Reader, is_app: bool) !Frame {
+        if (is_app) return .{ .application_close = .{
+            .error_code = try packet.readVarInt(reader),
+            .reason = try lengthPrefixed(bytes, reader),
+        } };
+        return .{ .connection_close = .{
+            .error_code = try packet.readVarInt(reader),
+            .frame_type = try packet.readVarInt(reader),
+            .reason = try lengthPrefixed(bytes, reader),
+        } };
+    }
+
+    /// ack frequency (draft-ietf-quic-ack-frequency)
+    fn parseSizedAckFrequency(reader: *Reader) !Frame {
+        return .{ .ack_frequency = .{
+            .sequence_number = try packet.readVarInt(reader),
+            .ack_eliciting_threshold = try packet.readVarInt(reader),
+            .request_max_ack_delay = try packet.readVarInt(reader),
+            .reordering_threshold = try packet.readVarInt(reader),
+        } };
+    }
+
+    /// Each of `values` as a varint, in order.
+    fn writeVarInts(writer: anytype, values: anytype) !void {
+        inline for (values) |v| try packet.writeVarInt(writer, v);
+    }
+
+    /// `head` as varints, then `tail` as it is.
+    fn writeVarIntsThen(writer: anytype, head: anytype, tail: []const u8) !void {
+        try writeVarInts(writer, head);
+        try writer.writeAll(tail);
+    }
+
+    fn writeStream(writer: anytype, s: @FieldType(Frame, "stream")) !void {
+        // Always set the LEN flag to prevent subsequent frames from being
+        // misinterpreted as stream data (RFC 9000 §19.8)
+        var type_byte: u8 = 0x08 | 0x02; // LEN always set
+        if (s.offset > 0) type_byte |= 0x04;
+        if (s.fin) type_byte |= 0x01;
+
+        try packet.writeVarInt(writer, type_byte);
+        try packet.writeVarInt(writer, s.stream_id);
+        if (s.offset > 0) try packet.writeVarInt(writer, s.offset);
+        try packet.writeVarInt(writer, s.length); // always write length
+        try writer.writeAll(s.data);
     }
 
     /// Write a frame to the given writer.
@@ -581,176 +574,63 @@ pub const Frame = union(FrameType) {
                     try writer.writeByte(0x00);
                 }
             },
-
-            .ping => {
-                try packet.writeVarInt(writer, 0x01);
-            },
-
+            .ping => try packet.writeVarInt(writer, 0x01),
             .ack => |ack| {
-                try packet.writeVarInt(writer, 0x02);
-                try packet.writeVarInt(writer, ack.largest_ack);
-                try packet.writeVarInt(writer, ack.ack_delay);
+                try writeVarInts(writer, .{ 0x02, ack.largest_ack, ack.ack_delay });
                 try ack.ack_ranges.write(writer, ack.largest_ack, ack.first_ack_range);
             },
-
             .ack_ecn => |ack| {
-                try packet.writeVarInt(writer, 0x03);
-                try packet.writeVarInt(writer, ack.largest_ack);
-                try packet.writeVarInt(writer, ack.ack_delay);
+                try writeVarInts(writer, .{ 0x03, ack.largest_ack, ack.ack_delay });
                 try ack.ack_ranges.write(writer, ack.largest_ack, ack.first_ack_range);
-                try packet.writeVarInt(writer, ack.ecn_ect0);
-                try packet.writeVarInt(writer, ack.ecn_ect1);
-                try packet.writeVarInt(writer, ack.ecn_ce);
+                try writeVarInts(writer, .{ ack.ecn_ect0, ack.ecn_ect1, ack.ecn_ce });
             },
-
             .reset_stream => |rs| {
-                try packet.writeVarInt(writer, if (rs.reliable_size > 0) RESET_STREAM_AT else 0x04);
-                try packet.writeVarInt(writer, rs.stream_id);
-                try packet.writeVarInt(writer, rs.error_code);
+                const frame_type: u64 = if (rs.reliable_size > 0) RESET_STREAM_AT else 0x04;
+                try writeVarInts(writer, .{ frame_type, rs.stream_id, rs.error_code });
                 try packet.writeVarInt(writer, rs.final_size);
                 if (rs.reliable_size > 0) try packet.writeVarInt(writer, rs.reliable_size);
             },
-
-            .stop_sending => |ss| {
-                try packet.writeVarInt(writer, 0x05);
-                try packet.writeVarInt(writer, ss.stream_id);
-                try packet.writeVarInt(writer, ss.error_code);
-            },
-
-            .crypto => |c| {
-                try packet.writeVarInt(writer, 0x06);
-                try packet.writeVarInt(writer, c.offset);
-                try packet.writeVarInt(writer, c.data.len);
-                try writer.writeAll(c.data);
-            },
-
-            .new_token => |token| {
-                try packet.writeVarInt(writer, 0x07);
-                try packet.writeVarInt(writer, token.len);
-                try writer.writeAll(token);
-            },
-
-            .stream => |s| {
-                // Always set the LEN flag to prevent subsequent frames from being
-                // misinterpreted as stream data (RFC 9000 §19.8)
-                var type_byte: u8 = 0x08 | 0x02; // LEN always set
-                if (s.offset > 0) type_byte |= 0x04;
-                if (s.fin) type_byte |= 0x01;
-
-                try packet.writeVarInt(writer, type_byte);
-                try packet.writeVarInt(writer, s.stream_id);
-                if (s.offset > 0) try packet.writeVarInt(writer, s.offset);
-                try packet.writeVarInt(writer, s.length); // always write length
-                try writer.writeAll(s.data);
-            },
-
-            .max_data => |max| {
-                try packet.writeVarInt(writer, 0x10);
-                try packet.writeVarInt(writer, max);
-            },
-
-            .max_stream_data => |msd| {
-                try packet.writeVarInt(writer, 0x11);
-                try packet.writeVarInt(writer, msd.stream_id);
-                try packet.writeVarInt(writer, msd.max);
-            },
-
-            .max_streams_bidi => |max| {
-                try packet.writeVarInt(writer, 0x12);
-                try packet.writeVarInt(writer, max);
-            },
-
-            .max_streams_uni => |max| {
-                try packet.writeVarInt(writer, 0x13);
-                try packet.writeVarInt(writer, max);
-            },
-
-            .data_blocked => |limit| {
-                try packet.writeVarInt(writer, 0x14);
-                try packet.writeVarInt(writer, limit);
-            },
-
-            .stream_data_blocked => |sdb| {
-                try packet.writeVarInt(writer, 0x15);
-                try packet.writeVarInt(writer, sdb.stream_id);
-                try packet.writeVarInt(writer, sdb.limit);
-            },
-
-            .streams_blocked_bidi => |max| {
-                try packet.writeVarInt(writer, 0x16);
-                try packet.writeVarInt(writer, max);
-            },
-
-            .streams_blocked_uni => |max| {
-                try packet.writeVarInt(writer, 0x17);
-                try packet.writeVarInt(writer, max);
-            },
-
+            .stop_sending => |ss| try writeVarInts(writer, .{ 0x05, ss.stream_id, ss.error_code }),
+            .crypto => |c| try writeVarIntsThen(writer, .{ 0x06, c.offset, c.data.len }, c.data),
+            .new_token => |token| try writeVarIntsThen(writer, .{ 0x07, token.len }, token),
+            .stream => |s| try writeStream(writer, s),
+            .max_data => |max| try writeVarInts(writer, .{ 0x10, max }),
+            .max_stream_data => |msd| try writeVarInts(writer, .{ 0x11, msd.stream_id, msd.max }),
+            .max_streams_bidi => |max| try writeVarInts(writer, .{ 0x12, max }),
+            .max_streams_uni => |max| try writeVarInts(writer, .{ 0x13, max }),
+            .data_blocked => |limit| try writeVarInts(writer, .{ 0x14, limit }),
+            .stream_data_blocked => |b| try writeVarInts(writer, .{ 0x15, b.stream_id, b.limit }),
+            .streams_blocked_bidi => |max| try writeVarInts(writer, .{ 0x16, max }),
+            .streams_blocked_uni => |max| try writeVarInts(writer, .{ 0x17, max }),
             .new_connection_id => |ncid| {
-                try packet.writeVarInt(writer, 0x18);
-                try packet.writeVarInt(writer, ncid.seq_num);
-                try packet.writeVarInt(writer, ncid.retire_prior_to);
+                try writeVarInts(writer, .{ 0x18, ncid.seq_num, ncid.retire_prior_to });
                 try writer.writeByte(@intCast(ncid.conn_id.len));
                 try writer.writeAll(ncid.conn_id);
                 try writer.writeAll(&ncid.stateless_reset_token);
             },
-
-            .retire_connection_id => |rcid| {
-                try packet.writeVarInt(writer, 0x19);
-                try packet.writeVarInt(writer, rcid.seq_num);
-            },
-
-            .path_challenge => |data| {
-                try packet.writeVarInt(writer, 0x1a);
-                try writer.writeAll(&data);
-            },
-
-            .path_response => |data| {
-                try packet.writeVarInt(writer, 0x1b);
-                try writer.writeAll(&data);
-            },
-
+            .retire_connection_id => |rcid| try writeVarInts(writer, .{ 0x19, rcid.seq_num }),
+            .path_challenge => |data| try writeVarIntsThen(writer, .{0x1a}, &data),
+            .path_response => |data| try writeVarIntsThen(writer, .{0x1b}, &data),
             .connection_close => |cc| {
-                try packet.writeVarInt(writer, 0x1c);
-                try packet.writeVarInt(writer, cc.error_code);
-                try packet.writeVarInt(writer, cc.frame_type);
-                try packet.writeVarInt(writer, cc.reason.len);
-                try writer.writeAll(cc.reason);
+                try writeVarInts(writer, .{ 0x1c, cc.error_code, cc.frame_type });
+                try writeVarIntsThen(writer, .{cc.reason.len}, cc.reason);
             },
-
             .application_close => |ac| {
-                try packet.writeVarInt(writer, 0x1d);
-                try packet.writeVarInt(writer, ac.error_code);
-                try packet.writeVarInt(writer, ac.reason.len);
-                try writer.writeAll(ac.reason);
+                try writeVarIntsThen(writer, .{ 0x1d, ac.error_code, ac.reason.len }, ac.reason);
             },
-
-            .handshake_done => {
-                try packet.writeVarInt(writer, 0x1e);
-            },
-
-            .immediate_ack => {
-                try packet.writeVarInt(writer, 0x1f);
-            },
-
-            .datagram => |d| {
-                try packet.writeVarInt(writer, 0x30);
-                try writer.writeAll(d.data);
-            },
-
+            .handshake_done => try packet.writeVarInt(writer, 0x1e),
+            .immediate_ack => try packet.writeVarInt(writer, 0x1f),
+            .datagram => |d| try writeVarIntsThen(writer, .{0x30}, d.data),
             .datagram_with_length => |d| {
-                try packet.writeVarInt(writer, 0x31);
-                try packet.writeVarInt(writer, d.data.len);
-                try writer.writeAll(d.data);
+                try writeVarIntsThen(writer, .{ 0x31, d.data.len }, d.data);
             },
-
-            .ack_frequency => |af| {
-                try packet.writeVarInt(writer, 0xaf);
-                try packet.writeVarInt(writer, af.sequence_number);
-                try packet.writeVarInt(writer, af.ack_eliciting_threshold);
-                try packet.writeVarInt(writer, af.request_max_ack_delay);
-                try packet.writeVarInt(writer, af.reordering_threshold);
-            },
+            .ack_frequency => |af| try writeVarInts(writer, .{
+                0xaf,
+                af.sequence_number,
+                af.ack_eliciting_threshold,
+                af.request_max_ack_delay,
+                af.reordering_threshold,
+            }),
         }
     }
 
@@ -935,6 +815,12 @@ pub const PendingFrameQueue = struct {
     /// first does. Without `allocator` the queue holds only these.
     const inline_capacity = 16;
 
+    comptime {
+        assert(capacity <= std.math.maxInt(u8)); // `len` is a u8
+        assert(inline_capacity <= capacity);
+        assert(inline_capacity >= 2); // one slot is CONNECTION_CLOSE's
+    }
+
     inline_items: [inline_capacity]PendingControlFrame = undefined,
     heap: ?*[capacity]PendingControlFrame = null,
     allocator: ?std.mem.Allocator = null,
@@ -954,7 +840,7 @@ pub const PendingFrameQueue = struct {
         return self.slots()[0..self.len];
     }
 
-    fn limit(self: *const PendingFrameQueue) usize {
+    fn limit(self: *const PendingFrameQueue) u8 {
         return if (self.heap != null or self.allocator != null) capacity else inline_capacity;
     }
 
@@ -963,6 +849,8 @@ pub const PendingFrameQueue = struct {
         if (self.len < self.slots().len) return true;
         const gpa = self.allocator orelse return false;
         const h = gpa.create([capacity]PendingControlFrame) catch return false;
+        assert(self.heap == null);
+        assert(self.len == inline_capacity);
         @memcpy(h[0..self.len], self.inline_items[0..self.len]);
         self.heap = h;
         return true;
@@ -987,105 +875,83 @@ pub const PendingFrameQueue = struct {
         }
     }
 
+    /// The queued frame that `frame` merges into: the first of its kind, and
+    /// of its stream where it names one.
+    fn tryPushTarget(self: *PendingFrameQueue, frame: PendingControlFrame) ?*PendingControlFrame {
+        const tag = std.meta.activeTag(frame);
+        for (self.queued()) |*item| {
+            if (std.meta.activeTag(item.*) != tag) continue;
+            const same_stream = switch (frame) {
+                .max_stream_data => |new| item.max_stream_data.stream_id == new.stream_id,
+                .stream_data_blocked => |new| item.stream_data_blocked.stream_id == new.stream_id,
+                else => true,
+            };
+            if (same_stream) return item;
+        }
+        return null;
+    }
+
+    /// Fold `frame` into a queued frame of the same kind. False if none is
+    /// queued, or if its kind does not merge.
+    fn tryPushMerge(self: *PendingFrameQueue, frame: PendingControlFrame) bool {
+        const item = switch (frame) {
+            .ping,
+            .immediate_ack,
+            .path_response,
+            .max_data,
+            .max_stream_data,
+            .max_streams_bidi,
+            .max_streams_uni,
+            .data_blocked,
+            .stream_data_blocked,
+            .streams_blocked_bidi,
+            .streams_blocked_uni,
+            => self.tryPushTarget(frame) orelse return false,
+            else => return false,
+        };
+        switch (frame) {
+            .ping, .immediate_ack => {},
+            // Only the latest challenge is answered, so a flood of them
+            // takes one slot, not the queue; a validator whose challenge
+            // goes unanswered sends another (RFC 9000 §8.2.1).
+            .path_response => item.* = frame,
+            .max_data => |new| item.max_data = @max(item.max_data, new),
+            .max_stream_data => |new| {
+                item.max_stream_data.max = @max(item.max_stream_data.max, new.max);
+            },
+            .max_streams_bidi => |new| item.max_streams_bidi = @max(item.max_streams_bidi, new),
+            .max_streams_uni => |new| item.max_streams_uni = @max(item.max_streams_uni, new),
+            .data_blocked => |new| item.data_blocked = @max(item.data_blocked, new),
+            .stream_data_blocked => |new| {
+                item.stream_data_blocked.limit = @max(item.stream_data_blocked.limit, new.limit);
+            },
+            .streams_blocked_bidi => |new| {
+                item.streams_blocked_bidi = @max(item.streams_blocked_bidi, new);
+            },
+            .streams_blocked_uni => |new| {
+                item.streams_blocked_uni = @max(item.streams_blocked_uni, new);
+            },
+            else => unreachable, // the switch above returned for every other kind
+        }
+        return true;
+    }
+
     /// Queue `frame`, merging it into a queued frame of the same kind where
     /// one exists. False if it did not fit.
     pub fn tryPush(self: *PendingFrameQueue, frame: PendingControlFrame) bool {
-        const items = self.slots();
-        var i: u8 = 0;
-        while (i < self.len) : (i += 1) {
-            switch (frame) {
-                .ping => switch (items[i]) {
-                    .ping => return true,
-                    else => {},
-                },
-                .immediate_ack => switch (items[i]) {
-                    .immediate_ack => return true,
-                    else => {},
-                },
-                // Only the latest challenge is answered, so a flood of them
-                // takes one slot, not the queue; a validator whose challenge
-                // goes unanswered sends another (RFC 9000 §8.2.1).
-                .path_response => switch (items[i]) {
-                    .path_response => {
-                        items[i] = frame;
-                        return true;
-                    },
-                    else => {},
-                },
-                .max_data => |new_max| switch (items[i]) {
-                    .max_data => |old_max| {
-                        items[i] = .{ .max_data = @max(old_max, new_max) };
-                        return true;
-                    },
-                    else => {},
-                },
-                .max_stream_data => |new_msd| switch (items[i]) {
-                    .max_stream_data => |old_msd| if (old_msd.stream_id == new_msd.stream_id) {
-                        items[i] = .{ .max_stream_data = .{
-                            .stream_id = new_msd.stream_id,
-                            .max = @max(old_msd.max, new_msd.max),
-                        } };
-                        return true;
-                    },
-                    else => {},
-                },
-                .max_streams_bidi => |new_max| switch (items[i]) {
-                    .max_streams_bidi => |old_max| {
-                        items[i] = .{ .max_streams_bidi = @max(old_max, new_max) };
-                        return true;
-                    },
-                    else => {},
-                },
-                .max_streams_uni => |new_max| switch (items[i]) {
-                    .max_streams_uni => |old_max| {
-                        items[i] = .{ .max_streams_uni = @max(old_max, new_max) };
-                        return true;
-                    },
-                    else => {},
-                },
-                .data_blocked => |new_limit| switch (items[i]) {
-                    .data_blocked => |old_limit| {
-                        items[i] = .{ .data_blocked = @max(old_limit, new_limit) };
-                        return true;
-                    },
-                    else => {},
-                },
-                .stream_data_blocked => |new_sdb| switch (items[i]) {
-                    .stream_data_blocked => |old_sdb| if (old_sdb.stream_id == new_sdb.stream_id) {
-                        items[i] = .{ .stream_data_blocked = .{
-                            .stream_id = new_sdb.stream_id,
-                            .limit = @max(old_sdb.limit, new_sdb.limit),
-                        } };
-                        return true;
-                    },
-                    else => {},
-                },
-                .streams_blocked_bidi => |new_limit| switch (items[i]) {
-                    .streams_blocked_bidi => |old_limit| {
-                        items[i] = .{ .streams_blocked_bidi = @max(old_limit, new_limit) };
-                        return true;
-                    },
-                    else => {},
-                },
-                .streams_blocked_uni => |new_limit| switch (items[i]) {
-                    .streams_blocked_uni => |old_limit| {
-                        items[i] = .{ .streams_blocked_uni = @max(old_limit, new_limit) };
-                        return true;
-                    },
-                    else => {},
-                },
-                else => {},
-            }
-        }
+        assert(self.len <= self.slots().len);
+        if (self.tryPushMerge(frame)) return true;
         const is_close = frame == .connection_close;
         const cap = self.limit();
         if ((self.len < cap - 1 or (is_close and self.len < cap)) and self.ensureSlot()) {
+            assert(self.len < self.slots().len);
             self.slots()[self.len] = frame;
             self.len += 1;
             return true;
         }
         if (is_close) {
             // Nothing queued matters once we are closing.
+            assert(self.len > 0);
             self.slots()[self.len - 1] = frame;
             return true;
         }
@@ -1095,6 +961,7 @@ pub const PendingFrameQueue = struct {
     pub fn pop(self: *PendingFrameQueue) ?PendingControlFrame {
         if (self.len == 0) return null;
         const items = self.slots();
+        assert(self.len <= items.len);
         const item = items[0];
         self.len -= 1;
         // Shift remaining items

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const assert = std.debug.assert;
 const io = @import("../io_compat.zig");
 
 const quic_connection = @import("../quic/connection.zig");
@@ -288,6 +289,8 @@ pub const H3Connection = struct {
             self.headers_buf = try self.allocator.alloc(qpack.Header, MAX_HEADERS);
             self.headers_buf_owned = true;
         }
+        assert(self.qpack_scratch.len > 0);
+        assert(self.headers_buf.len > 0);
         return self.qpack_scratch;
     }
 
@@ -317,6 +320,7 @@ pub const H3Connection = struct {
         const cap = &self.local_settings.qpack_max_table_capacity;
         cap.* = @min(cap.*, qpack.DynamicTable.MAX_CAPACITY);
         self.qpack_capacity = @intCast(cap.*);
+        assert(self.qpack_capacity <= qpack.DynamicTable.MAX_CAPACITY);
         if (self.qpack_decoder) |d| d.setCapacity(self.qpack_capacity);
         // RFC 9114 4.2.2: tell the peer where decoding stops. Any section
         // within it fits the scratch.
@@ -394,6 +398,7 @@ pub const H3Connection = struct {
         all_headers[3] = .{ .name = ":authority", .value = authority };
         all_headers[4] = .{ .name = ":path", .value = path };
         const count = @min(extra_headers.len, 11);
+        assert(5 + count <= all_headers.len);
         for (0..count) |i| {
             all_headers[5 + i] = extra_headers[i];
         }
@@ -416,6 +421,7 @@ pub const H3Connection = struct {
         var all_headers: [16]qpack.Header = undefined;
         all_headers[0] = .{ .name = ":status", .value = status };
         const count = @min(extra_headers.len, 15);
+        assert(1 + count <= all_headers.len);
         for (0..count) |i| {
             all_headers[1 + i] = extra_headers[i];
         }
@@ -533,6 +539,7 @@ pub const H3Connection = struct {
         defer if (block_buf.ptr != &stack_buf) self.allocator.free(block_buf);
 
         const block_len = try self.qpack_encoder.encode(headers, block_buf);
+        assert(block_len <= block_buf.len);
         try writeFrameHeader(send, 0x01, block_len);
         try send.writeData(block_buf[0..block_len]);
     }
@@ -546,8 +553,10 @@ pub const H3Connection = struct {
     fn writeFrameHeader(send: *stream_mod.SendStream, frame_type: u64, len: usize) !void {
         var hdr_buf: [16]u8 = undefined;
         var fbs = io.fixedBufferStream(&hdr_buf);
+        // Two varints, 8 bytes each at most, always fit.
         packet.writeVarInt(&fbs, frame_type) catch unreachable;
         packet.writeVarInt(&fbs, len) catch unreachable;
+        assert(fbs.seek >= 2);
         try send.writeData(fbs.buffered());
     }
 
@@ -845,6 +854,8 @@ pub const H3Connection = struct {
         const rs: ?*stream_mod.ReceiveStream = if (self.quic_conn.streams.getStream(stream_id)) |s| &s.recv else null;
         self.consumeRequestBytes(rs, buf, n);
         const fp = self.frame_progress.getPtr(stream_id) orelse return;
+        assert(fp.* == .data);
+        assert(fp.data >= n);
         fp.data -= n;
         if (fp.data == 0) _ = self.frame_progress.remove(stream_id);
     }
@@ -870,6 +881,8 @@ pub const H3Connection = struct {
 
         const available = @min(pb.remaining, buf.len);
         if (available == 0) return 0;
+        assert(pb.offset <= stream_buf.items.len);
+        assert(pb.remaining <= stream_buf.items.len - pb.offset);
 
         @memcpy(buf[0..available], stream_buf.items[pb.offset..][0..available]);
 
@@ -1019,14 +1032,22 @@ pub const H3Connection = struct {
     /// it buffers is bounded by `MAX_CONTROL_FRAME` plus one QUIC chunk.
     fn pollControlStream(self: *H3Connection) !?H3Event {
         const ctrl_id = self.peer_control_stream_id orelse return null;
+        // Each pass consumes buffered bytes or pulls a chunk; ends when QUIC has none.
         while (true) {
             if (self.stream_bufs.getPtr(ctrl_id)) |buf| {
+                const len_before = buf.items.len;
                 if (self.frame_progress.getPtr(ctrl_id)) |fp| {
-                    if (self.skipBuffered(ctrl_id, fp, buf, null)) continue;
+                    if (self.skipBuffered(ctrl_id, fp, buf, null)) {
+                        assert(buf.items.len < len_before);
+                        continue;
+                    }
                 } else if (buf.items.len > 0) {
                     switch (try self.parseControlFrame(ctrl_id, buf)) {
                         .event => |ev| return ev,
-                        .progressed => continue,
+                        .progressed => {
+                            assert(buf.items.len < len_before);
+                            continue;
+                        },
                         .need_more => {},
                         .refused => unreachable, // request streams only
                     }
@@ -1079,10 +1100,19 @@ pub const H3Connection = struct {
                 return .progressed;
             },
         }
+        assert(hdr.length <= MAX_CONTROL_FRAME);
         const total = hdr.len + @as(usize, @intCast(hdr.length));
         if (buf.items.len < total) return .need_more;
 
-        const result = h3_frame.parse(buf.items[0..total]) catch |err| {
+        const parsed = try self.parseControlFrameDecode(buf.items[0..total]);
+        // Handled before the buffer is compacted: payload slices point into it.
+        defer h3_frame.consumeFromBuf(buf, total);
+        return self.parseControlFrameApply(parsed);
+    }
+
+    /// Parse one whole control frame, closing the connection if it is malformed.
+    fn parseControlFrameDecode(self: *H3Connection, bytes: []const u8) !h3_frame.H3Frame {
+        const result = h3_frame.parse(bytes) catch |err| {
             // RFC 9114 §7: malformed frames → H3_FRAME_ERROR
             if (err == error.MalformedSettings) {
                 self.closeWithError(.frame_error, "malformed SETTINGS");
@@ -1103,10 +1133,12 @@ pub const H3Connection = struct {
             }
             return err;
         };
-        // Handled before the buffer is compacted: payload slices point into it.
-        defer h3_frame.consumeFromBuf(buf, total);
+        assert(result.consumed == bytes.len);
+        return result.frame;
+    }
 
-        switch (result.frame) {
+    fn parseControlFrameApply(self: *H3Connection, parsed: h3_frame.H3Frame) !FrameStep {
+        switch (parsed) {
             .settings => |settings| {
                 if (self.peer_settings_received) {
                     // RFC 9114 §7.2.4: receiving a second SETTINGS frame
@@ -1192,80 +1224,94 @@ pub const H3Connection = struct {
             @reduce(.Or, c == @as(@Vector(V, u8), @splat('\n')));
     }
 
+    /// What a request's header section holds of the fields its validity turns on.
+    const RequestFields = struct {
+        method_count: u8 = 0,
+        scheme_count: u8 = 0,
+        path_count: u8 = 0,
+        authority_count: u8 = 0,
+        path_empty: bool = false,
+        has_status: bool = false,
+        is_connect: bool = false,
+        protocol_count: u8 = 0,
+        host: ?[]const u8 = null,
+        authority: []const u8 = "",
+        scheme_value: []const u8 = "",
+    };
+
     /// Validate request pseudo-headers per RFC 9114 §4.1.2, §4.3.
     fn validateRequestHeaders(headers: []const qpack.Header) bool {
         if (!fieldsValid(headers)) return false;
-        var method_count: u8 = 0;
-        var scheme_count: u8 = 0;
-        var path_count: u8 = 0;
-        var authority_count: u8 = 0;
-        var path_empty = false;
-        var has_status = false;
-        var pseudo_done = false;
-        var is_connect = false;
-        var protocol_count: u8 = 0;
-        var host: ?[]const u8 = null;
-        var authority: []const u8 = "";
-        var scheme_value: []const u8 = "";
+        const f = validateRequestHeadersScan(headers) orelse return false;
 
-        for (headers) |h| {
-            if (h.name.len > 0 and h.name[0] == ':') {
-                if (pseudo_done) return false; // pseudo after regular
-                if (std.mem.eql(u8, h.name, ":method")) {
-                    method_count += 1;
-                    is_connect = std.mem.eql(u8, h.value, "CONNECT");
-                } else if (std.mem.eql(u8, h.name, ":scheme")) {
-                    scheme_count += 1;
-                    scheme_value = h.value;
-                } else if (std.mem.eql(u8, h.name, ":path")) {
-                    path_count += 1;
-                    if (h.value.len == 0) path_empty = true;
-                } else if (std.mem.eql(u8, h.name, ":status")) {
-                    has_status = true;
-                } else if (std.mem.eql(u8, h.name, ":protocol")) {
-                    protocol_count += 1;
-                } else if (std.mem.eql(u8, h.name, ":authority")) {
-                    authority_count += 1;
-                    authority = h.value;
-                } else {
-                    return false; // unknown pseudo-header (RFC 9114 §4.1.1)
-                }
-            } else {
-                pseudo_done = true;
-                if (std.mem.eql(u8, h.name, "host")) {
-                    if (host != null) return false;
-                    host = h.value;
-                }
-                // te header: only "trailers" allowed
-                if (std.mem.eql(u8, h.name, "te") and !std.mem.eql(u8, h.value, "trailers")) {
-                    return false;
-                }
-            }
-        }
-
-        if (has_status) return false; // request must not have :status
-        if (method_count != 1) return false;
-        if (method_count > 1 or scheme_count > 1 or path_count > 1 or authority_count > 1 or protocol_count > 1) return false;
+        if (f.has_status) return false; // request must not have :status
+        if (f.method_count != 1) return false;
+        if (f.method_count > 1 or f.scheme_count > 1 or f.path_count > 1 or
+            f.authority_count > 1 or f.protocol_count > 1) return false;
         // RFC 9220 §3: :protocol belongs to extended CONNECT alone.
-        if (protocol_count == 1 and !is_connect) return false;
+        if (f.protocol_count == 1 and !f.is_connect) return false;
         // RFC 9114 §4.3.1: both present, they must agree.
-        if (authority_count == 1 and host != null and !std.mem.eql(u8, authority, host.?)) return false;
+        if (f.authority_count == 1 and f.host != null and
+            !std.mem.eql(u8, f.authority, f.host.?)) return false;
 
         // Plain CONNECT: no :scheme/:path required, :authority mandatory
         // Extended CONNECT (with :protocol): all pseudo-headers required
-        if (is_connect and protocol_count == 0) return authority_count == 1;
+        if (f.is_connect and f.protocol_count == 0) return f.authority_count == 1;
 
-        if (scheme_count != 1) return false;
-        if (path_count != 1) return false;
-        if (path_empty) return false;
+        if (f.scheme_count != 1) return false;
+        if (f.path_count != 1) return false;
+        if (f.path_empty) return false;
 
         // RFC 9114 §4.3.1: for http/https, a non-empty :authority or Host
-        if (std.mem.eql(u8, scheme_value, "http") or std.mem.eql(u8, scheme_value, "https")) {
-            const named = if (authority_count == 1) authority else host orelse "";
+        if (std.mem.eql(u8, f.scheme_value, "http") or std.mem.eql(u8, f.scheme_value, "https")) {
+            const named = if (f.authority_count == 1) f.authority else f.host orelse "";
             if (named.len == 0) return false;
         }
 
         return true;
+    }
+
+    /// Tally the fields; null where the order or a single field already
+    /// makes the request malformed.
+    fn validateRequestHeadersScan(headers: []const qpack.Header) ?RequestFields {
+        var f: RequestFields = .{};
+        var pseudo_done = false;
+
+        for (headers) |h| {
+            if (h.name.len > 0 and h.name[0] == ':') {
+                if (pseudo_done) return null; // pseudo after regular
+                if (std.mem.eql(u8, h.name, ":method")) {
+                    f.method_count += 1;
+                    f.is_connect = std.mem.eql(u8, h.value, "CONNECT");
+                } else if (std.mem.eql(u8, h.name, ":scheme")) {
+                    f.scheme_count += 1;
+                    f.scheme_value = h.value;
+                } else if (std.mem.eql(u8, h.name, ":path")) {
+                    f.path_count += 1;
+                    if (h.value.len == 0) f.path_empty = true;
+                } else if (std.mem.eql(u8, h.name, ":status")) {
+                    f.has_status = true;
+                } else if (std.mem.eql(u8, h.name, ":protocol")) {
+                    f.protocol_count += 1;
+                } else if (std.mem.eql(u8, h.name, ":authority")) {
+                    f.authority_count += 1;
+                    f.authority = h.value;
+                } else {
+                    return null; // unknown pseudo-header (RFC 9114 §4.1.1)
+                }
+            } else {
+                pseudo_done = true;
+                if (std.mem.eql(u8, h.name, "host")) {
+                    if (f.host != null) return null;
+                    f.host = h.value;
+                }
+                // te header: only "trailers" allowed
+                if (std.mem.eql(u8, h.name, "te") and !std.mem.eql(u8, h.value, "trailers")) {
+                    return null;
+                }
+            }
+        }
+        return f;
     }
 
     /// Validate response pseudo-headers per RFC 9114 §4.1, §4.3.
@@ -1304,8 +1350,10 @@ pub const H3Connection = struct {
         const cap = map.capacity();
         if (cap == 0) return null;
         const start: @TypeOf(cap) = @intCast(self.bidi_cursor % cap);
+        assert(start < cap);
         var it: @TypeOf(map.*).Iterator = .{ .hm = map, .index = start };
         var wrapped = false;
+        // One lap of the map at most: ends back at `start` after wrapping.
         while (true) {
             const entry = it.next() orelse {
                 if (wrapped or start == 0) break;
@@ -1314,6 +1362,7 @@ pub const H3Connection = struct {
                 continue;
             };
             const slot = it.index - 1;
+            assert(slot < cap);
             if (wrapped and slot >= start) break;
             if (try self.pollBidiStream(entry.key_ptr.*, entry.value_ptr.*)) |ev| {
                 // This stream may have more to say: start with it next time.
@@ -1374,19 +1423,28 @@ pub const H3Connection = struct {
     /// only credits what the application takes, holds the peer back instead.
     fn pollRequestStream(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream) !?H3Event {
         const rs = &stream.recv;
+        // Each pass consumes buffered bytes or pulls a chunk; ends when QUIC has none.
         while (true) {
             if (self.stream_bufs.getPtr(stream_id)) |buf| {
+                const len_before = buf.items.len;
                 if (self.frame_progress.getPtr(stream_id)) |fp| switch (fp.*) {
                     .data => |left| if (buf.items.len > 0) {
+                        assert(left > 0);
                         const n: usize = @intCast(@min(left, buf.items.len));
                         self.pending_body = .{ .stream_id = stream_id, .offset = 0, .remaining = n };
                         return .{ .data = .{ .stream_id = stream_id, .len = n } };
                     },
-                    .skip => if (self.skipBuffered(stream_id, fp, buf, rs)) continue,
+                    .skip => if (self.skipBuffered(stream_id, fp, buf, rs)) {
+                        assert(buf.items.len < len_before);
+                        continue;
+                    },
                 } else if (buf.items.len > 0) {
                     switch (try self.parseRequestFrame(stream_id, rs, buf)) {
                         .event => |ev| return ev,
-                        .progressed => continue,
+                        .progressed => {
+                            assert(buf.items.len < len_before);
+                            continue;
+                        },
                         .need_more => {},
                         .refused => return null,
                     }
@@ -1429,6 +1487,8 @@ pub const H3Connection = struct {
             self.closeWithError(.frame_unexpected, "HTTP/2 frame type on request stream");
             return error.H3FrameUnexpected;
         } orelse return .need_more;
+        assert(hdr.len >= 2);
+        assert(hdr.len <= buf.items.len);
         switch (h3_frame.H3FrameType.fromInt(hdr.frame_type) orelse .unknown) {
             // RFC 9114 §7.2.4: SETTINGS on bidi stream is H3_FRAME_UNEXPECTED
             .settings, .goaway, .cancel_push, .max_push_id, .priority_update => {
@@ -1481,6 +1541,8 @@ pub const H3Connection = struct {
         qpack_data: []const u8,
         frame_len: usize,
     ) !?H3Event {
+        assert(frame_len <= buf.items.len);
+        assert(qpack_data.len <= frame_len);
         const scratch = try self.qpackScratch();
         // Decoding stops at the size our SETTINGS gave the peer.
         const limit: usize = @intCast(@min(self.local_settings.max_field_section_size orelse scratch.len, scratch.len));
@@ -1498,11 +1560,24 @@ pub const H3Connection = struct {
         };
         // Decoded headers live in `scratch`, so the frame can go now.
         self.consumeRequestBytes(rs, buf, frame_len);
+        assert(hdr_count <= self.headers_buf.len);
         const hdrs = self.headers_buf[0..hdr_count];
 
         // Flush decoder instructions (header ack)
+        // Best effort: an ack that is not sent only keeps the peer's entries pinned.
         self.flushDecoderInstructions() catch {};
 
+        if (!try self.handleHeadersFrameAccept(stream_id, hdrs)) return null;
+        return self.handleHeadersFrameEvent(stream_id, hdrs);
+    }
+
+    /// Check a decoded section against where its message has got to, and
+    /// record it. False for trailers.
+    fn handleHeadersFrameAccept(
+        self: *H3Connection,
+        stream_id: u64,
+        hdrs: []const qpack.Header,
+    ) !bool {
         // RFC 9114 §4.1: one final header section, after any 1xx ones on a
         // response, then at most the trailers. A request has no 1xx.
         const phase = self.headers_received_streams.get(stream_id);
@@ -1516,7 +1591,7 @@ pub const H3Connection = struct {
                 return error.H3MessageError;
             }
             try self.headers_received_streams.put(stream_id, .trailers);
-            return null;
+            return false;
         }
 
         // RFC 9114 §4.1.2, §4.3: validate pseudo-headers
@@ -1537,7 +1612,16 @@ pub const H3Connection = struct {
             };
             if (declared) |n| try self.body_owed.put(self.allocator, stream_id, n);
         }
+        return true;
+    }
 
+    /// The event a message's leading header section surfaces as, applying
+    /// its priority on the way.
+    fn handleHeadersFrameEvent(
+        self: *H3Connection,
+        stream_id: u64,
+        hdrs: []const qpack.Header,
+    ) H3Event {
         // Check for Extended CONNECT (:method=CONNECT + :protocol)
         var method: ?[]const u8 = null;
         var proto: ?[]const u8 = null;
@@ -1592,6 +1676,7 @@ pub const H3Connection = struct {
         // RFC 9204 4.4.2: with nothing inserted there is nothing to release.
         if (self.qpack_decoder) |d| if (d.dynamic.insert_count > 0) {
             d.cancelStream(stream_id);
+            // Best effort: unsent, the peer's encoder only keeps those entries pinned.
             self.flushDecoderInstructions() catch {};
         };
 
@@ -1632,6 +1717,8 @@ pub const H3Connection = struct {
 
     /// Discard what is buffered of a skipped frame. True once it is gone.
     fn skipBuffered(self: *H3Connection, stream_id: u64, fp: *FrameProgress, buf: *std.ArrayList(u8), rs: ?*stream_mod.ReceiveStream) bool {
+        assert(fp.* == .skip);
+        assert(fp.skip > 0);
         const n: usize = @intCast(@min(fp.skip, buf.items.len));
         self.consumeRequestBytes(rs, buf, n);
         fp.skip -= n;

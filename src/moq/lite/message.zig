@@ -14,6 +14,8 @@ const testing = std.testing;
 const io = @import("../../io_compat.zig");
 const wire = @import("wire.zig");
 
+const assert = std.debug.assert;
+
 pub const Error = error{
     MalformedMessage,
     UnknownStreamType,
@@ -78,7 +80,10 @@ pub fn frame(data: []const u8) Error!?Framed {
     if (len > wire.MAX_MESSAGE_SIZE) return Error.MessageTooLarge;
     const size = std.math.cast(usize, len) orelse return Error.MessageTooLarge;
     const start = fbs.seek;
+    assert(start > 0);
+    assert(start <= data.len);
     if (data.len - start < size) return null;
+    assert(start + size <= data.len);
     return .{ .body = data[start..][0..size], .consumed = start + size };
 }
 
@@ -96,6 +101,7 @@ fn encode(writer: anytype, comptime body: anytype, value: anytype) !void {
     var buf: [SCRATCH]u8 = undefined;
     var fbs = io.fixedBufferStream(&buf);
     try body(&fbs, value);
+    assert(fbs.seek <= buf.len);
     try writeFramed(writer, buf[0..fbs.seek]);
 }
 
@@ -272,6 +278,7 @@ pub fn decodeAnnounceBroadcast(body: []const u8, hop_buf: *[MAX_HOPS]u64) !Annou
     const count = try wire.readVarInt(&fbs);
     if (count > MAX_HOPS) return Error.MalformedMessage;
     const n: usize = @intCast(count);
+    assert(n <= hop_buf.len);
     for (0..n) |i| hop_buf[i] = try wire.readVarInt(&fbs);
     return .{ .status = status, .suffix = suffix, .hops = hop_buf[0..n] };
 }
@@ -589,7 +596,10 @@ pub fn readFrame(data: []const u8) Error!?struct { frame: Frame, consumed: usize
     if (len_raw > wire.MAX_MESSAGE_SIZE) return Error.MessageTooLarge;
     const len = std.math.cast(usize, len_raw) orelse return Error.MessageTooLarge;
     const start = fbs.seek;
+    assert(start >= 2); // a delta and a length
+    assert(start <= data.len);
     if (data.len - start < len) return null;
+    assert(start + len <= data.len);
     return .{
         .frame = .{ .timestamp_delta = delta, .payload = data[start..][0..len] },
         .consumed = start + len,
@@ -619,6 +629,7 @@ pub fn decodeDatagram(data: []const u8) !Datagram {
     const id = try wire.readVarInt(&fbs);
     const seq = try wire.readVarInt(&fbs);
     const ts = try wire.readVarInt(&fbs);
+    assert(fbs.seek <= data.len);
     return .{
         .subscribe_id = id,
         .sequence = seq,

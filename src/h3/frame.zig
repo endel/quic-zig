@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 const io = @import("../io_compat.zig");
 const packet = @import("../quic/packet.zig");
 
@@ -222,6 +223,8 @@ pub fn parse(data: []const u8) !struct { frame: H3Frame, consumed: usize } {
     const length = packet.readVarInt(reader) catch return error.BufferTooShort;
 
     const header_size = fbs.seek;
+    assert(header_size >= 2);
+    assert(header_size <= data.len);
     const total_size = header_size + length;
 
     if (data.len < total_size) return error.BufferTooShort;
@@ -239,52 +242,17 @@ pub fn parse(data: []const u8) !struct { frame: H3Frame, consumed: usize } {
         };
     };
 
-    const frame: H3Frame = switch (frame_type) {
+    return .{
+        .frame = try parsePayload(frame_type, payload),
+        .consumed = total_size,
+    };
+}
+
+fn parsePayload(frame_type: H3FrameType, payload: []const u8) !H3Frame {
+    return switch (frame_type) {
         .data => .{ .data = payload },
         .headers => .{ .headers = payload },
-        .settings => blk: {
-            var settings = Settings{};
-            var sfbs = io.fixedBufferStream(payload);
-            const sreader = &sfbs;
-
-            while (sfbs.seek < payload.len) {
-                const id_raw = packet.readVarInt(sreader) catch break;
-                const value = packet.readVarInt(sreader) catch return error.MalformedSettings;
-
-                // RFC 9114 §7.2.4.1: reserved HTTP/2 settings MUST cause H3_SETTINGS_ERROR
-                if (isReservedH2SettingsId(id_raw)) {
-                    return error.H3SettingsError;
-                }
-
-                if (SettingsId.fromInt(id_raw)) |id| {
-                    switch (id) {
-                        .qpack_max_table_capacity => settings.qpack_max_table_capacity = value,
-                        .max_field_section_size => settings.max_field_section_size = value,
-                        .qpack_blocked_streams => settings.qpack_blocked_streams = value,
-                        .enable_connect_protocol => settings.enable_connect_protocol = (value != 0),
-                        .h3_datagram => settings.h3_datagram = (value != 0),
-                        .enable_webtransport => settings.enable_webtransport = (value != 0),
-                        .wt_enabled => {
-                            settings.wt_enabled = (value != 0);
-                            settings.enable_webtransport = settings.wt_enabled;
-                        },
-                        .webtransport_max_sessions, .wt_max_sessions_v13 => {
-                            settings.webtransport_max_sessions = value;
-                            if (id == .wt_max_sessions_v13) settings.wt_max_sessions_v13 = value;
-                            // Draft-13 §9.2: max_sessions > 0 IS the enablement signal
-                            // (SETTINGS_WT_ENABLED was removed). Mirror to the legacy
-                            // flag so existing call sites work regardless of draft.
-                            if (value > 0) settings.enable_webtransport = true;
-                        },
-                        .wt_initial_max_data => settings.wt_initial_max_data = value,
-                        .wt_initial_max_streams_bidi => settings.wt_initial_max_streams_bidi = value,
-                        .wt_initial_max_streams_uni => settings.wt_initial_max_streams_uni = value,
-                    }
-                }
-                // Unknown settings are ignored (RFC 9114 Section 7.2.4.1)
-            }
-            break :blk .{ .settings = settings };
-        },
+        .settings => .{ .settings = try parseSettings(payload) },
         .goaway => blk: {
             var gfbs = io.fixedBufferStream(payload);
             const greader = &gfbs;
@@ -345,11 +313,54 @@ pub fn parse(data: []const u8) !struct { frame: H3Frame, consumed: usize } {
         },
         .unknown => unreachable, // .unknown is only produced by the fromInt fallback above
     };
+}
 
-    return .{
-        .frame = frame,
-        .consumed = total_size,
-    };
+fn parseSettings(payload: []const u8) !Settings {
+    var settings = Settings{};
+    var sfbs = io.fixedBufferStream(payload);
+    const sreader = &sfbs;
+
+    while (sfbs.seek < payload.len) {
+        const seek_before = sfbs.seek;
+        const id_raw = packet.readVarInt(sreader) catch break;
+        const value = packet.readVarInt(sreader) catch return error.MalformedSettings;
+        assert(sfbs.seek > seek_before);
+
+        // RFC 9114 §7.2.4.1: reserved HTTP/2 settings MUST cause H3_SETTINGS_ERROR
+        if (isReservedH2SettingsId(id_raw)) {
+            return error.H3SettingsError;
+        }
+
+        if (SettingsId.fromInt(id_raw)) |id| parseSettingsApply(&settings, id, value);
+        // Unknown settings are ignored (RFC 9114 Section 7.2.4.1)
+    }
+    return settings;
+}
+
+fn parseSettingsApply(settings: *Settings, id: SettingsId, value: u64) void {
+    switch (id) {
+        .qpack_max_table_capacity => settings.qpack_max_table_capacity = value,
+        .max_field_section_size => settings.max_field_section_size = value,
+        .qpack_blocked_streams => settings.qpack_blocked_streams = value,
+        .enable_connect_protocol => settings.enable_connect_protocol = (value != 0),
+        .h3_datagram => settings.h3_datagram = (value != 0),
+        .enable_webtransport => settings.enable_webtransport = (value != 0),
+        .wt_enabled => {
+            settings.wt_enabled = (value != 0);
+            settings.enable_webtransport = settings.wt_enabled;
+        },
+        .webtransport_max_sessions, .wt_max_sessions_v13 => {
+            settings.webtransport_max_sessions = value;
+            if (id == .wt_max_sessions_v13) settings.wt_max_sessions_v13 = value;
+            // Draft-13 §9.2: max_sessions > 0 IS the enablement signal
+            // (SETTINGS_WT_ENABLED was removed). Mirror to the legacy
+            // flag so existing call sites work regardless of draft.
+            if (value > 0) settings.enable_webtransport = true;
+        },
+        .wt_initial_max_data => settings.wt_initial_max_data = value,
+        .wt_initial_max_streams_bidi => settings.wt_initial_max_streams_bidi = value,
+        .wt_initial_max_streams_uni => settings.wt_initial_max_streams_uni = value,
+    }
 }
 
 /// Write one HTTP/3 frame to a writer.
@@ -365,99 +376,10 @@ pub fn write(frame: H3Frame, writer: anytype) !void {
             try packet.writeVarInt(writer, payload.len);
             try writer.writeAll(payload);
         },
-        .settings => |s| {
-            // Serialize settings to a temp buffer to get length
-            var buf: [128]u8 = undefined;
-            var sfbs = io.fixedBufferStream(&buf);
-            const sw = &sfbs;
-
-            // Always write qpack settings (even if 0, to be explicit)
-            try packet.writeVarInt(sw, @backingInt(SettingsId.qpack_max_table_capacity));
-            try packet.writeVarInt(sw, s.qpack_max_table_capacity);
-
-            try packet.writeVarInt(sw, @backingInt(SettingsId.qpack_blocked_streams));
-            try packet.writeVarInt(sw, s.qpack_blocked_streams);
-
-            if (s.max_field_section_size) |max_size| {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.max_field_section_size));
-                try packet.writeVarInt(sw, max_size);
-            }
-
-            if (s.enable_connect_protocol) {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.enable_connect_protocol));
-                try packet.writeVarInt(sw, 1);
-            }
-
-            if (s.h3_datagram) {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.h3_datagram));
-                try packet.writeVarInt(sw, 1);
-            }
-
-            if (s.enable_webtransport) {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.enable_webtransport));
-                try packet.writeVarInt(sw, 1);
-                try packet.writeVarInt(sw, @backingInt(SettingsId.wt_enabled));
-                try packet.writeVarInt(sw, 1);
-            }
-            if (s.webtransport_max_sessions) |max_sessions| {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.webtransport_max_sessions));
-                try packet.writeVarInt(sw, max_sessions);
-            }
-            if (s.wt_max_sessions_v13) |max_sessions| {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.wt_max_sessions_v13));
-                try packet.writeVarInt(sw, max_sessions);
-            }
-            // draft-13 §9.2 per-session WT credits. Default 0 = peer refuses to
-            // open WT streams / send bytes. Required for Safari 26.4 bidi.
-            if (s.wt_initial_max_data) |n| {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_data));
-                try packet.writeVarInt(sw, n);
-            }
-            if (s.wt_initial_max_streams_bidi) |n| {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_streams_bidi));
-                try packet.writeVarInt(sw, n);
-            }
-            if (s.wt_initial_max_streams_uni) |n| {
-                try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_streams_uni));
-                try packet.writeVarInt(sw, n);
-            }
-
-            const settings_payload = sfbs.buffered();
-            try packet.writeVarInt(writer, 0x04);
-            try packet.writeVarInt(writer, settings_payload.len);
-            try writer.writeAll(settings_payload);
-        },
-        .goaway => |id| {
-            // Serialize id to get its varint length
-            var buf: [8]u8 = undefined;
-            var gfbs = io.fixedBufferStream(&buf);
-            try packet.writeVarInt(&gfbs, id);
-            const payload_len = gfbs.seek;
-
-            try packet.writeVarInt(writer, 0x07);
-            try packet.writeVarInt(writer, payload_len);
-            try packet.writeVarInt(writer, id);
-        },
-        .cancel_push => |id| {
-            var buf: [8]u8 = undefined;
-            var cfbs = io.fixedBufferStream(&buf);
-            try packet.writeVarInt(&cfbs, id);
-            const payload_len = cfbs.seek;
-
-            try packet.writeVarInt(writer, 0x03);
-            try packet.writeVarInt(writer, payload_len);
-            try packet.writeVarInt(writer, id);
-        },
-        .max_push_id => |id| {
-            var buf: [8]u8 = undefined;
-            var mfbs = io.fixedBufferStream(&buf);
-            try packet.writeVarInt(&mfbs, id);
-            const payload_len = mfbs.seek;
-
-            try packet.writeVarInt(writer, 0x0d);
-            try packet.writeVarInt(writer, payload_len);
-            try packet.writeVarInt(writer, id);
-        },
+        .settings => |s| try writeSettings(s, writer),
+        .goaway => |id| try writeVarIntFrame(writer, 0x07, id),
+        .cancel_push => |id| try writeVarIntFrame(writer, 0x03, id),
+        .max_push_id => |id| try writeVarIntFrame(writer, 0x0d, id),
         .push_promise => {},
         .priority_update => |pu| {
             // Compute payload length: varint(stream_id) + field_value bytes
@@ -495,6 +417,83 @@ pub fn write(frame: H3Frame, writer: anytype) !void {
     }
 }
 
+/// Type + length + one varint, the id serialized first to learn its length.
+fn writeVarIntFrame(writer: anytype, frame_type: u64, id: u64) !void {
+    var buf: [8]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    try packet.writeVarInt(&fbs, id);
+    const payload_len = fbs.seek;
+    assert(payload_len >= 1);
+    assert(payload_len <= buf.len);
+
+    try packet.writeVarInt(writer, frame_type);
+    try packet.writeVarInt(writer, payload_len);
+    try packet.writeVarInt(writer, id);
+}
+
+fn writeSettings(s: Settings, writer: anytype) !void {
+    // Serialize settings to a temp buffer to get length
+    var buf: [128]u8 = undefined;
+    var sfbs = io.fixedBufferStream(&buf);
+    const sw = &sfbs;
+
+    // Always write qpack settings (even if 0, to be explicit)
+    try packet.writeVarInt(sw, @backingInt(SettingsId.qpack_max_table_capacity));
+    try packet.writeVarInt(sw, s.qpack_max_table_capacity);
+
+    try packet.writeVarInt(sw, @backingInt(SettingsId.qpack_blocked_streams));
+    try packet.writeVarInt(sw, s.qpack_blocked_streams);
+
+    if (s.max_field_section_size) |max_size| {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.max_field_section_size));
+        try packet.writeVarInt(sw, max_size);
+    }
+
+    if (s.enable_connect_protocol) {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.enable_connect_protocol));
+        try packet.writeVarInt(sw, 1);
+    }
+
+    if (s.h3_datagram) {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.h3_datagram));
+        try packet.writeVarInt(sw, 1);
+    }
+
+    if (s.enable_webtransport) {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.enable_webtransport));
+        try packet.writeVarInt(sw, 1);
+        try packet.writeVarInt(sw, @backingInt(SettingsId.wt_enabled));
+        try packet.writeVarInt(sw, 1);
+    }
+    if (s.webtransport_max_sessions) |max_sessions| {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.webtransport_max_sessions));
+        try packet.writeVarInt(sw, max_sessions);
+    }
+    if (s.wt_max_sessions_v13) |max_sessions| {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.wt_max_sessions_v13));
+        try packet.writeVarInt(sw, max_sessions);
+    }
+    // draft-13 §9.2 per-session WT credits. Default 0 = peer refuses to
+    // open WT streams / send bytes. Required for Safari 26.4 bidi.
+    if (s.wt_initial_max_data) |n| {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_data));
+        try packet.writeVarInt(sw, n);
+    }
+    if (s.wt_initial_max_streams_bidi) |n| {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_streams_bidi));
+        try packet.writeVarInt(sw, n);
+    }
+    if (s.wt_initial_max_streams_uni) |n| {
+        try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_streams_uni));
+        try packet.writeVarInt(sw, n);
+    }
+
+    const settings_payload = sfbs.buffered();
+    try packet.writeVarInt(writer, 0x04);
+    try packet.writeVarInt(writer, settings_payload.len);
+    try writer.writeAll(settings_payload);
+}
+
 /// Type + length + one varint: the shape every §5.6 flow control capsule has.
 fn writeVarIntCapsule(writer: anytype, capsule: H3FrameType, value: u64) !void {
     try packet.writeVarInt(writer, @backingInt(capsule));
@@ -506,6 +505,7 @@ fn writeVarIntCapsule(writer: anytype, capsule: H3FrameType, value: u64) !void {
 /// Both the HTTP/3 request/control streams and the WebTransport capsule stream
 /// parse out of an ArrayList they then have to compact.
 pub fn consumeFromBuf(buf: *std.ArrayList(u8), n: usize) void {
+    assert(n <= buf.items.len);
     const remaining = buf.items.len - n;
     if (remaining > 0) @memmove(buf.items[0..remaining], buf.items[n..]);
     buf.items.len = remaining;

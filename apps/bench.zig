@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = std.posix;
+const assert = std.debug.assert;
 const net = @import("quic").sockaddr;
 
 pub const std_options: std.Options = .{ .log_level = .err };
@@ -48,10 +49,11 @@ fn recvAll(cs: *ConnState) void {
 }
 
 fn sendAll(cs: *ConnState) void {
-    var count: usize = 0;
+    var count: u32 = 0;
     while (count < 50) : (count += 1) {
         const n = cs.conn.send(&cs.out) catch break;
         if (n == 0) break;
+        // ECN marking is best effort.
         ecn_socket.setEcnMark(cs.sockfd, cs.conn.getEcnMark()) catch {};
         _ = sys.sendto(cs.sockfd, cs.out[0..n], 0, @ptrCast(&cs.remote_addr), cs.addr_size) catch break;
     }
@@ -62,9 +64,9 @@ fn timestamp() i64 {
 }
 
 fn doHandshake(cs: *ConnState) bool {
-    var iter: usize = 0;
+    var iter: u32 = 0;
     while (cs.conn.state != .connected and iter < 500) : (iter += 1) {
-        cs.conn.onTimeout() catch {};
+        cs.conn.onTimeout() catch {}; // a failed connection shows as no progress
         sendAll(cs);
         recvAll(cs);
         if (cs.conn.state == .connected) break;
@@ -77,7 +79,7 @@ fn flushPostHandshake(cs: *ConnState) void {
     sendAll(cs);
     sys.sleepNs(1 * std.time.ns_per_ms);
     recvAll(cs);
-    cs.conn.onTimeout() catch {};
+    cs.conn.onTimeout() catch {}; // a failed connection shows as no progress
     sendAll(cs);
     cs.remote_addr = cs.conn.peerAddress().*;
 }
@@ -119,7 +121,7 @@ fn doRequests(
         var spins: u32 = 0;
         while (spins < 5000) : (spins += 1) {
             recvAll(cs);
-            cs.conn.onTimeout() catch {};
+            cs.conn.onTimeout() catch {}; // a failed connection shows as no progress
             sendAll(cs);
 
             var got_event = false;
@@ -183,6 +185,7 @@ fn printResults(
     }
 
     if (latency_count > 0) {
+        assert(latency_count <= latencies.len);
         const lc = latency_count;
         std.mem.sort(i64, latencies[0..lc], {}, std.sort.asc(i64));
 
@@ -211,6 +214,162 @@ fn printResults(
     std.debug.print("═══════════════════════════════════════════\n", .{});
 }
 
+/// What the benchmark accumulates across connections.
+const BenchTotals = struct {
+    latencies: []i64,
+    latency_count: u32 = 0,
+    total_bytes: u64 = 0,
+    handshake_total_ns: i64 = 0,
+    handshakes_completed: u32 = 0,
+};
+
+const WarmupResult = union(enum) {
+    handshake_failed,
+    /// Null when the server sent no NewSessionTicket in time.
+    ticket: ?tls13.SessionTicket,
+};
+
+/// 0-RTT warmup: one throwaway connection to get a session ticket.
+fn runBenchWarmup(
+    alloc: std.mem.Allocator,
+    alpn: []const []const u8,
+    server_addr: net.Address,
+) !WarmupResult {
+    std.debug.print("  0-RTT warmup: establishing session...\n", .{});
+    const warmup_tls: tls13.TlsConfig = .{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = alpn,
+        .server_name = "localhost",
+        .skip_cert_verify = true,
+    };
+
+    const sockfd = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(sockfd);
+    const local_addr = try net.Address.parseIp4("127.0.0.1", 0);
+    try sys.bind(sockfd, &local_addr.any, local_addr.getOsSockLen());
+    ecn_socket.enableEcnRecv(sockfd) catch {}; // ECN is optional
+
+    var cs = ConnState{
+        .conn = try connection.connect(alloc, "localhost", .{}, warmup_tls, null),
+        .sockfd = sockfd,
+        .local_addr = local_addr,
+        .remote_addr = connection.sockaddrToStorage(&server_addr.any),
+        .addr_size = server_addr.getOsSockLen(),
+    };
+
+    if (!doHandshake(&cs)) {
+        std.debug.print("  0-RTT warmup: handshake failed!\n", .{});
+        return .handshake_failed;
+    }
+    flushPostHandshake(&cs);
+
+    // Wait for NewSessionTicket
+    var ticket_wait: u32 = 0;
+    while (cs.conn.session_ticket == null and ticket_wait < 50) : (ticket_wait += 1) {
+        sys.sleepNs(1 * std.time.ns_per_ms);
+        recvAll(&cs);
+        cs.conn.onTimeout() catch {}; // a dead connection shows as no ticket
+        sendAll(&cs);
+    }
+
+    var saved_ticket: ?tls13.SessionTicket = null;
+    if (cs.conn.session_ticket) |ticket| {
+        saved_ticket = ticket;
+        std.debug.print("  0-RTT warmup: got session ticket (lifetime={d}s)\n", .{ticket.lifetime});
+    } else {
+        std.debug.print("  0-RTT warmup: no session ticket received, falling back to 1-RTT\n", .{});
+    }
+
+    cs.conn.close(0, "warmup done");
+    sendAll(&cs);
+    sys.sleepNs(5 * std.time.ns_per_ms);
+    return .{ .ticket = saved_ticket };
+}
+
+fn runBenchRefreshTicket(cs: *ConnState, saved_ticket: *?tls13.SessionTicket) void {
+    var ticket_wait: u32 = 0;
+    while (cs.conn.session_ticket == null and ticket_wait < 20) : (ticket_wait += 1) {
+        sys.sleepNs(1 * std.time.ns_per_ms);
+        recvAll(cs);
+        cs.conn.onTimeout() catch {}; // a dead connection shows as no ticket
+        sendAll(cs);
+    }
+    if (cs.conn.session_ticket) |ticket| {
+        saved_ticket.* = ticket;
+    }
+}
+
+/// One measured connection: handshake, then `requests_per_conn` H3 requests.
+fn runBenchConnection(
+    alloc: std.mem.Allocator,
+    config: BenchConfig,
+    alpn: []const []const u8,
+    server_addr: net.Address,
+    conn_idx: u32,
+    saved_ticket: *?tls13.SessionTicket,
+    totals: *BenchTotals,
+) !void {
+    const sockfd = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(sockfd);
+    const local_addr = try net.Address.parseIp4("127.0.0.1", 0);
+    try sys.bind(sockfd, &local_addr.any, local_addr.getOsSockLen());
+    ecn_socket.enableEcnRecv(sockfd) catch {}; // ECN is optional
+
+    const tls_config: tls13.TlsConfig = .{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = alpn,
+        .server_name = "localhost",
+        .skip_cert_verify = true,
+        .session_ticket = if (saved_ticket.*) |*t| t else null,
+    };
+
+    var cs = ConnState{
+        .conn = try connection.connect(alloc, "localhost", .{}, tls_config, null),
+        .sockfd = sockfd,
+        .local_addr = local_addr,
+        .remote_addr = connection.sockaddrToStorage(&server_addr.any),
+        .addr_size = server_addr.getOsSockLen(),
+        .handshake_start = timestamp(),
+    };
+
+    if (!doHandshake(&cs)) {
+        std.debug.print("  connection {d}: handshake failed\n", .{conn_idx});
+        return;
+    }
+
+    cs.handshake_end = timestamp();
+    totals.handshake_total_ns += cs.handshake_end - cs.handshake_start;
+    totals.handshakes_completed += 1;
+    flushPostHandshake(&cs);
+
+    // Refresh session ticket from this connection
+    if (config.zerortt) runBenchRefreshTicket(&cs, saved_ticket);
+
+    // === H3 requests ===
+    var h3_conn = h3.H3Connection.init(alloc, &cs.conn, false);
+    defer h3_conn.deinit();
+    h3_conn.initConnection() catch return;
+    sendAll(&cs);
+    sys.sleepNs(1 * std.time.ns_per_ms);
+    recvAll(&cs);
+    cs.conn.onTimeout() catch {}; // doRequests stops on a closed connection
+    sendAll(&cs);
+
+    doRequests(
+        &cs,
+        &h3_conn,
+        config.requests_per_conn,
+        totals.latencies,
+        &totals.latency_count,
+        &totals.total_bytes,
+    );
+
+    cs.conn.close(0, "bench done");
+    sendAll(&cs);
+}
+
 fn runBench(alloc: std.mem.Allocator, config: BenchConfig) !void {
     const server_addr = try net.Address.parseIp4("127.0.0.1", config.port);
 
@@ -219,62 +378,14 @@ fn runBench(alloc: std.mem.Allocator, config: BenchConfig) !void {
 
     var saved_ticket: ?tls13.SessionTicket = null;
     const total_requests = config.num_connections * config.requests_per_conn;
-    const all_latencies = try alloc.alloc(i64, total_requests);
-    var latency_count: u32 = 0;
-    var total_bytes: u64 = 0;
-    var handshake_total_ns: i64 = 0;
-    var handshakes_completed: u32 = 0;
+    var totals: BenchTotals = .{ .latencies = try alloc.alloc(i64, total_requests) };
 
     // === 0-RTT warmup: get a session ticket ===
     if (config.zerortt) {
-        std.debug.print("  0-RTT warmup: establishing session...\n", .{});
-        const warmup_tls: tls13.TlsConfig = .{
-            .cert_chain_der = &.{},
-            .private_key_bytes = &.{},
-            .alpn = alpn,
-            .server_name = "localhost",
-            .skip_cert_verify = true,
-        };
-
-        const sockfd = try sys.udpSocket(posix.AF.INET, .{});
-        defer sys.close(sockfd);
-        const local_addr = try net.Address.parseIp4("127.0.0.1", 0);
-        try sys.bind(sockfd, &local_addr.any, local_addr.getOsSockLen());
-        ecn_socket.enableEcnRecv(sockfd) catch {};
-
-        var cs = ConnState{
-            .conn = try connection.connect(alloc, "localhost", .{}, warmup_tls, null),
-            .sockfd = sockfd,
-            .local_addr = local_addr,
-            .remote_addr = connection.sockaddrToStorage(&server_addr.any),
-            .addr_size = server_addr.getOsSockLen(),
-        };
-
-        if (!doHandshake(&cs)) {
-            std.debug.print("  0-RTT warmup: handshake failed!\n", .{});
-            return;
+        switch (try runBenchWarmup(alloc, alpn, server_addr)) {
+            .handshake_failed => return,
+            .ticket => |ticket| saved_ticket = ticket,
         }
-        flushPostHandshake(&cs);
-
-        // Wait for NewSessionTicket
-        var ticket_wait: usize = 0;
-        while (cs.conn.session_ticket == null and ticket_wait < 50) : (ticket_wait += 1) {
-            sys.sleepNs(1 * std.time.ns_per_ms);
-            recvAll(&cs);
-            cs.conn.onTimeout() catch {};
-            sendAll(&cs);
-        }
-
-        if (cs.conn.session_ticket) |ticket| {
-            saved_ticket = ticket;
-            std.debug.print("  0-RTT warmup: got session ticket (lifetime={d}s)\n", .{ticket.lifetime});
-        } else {
-            std.debug.print("  0-RTT warmup: no session ticket received, falling back to 1-RTT\n", .{});
-        }
-
-        cs.conn.close(0, "warmup done");
-        sendAll(&cs);
-        sys.sleepNs(5 * std.time.ns_per_ms);
     }
 
     // === Main benchmark ===
@@ -282,80 +393,21 @@ fn runBench(alloc: std.mem.Allocator, config: BenchConfig) !void {
 
     var conn_idx: u32 = 0;
     while (conn_idx < config.num_connections) : (conn_idx += 1) {
-        const sockfd = try sys.udpSocket(posix.AF.INET, .{});
-        defer sys.close(sockfd);
-        const local_addr = try net.Address.parseIp4("127.0.0.1", 0);
-        try sys.bind(sockfd, &local_addr.any, local_addr.getOsSockLen());
-        ecn_socket.enableEcnRecv(sockfd) catch {};
-
-        const tls_config: tls13.TlsConfig = .{
-            .cert_chain_der = &.{},
-            .private_key_bytes = &.{},
-            .alpn = alpn,
-            .server_name = "localhost",
-            .skip_cert_verify = true,
-            .session_ticket = if (saved_ticket) |*t| t else null,
-        };
-
-        var cs = ConnState{
-            .conn = try connection.connect(alloc, "localhost", .{}, tls_config, null),
-            .sockfd = sockfd,
-            .local_addr = local_addr,
-            .remote_addr = connection.sockaddrToStorage(&server_addr.any),
-            .addr_size = server_addr.getOsSockLen(),
-            .handshake_start = timestamp(),
-        };
-
-        if (!doHandshake(&cs)) {
-            std.debug.print("  connection {d}: handshake failed\n", .{conn_idx});
-            continue;
-        }
-
-        cs.handshake_end = timestamp();
-        handshake_total_ns += cs.handshake_end - cs.handshake_start;
-        handshakes_completed += 1;
-        flushPostHandshake(&cs);
-
-        // Refresh session ticket from this connection
-        if (config.zerortt) {
-            var ticket_wait: usize = 0;
-            while (cs.conn.session_ticket == null and ticket_wait < 20) : (ticket_wait += 1) {
-                sys.sleepNs(1 * std.time.ns_per_ms);
-                recvAll(&cs);
-                cs.conn.onTimeout() catch {};
-                sendAll(&cs);
-            }
-            if (cs.conn.session_ticket) |ticket| {
-                saved_ticket = ticket;
-            }
-        }
-
-        // === H3 requests ===
-        var h3_conn = h3.H3Connection.init(alloc, &cs.conn, false);
-        defer h3_conn.deinit();
-        h3_conn.initConnection() catch continue;
-        sendAll(&cs);
-        sys.sleepNs(1 * std.time.ns_per_ms);
-        recvAll(&cs);
-        cs.conn.onTimeout() catch {};
-        sendAll(&cs);
-
-        doRequests(&cs, &h3_conn, config.requests_per_conn, all_latencies, &latency_count, &total_bytes);
-
-        cs.conn.close(0, "bench done");
-        sendAll(&cs);
+        try runBenchConnection(alloc, config, alpn, server_addr, conn_idx, &saved_ticket, &totals);
     }
 
     const bench_end = timestamp();
+    assert(totals.latency_count <= total_requests);
+    assert(totals.handshakes_completed <= config.num_connections);
     const mode = if (config.zerortt) "0-RTT resumption" else "1-RTT full handshake";
     printResults(
         mode,
         config,
-        all_latencies,
-        latency_count,
-        total_bytes,
-        handshake_total_ns,
-        handshakes_completed,
+        totals.latencies,
+        totals.latency_count,
+        totals.total_bytes,
+        totals.handshake_total_ns,
+        totals.handshakes_completed,
         bench_end - bench_start,
     );
 }

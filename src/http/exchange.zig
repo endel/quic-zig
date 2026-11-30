@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const posix = std.posix;
+const assert = std.debug.assert;
 const Mailbox = @import("../mailbox.zig").Mailbox;
 
 pub const Header = @import("../h3/qpack.zig").Header;
@@ -99,6 +100,7 @@ pub const Exchange = struct {
         if (self.answer != .none) return error.Closed;
         const no_body = status < 200 or status == 204 or status == 304;
         const framing: Framing = if (no_body) .none else if (content_length) |n| .{ .length = n } else .unknown;
+        if (no_body) assert(framing == .none);
         self.answer = if (no_body or self.head_only) .bodiless else .body;
         self.vtable.head(self.impl, status, headers, framing) catch {
             self.abort();
@@ -114,6 +116,8 @@ pub const Exchange = struct {
             .bodiless => return,
             .body => if (data.len == 0) return,
         }
+        assert(self.answer == .body);
+        assert(data.len > 0);
         self.vtable.body(self.impl, data) catch {
             self.abort();
             return error.Closed;
@@ -127,6 +131,7 @@ pub const Exchange = struct {
             .none => self.sendHead(204, &.{}, null) catch return,
             .bodiless, .body => {},
         }
+        assert(self.answer == .bodiless or self.answer == .body);
         self.answer = .done;
         self.vtable.end(self.impl);
     }
@@ -179,6 +184,7 @@ pub const BodyWindow = struct {
     /// second over it, at least a byte. If so the next window begins.
     pub fn keptUp(self: *BodyWindow, now_ms: i64, min_rate: u32, window_ms: u32) bool {
         const floor = @max(@as(u64, min_rate) * window_ms / 1000, 1);
+        assert(self.got >= self.mark);
         if (self.got - self.mark < floor) return false;
         self.mark = self.got;
         self.ends_ms = now_ms + window_ms;

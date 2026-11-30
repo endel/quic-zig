@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -95,6 +96,7 @@ pub const RangeSet = struct {
             }
         }
 
+        assert(insert_idx <= items.len);
         // Check if we can extend an existing range or need to insert new
         var merge_start = insert_idx;
         var merge_end = insert_idx; // exclusive
@@ -119,6 +121,10 @@ pub const RangeSet = struct {
             }
         }
 
+        assert(new_start <= start);
+        assert(new_end >= end);
+        assert(merge_end <= items.len);
+
         // Replace merged ranges with the new combined range
         if (merge_start < merge_end) {
             items[merge_start] = .{ .start = new_start, .end = new_end };
@@ -131,7 +137,26 @@ pub const RangeSet = struct {
             }
         } else {
             // Insert new range at the right position
+            assert(merge_start == insert_idx);
             try self.ranges.insert(self.allocator, insert_idx, .{ .start = new_start, .end = new_end });
+        }
+        self.assertSeparated(merge_start);
+    }
+
+    /// The range at `i` is well formed, and a gap of at least one value
+    /// separates it from each neighbour: the set's invariant, checked where
+    /// `addRange` touched it.
+    fn assertSeparated(self: *const RangeSet, i: usize) void {
+        const items = self.ranges.items;
+        assert(i < items.len);
+        assert(items[i].start <= items[i].end);
+        if (i > 0) {
+            assert(items[i - 1].start > items[i].end);
+            assert(items[i - 1].start - items[i].end > 1);
+        }
+        if (i + 1 < items.len) {
+            assert(items[i].start > items[i + 1].end);
+            assert(items[i].start - items[i + 1].end > 1);
         }
     }
 
@@ -159,9 +184,12 @@ pub const RangeSet = struct {
             }
         }
 
+        assert(new_len <= items.len);
         if (new_len < items.len) {
             self.ranges.shrinkRetainingCapacity(new_len);
         }
+        const kept = self.ranges.items;
+        if (kept.len > 0) assert(kept[kept.len - 1].start >= val);
     }
 
     /// Get ranges as a slice (descending order - largest first).

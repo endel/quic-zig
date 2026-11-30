@@ -19,6 +19,8 @@ const testing = std.testing;
 const io = @import("../../io_compat.zig");
 const quic_varint = @import("../../quic/packet.zig");
 
+const assert = std.debug.assert;
+
 pub const readVarInt = quic_varint.readVarInt;
 pub const writeVarInt = quic_varint.writeVarInt;
 pub const varIntLength = quic_varint.varIntLength;
@@ -38,6 +40,11 @@ pub const MAX_VARINT: u64 = (1 << 62) - 1;
 /// §7.1: a control message may not exceed 64 MiB.
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
+comptime {
+    assert(MAX_VARINT == std.math.maxInt(u62));
+    assert(MAX_MESSAGE_SIZE <= MAX_VARINT); // a length prefix can always say it
+}
+
 // --- zigzag ---------------------------------------------------------------
 
 pub fn zigzagEncode(v: i64) u64 {
@@ -48,6 +55,14 @@ pub fn zigzagDecode(v: u64) i64 {
     const shifted: i64 = @bitCast(v >> 1);
     const sign: i64 = -@as(i64, @intCast(v & 1));
     return shifted ^ sign;
+}
+
+comptime {
+    assert(zigzagEncode(0) == 0);
+    assert(zigzagEncode(-1) == 1);
+    assert(zigzagEncode(1) == 2);
+    assert(zigzagDecode(zigzagEncode(std.math.minInt(i64))) == std.math.minInt(i64));
+    assert(zigzagDecode(zigzagEncode(std.math.maxInt(i64))) == std.math.maxInt(i64));
 }
 
 pub fn writeZigzag(writer: anytype, v: i64) !void {
@@ -69,9 +84,11 @@ pub fn writeBytes(writer: anytype, bytes: []const u8) !void {
 pub fn readBytesZc(fbs: *io.FixedBufferStream([]const u8)) ![]const u8 {
     // Compare by subtraction: a hostile 64-bit length wraps `seek + len`.
     const len = std.math.cast(usize, try readVarInt(fbs)) orelse return Error.BufferTooShort;
+    assert(fbs.seek <= fbs.buffer.len);
     if (len > fbs.buffer.len - fbs.seek) return Error.BufferTooShort;
     const slice = fbs.buffer[fbs.seek..][0..len];
     fbs.seek += len;
+    assert(fbs.seek <= fbs.buffer.len);
     return slice;
 }
 
@@ -95,6 +112,7 @@ pub fn writeOptionalGroup(writer: anytype, group: ?u64) !void {
 
 pub fn readOptionalGroup(reader: anytype) !?u64 {
     const raw = try readVarInt(reader);
+    assert(raw <= MAX_VARINT);
     return if (raw == 0) null else raw - 1;
 }
 
@@ -124,6 +142,9 @@ pub fn normalizePath(path: []const u8, out: []u8) ![]const u8 {
         @memcpy(out[n..][0..part.len], part);
         n += part.len;
     }
+    assert(parts <= MAX_PATH_PARTS);
+    assert(n <= out.len);
+    assert(n <= path.len); // trimming and collapsing only shorten
     return out[0..n];
 }
 
@@ -140,6 +161,8 @@ pub fn stripPathPrefix(path: []const u8, prefix: []const u8) ?[]const u8 {
     if (!hasPathPrefix(path, prefix)) return null;
     if (prefix.len == 0) return path;
     if (path.len == prefix.len) return path[path.len..];
+    assert(path.len > prefix.len);
+    assert(path[prefix.len] == '/');
     return path[prefix.len + 1 ..];
 }
 
@@ -161,6 +184,7 @@ pub fn joinPath(prefix: []const u8, suffix: []const u8, out: []u8) ![]const u8 {
     @memcpy(out[0..prefix.len], prefix);
     out[prefix.len] = '/';
     @memcpy(out[prefix.len + 1 ..][0..suffix.len], suffix);
+    assert(total <= out.len);
     return out[0..total];
 }
 

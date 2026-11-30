@@ -6,6 +6,7 @@
 const std = @import("std");
 const xev = @import("xev_backend.zig").xev;
 const sys = @import("sys.zig");
+const assert = std.debug.assert;
 
 pub const Mailbox = struct {
     loop: ?*xev.Loop = null,
@@ -29,7 +30,10 @@ pub const Mailbox = struct {
     /// On the loop's thread: a post will come, from any thread.
     pub fn expect(self: *Mailbox) void {
         _ = self.owed.fetchAdd(1, .monotonic);
-        if (self.watching) return;
+        if (self.watching) {
+            assert(self.loop != null);
+            return;
+        }
         const loop = self.loop orelse return; // not started: `deinit` runs it
         self.watching = true;
         self.wake.wait(loop, &self.wake_c, Mailbox, self, onWake);
@@ -38,21 +42,25 @@ pub const Mailbox = struct {
     /// On the loop's thread: an `expect` whose post won't come after all.
     pub fn forget(self: *Mailbox) void {
         // The last owed: wake the watch, so it sees nothing is and ends.
+        // Fails only with a wake already queued, which ends the watch as well.
         if (self.owed.fetchSub(1, .monotonic) == 1 and self.watching) self.wake.notify() catch {};
     }
 
     /// Any thread: `p.run` runs on the loop's thread, soon.
     pub fn post(self: *Mailbox, p: *Post) void {
         var head = self.posted.load(.monotonic);
+        // Lock-free push: goes round again only when another poster got in first.
         while (true) {
             p.next = head;
             head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse break;
         }
+        // Fails only with a wake already queued, and its drain takes this post too.
         self.wake.notify() catch {};
     }
 
     /// Once its loop has stopped: waits for what's owed, and runs it here.
     pub fn deinit(self: *Mailbox) void {
+        // No bound: a post that is owed carries work that must not be dropped.
         while (self.owed.load(.acquire) > 0) {
             if (!self.drain()) sys.sleepNs(std.time.ns_per_ms);
         }
@@ -61,14 +69,14 @@ pub const Mailbox = struct {
 
     /// Runs what came, oldest first; false when nothing had.
     fn drain(self: *Mailbox) bool {
-        var newest = self.posted.swap(null, .acquire) orelse return false;
+        var newest: ?*Post = self.posted.swap(null, .acquire) orelse return false;
         var oldest: ?*Post = null;
-        while (true) {
-            const next = newest.next;
-            newest.next = oldest;
-            oldest = newest;
-            newest = next orelse break;
+        while (newest) |p| {
+            newest = p.next;
+            p.next = oldest;
+            oldest = p;
         }
+        assert(oldest != null);
         while (oldest) |p| {
             oldest = p.next;
             _ = self.owed.fetchSub(1, .monotonic);
@@ -79,7 +87,7 @@ pub const Mailbox = struct {
 
     fn onWake(self_opt: ?*Mailbox, _: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
         const self = self_opt orelse return .disarm;
-        _ = r catch {};
+        _ = r catch {}; // a failed wait still drains: posts may be waiting
         _ = self.drain();
         if (self.owed.load(.acquire) > 0) return .rearm;
         self.watching = false;

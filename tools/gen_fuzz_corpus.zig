@@ -7,10 +7,7 @@ fn writeCorpus(dir: std.fs.Dir, name: []const u8, data: []const u8) void {
     dir.writeFile(.{ .sub_path = name, .data = data }) catch {};
 }
 
-pub fn main() !void {
-    var dir = try std.fs.cwd().openDir("fuzz/corpus", .{});
-    defer dir.close();
-
+fn writeVarIntSeeds(dir: std.fs.Dir) void {
     // VarInt encodings: 1-byte, 2-byte, 4-byte, 8-byte
     writeCorpus(dir, "varint_1byte", &.{0x25}); // 37
     writeCorpus(dir, "varint_2byte", &.{ 0x7b, 0xbd }); // 15293
@@ -18,7 +15,9 @@ pub fn main() !void {
     writeCorpus(dir, "varint_8byte", &.{ 0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c }); // big
     writeCorpus(dir, "varint_zero", &.{0x00});
     writeCorpus(dir, "varint_max_1byte", &.{0x3f}); // 63
+}
 
+fn writePacketSeeds(dir: std.fs.Dir) void {
     // QUIC Long Header (Initial packet)
     writeCorpus(dir, "long_header_initial", &.{
         0xc0, // Long header, Initial type
@@ -41,7 +40,9 @@ pub fn main() !void {
         0x00, // Packet number
         0x01, // PING frame
     });
+}
 
+fn writeFrameSeeds(dir: std.fs.Dir) void {
     // Frame seeds - one per type
     writeCorpus(dir, "frame_padding", &.{0x00}); // PADDING
     writeCorpus(dir, "frame_ping", &.{0x01}); // PING
@@ -68,7 +69,9 @@ pub fn main() !void {
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, // Stateless reset token
         0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
     });
+}
 
+fn writeTransportParamSeeds(dir: std.fs.Dir) void {
     // Transport parameters
     writeCorpus(dir, "tp_minimal", &.{
         0x04, 0x04, 0x80, 0x00, 0xff, 0xff, // initial_max_data = 65535
@@ -78,7 +81,9 @@ pub fn main() !void {
         0x00, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // original_dcid
         0x04, 0x04, 0x80, 0x00, 0xff, 0xff, // initial_max_data
     });
+}
 
+fn writeH3AndTextSeeds(dir: std.fs.Dir) void {
     // HTTP/3 frames
     writeCorpus(dir, "h3_data", &.{ 0x00, 0x05, 'h', 'e', 'l', 'l', 'o' }); // DATA
     writeCorpus(dir, "h3_headers", &.{ 0x01, 0x03, 0xc0, 0xc1, 0xd1 }); // HEADERS
@@ -104,6 +109,17 @@ pub fn main() !void {
     // PEM
     writeCorpus(dir, "pem_cert_header", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
     writeCorpus(dir, "pem_key_header", "-----BEGIN EC PRIVATE KEY-----\nMHQ=\n-----END EC PRIVATE KEY-----\n");
+}
+
+pub fn main() !void {
+    var dir = try std.fs.cwd().openDir("fuzz/corpus", .{});
+    defer dir.close();
+
+    writeVarIntSeeds(dir);
+    writePacketSeeds(dir);
+    writeFrameSeeds(dir);
+    writeTransportParamSeeds(dir);
+    writeH3AndTextSeeds(dir);
 
     std.debug.print("Generated seed corpus in fuzz/corpus/\n", .{});
 }

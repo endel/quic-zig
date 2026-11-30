@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const assert = std.debug.assert;
 const io = @import("../io_compat.zig");
 
 const packet_mod = @import("packet.zig");
@@ -175,6 +176,7 @@ pub const PacketPacker = struct {
     ) !bool {
         var any = false;
         // Zero-copy peek: read directly from the queue's buffer.
+        // Each pass takes one datagram off the queue or stops, so its length bounds the loop.
         while (dq.peekDataSkipExpired(now)) |dgram_data| {
             // DATAGRAM_WITH_LENGTH frame: type(1) + varint(len) + payload
             const varint_overhead: usize = if (dgram_data.len <= 63) 1 else 2;
@@ -196,6 +198,18 @@ pub const PacketPacker = struct {
         return any;
     }
 
+    /// What a datagram's packets draw their frames from.
+    const PacketSources = struct {
+        pkt_handler: *ack_handler.PacketHandler,
+        crypto_mgr: *crypto_stream.CryptoStreamManager,
+        streams: *stream_mod.StreamsMap,
+        pending_frames: *frame_mod.PendingFrameQueue,
+        datagram_queue: ?*conn_mod.DatagramQueue,
+        now: i64,
+        /// Congestion-limited: no stream or datagram data.
+        ack_only: bool,
+    };
+
     /// Pack a coalesced packet (Initial + 0-RTT + Handshake + 1-RTT).
     /// Returns the number of bytes written to out_buf.
     /// When ack_only is true, only ACK/CRYPTO/HANDSHAKE_DONE/control frames are packed (no stream/datagram data).
@@ -214,6 +228,15 @@ pub const PacketPacker = struct {
         datagram_queue: ?*conn_mod.DatagramQueue,
         ack_only: bool,
     ) !usize {
+        const src: PacketSources = .{
+            .pkt_handler = pkt_handler,
+            .crypto_mgr = crypto_mgr,
+            .streams = streams,
+            .pending_frames = pending_frames,
+            .datagram_queue = datagram_queue,
+            .now = now,
+            .ack_only = ack_only,
+        };
         var offset: usize = 0;
 
         // Try packing Initial packet
@@ -223,23 +246,9 @@ pub const PacketPacker = struct {
         // for a coalesced Handshake packet (which carries the ACK the server needs to
         // lift the amplification limit). The Handshake portion provides the padding.
         // Server: don't pad the Initial here — pad the Handshake portion below.
-        if (initial_seal != null) {
+        if (initial_seal) |s| {
             const pad_target: usize = if (!self.is_server and handshake_seal == null) MIN_INITIAL_PACKET_SIZE else 0;
-            const initial_len = try self.packSinglePacket(
-                out_buf[offset..],
-                .initial,
-                pkt_handler,
-                crypto_mgr,
-                streams,
-                pending_frames,
-                initial_seal.?,
-                now,
-                pad_target,
-                null,
-                false,
-                ack_only,
-            );
-            offset += initial_len;
+            offset += try self.packSinglePacket(out_buf[offset..], &src, .initial, s, pad_target);
         }
 
         // Try packing 0-RTT packet (Long Header, type 0x10)
@@ -249,21 +258,8 @@ pub const PacketPacker = struct {
                 MIN_INITIAL_PACKET_SIZE -| offset
             else
                 0;
-            const early_len = try self.packSinglePacket(
-                out_buf[offset..],
-                .application,
-                pkt_handler,
-                crypto_mgr,
-                streams,
-                pending_frames,
-                early_seal.?,
-                now,
-                pad_target,
-                datagram_queue,
-                true, // zero_rtt = true
-                false,
-            );
-            offset += early_len;
+            const out = out_buf[offset..];
+            offset += try self.packSinglePacket(out, &src, .zero_rtt, early_seal.?, pad_target);
         }
 
         // Try packing Handshake packet
@@ -276,64 +272,104 @@ pub const PacketPacker = struct {
                 MIN_INITIAL_PACKET_SIZE // Standalone client Handshake: full pad
             else
                 0;
-            const hs_len = try self.packSinglePacket(
-                out_buf[offset..],
-                .handshake,
-                pkt_handler,
-                crypto_mgr,
-                streams,
-                pending_frames,
-                handshake_seal.?,
-                now,
-                hs_pad,
-                null,
-                false,
-                ack_only,
-            );
-            offset += hs_len;
+            const out = out_buf[offset..];
+            offset += try self.packSinglePacket(out, &src, .handshake, handshake_seal.?, hs_pad);
         }
 
         // Try packing 1-RTT packet
         if (app_seal != null and offset < out_buf.len) {
-            const app_len = try self.packSinglePacket(
-                out_buf[offset..],
-                .application,
-                pkt_handler,
-                crypto_mgr,
-                streams,
-                pending_frames,
-                app_seal.?,
-                now,
-                0,
-                datagram_queue,
-                false,
-                ack_only,
-            );
-            offset += app_len;
+            offset += try self.packSinglePacket(out_buf[offset..], &src, .one_rtt, app_seal.?, 0);
         }
-
+        assert(offset <= out_buf.len);
         return offset;
     }
 
-    /// Pack a single packet at the given encryption level.
+    /// One packet as `packSinglePacket` assembles it: where its plaintext
+    /// stands, and what loss recovery will record of it.
+    const PacketDraft = struct {
+        /// Over the plaintext: header, packet number, then frames.
+        fbs: io.FixedBufferStream([]u8),
+        level: ack_handler.EncLevel,
+        pkt_type: packet_mod.PacketType,
+        zero_rtt: bool,
+        ack_only: bool,
+        now: i64,
+        /// Frames end here at the latest; the output has room for the AEAD tag after it.
+        effective_max: usize,
+
+        pn: u64 = 0,
+        pn_buf: [MAX_PN_LEN]u8 = undefined,
+        pn_len: usize = 0,
+        pn_offset: usize = 0,
+        payload_start: usize = 0,
+        /// Where the payload length field is (long headers only).
+        length_offset: usize = 0,
+
+        ack_eliciting: bool = false,
+        has_crypto_data: bool = false,
+        has_handshake_done: bool = false,
+        has_datagram: bool = false,
+        /// Held in step 1, sent in step 7.
+        ack_behind_data: bool = false,
+        /// The largest_ack we send in this packet's ACK frame (for ACK-of-ACK pruning)
+        ack_largest_sent: ?u64 = null,
+
+        /// Control frames to repeat if this packet is lost (RFC 9000 13.3).
+        control_frames: [ack_handler.MAX_CONTROL_FRAMES_PER_PACKET]ack_handler.SentControlFrame = undefined,
+        control_frame_count: u8 = 0,
+
+        /// Stream frames, tracked for retransmission on loss.
+        stream_frame_infos: [ack_handler.MAX_STREAM_FRAMES_PER_PACKET]ack_handler.StreamFrameInfo = undefined,
+        stream_frame_info_count: u8 = 0,
+        /// `effective_max` for STREAM frames.
+        stream_max: usize = 0,
+        /// Connection-level flow control budget for this packet.
+        conn_budget: u64 = 0,
+    };
+
+    const ACK_DELAY_EXPONENT: u64 = 3;
+
+    /// RFC 9001 §5.4.2: The header protection sample starts 4 bytes after the PN offset.
+    /// We need pn_offset + 4 + SAMPLE_LEN(16) <= total packet length.
+    /// Equivalently: plaintext_payload >= 4 - pn_len (minimum to place the sample).
+    /// For safety, ensure at least 4 bytes of plaintext regardless of PN length.
+    const MIN_PLAINTEXT: usize = 4;
+
+    comptime {
+        assert(MIN_PLAINTEXT + AEAD_TAG_LEN >= MAX_PN_LEN + SAMPLE_LEN);
+        assert(ack_handler.MAX_CONTROL_FRAMES_PER_PACKET <= std.math.maxInt(u8));
+        assert(ack_handler.MAX_STREAM_FRAMES_PER_PACKET <= std.math.maxInt(u8));
+        assert(DEFAULT_MAX_PACKET_SIZE <= ABSOLUTE_MAX_PACKET_SIZE);
+        // A long header's Length is written as a 2-byte varint.
+        assert(MAX_PN_LEN + ABSOLUTE_MAX_PACKET_SIZE + AEAD_TAG_LEN <= 16383);
+    }
+
+    /// The packet number space a packet of `pkt_type` is sent in.
+    fn encLevel(pkt_type: packet_mod.PacketType) ack_handler.EncLevel {
+        return switch (pkt_type) {
+            .initial => .initial,
+            .handshake => .handshake,
+            .zero_rtt, .one_rtt => .application,
+            else => unreachable, // packCoalesced packs only these four
+        };
+    }
+
+    /// Pack a single packet of the given type.
     /// Returns the total packet size including header, encrypted payload, and AEAD tag.
-    /// When zero_rtt=true, packs a 0-RTT Long Header packet (type 0x10) with only STREAM/DATAGRAM frames.
-    /// When ack_only=true, skips stream and datagram frames (used when congestion-limited).
+    /// A .zero_rtt one is a 0-RTT Long Header packet (type 0x10) with only STREAM/DATAGRAM frames.
+    /// When src.ack_only=true, skips stream and datagram frames (used when congestion-limited).
     fn packSinglePacket(
         self: *PacketPacker,
         buf: []u8,
-        level: ack_handler.EncLevel,
-        pkt_handler: *ack_handler.PacketHandler,
-        crypto_mgr: *crypto_stream.CryptoStreamManager,
-        streams: *stream_mod.StreamsMap,
-        pending_frames: *frame_mod.PendingFrameQueue,
+        src: *const PacketSources,
+        pkt_type: packet_mod.PacketType,
         seal: *const crypto_mod.Seal,
-        now: i64,
         pad_target: usize, // 0 = no padding, >0 = target packet size for this packet
-        datagram_queue: ?*conn_mod.DatagramQueue,
-        zero_rtt: bool,
-        ack_only: bool,
     ) !usize {
+        const level = encLevel(pkt_type);
+        const zero_rtt = pkt_type == .zero_rtt;
+        const ack_only = src.ack_only;
+        if (zero_rtt) assert(!ack_only);
         if (buf.len < 64) return 0; // Not enough space
 
         // We build the packet in a temporary buffer, then encrypt into buf
@@ -343,39 +379,122 @@ pub const PacketPacker = struct {
         const imm_room: usize = if (window_left) |left| @intFromBool(left <= self.max_packet_size) else 0;
         // Account for output buffer size: encrypted output = fbs.seek + AEAD_TAG_LEN
         const effective_max = @min(self.max_packet_size, @min(tmp.len, buf.len -| AEAD_TAG_LEN)) - imm_room;
-        var fbs = io.fixedBufferStream(tmp[0 .. effective_max + imm_room]);
-        const writer = &fbs;
+        var d: PacketDraft = .{
+            .fbs = io.fixedBufferStream(tmp[0 .. effective_max + imm_room]),
+            .level = level,
+            .pkt_type = pkt_type,
+            .zero_rtt = zero_rtt,
+            .ack_only = ack_only,
+            .now = src.now,
+            .effective_max = effective_max,
+        };
+        try self.packSinglePacketHeader(&d, src.pkt_handler);
+        if (effective_max < d.payload_start + MIN_PLAINTEXT) {
+            src.pkt_handler.next_pn[@backingInt(level)] -= 1;
+            return 0;
+        }
+
+        try self.packSinglePacketFrames(&d, src);
+
+        // 8. IMMEDIATE_ACK when this packet leaves the window full: the
+        // peer's raised threshold would otherwise hold the ACK we wait on
+        // (draft-ietf-quic-ack-frequency 8.1.1, and 7 for PTO probes).
+        if (imm_room > 0 and d.ack_eliciting and d.fbs.seek + 1 + AEAD_TAG_LEN >= window_left.?) {
+            try d.fbs.writeByte(0x1f); // IMMEDIATE_ACK frame
+        }
+
+        if (!packSinglePacketPad(&d, pad_target)) {
+            src.pkt_handler.next_pn[@backingInt(level)] -= 1;
+            return 0; // Nothing to send
+        }
+        const total_packet_len = packSinglePacketSeal(&d, buf, seal);
+        try self.packSinglePacketRecord(&d, src.pkt_handler, total_packet_len);
+        return total_packet_len;
+    }
+
+    /// Collects the packet's frames, steps 1 to 7, in the order they go out.
+    fn packSinglePacketFrames(
+        self: *PacketPacker,
+        d: *PacketDraft,
+        src: *const PacketSources,
+    ) !void {
+        // 0-RTT packets only contain STREAM and DATAGRAM frames — skip ACK, CRYPTO, control
+        if (!d.zero_rtt) {
+            try packSinglePacketAck(d, src.pkt_handler);
+            try packSinglePacketCrypto(d, src.crypto_mgr);
+            if (d.level == .initial or d.level == .handshake) {
+                try packSinglePacketProbeOrClose(d, src.pending_frames);
+            }
+            if (d.level == .application) {
+                const handshake_done = self.send_handshake_done and !d.ack_only;
+                if (handshake_done) try self.packSinglePacketHandshakeDone(d);
+                try self.packSinglePacketControl(d, src.pending_frames);
+            }
+        }
+
+        // 5a. DATAGRAM frames ahead of streams, when asked: a backlogged
+        // stream would otherwise fill every packet before them.
+        const dgram_queue: ?*conn_mod.DatagramQueue = if (d.level == .application and !d.ack_only) src.datagram_queue else null;
+        if (dgram_queue) |dq| {
+            if (self.datagrams_first) d.has_datagram = try self.packDatagrams(dq, &d.fbs, d.payload_start, d.effective_max, d.zero_rtt, src.now);
+        }
+
+        // Without `send_due` no stream has anything to pack: skip the walk.
+        const send_due = if (src.streams.send_ledger) |l| l.send_due else true;
+        if (d.level == .application and !d.ack_only and send_due) {
+            try self.packSinglePacketStreams(d, src.streams);
+        }
+
+        // 6. DATAGRAM frames (RFC 9221) — subject to congestion control (RFC 9221 §5)
+        // Only pack datagrams when CC allows (i.e. not in ack_only mode).
+        if (dgram_queue) |dq| {
+            if (!self.datagrams_first and try self.packDatagrams(dq, &d.fbs, d.payload_start, d.effective_max, d.zero_rtt, src.now)) d.has_datagram = true;
+        }
+        if (d.has_datagram) d.ack_eliciting = true;
+
+        if (d.ack_behind_data and d.ack_eliciting) packSinglePacketHeldAck(d, src.pkt_handler);
+    }
+
+    /// The first byte of a short header and the DCID after it.
+    fn writeShortHeader(
+        self: *const PacketPacker,
+        writer: *io.FixedBufferStream([]u8),
+        pn_len: usize,
+    ) !void {
+        assert(pn_len >= 1);
+        assert(pn_len <= MAX_PN_LEN);
+        var first_byte: u8 = packet_mod.FIXED_BIT;
+        if (self.key_phase) first_byte |= packet_mod.KEY_PHASE_BIT;
+        if (self.spin_bit) first_byte |= packet_mod.PACKET_SPIN_BIT;
+        first_byte |= @as(u8, @intCast(pn_len - 1));
+        try writer.writeByte(first_byte);
+        try writer.writeAll(self.getDcid());
+    }
+
+    /// Takes the level's next packet number and writes the header through it.
+    fn packSinglePacketHeader(
+        self: *PacketPacker,
+        d: *PacketDraft,
+        pkt_handler: *ack_handler.PacketHandler,
+    ) !void {
+        assert(d.fbs.seek == 0);
+        const writer = &d.fbs;
 
         // Get packet number and encode it
-        const pn = pkt_handler.nextPacketNumber(level);
-        const largest_acked = pkt_handler.getLargestAcked(level);
-        var pn_buf: [4]u8 = undefined;
-        const pn_len = crypto_mod.encodePacketNumber(pn, largest_acked, &pn_buf);
+        d.pn = pkt_handler.nextPacketNumber(d.level);
+        const largest_acked = pkt_handler.getLargestAcked(d.level);
+        d.pn_len = crypto_mod.encodePacketNumber(d.pn, largest_acked, &d.pn_buf);
+        assert(d.pn_len >= 1);
+        assert(d.pn_len <= MAX_PN_LEN);
 
         // Write header
-        const header_start: usize = 0;
-        const pkt_type = if (zero_rtt)
-            packet_mod.PacketType.zero_rtt
-        else switch (level) {
-            .initial => packet_mod.PacketType.initial,
-            .handshake => packet_mod.PacketType.handshake,
-            .application => packet_mod.PacketType.one_rtt,
-        };
-
-        var length_offset: usize = 0; // where the payload length field is (long headers only)
-
-        if (pkt_type == .one_rtt) {
+        if (d.pkt_type == .one_rtt) {
             // Short header: 1 byte + DCID
-            var first_byte: u8 = packet_mod.FIXED_BIT;
-            if (self.key_phase) first_byte |= packet_mod.KEY_PHASE_BIT;
-            if (self.spin_bit) first_byte |= packet_mod.PACKET_SPIN_BIT;
-            first_byte |= @as(u8, @intCast(pn_len - 1));
-            try writer.writeByte(first_byte);
-            try writer.writeAll(self.getDcid());
+            try self.writeShortHeader(writer, d.pn_len);
         } else {
             // Long header
-            var first_byte: u8 = packet_mod.encodeLongHeaderTypeBits(pkt_type, self.version);
-            first_byte |= @as(u8, @intCast(pn_len - 1));
+            var first_byte: u8 = packet_mod.encodeLongHeaderTypeBits(d.pkt_type, self.version);
+            first_byte |= @as(u8, @intCast(d.pn_len - 1));
             try writer.writeByte(first_byte);
             try writer.writeInt(u32, self.version, .big);
 
@@ -385,7 +504,7 @@ pub const PacketPacker = struct {
             try writer.writeAll(self.getScid());
 
             // Token (Initial only)
-            if (pkt_type == .initial) {
+            if (d.pkt_type == .initial) {
                 if (self.initial_token) |token| {
                     try packet_mod.writeVarInt(writer, token.len);
                     try writer.writeAll(token);
@@ -395,404 +514,386 @@ pub const PacketPacker = struct {
             }
 
             // Payload length placeholder - use 2-byte varint (can hold up to 16383)
-            length_offset = fbs.seek;
+            d.length_offset = d.fbs.seek;
             try writer.writeInt(u16, 0, .big); // placeholder
         }
 
         // Write packet number
-        const pn_offset = fbs.seek;
-        try writer.writeAll(pn_buf[0..pn_len]);
+        d.pn_offset = d.fbs.seek;
+        try writer.writeAll(d.pn_buf[0..d.pn_len]);
 
         // Record where the plaintext payload starts
-        const payload_start = fbs.seek;
+        d.payload_start = d.fbs.seek;
+        assert(d.payload_start == d.pn_offset + d.pn_len);
+    }
 
-        // RFC 9001 §5.4.2: The header protection sample starts 4 bytes after the PN offset.
-        // We need pn_offset + 4 + SAMPLE_LEN(16) <= total packet length.
-        // Equivalently: plaintext_payload >= 4 - pn_len (minimum to place the sample).
-        // For safety, ensure at least 4 bytes of plaintext regardless of PN length.
-        const min_plaintext: usize = 4;
-        if (effective_max < payload_start + min_plaintext) {
-            pkt_handler.next_pn[@backingInt(level)] -= 1;
-            return 0;
+    /// 1. ACK frame, first when due.
+    /// Initial and Handshake are acknowledged at once (RFC 9000
+    /// 13.2.1). A 1-RTT ACK not yet due only rides behind other
+    /// frames: alone it would be a packet per packet received. Not in
+    /// ack_only mode, where ACK-only packets bypass congestion control
+    /// and forcing them can loop without draining bytes_in_flight.
+    fn packSinglePacketAck(d: *PacketDraft, pkt_handler: *ack_handler.PacketHandler) !void {
+        assert(!d.zero_rtt);
+        const level = d.level;
+        const ack_frame_opt: ?Frame = if (level != .application and !d.ack_only and pkt_handler.hasUnackedAckEliciting(level))
+            pkt_handler.getAckFrameForced(level, d.now, ACK_DELAY_EXPONENT)
+        else
+            pkt_handler.getAckFrame(level, d.now, ACK_DELAY_EXPONENT);
+        if (ack_frame_opt) |ack_frame| {
+            // Record the largest_ack for ACK-of-ACK pruning (RFC 9000 §13.2.4)
+            d.ack_largest_sent = largestAck(ack_frame);
+            try ack_frame.write(&d.fbs);
+        } else {
+            d.ack_behind_data = level == .application and !d.ack_only and pkt_handler.hasUnackedAckEliciting(level);
         }
+    }
 
-        // Collect frames
-        var ack_eliciting = false;
-        var has_crypto_data = false;
-        var has_handshake_done = false;
-
-        // Track the largest_ack we send in this packet's ACK frame (for ACK-of-ACK pruning)
-        var ack_largest_sent: ?u64 = null;
-
-        // Control frames to repeat if this packet is lost (RFC 9000 13.3).
-        var control_frames: [ack_handler.MAX_CONTROL_FRAMES_PER_PACKET]ack_handler.SentControlFrame = undefined;
-        var control_frame_count: u8 = 0;
-
-        const ack_delay_exp: u64 = 3;
-        // Held in step 1, sent in step 7.
-        var ack_behind_data = false;
-
-        // 0-RTT packets only contain STREAM and DATAGRAM frames — skip ACK, CRYPTO, control
-        if (!zero_rtt) {
-            // 1. ACK frame, first when due.
-            // Initial and Handshake are acknowledged at once (RFC 9000
-            // 13.2.1). A 1-RTT ACK not yet due only rides behind other
-            // frames: alone it would be a packet per packet received. Not in
-            // ack_only mode, where ACK-only packets bypass congestion control
-            // and forcing them can loop without draining bytes_in_flight.
-            const ack_frame_opt: ?Frame = if (level != .application and !ack_only and pkt_handler.hasUnackedAckEliciting(level))
-                pkt_handler.getAckFrameForced(level, now, ack_delay_exp)
-            else
-                pkt_handler.getAckFrame(level, now, ack_delay_exp);
-            if (ack_frame_opt) |ack_frame| {
-                // Record the largest_ack for ACK-of-ACK pruning (RFC 9000 §13.2.4)
-                ack_largest_sent = largestAck(ack_frame);
-                try ack_frame.write(writer);
-            } else {
-                ack_behind_data = level == .application and !ack_only and pkt_handler.hasUnackedAckEliciting(level);
+    /// 2. CRYPTO frames
+    fn packSinglePacketCrypto(
+        d: *PacketDraft,
+        crypto_mgr: *crypto_stream.CryptoStreamManager,
+    ) !void {
+        assert(!d.zero_rtt);
+        const crypto_level_idx: u8 = switch (d.level) {
+            .initial => 0,
+            .handshake => 2,
+            .application => 3,
+        };
+        const cs = crypto_mgr.getStream(crypto_level_idx);
+        const remaining_space = d.effective_max -| (d.fbs.seek + AEAD_TAG_LEN + 4);
+        // Checked first: past the handshake there is never any.
+        if (remaining_space > 0 and cs.hasData()) {
+            if (cs.popCryptoFrame(remaining_space)) |crypto_frame| {
+                try crypto_frame.write(&d.fbs);
+                d.ack_eliciting = true;
+                d.has_crypto_data = true;
             }
+        }
+    }
 
-            // 2. CRYPTO frames
-            const crypto_level_idx: u8 = switch (level) {
-                .initial => 0,
-                .handshake => 2,
-                .application => 3,
+    /// 2b. PING and CONNECTION_CLOSE for Initial/Handshake packets
+    /// PING: PTO probes need ack-eliciting frames (RFC 9002 §6.2.4)
+    /// CONNECTION_CLOSE: valid at all levels (RFC 9000 §10.2.3)
+    fn packSinglePacketProbeOrClose(
+        d: *PacketDraft,
+        pending_frames: *frame_mod.PendingFrameQueue,
+    ) !void {
+        assert(d.level != .application);
+        const writer = &d.fbs;
+        var remaining_pf = pending_frames.len;
+        while (remaining_pf > 0) : (remaining_pf -= 1) {
+            const pcf = pending_frames.pop() orelse break;
+            switch (pcf) {
+                .ping => {
+                    if (!d.ack_eliciting) {
+                        try writer.writeByte(0x01); // PING frame
+                        d.ack_eliciting = true;
+                    } else {
+                        pending_frames.requeue(pcf);
+                    }
+                },
+                .connection_close => {
+                    try pcf.write(writer);
+                    d.ack_eliciting = true;
+                    // Keep CONNECTION_CLOSE for higher encryption levels too
+                    // (RFC 9000 §10.2.3: send at all available levels)
+                    pending_frames.requeue(pcf);
+                },
+                else => {
+                    // Put it back — other control frames go in 1-RTT
+                    pending_frames.requeue(pcf);
+                },
+            }
+        }
+    }
+
+    /// 3. HANDSHAKE_DONE frame (server only, 1-RTT)
+    /// Sent once per trigger (initial handshake completion or PTO/loss re-arm).
+    /// Connection clears send_handshake_done after packing to prevent flooding
+    /// the CC window with HANDSHAKE_DONE-only packets in burst loops.
+    /// Skip when ack_only (congestion-limited).
+    fn packSinglePacketHandshakeDone(self: *PacketPacker, d: *PacketDraft) !void {
+        assert(self.send_handshake_done);
+        assert(d.level == .application);
+        assert(!d.ack_only);
+        try d.fbs.writeByte(0x1e); // HANDSHAKE_DONE frame type
+        d.has_handshake_done = true;
+        d.ack_eliciting = true;
+        self.send_handshake_done = false; // One-shot: PTO/loss will re-arm
+    }
+
+    /// 4. Pending control frames (only in 1-RTT)
+    /// PATH_CHALLENGE/PATH_RESPONSE may go out past the window while
+    /// `urgent_allowed`, and so may receiver credit: otherwise a small
+    /// control packet can fill cwnd and prevent MAX_DATA from unblocking
+    /// a peer that is already stuck at the connection window.
+    fn packSinglePacketControl(
+        self: *const PacketPacker,
+        d: *PacketDraft,
+        pending_frames: *frame_mod.PendingFrameQueue,
+    ) !void {
+        assert(d.level == .application);
+        var remaining = pending_frames.len;
+        while (remaining > 0) : (remaining -= 1) {
+            const pcf = pending_frames.pop() orelse break;
+            if (self.half_rtt and pcf != .connection_close) {
+                pending_frames.requeue(pcf);
+                continue;
+            }
+            const is_urgent_control = self.urgent_allowed and switch (pcf) {
+                .path_challenge, .path_response => true,
+                .max_data, .max_stream_data, .max_streams_bidi, .max_streams_uni => true,
+                else => false,
             };
-            const cs = crypto_mgr.getStream(crypto_level_idx);
-            const remaining_space = effective_max -| (fbs.seek + AEAD_TAG_LEN + 4);
-            // Checked first: past the handshake there is never any.
-            if (remaining_space > 0 and cs.hasData()) {
-                if (cs.popCryptoFrame(remaining_space)) |crypto_frame| {
-                    try crypto_frame.write(writer);
-                    ack_eliciting = true;
-                    has_crypto_data = true;
+            if (!is_urgent_control and d.ack_only) {
+                // Re-queue the rest when congestion-limited
+                pending_frames.requeue(pcf);
+                continue;
+            }
+            // A frame this packet cannot record, or has no room for,
+            // waits for the next one rather than going out untracked.
+            const record = ack_handler.SentControlFrame.from(pcf);
+            if (record != null and d.control_frame_count == d.control_frames.len) {
+                pending_frames.requeue(pcf);
+                continue;
+            }
+            var scratch: [256]u8 = undefined;
+            var scratch_fbs = io.fixedBufferStream(&scratch);
+            // Fails only on a value no varint holds: dropped, as it would never encode.
+            pcf.write(&scratch_fbs) catch continue;
+            const encoded = scratch_fbs.buffered();
+            if (d.fbs.seek + encoded.len + AEAD_TAG_LEN > d.effective_max) {
+                pending_frames.requeue(pcf);
+                continue;
+            }
+            try d.fbs.writeAll(encoded);
+            d.ack_eliciting = true;
+            if (record) |r| {
+                assert(d.control_frame_count < d.control_frames.len);
+                d.control_frames[d.control_frame_count] = r;
+                d.control_frame_count += 1;
+            }
+        }
+    }
+
+    /// 5. Stream frames (only in 1-RTT or 0-RTT, skip when ack_only)
+    fn packSinglePacketStreams(
+        self: *PacketPacker,
+        d: *PacketDraft,
+        streams: *stream_mod.StreamsMap,
+    ) !void {
+        assert(d.level == .application);
+        assert(!d.ack_only);
+        // Streams split anywhere, so they leave room for the held ACK.
+        d.stream_max = if (d.ack_behind_data) d.effective_max -| ACK_BEHIND_DATA_ROOM else d.effective_max;
+        d.conn_budget = if (self.conn_flow_ctrl) |cfc| cfc.sendWindowSize() else std.math.maxInt(u64);
+
+        // Bidirectional streams by RFC 9218 priority, and unidirectional
+        // ones likewise; whichever is more urgent goes first, requests
+        // on a tie. HTTP/3's control and QPACK streams (urgency 0) so
+        // lead the requests that depend on their SETTINGS.
+        var sched_buf: [stream_mod.StreamsMap.MAX_SCHEDULABLE]*stream_mod.Stream = undefined;
+        const sched_count = streams.getScheduledStreams(&sched_buf);
+        var uni_sched_buf: [stream_mod.StreamsMap.MAX_SCHEDULABLE]*stream_mod.SendStream = undefined;
+        const uni_sched_count = streams.getScheduledUniStreams(&uni_sched_buf);
+        const uni_first = uni_sched_count > 0 and
+            (sched_count == 0 or uni_sched_buf[0].urgency < sched_buf[0].send.urgency);
+        for ([_]bool{ uni_first, !uni_first }) |uni_pass| {
+            if (!uni_pass) {
+                for (sched_buf[0..sched_count]) |s| {
+                    if (try self.packSinglePacketStream(d, &s.send, streams, s) == .stop) break;
                 }
-            }
-
-            // 2b. PING and CONNECTION_CLOSE for Initial/Handshake packets
-            // PING: PTO probes need ack-eliciting frames (RFC 9002 §6.2.4)
-            // CONNECTION_CLOSE: valid at all levels (RFC 9000 §10.2.3)
-            if (level == .initial or level == .handshake) {
-                var remaining_pf = pending_frames.len;
-                while (remaining_pf > 0) : (remaining_pf -= 1) {
-                    const pcf = pending_frames.pop() orelse break;
-                    switch (pcf) {
-                        .ping => {
-                            if (!ack_eliciting) {
-                                try writer.writeByte(0x01); // PING frame
-                                ack_eliciting = true;
-                            } else {
-                                pending_frames.requeue(pcf);
-                            }
-                        },
-                        .connection_close => {
-                            try pcf.write(writer);
-                            ack_eliciting = true;
-                            // Keep CONNECTION_CLOSE for higher encryption levels too
-                            // (RFC 9000 §10.2.3: send at all available levels)
-                            pending_frames.requeue(pcf);
-                        },
-                        else => {
-                            // Put it back — other control frames go in 1-RTT
-                            pending_frames.requeue(pcf);
-                        },
-                    }
-                }
-            }
-
-            // 3. HANDSHAKE_DONE frame (server only, 1-RTT)
-            // Sent once per trigger (initial handshake completion or PTO/loss re-arm).
-            // Connection clears send_handshake_done after packing to prevent flooding
-            // the CC window with HANDSHAKE_DONE-only packets in burst loops.
-            // Skip when ack_only (congestion-limited).
-            if (level == .application and self.send_handshake_done and !ack_only) {
-                try writer.writeByte(0x1e); // HANDSHAKE_DONE frame type
-                has_handshake_done = true;
-                ack_eliciting = true;
-                self.send_handshake_done = false; // One-shot: PTO/loss will re-arm
-            }
-
-            // 4. Pending control frames (only in 1-RTT)
-            // PATH_CHALLENGE/PATH_RESPONSE may go out past the window while
-            // `urgent_allowed`, and so may receiver credit: otherwise a small
-            // control packet can fill cwnd and prevent MAX_DATA from unblocking
-            // a peer that is already stuck at the connection window.
-            if (level == .application) {
-                var remaining = pending_frames.len;
-                while (remaining > 0) : (remaining -= 1) {
-                    const pcf = pending_frames.pop() orelse break;
-                    if (self.half_rtt and pcf != .connection_close) {
-                        pending_frames.requeue(pcf);
-                        continue;
-                    }
-                    const is_urgent_control = self.urgent_allowed and switch (pcf) {
-                        .path_challenge, .path_response => true,
-                        .max_data, .max_stream_data, .max_streams_bidi, .max_streams_uni => true,
-                        else => false,
-                    };
-                    if (!is_urgent_control and ack_only) {
-                        // Re-queue the rest when congestion-limited
-                        pending_frames.requeue(pcf);
-                        continue;
-                    }
-                    // A frame this packet cannot record, or has no room for,
-                    // waits for the next one rather than going out untracked.
-                    const record = ack_handler.SentControlFrame.from(pcf);
-                    if (record != null and control_frame_count == control_frames.len) {
-                        pending_frames.requeue(pcf);
-                        continue;
-                    }
-                    var scratch: [256]u8 = undefined;
-                    var scratch_fbs = io.fixedBufferStream(&scratch);
-                    pcf.write(&scratch_fbs) catch continue;
-                    const encoded = scratch_fbs.buffered();
-                    if (fbs.seek + encoded.len + AEAD_TAG_LEN > effective_max) {
-                        pending_frames.requeue(pcf);
-                        continue;
-                    }
-                    try writer.writeAll(encoded);
-                    ack_eliciting = true;
-                    if (record) |r| {
-                        control_frames[control_frame_count] = r;
-                        control_frame_count += 1;
-                    }
+            } else {
+                for (uni_sched_buf[0..uni_sched_count]) |s| {
+                    if (try self.packSinglePacketStream(d, s, streams, null) == .stop) break;
                 }
             }
         }
 
-        // 5a. DATAGRAM frames ahead of streams, when asked: a backlogged
-        // stream would otherwise fill every packet before them.
-        const dgram_queue: ?*conn_mod.DatagramQueue = if (level == .application and !ack_only) datagram_queue else null;
-        var has_datagram = false;
-        if (dgram_queue) |dq| {
-            if (self.datagrams_first) has_datagram = try self.packDatagrams(dq, &fbs, payload_start, effective_max, zero_rtt, now);
+        if (sched_count == 0 and uni_sched_count == 0) {
+            if (streams.send_ledger) |l| l.send_due = false;
         }
+    }
 
-        // 5. Stream frames (only in 1-RTT or 0-RTT, skip when ack_only)
-        // Track stream frames for retransmission on loss
-        var stream_frame_infos: [ack_handler.MAX_STREAM_FRAMES_PER_PACKET]ack_handler.StreamFrameInfo = undefined;
-        var stream_frame_info_count: u8 = 0;
-
-        // Without `send_due` no stream has anything to pack: skip the walk.
-        const send_due = if (streams.send_ledger) |l| l.send_due else true;
-        if (level == .application and !ack_only and send_due) {
-            // Streams split anywhere, so they leave room for the held ACK.
-            const stream_max = if (ack_behind_data) effective_max -| ACK_BEHIND_DATA_ROOM else effective_max;
-            // Connection-level flow control budget for this packet
-            var conn_budget: u64 = if (self.conn_flow_ctrl) |cfc| cfc.sendWindowSize() else std.math.maxInt(u64);
-
-            // Bidirectional streams by RFC 9218 priority, and unidirectional
-            // ones likewise; whichever is more urgent goes first, requests
-            // on a tie. HTTP/3's control and QPACK streams (urgency 0) so
-            // lead the requests that depend on their SETTINGS.
-            var sched_buf: [stream_mod.StreamsMap.MAX_SCHEDULABLE]*stream_mod.Stream = undefined;
-            const sched_count = streams.getScheduledStreams(&sched_buf);
-            var uni_sched_buf: [stream_mod.StreamsMap.MAX_SCHEDULABLE]*stream_mod.SendStream = undefined;
-            const uni_sched_count = streams.getScheduledUniStreams(&uni_sched_buf);
-            const uni_first = uni_sched_count > 0 and
-                (sched_count == 0 or uni_sched_buf[0].urgency < sched_buf[0].send.urgency);
-            for ([_]bool{ uni_first, !uni_first }) |uni_pass| {
-                if (!uni_pass) {
-                    for (sched_buf[0..sched_count]) |s| {
-                        if (fbs.seek + AEAD_TAG_LEN + 16 >= stream_max) break;
-                        const retransmitting = s.send.hasRetransmitData();
-                        if (conn_budget == 0 and !retransmitting) continue;
-                        if (stream_frame_info_count >= ack_handler.MAX_STREAM_FRAMES_PER_PACKET) break;
-                        const remaining = stream_max - fbs.seek - AEAD_TAG_LEN;
-                        const header_overhead = streamFrameHeaderOverhead(s.send.stream_id, s.send.send_offset, remaining);
-                        if (remaining <= header_overhead) break;
-                        const max_stream_data = if (retransmitting)
-                            remaining - header_overhead
-                        else
-                            @min(remaining - header_overhead, conn_budget);
-                        const prev_send_offset = s.send.send_offset;
-                        if (s.send.popStreamFrame(max_stream_data)) |stream_frame| {
-                            try stream_frame.write(writer);
-                            ack_eliciting = true;
-                            if (stream_frame.stream.fin) streams.closeIfDone(s);
-                            // Only count NEW data against connection flow control (not retransmissions)
-                            const new_bytes = s.send.send_offset - prev_send_offset;
-                            if (new_bytes > 0) {
-                                conn_budget -= @min(conn_budget, new_bytes);
-                                if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes);
-                            }
-                            // Record for retransmission tracking
-                            stream_frame_infos[stream_frame_info_count] = .{
-                                .stream_id = stream_frame.stream.stream_id,
-                                .offset = stream_frame.stream.offset,
-                                .length = stream_frame.stream.length,
-                                .fin = stream_frame.stream.fin,
-                            };
-                            stream_frame_info_count += 1;
-                        }
-                    }
-                } else {
-                    for (uni_sched_buf[0..uni_sched_count]) |s| {
-                        if (fbs.seek + AEAD_TAG_LEN + 16 >= stream_max) break;
-                        const retransmitting = s.hasRetransmitData();
-                        if (conn_budget == 0 and !retransmitting) continue;
-                        if (stream_frame_info_count >= ack_handler.MAX_STREAM_FRAMES_PER_PACKET) break;
-                        const remaining_uni = stream_max - fbs.seek - AEAD_TAG_LEN;
-                        const uni_header_overhead = streamFrameHeaderOverhead(s.stream_id, s.send_offset, remaining_uni);
-                        if (remaining_uni <= uni_header_overhead) break;
-                        const max_stream_data = if (retransmitting)
-                            remaining_uni - uni_header_overhead
-                        else
-                            @min(remaining_uni - uni_header_overhead, conn_budget);
-                        const prev_uni_offset = s.send_offset;
-                        if (s.popStreamFrame(max_stream_data)) |stream_frame| {
-                            try stream_frame.write(writer);
-                            ack_eliciting = true;
-                            // Only count NEW data against connection flow control
-                            const new_bytes_uni = s.send_offset - prev_uni_offset;
-                            if (new_bytes_uni > 0) {
-                                conn_budget -= @min(conn_budget, new_bytes_uni);
-                                if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes_uni);
-                            }
-                            // Record for retransmission tracking
-                            stream_frame_infos[stream_frame_info_count] = .{
-                                .stream_id = stream_frame.stream.stream_id,
-                                .offset = stream_frame.stream.offset,
-                                .length = stream_frame.stream.length,
-                                .fin = stream_frame.stream.fin,
-                            };
-                            stream_frame_info_count += 1;
-                        }
-                    }
-                }
-            }
-
-            if (sched_count == 0 and uni_sched_count == 0) {
-                if (streams.send_ledger) |l| l.send_due = false;
-            }
+    /// One STREAM frame from `send`, if it has one that fits. `bidi` is the
+    /// stream `send` is half of, closed once its FIN is packed. `.stop` when
+    /// the packet takes no more streams.
+    fn packSinglePacketStream(
+        self: *PacketPacker,
+        d: *PacketDraft,
+        send: *stream_mod.SendStream,
+        streams: *stream_mod.StreamsMap,
+        bidi: ?*stream_mod.Stream,
+    ) !enum { next, stop } {
+        const fbs = &d.fbs;
+        if (fbs.seek + AEAD_TAG_LEN + 16 >= d.stream_max) return .stop;
+        const retransmitting = send.hasRetransmitData();
+        if (d.conn_budget == 0 and !retransmitting) return .next;
+        if (d.stream_frame_info_count >= ack_handler.MAX_STREAM_FRAMES_PER_PACKET) return .stop;
+        const remaining = d.stream_max - fbs.seek - AEAD_TAG_LEN;
+        const header_overhead = streamFrameHeaderOverhead(send.stream_id, send.send_offset, remaining);
+        if (remaining <= header_overhead) return .stop;
+        const max_stream_data = if (retransmitting)
+            remaining - header_overhead
+        else
+            @min(remaining - header_overhead, d.conn_budget);
+        const prev_send_offset = send.send_offset;
+        const stream_frame = send.popStreamFrame(max_stream_data) orelse return .next;
+        try stream_frame.write(fbs);
+        d.ack_eliciting = true;
+        if (bidi) |s| {
+            if (stream_frame.stream.fin) streams.closeIfDone(s);
         }
-
-        // 6. DATAGRAM frames (RFC 9221) — subject to congestion control (RFC 9221 §5)
-        // Only pack datagrams when CC allows (i.e. not in ack_only mode).
-        if (dgram_queue) |dq| {
-            if (!self.datagrams_first and try self.packDatagrams(dq, &fbs, payload_start, effective_max, zero_rtt, now)) has_datagram = true;
+        // Only count NEW data against connection flow control (not retransmissions)
+        assert(send.send_offset >= prev_send_offset);
+        const new_bytes = send.send_offset - prev_send_offset;
+        if (new_bytes > 0) {
+            d.conn_budget -= @min(d.conn_budget, new_bytes);
+            if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes);
         }
-        if (has_datagram) ack_eliciting = true;
+        // Record for retransmission tracking
+        d.stream_frame_infos[d.stream_frame_info_count] = .{
+            .stream_id = stream_frame.stream.stream_id,
+            .offset = stream_frame.stream.offset,
+            .length = stream_frame.stream.length,
+            .fin = stream_frame.stream.fin,
+        };
+        d.stream_frame_info_count += 1;
+        return .next;
+    }
 
-        // 7. The ACK held in step 1, if anything else went in. Without the
-        // room, the threshold or the alarm sends it later.
-        if (ack_behind_data and ack_eliciting) ack: {
-            const ack_frame = pkt_handler.peekAckFrame(level, now, ack_delay_exp) orelse break :ack;
-            const mark = fbs.seek;
-            const fits = if (ack_frame.write(writer)) |_| fbs.seek + AEAD_TAG_LEN <= effective_max else |_| false;
-            if (!fits) {
-                fbs.seek = mark;
-                break :ack;
-            }
-            pkt_handler.onAckSent(level);
-            ack_largest_sent = largestAck(ack_frame);
+    /// 7. The ACK held in step 1, if anything else went in. Without the
+    /// room, the threshold or the alarm sends it later.
+    fn packSinglePacketHeldAck(d: *PacketDraft, pkt_handler: *ack_handler.PacketHandler) void {
+        assert(d.ack_behind_data);
+        assert(d.ack_eliciting);
+        assert(d.ack_largest_sent == null);
+        const fbs = &d.fbs;
+        const ack_frame = pkt_handler.peekAckFrame(d.level, d.now, ACK_DELAY_EXPONENT) orelse
+            return;
+        const mark = fbs.seek;
+        const fits = if (ack_frame.write(fbs)) |_| fbs.seek + AEAD_TAG_LEN <= d.effective_max else |_| false;
+        if (!fits) {
+            fbs.seek = mark;
+            return;
         }
+        pkt_handler.onAckSent(d.level);
+        d.ack_largest_sent = largestAck(ack_frame);
+    }
 
-        // 8. IMMEDIATE_ACK when this packet leaves the window full: the
-        // peer's raised threshold would otherwise hold the ACK we wait on
-        // (draft-ietf-quic-ack-frequency 8.1.1, and 7 for PTO probes).
-        if (imm_room > 0 and ack_eliciting and fbs.seek + 1 + AEAD_TAG_LEN >= window_left.?) {
-            try writer.writeByte(0x1f); // IMMEDIATE_ACK frame
-        }
-
+    /// Pads the payload to what header protection and `pad_target` ask, and
+    /// fills in a long header's Length. False if there is no payload: the
+    /// caller then rolls back the packet number, and no packet is sent.
+    fn packSinglePacketPad(d: *PacketDraft, pad_target: usize) bool {
+        const fbs = &d.fbs;
+        assert(fbs.seek >= d.payload_start);
         // Note: RFC 9002 loss detection deadlock prevention is handled by the PTO
         // mechanism in ack_handler.zig, which sends PING probes when the PTO timer
         // fires. No need to inject PINGs into every ACK-only packet here — doing so
         // creates an ACK amplification loop (ACK+PING → server ACKs → client ACK+PING → ...).
 
         // Check if we have any payload
-        var payload_len = fbs.seek - payload_start;
-        if (payload_len == 0) {
-            // Roll back the packet number we consumed — no packet will be sent.
-            // This applies even with pad_target > 0: sending a padded Initial with
-            // no ACK/CRYPTO content just wastes PNs and pushes the PTO forward.
-            const idx = @backingInt(level);
-            pkt_handler.next_pn[idx] -= 1;
-            return 0; // Nothing to send
-        }
+        // This applies even with pad_target > 0: sending a padded Initial with
+        // no ACK/CRYPTO content just wastes PNs and pushes the PTO forward.
+        const payload_len = fbs.seek - d.payload_start;
+        if (payload_len == 0) return false;
 
-        if (payload_len < min_plaintext) {
-            const min_pad = min_plaintext - payload_len;
-            @memset(tmp[fbs.seek..][0..min_pad], 0x00);
+        if (payload_len < MIN_PLAINTEXT) {
+            const min_pad = MIN_PLAINTEXT - payload_len;
+            @memset(fbs.buffer[fbs.seek..][0..min_pad], 0x00);
             fbs.seek += min_pad;
-            payload_len = min_plaintext;
         }
 
         // Pad to target size (RFC 9000 §14.1): Initial, 0-RTT, or Handshake
         // when used to pad a coalesced server datagram to 1200 bytes.
-        if (pad_target > 0 and (pkt_type == .initial or pkt_type == .zero_rtt or pkt_type == .handshake)) {
-            const current_total = fbs.seek - header_start + AEAD_TAG_LEN;
+        if (pad_target > 0 and (d.pkt_type == .initial or d.pkt_type == .zero_rtt or d.pkt_type == .handshake)) {
+            const current_total = fbs.seek + AEAD_TAG_LEN;
             if (current_total < pad_target) {
                 // Within effective_max: the send buffer may be cut to the amplification budget.
-                const pad_needed = @min(pad_target - current_total, effective_max - fbs.seek);
-                @memset(tmp[fbs.seek..][0..pad_needed], 0x00);
+                const pad_needed = @min(pad_target - current_total, d.effective_max - fbs.seek);
+                @memset(fbs.buffer[fbs.seek..][0..pad_needed], 0x00);
                 fbs.seek += pad_needed;
             }
         }
 
-        // The plaintext payload is tmp[payload_start..fbs.seek]
-        const plaintext_payload = tmp[payload_start..fbs.seek];
-        const header_bytes = tmp[header_start..payload_start];
-
         // Fill in the payload length field for long headers
         // Length = pn_len + plaintext_payload.len + AEAD_TAG_LEN
-        if (pkt_type != .one_rtt) {
-            const total_payload_len: u16 = @intCast(pn_len + plaintext_payload.len + AEAD_TAG_LEN);
+        if (d.pkt_type != .one_rtt) {
+            const total_payload_len: u16 = @intCast(d.pn_len + (fbs.seek - d.payload_start) + AEAD_TAG_LEN);
             // Encode as 2-byte varint (set high 2 bits to 01)
-            std.mem.writeInt(u16, tmp[length_offset..][0..2], total_payload_len | (0x40 << 8), .big);
+            std.mem.writeInt(u16, fbs.buffer[d.length_offset..][0..2], total_payload_len | (0x40 << 8), .big);
         }
+        return true;
+    }
+
+    /// Encrypts the draft into `buf` and protects its header. Returns the
+    /// packet's length.
+    fn packSinglePacketSeal(d: *const PacketDraft, buf: []u8, seal: *const crypto_mod.Seal) usize {
+        // The plaintext payload is tmp[payload_start..fbs.seek]
+        const plaintext_payload = d.fbs.buffer[d.payload_start..d.fbs.seek];
+        const header_bytes = d.fbs.buffer[0..d.payload_start];
+        assert(plaintext_payload.len >= MIN_PLAINTEXT);
+        assert(buf.len >= d.fbs.seek + AEAD_TAG_LEN);
 
         // Copy header to output buffer
-        const out_header = buf[header_start..][0..header_bytes.len];
+        const out_header = buf[0..header_bytes.len];
         @memcpy(out_header, header_bytes);
 
         // Copy packet number to output buffer
-        @memcpy(buf[pn_offset..][0..pn_len], pn_buf[0..pn_len]);
+        @memcpy(buf[d.pn_offset..][0..d.pn_len], d.pn_buf[0..d.pn_len]);
 
         // Encrypt payload into output buffer (after pn)
-        const encrypted_start = pn_offset + pn_len;
+        const encrypted_start = d.pn_offset + d.pn_len;
         // RFC 9001 Section 5.2: AD is the header up to and including the packet number field
-        const ad = buf[header_start..][0..(pn_offset - header_start + pn_len)];
+        const ad = buf[0..(d.pn_offset + d.pn_len)];
         const encrypted_len = seal.encryptPayload(
-            pn,
+            d.pn,
             ad,
             plaintext_payload,
             buf[encrypted_start..],
         );
 
         const total_packet_len = encrypted_start + encrypted_len;
+        assert(total_packet_len == d.fbs.seek + AEAD_TAG_LEN);
 
         // Apply header protection (uses cached AES HP context when available)
         seal.applyHeaderProtection(
-            buf[header_start..total_packet_len],
-            pn_offset - header_start,
-            pn_len,
+            buf[0..total_packet_len],
+            d.pn_offset,
+            d.pn_len,
         );
+        return total_packet_len;
+    }
 
-        // Record the packet as sent, including stream frame info for retransmission
+    /// Record the packet as sent, including stream frame info for retransmission
+    fn packSinglePacketRecord(
+        self: *const PacketPacker,
+        d: *const PacketDraft,
+        pkt_handler: *ack_handler.PacketHandler,
+        total_packet_len: usize,
+    ) !void {
         var sent_pkt = ack_handler.SentPacket{
-            .pn = pn,
-            .time_sent = now,
+            .pn = d.pn,
+            .time_sent = d.now,
             .size = @intCast(total_packet_len),
-            .ack_eliciting = ack_eliciting,
-            .in_flight = ack_eliciting,
-            .enc_level = level,
-            .has_crypto_data = has_crypto_data,
-            .has_handshake_done = has_handshake_done,
-            .has_datagram = has_datagram,
-            .ecn_marked = level == .application and self.ecn_mark,
-            .largest_acked = ack_largest_sent,
+            .ack_eliciting = d.ack_eliciting,
+            .in_flight = d.ack_eliciting,
+            .enc_level = d.level,
+            .has_crypto_data = d.has_crypto_data,
+            .has_handshake_done = d.has_handshake_done,
+            .has_datagram = d.has_datagram,
+            .ecn_marked = d.level == .application and self.ecn_mark,
+            .largest_acked = d.ack_largest_sent,
         };
         // Copy stream frame records into the SentPacket
-        for (stream_frame_infos[0..stream_frame_info_count]) |info| {
+        for (d.stream_frame_infos[0..d.stream_frame_info_count]) |info| {
             sent_pkt.addStreamFrame(info);
         }
-        @memcpy(sent_pkt.control_frames[0..control_frame_count], control_frames[0..control_frame_count]);
-        sent_pkt.control_frame_count = control_frame_count;
-        if (self.qlog_writer) |ql| ql.packetSentRecord(now, qlog.packetTypeStr(pkt_type), &sent_pkt);
+        @memcpy(sent_pkt.control_frames[0..d.control_frame_count], d.control_frames[0..d.control_frame_count]);
+        sent_pkt.control_frame_count = d.control_frame_count;
+        if (self.qlog_writer) |ql| ql.packetSentRecord(d.now, qlog.packetTypeStr(d.pkt_type), &sent_pkt);
         try pkt_handler.onPacketSent(sent_pkt);
-
-        return total_packet_len;
     }
 
     /// Pack an MTU probe packet (1-RTT PING + PADDING to target size).
@@ -845,12 +946,7 @@ pub const PacketPacker = struct {
         const pn_len = crypto_mod.encodePacketNumber(pn, largest_acked, &pn_buf);
 
         // Short header (1-RTT)
-        var first_byte: u8 = packet_mod.FIXED_BIT;
-        if (self.key_phase) first_byte |= packet_mod.KEY_PHASE_BIT;
-        if (self.spin_bit) first_byte |= packet_mod.PACKET_SPIN_BIT;
-        first_byte |= @as(u8, @intCast(pn_len - 1));
-        try writer.writeByte(first_byte);
-        try writer.writeAll(self.getDcid());
+        try self.writeShortHeader(writer, pn_len);
 
         const pn_offset = fbs.seek;
         try writer.writeAll(pn_buf[0..pn_len]);

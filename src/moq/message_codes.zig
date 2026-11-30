@@ -61,6 +61,25 @@ pub const SUBGROUP_BIT_DEFAULT_PRIORITY: u64 = 0x20;
 /// rejects the whole type code as out of range.
 pub const SUBGROUP_BIT_FIRST_OBJECT: u64 = 0x40;
 
+comptime {
+    const assert = @import("std").debug.assert;
+    const bits = [_]u64{
+        SUBGROUP_BIT_PROPERTIES, SUBGROUP_MASK_ID_MODE,         SUBGROUP_BIT_END_OF_GROUP,
+        SUBGROUP_BIT_SELECTOR,   SUBGROUP_BIT_DEFAULT_PRIORITY, SUBGROUP_BIT_FIRST_OBJECT,
+    };
+    // The fields of a subgroup stream type are disjoint and fill 0x7F.
+    var all: u64 = 0;
+    for (bits) |b| {
+        assert(all & b == 0);
+        all |= b;
+    }
+    assert(all == 0x7F);
+    // readSubgroupHeader shifts the mode down by one bit into a u2.
+    assert(SUBGROUP_MASK_ID_MODE >> 1 == 0b11);
+    // A FETCH stream's type must not read as a subgroup stream's.
+    assert(STREAM_FETCH & SUBGROUP_BIT_SELECTOR == 0);
+}
+
 pub const SubgroupIdMode = enum(u2) {
     zero = 0b00, // Subgroup ID is 0; absent from header.
     first_object = 0b01, // Subgroup ID equals first Object ID; absent.
@@ -85,6 +104,14 @@ pub const DGRAM_BIT_END_OF_GROUP: u64 = 0x02;
 pub const DGRAM_BIT_ZERO_OBJECT_ID: u64 = 0x04;
 pub const DGRAM_BIT_DEFAULT_PRIORITY: u64 = 0x08;
 pub const DGRAM_BIT_STATUS: u64 = 0x20;
+
+comptime {
+    const assert = @import("std").debug.assert;
+    const known = DGRAM_BIT_PROPERTIES | DGRAM_BIT_END_OF_GROUP | DGRAM_BIT_ZERO_OBJECT_ID |
+        DGRAM_BIT_DEFAULT_PRIORITY | DGRAM_BIT_STATUS;
+    assert(known == 0x2F); // the mask isDatagramObjectType accepts
+    assert(known & SUBGROUP_BIT_SELECTOR == 0);
+}
 
 pub fn isDatagramObjectType(t: u64) bool {
     // Bit 4 (0x10) must be clear (it would select a subgroup stream).

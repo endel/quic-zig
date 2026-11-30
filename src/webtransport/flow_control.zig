@@ -5,6 +5,8 @@ const quic_fc = @import("../quic/flow_control.zig");
 const quic_connection = @import("../quic/connection.zig");
 const RttStats = @import("../quic/rtt.zig").RttStats;
 
+const assert = std.debug.assert;
+
 /// WebTransport session flow control, draft-ietf-webtrans-http3-13 §5.3-§5.6.
 ///
 /// Session limits sit on top of QUIC's own: a stream may only be created when
@@ -79,6 +81,8 @@ pub const StreamLimit = struct {
         }
         self.max_send = limit;
         self.blocked_sent_at = null; // a raised limit can block again
+        // A WT_STREAMS_BLOCKED still waiting names an older, lower limit.
+        if (self.blocked_pending) |pending| assert(pending <= limit);
     }
 
     pub fn canOpen(self: *const StreamLimit) bool {
@@ -120,9 +124,11 @@ pub const StreamLimit = struct {
             return self.granted;
         }
         const spent = @min(self.peer_opened, self.granted);
+        assert(spent <= self.granted);
         if (self.granted - spent > self.window / 2) return null;
         const next = self.peer_opened + self.window;
         if (next <= self.granted) return null;
+        assert(next > self.granted); // a grant only ever rises
         self.granted = next;
         return next;
     }
@@ -136,6 +142,9 @@ pub const StreamLimit = struct {
 
     fn takeBlocked(self: *StreamLimit) ?u64 {
         const limit = self.blocked_pending orelse return null;
+        // Only a stated limit blocks, and a limit never falls.
+        assert(self.max_send != null);
+        assert(limit <= self.max_send.?);
         self.blocked_pending = null;
         self.blocked_sent_at = limit;
         return limit;
@@ -236,6 +245,7 @@ pub const SessionFlowControl = struct {
 
     fn takeDataBlocked(self: *SessionFlowControl) ?u64 {
         const limit = self.data_blocked_pending orelse return null;
+        assert(self.data_limited);
         self.data_blocked_pending = null;
         return limit;
     }

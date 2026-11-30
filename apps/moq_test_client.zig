@@ -16,6 +16,7 @@
 // native QUIC. See src/moq/url.zig.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const posix = std.posix;
 const quic = @import("quic");
 const io_compat = quic.io_compat;
@@ -561,7 +562,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     self.setNegotiated(v);
                     // The peer's choice decides the wire format from here.
                     if (moq_version.Draft.fromAlpn(v)) |d| self.useDraft(d);
-                } else |_| {}
+                } else |_| {} // undecodable: the draft offered first stays
             } else {
                 // No WT-Protocol means the server ignored the offer, which
                 // in practice means an older peer: fall back to what we
@@ -659,53 +660,15 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     self.note("peer SETUP received", .{});
                     self.sendRoleRequest();
                 },
-                .request_ok => |r| {
-                    if (self.extra_sid != null and r.stream_id == self.extra_sid.?) {
-                        self.got_extra_ok = true;
-                        return;
-                    }
-                    if (self.request_sid != null and r.stream_id != self.request_sid.?) return;
-                    self.got_request_ok = true;
-                    self.note("REQUEST_OK", .{});
-                    if (self.cancel_after_ok and !self.cancelled) {
-                        // draft-18 withdraws a namespace by cancelling the
-                        // request stream rather than sending a DONE message.
-                        self.sess.cancelRequest(r.stream_id, moq_session.ResetCode.CANCELLED);
-                        self.cancelled = true;
-                        self.note("request stream cancelled", .{});
-                    }
-                },
-                .request_error => |r| {
-                    if (self.extra_sid != null and r.stream_id == self.extra_sid.?) {
-                        self.fail("second PUBLISH_NAMESPACE rejected: code={d}", .{r.err.error_code});
-                        return;
-                    }
-                    if (self.request_sid != null and r.stream_id != self.request_sid.?) return;
-                    self.got_request_error = true;
-                    self.error_code = r.err.error_code;
-                    self.error_reason_len = @min(r.err.reason.len, self.error_reason.len);
-                    @memcpy(self.error_reason[0..self.error_reason_len], r.err.reason[0..self.error_reason_len]);
-                    self.note("REQUEST_ERROR code={d}", .{r.err.error_code});
-                },
+                .request_ok => |r| self.handleRequestOk(r.stream_id),
+                .request_error => |r| self.handleRequestError(r.stream_id, r.err),
                 .subscribe_ok => |r| {
                     if (self.request_sid != null and r.stream_id != self.request_sid.?) return;
                     self.got_subscribe_ok = true;
                     if (self.dp) |dp| dp.sub_alias = r.ok.track_alias;
                     self.note("SUBSCRIBE_OK alias={d}", .{r.ok.track_alias});
                 },
-                .subscribe => |r| {
-                    // A relay routes a subscription by asking the namespace's
-                    // publisher for the track. announce-subscribe only
-                    // completes if we answer.
-                    if (self.role != .publisher) return;
-                    if (self.dp) |dp| return self.serveData(dp, r.stream_id, r.subscribe);
-                    var buf: [128]u8 = undefined;
-                    var fbs = io_compat.fixedBufferStream(&buf);
-                    moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 1 }) catch return;
-                    self.sess.transport.write(r.stream_id, buf[0..fbs.seek]) catch return;
-                    self.served_subscribe = true;
-                    self.note("served a SUBSCRIBE on stream {d}", .{r.stream_id});
-                },
+                .subscribe => |r| self.handleSubscribe(r.stream_id, r.subscribe),
                 .namespace => |r| if (self.isOurRequest(r.stream_id)) self.recordNs(r.namespace.track_namespace_suffix, false),
                 .namespace_done => |r| if (self.isOurRequest(r.stream_id)) self.recordNs(r.namespace.track_namespace_suffix, true),
                 .publish_done => |r| if (self.isOurRequest(r.stream_id)) {
@@ -721,6 +684,50 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                 .other => |o| self.note("message type=0x{x}", .{o.type}),
                 else => {},
             }
+        }
+
+        fn handleRequestOk(self: *Self, stream_id: u64) void {
+            if (self.extra_sid != null and stream_id == self.extra_sid.?) {
+                self.got_extra_ok = true;
+                return;
+            }
+            if (self.request_sid != null and stream_id != self.request_sid.?) return;
+            self.got_request_ok = true;
+            self.note("REQUEST_OK", .{});
+            if (self.cancel_after_ok and !self.cancelled) {
+                // draft-18 withdraws a namespace by cancelling the
+                // request stream rather than sending a DONE message.
+                self.sess.cancelRequest(stream_id, moq_session.ResetCode.CANCELLED);
+                self.cancelled = true;
+                self.note("request stream cancelled", .{});
+            }
+        }
+
+        fn handleRequestError(self: *Self, stream_id: u64, err: moq_msg.RequestError) void {
+            if (self.extra_sid != null and stream_id == self.extra_sid.?) {
+                self.fail("second PUBLISH_NAMESPACE rejected: code={d}", .{err.error_code});
+                return;
+            }
+            if (self.request_sid != null and stream_id != self.request_sid.?) return;
+            self.got_request_error = true;
+            self.error_code = err.error_code;
+            self.error_reason_len = @min(err.reason.len, self.error_reason.len);
+            @memcpy(self.error_reason[0..self.error_reason_len], err.reason[0..self.error_reason_len]);
+            self.note("REQUEST_ERROR code={d}", .{err.error_code});
+        }
+
+        fn handleSubscribe(self: *Self, stream_id: u64, subscribe: moq_msg.Subscribe) void {
+            // A relay routes a subscription by asking the namespace's
+            // publisher for the track. announce-subscribe only
+            // completes if we answer.
+            if (self.role != .publisher) return;
+            if (self.dp) |dp| return self.serveData(dp, stream_id, subscribe);
+            var buf: [128]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 1 }) catch return;
+            self.sess.transport.write(stream_id, buf[0..fbs.seek]) catch return;
+            self.served_subscribe = true;
+            self.note("served a SUBSCRIBE on stream {d}", .{stream_id});
         }
 
         fn sendRoleRequest(self: *Self) void {
@@ -796,7 +803,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             const ok = dp.gen_stream == null and std.mem.eql(u8, sub.track_name, DP_TRACK) and nsEql(sub.track_namespace, dp.full_ns);
             if (!ok) {
                 moq_msg.writeRequestError(&fbs, .{ .error_code = moq_codes.ERR_DOES_NOT_EXIST, .reason = "not this run's tuple" }) catch return;
-                self.write(sid, buf[0..fbs.seek]) catch {};
+                self.write(sid, buf[0..fbs.seek]) catch {}; // the refusal is best effort
                 return;
             }
             moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = DP_ALIAS }) catch return;
@@ -1058,7 +1065,7 @@ fn setCloseMsg(result: *Result, e: *const quic.connection.ConnectionError) void 
     const sep: []const u8 = if (r.len > 0) ": " else "";
     const reason = std.zig.fmtString(r); // the peer's bytes, inside a YAML string
     if (!e.is_app and e.code >= 0x100 and e.code <= 0x1ff) {
-        const alert: std.crypto.tls.Alert.Description = @enumFromInt(@as(u8, @intCast(e.code - 0x100)));
+        const alert: std.crypto.tls.Alert.Description = @fromBackingInt(@intCast(@as(u8, @intCast(e.code - 0x100))));
         const name = std.enums.tagName(std.crypto.tls.Alert.Description, alert) orelse "unknown";
         return result.setMsg("connection closed before SETUP: TLS alert {d} {s}{s}{f}", .{ e.code - 0x100, name, sep, reason });
     }
@@ -1147,13 +1154,13 @@ fn resolve(target: *Target) !void {
         target.address_len = host.len;
         target.ipv6 = false;
         return;
-    } else |_| {}
+    } else |_| {} // not an IPv4 literal
     if (quic.sockaddr.Address.parseIp6(host, target.locator.port)) |_| {
         @memcpy(target.address[0..host.len], host);
         target.address_len = host.len;
         target.ipv6 = true;
         return;
-    } else |_| {}
+    } else |_| {} // not an IPv6 literal
 
     const storage = try sys.resolveHost(host, target.locator.port);
     const family = storage.family;
@@ -1193,6 +1200,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             started: bool = false,
 
             fn tick(self: *Leg) void {
+                // A dead connection is judged by what the peer saw.
                 if (self.client) |*c| c.tick() catch {};
             }
             /// Cancels the leg's requests now, mid-test.
@@ -1260,7 +1268,6 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             };
             defer std.heap.page_allocator.free(legs_all);
             for (legs_all) |*l| l.* = .{};
-            var leg_count: usize = 1;
             const legs = legs_all;
             const start = nowMs();
 
@@ -1285,6 +1292,81 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 .forward_zero = if (scenario) |sc| sc.forward_zero else false,
             };
 
+            const leg_count = runAssignRoles(case, legs, &dp, .{
+                .lc_ns = &lc_ns,
+                .rt_prefix = &rt_prefix,
+                .rt_shared = &rt_shared,
+                .rt_sync = &rt_sync,
+                .dp_prefix = &dp_prefix,
+                .dp_full = &dp_full,
+            });
+            runPrepare(target, legs[0..leg_count]);
+            defer for (legs[0..leg_count]) |*l| l.deinit();
+
+            const cfg = makeConfig(target, cfg_headers, alpns);
+            if (!runDrive(alloc, case, legs, leg_count, cfg, start, result)) return;
+
+            result.duration_ms = nowMs() - start;
+            result.setNegotiated(legs[0].peer.negotiatedSlice());
+            runVerdict(case, legs[0..leg_count], result);
+        }
+
+        fn runPrepare(target: *const Target, legs: []Leg) void {
+            for (legs) |*l| {
+                l.peer.verbose = target.verbose;
+                l.peer.draft = target.drafts[0];
+                l.peer.prepare(target);
+            }
+        }
+
+        /// Ticks the legs until the case is decided or times out. False when
+        /// a leg could not connect, which `result` then says.
+        fn runDrive(
+            alloc: std.mem.Allocator,
+            case: TestCase,
+            legs: []Leg,
+            leg_count: usize,
+            cfg: event_loop.ClientConfig,
+            start: i64,
+            result: *Result,
+        ) bool {
+            assert(leg_count >= 1);
+            assert(leg_count <= legs.len);
+            const deadline = start + case.timeoutMs();
+            var done = false;
+
+            while (nowMs() < deadline and !done) {
+                for (legs[0..leg_count], 0..) |*l, i| {
+                    if (!l.started and nowMs() - start >= l.start_at_ms and canStart(case, i, legs)) {
+                        l.client = C.init(alloc, &l.peer, cfg) catch |e| {
+                            result.outcome = .fail;
+                            result.setMsg("connect failed: {t}", .{e});
+                            return false;
+                        };
+                        l.started = true;
+                    }
+                    l.tick();
+                }
+                advance(case, legs[0..leg_count]);
+                done = complete(case, legs[0..leg_count]);
+            }
+            return true;
+        }
+
+        /// The namespaces a run's legs announce and subscribe to. They carry
+        /// the run id, so they live in `run`'s frame.
+        const RunNamespaces = struct {
+            lc_ns: []const []const u8,
+            rt_prefix: []const []const u8,
+            rt_shared: []const []const u8,
+            rt_sync: []const []const u8,
+            dp_prefix: []const []const u8,
+            dp_full: []const []const u8,
+        };
+
+        /// Gives each leg its part in `case`; returns how many legs it uses.
+        fn runAssignRoles(case: TestCase, legs: []Leg, dp: *DataPlane, ns: RunNamespaces) usize {
+            assert(legs.len == MAX_LEGS);
             switch (case) {
                 .setup_only => legs[0].peer.role = .idle,
                 .announce_only => legs[0].peer.role = .publisher,
@@ -1304,36 +1386,24 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 .announce_subscribe => {
                     legs[0].peer.role = .publisher;
                     legs[1].peer.role = .subscriber;
-                    leg_count = 2;
+                    return 2;
                 },
                 .subscribe_before_announce => {
                     legs[0].peer.role = .subscriber;
                     legs[1].peer.role = .publisher;
                     legs[1].start_at_ms = 500; // the spec's only hard offset
-                    leg_count = 2;
+                    return 2;
                 },
                 .subscribe_namespace_lifecycle => {
                     legs[0].peer.role = .ns_subscriber;
-                    legs[0].peer.ns_prefix = &lc_ns;
+                    legs[0].peer.ns_prefix = ns.lc_ns;
                     legs[1].peer.role = .publisher;
-                    legs[1].peer.publish_ns = &lc_ns;
-                    leg_count = 2;
+                    legs[1].peer.publish_ns = ns.lc_ns;
+                    return 2;
                 },
                 .publish_namespace_multi_publisher_retention => {
-                    // observer, first publisher, duplicate publisher, and
-                    // the two late subscribers the retention is for.
-                    legs[0].peer.role = .ns_subscriber;
-                    legs[0].peer.ns_prefix = &rt_prefix;
-                    legs[1].peer.role = .publisher;
-                    legs[1].peer.publish_ns = &rt_shared;
-                    legs[2].peer.role = .publisher;
-                    legs[2].peer.publish_ns = &rt_shared;
-                    legs[2].peer.extra_publish_ns = &rt_sync;
-                    for (legs[3..5]) |*l| {
-                        l.peer.role = .ns_subscriber;
-                        l.peer.ns_prefix = &rt_prefix;
-                    }
-                    leg_count = 5;
+                    runAssignRolesRetention(legs, ns);
+                    return 5;
                 },
                 .data_subgroup_basic,
                 .data_subgroup_per_group_eog,
@@ -1346,48 +1416,38 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 .data_forward_zero,
                 => {
                     legs[0].peer.role = .publisher;
-                    legs[0].peer.publish_ns = &dp_prefix;
-                    legs[0].peer.dp = &dp;
+                    legs[0].peer.publish_ns = ns.dp_prefix;
+                    legs[0].peer.dp = dp;
                     legs[1].peer.role = .subscriber;
-                    legs[1].peer.subscribe_namespace = &dp_full;
+                    legs[1].peer.subscribe_namespace = ns.dp_full;
                     legs[1].peer.subscribe_track = DP_TRACK;
                     legs[1].peer.bare_subscribe = true;
                     legs[1].peer.forward_zero = dp.forward_zero;
-                    legs[1].peer.dp = &dp;
-                    leg_count = 2;
+                    legs[1].peer.dp = dp;
+                    return 2;
                 },
             }
+            return 1;
+        }
 
-            for (legs[0..leg_count]) |*l| {
-                l.peer.verbose = target.verbose;
-                l.peer.draft = target.drafts[0];
-                l.peer.prepare(target);
+        fn runAssignRolesRetention(legs: []Leg, ns: RunNamespaces) void {
+            // observer, first publisher, duplicate publisher, and
+            // the two late subscribers the retention is for.
+            legs[0].peer.role = .ns_subscriber;
+            legs[0].peer.ns_prefix = ns.rt_prefix;
+            legs[1].peer.role = .publisher;
+            legs[1].peer.publish_ns = ns.rt_shared;
+            legs[2].peer.role = .publisher;
+            legs[2].peer.publish_ns = ns.rt_shared;
+            legs[2].peer.extra_publish_ns = ns.rt_sync;
+            for (legs[3..5]) |*l| {
+                l.peer.role = .ns_subscriber;
+                l.peer.ns_prefix = ns.rt_prefix;
             }
-            defer for (legs[0..leg_count]) |*l| l.deinit();
+        }
 
-            const deadline = start + case.timeoutMs();
-            var done = false;
-
-            while (nowMs() < deadline and !done) {
-                for (legs[0..leg_count], 0..) |*l, i| {
-                    if (!l.started and nowMs() - start >= l.start_at_ms and canStart(case, i, legs)) {
-                        l.client = C.init(alloc, &l.peer, makeConfig(target, cfg_headers, alpns)) catch |e| {
-                            result.outcome = .fail;
-                            result.setMsg("connect failed: {t}", .{e});
-                            return;
-                        };
-                        l.started = true;
-                    }
-                    l.tick();
-                }
-                advance(case, legs[0..leg_count]);
-                done = complete(case, legs[0..leg_count]);
-            }
-
-            result.duration_ms = nowMs() - start;
-            result.setNegotiated(legs[0].peer.negotiatedSlice());
-
-            for (legs[0..leg_count]) |*l| {
+        fn runVerdict(case: TestCase, legs: []Leg, result: *Result) void {
+            for (legs) |*l| {
                 if (l.peer.failed) {
                     result.outcome = .fail;
                     result.setMsg("{s}", .{l.peer.fail_reason[0..l.peer.fail_reason_len]});
@@ -1396,7 +1456,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             }
             // A connection that ended before SETUP: say how, not only that
             // nothing came.
-            for (legs[0..leg_count]) |*l| {
+            for (legs) |*l| {
                 if (l.peer.sess.setup_received) continue;
                 const c = &(l.client orelse continue);
                 const e = &(c.conn.local_err orelse continue);
@@ -1404,7 +1464,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 setCloseMsg(result, e);
                 return;
             }
-            judge(case, legs[0..leg_count], result);
+            judge(case, legs, result);
         }
 
         /// Multi-leg cases sequence on what earlier legs have seen, not on
@@ -1486,108 +1546,125 @@ fn Runner(comptime proto: event_loop.Protocol) type {
         }
 
         fn judge(case: TestCase, legs: []Leg, result: *Result) void {
-            const a = &legs[0].peer;
             if (refusedPublisher(case, legs)) |p| {
                 result.outcome = .fail;
                 result.setMsg("PUBLISH_NAMESPACE rejected: code={d} {s}", .{ p.error_code, p.error_reason[0..p.error_reason_len] });
                 return;
             }
             switch (case) {
-                .setup_only => {
-                    if (!a.sess.setup_sent) {
-                        result.outcome = .fail;
-                        result.setMsg("never sent SETUP (no connection)", .{});
-                    } else if (!a.sess.setup_received) {
-                        result.outcome = .fail;
-                        result.setMsg("no SETUP from peer", .{});
-                    } else {
-                        result.outcome = .pass;
-                    }
-                },
-                .announce_only, .publish_namespace_done => {
-                    if (a.got_request_ok) {
-                        result.outcome = .pass;
-                    } else if (a.got_request_error) {
-                        result.outcome = .fail;
-                        result.setMsg("PUBLISH_NAMESPACE rejected: code={d} {s}", .{
-                            a.error_code, a.error_reason[0..a.error_reason_len],
-                        });
-                    } else if (!a.sess.setup_received) {
-                        result.outcome = .fail;
-                        result.setMsg("no SETUP from peer", .{});
-                    } else {
-                        result.outcome = .fail;
-                        result.setMsg("no REQUEST_OK for PUBLISH_NAMESPACE", .{});
-                    }
-                },
-                .subscribe_error => {
-                    if (a.got_request_error) {
-                        result.outcome = .pass;
-                    } else if (a.got_subscribe_ok) {
-                        result.outcome = .fail;
-                        result.setMsg("received SUBSCRIBE_OK instead of REQUEST_ERROR", .{});
-                    } else if (!a.sess.setup_received) {
-                        result.outcome = .fail;
-                        result.setMsg("no SETUP from peer", .{});
-                    } else {
-                        result.outcome = .fail;
-                        result.setMsg("no response to SUBSCRIBE", .{});
-                    }
-                },
-                .rendezvous_timeout => {
-                    if (a.got_request_error) {
-                        if (a.error_code == moq_codes.ERR_TIMEOUT) {
-                            result.outcome = .pass;
-                        } else {
-                            // The relay answered, but not the way §9.3.4 says.
-                            result.outcome = .fail;
-                            result.setMsg("REQUEST_ERROR code={d}, expected TIMEOUT ({d})", .{
-                                a.error_code, moq_codes.ERR_TIMEOUT,
-                            });
-                        }
-                    } else if (a.got_subscribe_ok) {
-                        result.outcome = .fail;
-                        result.setMsg("received SUBSCRIBE_OK instead of REQUEST_ERROR", .{});
-                    } else if (!a.sess.setup_received) {
-                        result.outcome = .fail;
-                        result.setMsg("no SETUP from peer", .{});
-                    } else {
-                        result.outcome = .fail;
-                        result.setMsg("relay never timed out the rendezvous", .{});
-                    }
-                },
-                .announce_subscribe => {
-                    const sub = &legs[1].peer;
-                    if (!a.got_request_ok) {
-                        result.outcome = .fail;
-                        result.setMsg("publisher never got REQUEST_OK", .{});
-                    } else if (sub.got_subscribe_ok) {
-                        result.outcome = .pass;
-                    } else if (sub.got_request_error) {
-                        result.outcome = .fail;
-                        result.setMsg("relay did not route the subscription: code={d}", .{sub.error_code});
-                    } else {
-                        result.outcome = .fail;
-                        result.setMsg("subscriber got no response", .{});
-                    }
-                },
-                .subscribe_before_announce => {
-                    // The spec accepts either: a relay may buffer the
-                    // pending subscription or reject it outright.
-                    if (a.got_subscribe_ok or a.got_request_error) {
-                        result.outcome = .pass;
-                        if (a.got_request_error) result.setMsg("rejected pending subscription (allowed)", .{});
-                    } else if (!a.sess.setup_received) {
-                        result.outcome = .fail;
-                        result.setMsg("no SETUP from peer", .{});
-                    } else {
-                        result.outcome = .fail;
-                        result.setMsg("subscriber got no response", .{});
-                    }
-                },
+                .setup_only => judgeSetupOnly(legs, result),
+                .announce_only, .publish_namespace_done => judgeAnnounce(legs, result),
+                .subscribe_error => judgeSubscribeError(legs, result),
+                .rendezvous_timeout => judgeRendezvous(legs, result),
+                .announce_subscribe => judgeAnnounceSubscribe(legs, result),
+                .subscribe_before_announce => judgeSubscribeBeforeAnnounce(legs, result),
                 .subscribe_namespace_lifecycle => judgeLifecycle(legs, result),
                 .publish_namespace_multi_publisher_retention => judgeRetention(legs, result),
                 .data_subgroup_basic, .data_subgroup_per_group_eog, .data_subgroup_per_object, .data_two_subgroups_eog, .data_datagram, .data_datagram_eog, .data_extensions, .data_increments, .data_forward_zero => judgeData(legs, result),
+            }
+        }
+
+        fn judgeSetupOnly(legs: []Leg, result: *Result) void {
+            const a = &legs[0].peer;
+            if (!a.sess.setup_sent) {
+                result.outcome = .fail;
+                result.setMsg("never sent SETUP (no connection)", .{});
+            } else if (!a.sess.setup_received) {
+                result.outcome = .fail;
+                result.setMsg("no SETUP from peer", .{});
+            } else {
+                result.outcome = .pass;
+            }
+        }
+
+        fn judgeAnnounce(legs: []Leg, result: *Result) void {
+            const a = &legs[0].peer;
+            if (a.got_request_ok) {
+                result.outcome = .pass;
+            } else if (a.got_request_error) {
+                result.outcome = .fail;
+                result.setMsg("PUBLISH_NAMESPACE rejected: code={d} {s}", .{
+                    a.error_code, a.error_reason[0..a.error_reason_len],
+                });
+            } else if (!a.sess.setup_received) {
+                result.outcome = .fail;
+                result.setMsg("no SETUP from peer", .{});
+            } else {
+                result.outcome = .fail;
+                result.setMsg("no REQUEST_OK for PUBLISH_NAMESPACE", .{});
+            }
+        }
+
+        fn judgeSubscribeError(legs: []Leg, result: *Result) void {
+            const a = &legs[0].peer;
+            if (a.got_request_error) {
+                result.outcome = .pass;
+            } else if (a.got_subscribe_ok) {
+                result.outcome = .fail;
+                result.setMsg("received SUBSCRIBE_OK instead of REQUEST_ERROR", .{});
+            } else if (!a.sess.setup_received) {
+                result.outcome = .fail;
+                result.setMsg("no SETUP from peer", .{});
+            } else {
+                result.outcome = .fail;
+                result.setMsg("no response to SUBSCRIBE", .{});
+            }
+        }
+
+        fn judgeRendezvous(legs: []Leg, result: *Result) void {
+            const a = &legs[0].peer;
+            if (a.got_request_error) {
+                if (a.error_code == moq_codes.ERR_TIMEOUT) {
+                    result.outcome = .pass;
+                } else {
+                    // The relay answered, but not the way §9.3.4 says.
+                    result.outcome = .fail;
+                    result.setMsg("REQUEST_ERROR code={d}, expected TIMEOUT ({d})", .{
+                        a.error_code, moq_codes.ERR_TIMEOUT,
+                    });
+                }
+            } else if (a.got_subscribe_ok) {
+                result.outcome = .fail;
+                result.setMsg("received SUBSCRIBE_OK instead of REQUEST_ERROR", .{});
+            } else if (!a.sess.setup_received) {
+                result.outcome = .fail;
+                result.setMsg("no SETUP from peer", .{});
+            } else {
+                result.outcome = .fail;
+                result.setMsg("relay never timed out the rendezvous", .{});
+            }
+        }
+
+        fn judgeAnnounceSubscribe(legs: []Leg, result: *Result) void {
+            const a = &legs[0].peer;
+            const sub = &legs[1].peer;
+            if (!a.got_request_ok) {
+                result.outcome = .fail;
+                result.setMsg("publisher never got REQUEST_OK", .{});
+            } else if (sub.got_subscribe_ok) {
+                result.outcome = .pass;
+            } else if (sub.got_request_error) {
+                result.outcome = .fail;
+                result.setMsg("relay did not route the subscription: code={d}", .{sub.error_code});
+            } else {
+                result.outcome = .fail;
+                result.setMsg("subscriber got no response", .{});
+            }
+        }
+
+        fn judgeSubscribeBeforeAnnounce(legs: []Leg, result: *Result) void {
+            const a = &legs[0].peer;
+            // The spec accepts either: a relay may buffer the
+            // pending subscription or reject it outright.
+            if (a.got_subscribe_ok or a.got_request_error) {
+                result.outcome = .pass;
+                if (a.got_request_error) result.setMsg("rejected pending subscription (allowed)", .{});
+            } else if (!a.sess.setup_received) {
+                result.outcome = .fail;
+                result.setMsg("no SETUP from peer", .{});
+            } else {
+                result.outcome = .fail;
+                result.setMsg("subscriber got no response", .{});
             }
         }
 
@@ -1710,7 +1787,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
 fn out(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    sys.stdout().writeAll(s) catch {};
+    sys.stdout().writeAll(s) catch {}; // nowhere to report a failed stdout write
 }
 
 fn reportTap(
@@ -1750,34 +1827,35 @@ fn envFlag(name: [*:0]const u8) bool {
     return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
 }
 
-pub fn main(init: std.process.Init.Minimal) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+const Options = struct {
+    relay_url: []const u8,
+    only: ?[]const u8,
+    list: bool = false,
+    verbose: bool,
+    tls_disable_verify: bool,
+    /// Backs `drafts` after --draft, so the struct must not move.
+    only_draft: [1]moq_version.Draft = undefined,
+    drafts: []const moq_version.Draft = moq_version.PREFERRED,
+};
 
-    var relay_url: []const u8 = sys.getenv("RELAY_URL") orelse "https://localhost:4443";
-    var only: ?[]const u8 = sys.getenv("TESTCASE");
-    var list = false;
-    var verbose = envFlag("VERBOSE");
-    var tls_disable_verify = envFlag("TLS_DISABLE_VERIFY");
-    var only_draft: [1]moq_version.Draft = undefined;
-    var drafts: []const moq_version.Draft = moq_version.PREFERRED;
-
+/// Arguments override the environment. Returns an exit code when the
+/// process should stop here.
+fn parseArgs(init: std.process.Init.Minimal, opts: *Options) ?u8 {
     var args = sys.argsIterator(init.args);
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--relay") or std.mem.eql(u8, arg, "-r")) {
-            if (args.next()) |v| relay_url = v;
+            if (args.next()) |v| opts.relay_url = v;
         } else if (std.mem.eql(u8, arg, "--test") or std.mem.eql(u8, arg, "-t")) {
-            if (args.next()) |v| only = v;
+            if (args.next()) |v| opts.only = v;
         } else if (std.mem.eql(u8, arg, "--list") or std.mem.eql(u8, arg, "-l")) {
-            list = true;
+            opts.list = true;
         } else if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
-            verbose = true;
+            opts.verbose = true;
         } else if (std.mem.eql(u8, arg, "--draft")) {
             if (args.next()) |v| {
                 const n = std.fmt.parseInt(u8, v, 10) catch 0;
-                only_draft[0] = switch (n) {
+                opts.only_draft[0] = switch (n) {
                     17 => .draft_17,
                     18 => .draft_18,
                     22 => .draft_22,
@@ -1786,19 +1864,60 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
                         return 127;
                     },
                 };
-                drafts = &only_draft;
+                opts.drafts = &opts.only_draft;
             }
         } else if (std.mem.eql(u8, arg, "--tls-disable-verify")) {
-            tls_disable_verify = true;
+            opts.tls_disable_verify = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             out("moq-test-client [--relay URL] [--test NAME] [--list] [--verbose]\n" ++
                 "                [--tls-disable-verify] [--draft 17|18|22]\n", .{});
             return 0;
         }
     }
+    return null;
+}
+
+/// Runs each selected case and prints its TAP point; returns the failures.
+fn runSelected(
+    alloc: std.mem.Allocator,
+    target: *const Target,
+    selected: []const TestCase,
+    relay_url: []const u8,
+) u32 {
+    var failures: u32 = 0;
+    for (selected, 1..) |case, i| {
+        var r = Result{};
+
+        switch (target.locator.defaultTransport()) {
+            .quic => Runner(.quic).run(alloc, target, case, &r),
+            .webtransport => Runner(.webtransport).run(alloc, target, case, &r),
+        }
+
+        if (r.outcome == .fail) failures += 1;
+        reportTap(i, case, &r, relay_url);
+    }
+    assert(failures <= selected.len);
+    return failures;
+}
+
+pub fn main(init: std.process.Init.Minimal) !u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var opts: Options = .{
+        .relay_url = sys.getenv("RELAY_URL") orelse "https://localhost:4443",
+        .only = sys.getenv("TESTCASE"),
+        .verbose = envFlag("VERBOSE"),
+        .tls_disable_verify = envFlag("TLS_DISABLE_VERIFY"),
+    };
+    if (parseArgs(init, &opts)) |code| return code;
+    const relay_url = opts.relay_url;
+    const drafts = opts.drafts;
+    var only = opts.only;
 
     // --list is a plain identifier per line, not TAP.
-    if (list) {
+    if (opts.list) {
         for (ALL_TESTS) |c| out("{s}\n", .{c.name()});
         return 0;
     }
@@ -1828,13 +1947,13 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             out("Bail out! bad RELAY_URL {s}: {t}\n", .{ relay_url, e });
             return 1;
         },
-        .tls_disable_verify = tls_disable_verify,
-        .verbose = verbose,
+        .tls_disable_verify = opts.tls_disable_verify,
+        .verbose = opts.verbose,
         .drafts = drafts,
     };
     if (std.fmt.bufPrint(&target.authority, "{s}:{d}", .{ target.locator.host, target.locator.port })) |a| {
         target.authority_len = a.len;
-    } else |_| {}
+    } else |_| {} // an oversized authority stays empty
     resolve(&target) catch |e| {
         out("TAP version 14\n", .{});
         out("Bail out! cannot resolve {s}: {t}\n", .{ target.locator.host, e });
@@ -1848,19 +1967,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     out("\n", .{});
     out("1..{d}\n", .{selected_len});
 
-    var failures: usize = 0;
-    for (selected[0..selected_len], 1..) |case, i| {
-        var r = Result{};
-
-        switch (target.locator.defaultTransport()) {
-            .quic => Runner(.quic).run(alloc, &target, case, &r),
-            .webtransport => Runner(.webtransport).run(alloc, &target, case, &r),
-        }
-
-        if (r.outcome == .fail) failures += 1;
-        reportTap(i, case, &r, relay_url);
-    }
-
+    const failures = runSelected(alloc, &target, selected[0..selected_len], relay_url);
     return if (failures == 0) 0 else 1;
 }
 

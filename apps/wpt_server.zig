@@ -256,12 +256,13 @@ const WptHandler = struct {
             });
             switch (info_ptr.handler) {
                 .server_close => {
+                    // the client's close check fails
                     session.closeSessionWithError(sid, info_ptr.deferred_code, info_ptr.getDeferredReason()) catch {};
                 },
                 .server_drain => {
                     // Drain, not close: the session stays usable and the peer's
                     // `draining` promise resolves.
-                    session.drainSession(sid) catch {};
+                    session.drainSession(sid) catch {}; // the client never sees draining
                 },
                 .server_create_multiple_streams => {
                     info_ptr.streams_owed = info_ptr.deferred_code;
@@ -285,6 +286,13 @@ const WptHandler = struct {
         std.log.info("[wpt] CONNECT session={d} handler={s} path={s}", .{
             session_id, @tagName(handler), path,
         });
+        onConnectRequestLogSettings(session);
+        self.onConnectRequestStore(session, session_id, path, handler);
+        if (!onConnectRequestAccept(session, session_id, headers)) return;
+        self.onConnectRequestStart(session, session_id, path, handler);
+    }
+
+    fn onConnectRequestLogSettings(session: *event_loop.Session) void {
         // Which draft the peer speaks, in its own words. A browser that opens
         // no stream is usually answered here: draft-13 §5.1 puts session flow
         // control in force off the back of WT_MAX_SESSIONS, and §9.2 makes an
@@ -300,7 +308,15 @@ const WptHandler = struct {
         } else {
             std.log.info("[wpt] peer settings: none received yet", .{});
         }
+    }
 
+    fn onConnectRequestStore(
+        self: *WptHandler,
+        session: *event_loop.Session,
+        session_id: u64,
+        path: []const u8,
+        handler: Handler,
+    ) void {
         // Store session state
         var info = SessionInfo{
             .handler = handler,
@@ -322,8 +338,16 @@ const WptHandler = struct {
             info.token_len = @intCast(tlen);
         }
 
+        // unstored, the session is accepted and every callback ignores it
         self.session_state.put(keyFor(session, session_id), info) catch {};
+    }
 
+    /// Answers the CONNECT with a 200; returns whether that worked.
+    fn onConnectRequestAccept(
+        session: *event_loop.Session,
+        session_id: u64,
+        headers: []const qpack.Header,
+    ) bool {
         // draft-13 §3.3: name one of the client's offered protocols on the
         // response, so a scenario can check the offer round-tripped.
         var scratch: [256]u8 = undefined;
@@ -341,18 +365,27 @@ const WptHandler = struct {
                 };
                 session.acceptSessionWithHeaders(session_id, &extra) catch |err| {
                     std.log.err("[wpt] accept error: {any}", .{err});
-                    return;
+                    return false;
                 };
             } else |_| {
-                session.acceptSession(session_id) catch return;
+                session.acceptSession(session_id) catch return false;
             }
         } else {
             session.acceptSession(session_id) catch |err| {
                 std.log.err("[wpt] accept error: {any}", .{err});
-                return;
+                return false;
             };
         }
+        return true;
+    }
 
+    fn onConnectRequestStart(
+        self: *WptHandler,
+        session: *event_loop.Session,
+        session_id: u64,
+        path: []const u8,
+        handler: Handler,
+    ) void {
         // Server-initiated actions wait for the 200 to be flushed, or for
         // the client. Deferred info lives in session_state, per session.
         switch (handler) {
@@ -372,6 +405,7 @@ const WptHandler = struct {
             },
             // As WPT: close once the client writes on this stream
             // (`onStreamData`); any sooner races the browser's `ready`.
+            // without it the client never writes
             .server_connection_close => _ = session.openBidiStream(session_id, null) catch {},
             .server_drain => if (self.session_state.getPtr(keyFor(session, session_id))) |si| {
                 if (!si.drain_goaway) {
@@ -387,41 +421,49 @@ const WptHandler = struct {
                 }
                 session.sendKeepAlive();
             },
-            .firehose => {
-                const size_str = getQueryParam(path, "size") orelse "16384";
-                const size = std.fmt.parseInt(u32, size_str, 10) catch 16384;
-                if (self.session_state.getPtr(keyFor(session, session_id))) |si| {
-                    const now = sys.nanoTimestamp();
-                    si.fh_size = std.math.clamp(size, 1, @as(u32, firehose_chunk.len));
-                    si.fh_start_ns = now;
-                    si.fh_next_ns = now;
-                    si.fh_unbounded = std.mem.eql(u8, getQueryParam(path, "unbounded") orelse "0", "1");
-                    si.fh_single = std.mem.eql(u8, getQueryParam(path, "single") orelse "0", "1");
-                }
-                if (session.entry.conn.peer_params) |pp| {
-                    std.log.info("[firehose] peer transport params: initial_max_data={d} initial_max_stream_data_uni={d} initial_max_streams_uni={d}", .{
-                        pp.initial_max_data, pp.initial_max_stream_data_uni, pp.initial_max_streams_uni,
-                    });
-                }
-                session.sendKeepAlive();
-            },
-            .query => {
-                // Retrieve stashed data by token and send on a uni stream
-                const token = getQueryParam(path, "token") orelse "";
-                if (self.stash.get(token)) |data| {
-                    if (session.openUniStream(session_id, null)) |stream_id| {
-                        session.sendStreamData(stream_id, data) catch {};
-                        session.closeStream(stream_id);
-                    } else |_| {}
-                } else {
-                    if (session.openUniStream(session_id, null)) |stream_id| {
-                        session.sendStreamData(stream_id, "{}") catch {};
-                        session.closeStream(stream_id);
-                    } else |_| {}
-                }
-            },
+            .firehose => self.onConnectRequestStartFirehose(session, session_id, path),
+            .query => self.onConnectRequestAnswerQuery(session, session_id, path),
             else => {},
         }
+    }
+
+    fn onConnectRequestStartFirehose(
+        self: *WptHandler,
+        session: *event_loop.Session,
+        session_id: u64,
+        path: []const u8,
+    ) void {
+        const size_str = getQueryParam(path, "size") orelse "16384";
+        const size = std.fmt.parseInt(u32, size_str, 10) catch 16384;
+        if (self.session_state.getPtr(keyFor(session, session_id))) |si| {
+            const now = sys.nanoTimestamp();
+            si.fh_size = std.math.clamp(size, 1, @as(u32, firehose_chunk.len));
+            si.fh_start_ns = now;
+            si.fh_next_ns = now;
+            si.fh_unbounded = std.mem.eql(u8, getQueryParam(path, "unbounded") orelse "0", "1");
+            si.fh_single = std.mem.eql(u8, getQueryParam(path, "single") orelse "0", "1");
+        }
+        if (session.entry.conn.peer_params) |pp| {
+            std.log.info("[firehose] peer transport params: initial_max_data={d} initial_max_stream_data_uni={d} initial_max_streams_uni={d}", .{
+                pp.initial_max_data, pp.initial_max_stream_data_uni, pp.initial_max_streams_uni,
+            });
+        }
+        session.sendKeepAlive();
+    }
+
+    fn onConnectRequestAnswerQuery(
+        self: *WptHandler,
+        session: *event_loop.Session,
+        session_id: u64,
+        path: []const u8,
+    ) void {
+        // Retrieve stashed data by token and send on a uni stream
+        const token = getQueryParam(path, "token") orelse "";
+        const data = self.stash.get(token) orelse "{}";
+        if (session.openUniStream(session_id, null)) |stream_id| {
+            session.sendStreamData(stream_id, data) catch {}; // the client's read-back fails
+            session.closeStream(stream_id);
+        } else |_| {}
     }
 
     /// The firehose keeps its own cadence, and a stalled one still has to log.
@@ -464,6 +506,7 @@ const WptHandler = struct {
                     session.sendCapacity(wts.session_id);
                 info.fh_held = !info.fh_unbounded and cap < info.fh_size;
                 if (info.fh_held) {
+                    // unarmed: the next poll asks again
                     session.notifyWritable(wts.session_id, info.fh_stream, info.fh_size) catch {};
                     break;
                 }
@@ -532,6 +575,7 @@ const WptHandler = struct {
                 // Each stream carries its own index so the client can prove
                 // they arrived whole and distinct.
                 const body = std.fmt.bufPrint(&buf, "stream-{d}", .{info.streams_next}) catch break;
+                // unsent: the client's check fails
                 session.sendStreamData(stream_id, body) catch {};
                 session.closeStream(stream_id);
                 info.streams_next += 1;
@@ -579,10 +623,12 @@ const WptHandler = struct {
                             std.log.err("[wpt] openUniStream failed: {any}", .{err});
                             break :blk null;
                         };
+                        // unmapped: later chunks open a new stream
                         self.uni_echo_streams.put(keyFor(session, stream_id), new_id) catch {};
                         break :blk new_id;
                     };
                     if (out_id) |oid| {
+                        // unsent: the client's check fails
                         session.sendStreamData(oid, data) catch {};
                         if (fin) {
                             session.closeStream(oid);
@@ -591,6 +637,7 @@ const WptHandler = struct {
                     }
                 } else {
                     // Bidirectional: echo back on same stream
+                    // unsent: the client's check fails
                     session.sendStreamData(stream_id, data) catch {};
                     if (fin) {
                         session.closeStream(stream_id);
@@ -633,7 +680,7 @@ const WptHandler = struct {
         switch (info.handler) {
             .echo, .echo_raw => {
                 // Echo datagram back as-is
-                session.sendDatagram(session_id, data) catch {};
+                session.sendDatagram(session_id, data) catch {}; // unsent: the client's check fails
             },
             .server_drain => if (info.drain_goaway) session.drainConnection(),
             .echo_datagram_length => {
@@ -641,7 +688,7 @@ const WptHandler = struct {
                 // an identical echo would hide.
                 var buf: [24]u8 = undefined;
                 const body = std.fmt.bufPrint(&buf, "{d}", .{data.len}) catch return;
-                session.sendDatagram(session_id, body) catch {};
+                session.sendDatagram(session_id, body) catch {}; // unsent: the client's check fails
             },
             else => {},
         }
@@ -657,7 +704,7 @@ const WptHandler = struct {
         const out = session.openUniStream(session_id, null) catch return;
         var buf: [24]u8 = undefined;
         const body = std.fmt.bufPrint(&buf, "{d}", .{error_code}) catch return;
-        session.sendStreamData(out, body) catch {};
+        session.sendStreamData(out, body) catch {}; // unsent: the client's check fails
         session.closeStream(out);
     }
 
@@ -785,6 +832,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cert_hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(cert_der, &cert_hash, .{});
 
+    mainPrintBanner(port, cert_path, &cert_hash);
+
+    var handler = WptHandler.init(alloc);
+    defer handler.deinit();
+
+    const max_ack_delay = mainMaxAckDelay();
+
+    var server = try event_loop.Server(WptHandler).init(alloc, &handler, .{
+        .address = "0.0.0.0",
+        .port = port,
+        .cert_path = cert_path,
+        .key_path = key_path,
+        .wt_legacy_settings = envFlag("WT_LEGACY", true),
+        .wt_credits = mainCredits(),
+        .wt_advertise_credits = envFlag("WT_SETTINGS_CREDITS", false),
+        .max_ack_delay = max_ack_delay,
+        .ack_bytes_threshold = if (max_ack_delay > 25) 2000 else 0,
+    });
+    defer server.deinit();
+
+    std.debug.print("Listening on https://0.0.0.0:{d}\n\n", .{port});
+    try server.run();
+}
+
+fn mainPrintBanner(port: u16, cert_path: []const u8, cert_hash: *const [32]u8) void {
     std.debug.print("\n=== WPT WebTransport Test Server ===\n", .{});
     std.debug.print("Port: {d}\n", .{port});
     std.debug.print("Cert: {s}\n", .{cert_path});
@@ -817,10 +889,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("  /webtransport/handlers/echo-datagram-length.py\n", .{});
     std.debug.print("  /webtransport/handlers/server-create-multiple-streams.py?count=N\n", .{});
     std.debug.print("\n", .{});
+}
 
-    var handler = WptHandler.init(alloc);
-    defer handler.deinit();
-
+/// The per-session credits to grant, from WT_CREDITS.
+fn mainCredits() quic.webtransport_flow_control.Credits {
     // Draft knobs, so a run can ask exactly what a browser is being served.
     // WT_LEGACY=0 drops the pre-draft-13 SETTINGS. WT_CREDITS is the draft-13
     // §9.2 per-session stream credit: 0 withholds it, which also withholds
@@ -828,10 +900,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // number is how you watch a peer hit the limit and ask for more.
     // WT_SETTINGS_CREDITS=1 also announces the credits in SETTINGS, which
     // Safari 26.4 answers by refusing the session — see Config.wt_advertise_credits.
-    const wt_fc = quic.webtransport_flow_control;
-    const legacy = envFlag("WT_LEGACY", true);
-    const advertise = envFlag("WT_SETTINGS_CREDITS", false);
-    var credits = wt_fc.Credits.default;
+    var credits = quic.webtransport_flow_control.Credits.default;
     if (sys.getenv("WT_CREDITS")) |raw| {
         if (std.fmt.parseInt(u64, raw, 10)) |n| {
             credits.max_streams_bidi = n;
@@ -839,24 +908,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (n == 0) credits.max_data = 0;
         } else |_| {}
     }
+    return credits;
+}
 
+fn mainMaxAckDelay() u14 {
     // MAX_ACK_DELAY=<ms> advertises that max_ack_delay, as netcode does: past
     // QUIC's 25 ms, with the byte threshold that goes with it.
-    const max_ack_delay: u14 = if (sys.getenv("MAX_ACK_DELAY")) |raw| std.fmt.parseInt(u14, raw, 10) catch 25 else 25;
-
-    var server = try event_loop.Server(WptHandler).init(alloc, &handler, .{
-        .address = "0.0.0.0",
-        .port = port,
-        .cert_path = cert_path,
-        .key_path = key_path,
-        .wt_legacy_settings = legacy,
-        .wt_credits = credits,
-        .wt_advertise_credits = advertise,
-        .max_ack_delay = max_ack_delay,
-        .ack_bytes_threshold = if (max_ack_delay > 25) 2000 else 0,
-    });
-    defer server.deinit();
-
-    std.debug.print("Listening on https://0.0.0.0:{d}\n\n", .{port});
-    try server.run();
+    return if (sys.getenv("MAX_ACK_DELAY")) |raw| std.fmt.parseInt(u14, raw, 10) catch 25 else 25;
 }

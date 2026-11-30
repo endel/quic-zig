@@ -201,7 +201,7 @@ const Relay = struct {
                     session.acceptSessionWithHeaders(session_id, &extra) catch return;
                     self.start(session, session_id);
                     return;
-                } else |_| {}
+                } else |_| {} // unencodable name: refuse below
             }
             // §3.1: the version rides the ALPN, so no overlap means no
             // shared protocol.
@@ -232,11 +232,13 @@ const Relay = struct {
 
     pub fn onBidiStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
         const i = self.find(session.entry) orelse return;
+        // TooManyStreams: the stream goes unserved.
         self.clients[i].sess.onPeerStream(stream_id, true) catch {};
     }
 
     pub fn onUniStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
         const i = self.find(session.entry) orelse return;
+        // TooManyStreams: the stream goes unserved.
         self.clients[i].sess.onPeerStream(stream_id, false) catch {};
     }
 
@@ -312,6 +314,7 @@ const Relay = struct {
         for (&self.broadcasts) |*b| {
             if (!b.active) continue;
             const suffix = lite.wire.stripPathPrefix(b.name(), req.prefix) orelse continue;
+            // Best effort: no recovery for a peer we cannot write to.
             c.sess.sendAnnounceBroadcast(stream_id, .{ .status = .active, .suffix = suffix }) catch {};
         }
 
@@ -364,7 +367,7 @@ const Relay = struct {
             self.clients[w.ci].sess.sendAnnounceBroadcast(w.stream, .{
                 .status = status,
                 .suffix = suffix,
-            }) catch {};
+            }) catch {}; // best effort: no recovery for a peer we cannot write to
         }
     }
 
@@ -556,7 +559,7 @@ const Relay = struct {
                 if (self.clients[s.down_ci].active) {
                     self.clients[s.down_ci].sess.sendSubscribeResponse(s.down_stream, .{
                         .end = .{ .group = 0 },
-                    }) catch {};
+                    }) catch {}; // best effort: no recovery for a peer we cannot write to
                 }
                 s.active = false;
             }

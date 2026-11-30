@@ -42,6 +42,7 @@ pub fn loadSystem(gpa: Allocator) Error!Certificate.Bundle {
 /// once. It lives as long as the process; a failed load is retried on the
 /// next call.
 pub fn system() Error!*const Certificate.Bundle {
+    // Spins only while another thread is inside the load below.
     while (true) {
         switch (shared_state.load(.acquire)) {
             .ready => return &shared_bundle,

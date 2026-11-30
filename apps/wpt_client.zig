@@ -153,14 +153,14 @@ const Runner = struct {
     fn pass(self: *Runner, comptime fmt: []const u8, args: anytype) void {
         if (self.outcome != null) return;
         self.detail.clearRetainingCapacity();
-        self.detail.print(self.alloc, fmt, args) catch {};
+        self.detail.print(self.alloc, fmt, args) catch {}; // the verdict stands without its detail
         self.outcome = .pass;
     }
 
     fn fail(self: *Runner, comptime fmt: []const u8, args: anytype) void {
         if (self.outcome != null) return;
         self.detail.clearRetainingCapacity();
-        self.detail.print(self.alloc, fmt, args) catch {};
+        self.detail.print(self.alloc, fmt, args) catch {}; // the verdict stands without its detail
         self.outcome = .fail;
     }
 
@@ -195,12 +195,7 @@ const Runner = struct {
         self.ready = true;
         if (self.readback) return; // the server writes first
 
-        if (wt_protocol.findHeader(headers, wt_protocol.HEADER_SELECTED)) |raw| {
-            var scratch: [64]u8 = undefined;
-            if (wt_protocol.decodeItem(raw, &scratch)) |name| {
-                self.negotiated.appendSlice(self.alloc, name) catch {};
-            } else |_| {}
-        }
+        self.onSessionReadyNoteProtocol(headers);
 
         switch (self.scenario) {
             .connect_echo => session.closeSessionWithError(session_id, 0, "") catch |e| {
@@ -212,14 +207,7 @@ const Runner = struct {
 
             .bidi_echo_small => self.openAndSend(session, "hello"),
             .bidi_echo_64kb => self.sendLargeBidi(session),
-            .bidi_echo_3_streams => {
-                var i: u8 = 0;
-                while (i < 3) : (i += 1) {
-                    var msg: [8]u8 = undefined;
-                    const text = std.fmt.bufPrint(&msg, "msg{d}", .{i}) catch continue;
-                    self.openAndSend(session, text);
-                }
-            },
+            .bidi_echo_3_streams => self.onSessionReadyOpenThree(session),
 
             .uni_echo => self.openUniAndSend(session, "uni-test"),
             .uni_echo_64kb => self.sendLargeUni(session),
@@ -231,17 +219,7 @@ const Runner = struct {
                 const sz = session.maxDatagramPayloadSize(session_id) orelse 0;
                 if (sz > 0) self.pass("ok ({d})", .{sz}) else self.fail("maxDatagramSize={d}", .{sz});
             },
-            .datagram_length_echo => {
-                const sz = session.maxDatagramPayloadSize(session_id) orelse 0;
-                if (sz == 0) return self.fail("maxDatagramSize=0", .{});
-                const payload = self.alloc.alloc(u8, sz) catch return;
-                defer self.alloc.free(payload);
-                @memset(payload, 0);
-                self.expected_datagram_len = sz;
-                session.sendDatagram(session_id, payload) catch |e| {
-                    self.fail("sendDatagram failed: {any}", .{e});
-                };
-            },
+            .datagram_length_echo => self.onSessionReadySendMaxDatagram(session),
 
             // The handler resets whatever stream it hears from, so this reset
             // lands on a stream we already hold rather than racing delivery.
@@ -276,11 +254,42 @@ const Runner = struct {
         }
     }
 
+    /// Records the sub-protocol the server selected, if it named one.
+    fn onSessionReadyNoteProtocol(self: *Runner, headers: []const qpack.Header) void {
+        const raw = wt_protocol.findHeader(headers, wt_protocol.HEADER_SELECTED) orelse return;
+        var scratch: [64]u8 = undefined;
+        if (wt_protocol.decodeItem(raw, &scratch)) |name| {
+            // left empty, wt-protocol-negotiation reports no protocol
+            self.negotiated.appendSlice(self.alloc, name) catch {};
+        } else |_| {}
+    }
+
+    fn onSessionReadyOpenThree(self: *Runner, session: *event_loop.ClientSession) void {
+        var i: u8 = 0;
+        while (i < 3) : (i += 1) {
+            var msg: [8]u8 = undefined;
+            const text = std.fmt.bufPrint(&msg, "msg{d}", .{i}) catch continue;
+            self.openAndSend(session, text);
+        }
+    }
+
+    fn onSessionReadySendMaxDatagram(self: *Runner, session: *event_loop.ClientSession) void {
+        const sz = session.maxDatagramPayloadSize(self.session_id) orelse 0;
+        if (sz == 0) return self.fail("maxDatagramSize=0", .{});
+        const payload = self.alloc.alloc(u8, sz) catch return;
+        defer self.alloc.free(payload);
+        @memset(payload, 0);
+        self.expected_datagram_len = sz;
+        session.sendDatagram(self.session_id, payload) catch |e| {
+            self.fail("sendDatagram failed: {any}", .{e});
+        };
+    }
+
     fn openAndSend(self: *Runner, session: *event_loop.ClientSession, data: []const u8) void {
         const id = session.openBidiStream(self.session_id, null) catch |e| {
             return self.fail("openBidiStream: {any}", .{e});
         };
-        self.opened.append(self.alloc, id) catch {};
+        self.opened.append(self.alloc, id) catch {}; // untracked: the scenario times out
         session.sendStreamData(id, data) catch |e| {
             return self.fail("sendStreamData: {any}", .{e});
         };
@@ -296,7 +305,7 @@ const Runner = struct {
         const id = session.openBidiStream(self.session_id, null) catch |e| {
             return self.fail("openBidiStream: {any}", .{e});
         };
-        self.opened.append(self.alloc, id) catch {};
+        self.opened.append(self.alloc, id) catch {}; // untracked: the scenario times out
         self.sendPattern(session, id);
     }
 
@@ -304,7 +313,7 @@ const Runner = struct {
         const id = session.openUniStream(self.session_id, null) catch |e| {
             return self.fail("openUniStream: {any}", .{e});
         };
-        self.opened.append(self.alloc, id) catch {};
+        self.opened.append(self.alloc, id) catch {}; // untracked: the scenario times out
         session.sendStreamData(id, data) catch |e| {
             return self.fail("sendStreamData: {any}", .{e});
         };
@@ -315,7 +324,7 @@ const Runner = struct {
         const id = session.openUniStream(self.session_id, null) catch |e| {
             return self.fail("openUniStream: {any}", .{e});
         };
-        self.opened.append(self.alloc, id) catch {};
+        self.opened.append(self.alloc, id) catch {}; // untracked: the scenario times out
         self.sendPattern(session, id);
     }
 
@@ -344,10 +353,11 @@ const Runner = struct {
         fin: bool,
     ) void {
         if (data.len > 0) {
+            // a short buffer fails the comparison
             if (self.bufFor(stream_id)) |b| b.appendSlice(self.alloc, data) catch {};
         }
         if (fin) {
-            self.finished.put(stream_id, {}) catch {};
+            self.finished.put(stream_id, {}) catch {}; // unrecorded: the scenario times out
             if (isUni(stream_id)) {
                 const copy = self.alloc.dupe(u8, self.bytesOf(stream_id)) catch return;
                 self.uni_done.append(self.alloc, copy) catch self.alloc.free(copy);
@@ -358,6 +368,7 @@ const Runner = struct {
 
     pub fn onDatagram(self: *Runner, _: *event_loop.ClientSession, _: u64, data: []const u8) void {
         if (self.last_datagram) |d| self.alloc.free(d);
+        // undelivered: the scenario times out
         self.last_datagram = self.alloc.dupe(u8, data) catch null;
         self.evaluate();
     }
@@ -403,7 +414,7 @@ const Runner = struct {
     ) void {
         self.closed_code = error_code;
         self.closed_reason.clearRetainingCapacity();
-        self.closed_reason.appendSlice(self.alloc, reason) catch {};
+        self.closed_reason.appendSlice(self.alloc, reason) catch {}; // the reason check then fails
         if (self.readback) return self.fail("query session closed (code={d})", .{error_code});
 
         // A browser rejects `closed` on an abrupt end and resolves it otherwise.
@@ -470,6 +481,7 @@ const Runner = struct {
                 self.writes_left -= 1;
                 var chunk: [4096]u8 = undefined;
                 @memset(&chunk, 'x');
+                // refused once STOP_SENDING lands, which is the point
                 session.sendStreamData(self.opened.items[0], &chunk) catch {};
             }
         }
@@ -496,20 +508,7 @@ const Runner = struct {
                 if (!self.finished.contains(id) or !self.drain_by_goaway or !self.drain_by_capsule) return;
                 self.expectEql(self.bytesOf(id), "still here");
             },
-            .bidi_echo_3_streams => {
-                if (self.opened.items.len < 3) return;
-                for (self.opened.items) |id| {
-                    if (!self.finished.contains(id)) return;
-                }
-                for (self.opened.items, 0..) |id, i| {
-                    var want: [8]u8 = undefined;
-                    const text = std.fmt.bufPrint(&want, "msg{d}", .{i}) catch return;
-                    if (!std.mem.eql(u8, self.bytesOf(id), text)) {
-                        return self.fail("stream {d}: \"{s}\"", .{ i, self.bytesOf(id) });
-                    }
-                }
-                self.pass("msg0,msg1,msg2", .{});
-            },
+            .bidi_echo_3_streams => self.evaluateThreeStreams(),
             .bidi_echo_64kb => {
                 const id = self.firstOpened() orelse return;
                 self.checkPattern(self.bytesOf(id), self.finished.contains(id));
@@ -522,38 +521,12 @@ const Runner = struct {
                 if (self.uni_done.items.len == 0) return;
                 self.checkPattern(self.uni_done.items[0], true);
             },
-            .uni_multiple_streams => {
-                if (self.uni_done.items.len < 5) return;
-                // WebTransport gives no ordering guarantee across streams, so
-                // check the set, not the sequence.
-                var seen: [5]bool = @splat(false);
-                for (self.uni_done.items) |p| {
-                    for (0..5) |i| {
-                        var want: [16]u8 = undefined;
-                        const text = std.fmt.bufPrint(&want, "stream-{d}", .{i}) catch continue;
-                        if (std.mem.eql(u8, p, text)) seen[i] = true;
-                    }
-                }
-                for (seen, 0..) |ok, i| {
-                    if (!ok) return self.fail("missing stream-{d}", .{i});
-                }
-                self.pass("ok", .{});
-            },
+            .uni_multiple_streams => self.evaluateUniMultiple(),
             .datagram_echo => {
                 const d = self.last_datagram orelse return;
                 self.expectEql(d, "dg-test");
             },
-            .datagram_length_echo => {
-                const d = self.last_datagram orelse return;
-                const got = std.fmt.parseInt(usize, d, 10) catch
-                    return self.fail("server replied \"{s}\"", .{d});
-                // A datagram at maxDatagramSize must arrive whole or not at
-                // all — silent truncation is the failure this catches.
-                if (got != self.expected_datagram_len) {
-                    return self.fail("sent {d}, server saw {d}", .{ self.expected_datagram_len, got });
-                }
-                self.pass("ok ({d}B)", .{got});
-            },
+            .datagram_length_echo => self.evaluateDatagramLength(),
             .server_abort_stream => {
                 const code = self.reset_code orelse return;
                 if (code != 42) return self.fail("streamErrorCode={d}", .{code});
@@ -572,6 +545,51 @@ const Runner = struct {
             },
             else => {},
         }
+    }
+
+    fn evaluateThreeStreams(self: *Runner) void {
+        if (self.opened.items.len < 3) return;
+        for (self.opened.items) |id| {
+            if (!self.finished.contains(id)) return;
+        }
+        for (self.opened.items, 0..) |id, i| {
+            var want: [8]u8 = undefined;
+            const text = std.fmt.bufPrint(&want, "msg{d}", .{i}) catch return;
+            if (!std.mem.eql(u8, self.bytesOf(id), text)) {
+                return self.fail("stream {d}: \"{s}\"", .{ i, self.bytesOf(id) });
+            }
+        }
+        self.pass("msg0,msg1,msg2", .{});
+    }
+
+    fn evaluateUniMultiple(self: *Runner) void {
+        if (self.uni_done.items.len < 5) return;
+        // WebTransport gives no ordering guarantee across streams, so
+        // check the set, not the sequence.
+        var seen: [5]bool = @splat(false);
+        for (self.uni_done.items) |p| {
+            for (0..5) |i| {
+                var want: [16]u8 = undefined;
+                const text = std.fmt.bufPrint(&want, "stream-{d}", .{i}) catch continue;
+                if (std.mem.eql(u8, p, text)) seen[i] = true;
+            }
+        }
+        for (seen, 0..) |ok, i| {
+            if (!ok) return self.fail("missing stream-{d}", .{i});
+        }
+        self.pass("ok", .{});
+    }
+
+    fn evaluateDatagramLength(self: *Runner) void {
+        const d = self.last_datagram orelse return;
+        const got = std.fmt.parseInt(usize, d, 10) catch
+            return self.fail("server replied \"{s}\"", .{d});
+        // A datagram at maxDatagramSize must arrive whole or not at
+        // all — silent truncation is the failure this catches.
+        if (got != self.expected_datagram_len) {
+            return self.fail("sent {d}, server saw {d}", .{ self.expected_datagram_len, got });
+        }
+        self.pass("ok ({d}B)", .{got});
     }
 
     fn firstOpened(self: *Runner) ?u64 {
@@ -795,8 +813,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     std.debug.print("\nServer:    127.0.0.1:{d}\nCert:      {s}\nRunner:    zig\n\n", .{ port, cert_path });
 
-    var passed: usize = 0;
-    var failed: usize = 0;
+    var passed: u32 = 0;
+    var failed: u32 = 0;
     for (scenarios) |scenario| {
         var id_buf: [64]u8 = undefined;
         const id = scenario.idOf(&id_buf);

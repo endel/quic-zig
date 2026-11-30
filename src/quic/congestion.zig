@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const sys = @import("../sys.zig");
 const testing = std.testing;
 
@@ -15,10 +16,13 @@ const INITIAL_WINDOW_FLOOR: u64 = 14720;
 /// Compute the initial congestion window per RFC 9002 §7.2:
 ///   initial_window = min(10 * max_datagram_size, max(14720, 2 * max_datagram_size))
 fn initialWindow(max_datagram_size: u64) u64 {
-    return @min(
+    const window = @min(
         INITIAL_WINDOW_PACKETS * max_datagram_size,
         @max(INITIAL_WINDOW_FLOOR, 2 * max_datagram_size),
     );
+    assert(window >= MIN_WINDOW_PACKETS * max_datagram_size);
+    assert(window <= MAX_WINDOW_PACKETS * max_datagram_size);
+    return window;
 }
 
 /// Minimum congestion window in bytes (2 * max_datagram_size per RFC 9002).
@@ -49,6 +53,21 @@ const PACER_BURST_NS: u64 = 2 * std.time.ns_per_ms;
 /// Bandwidth multiplier for pacer (1.25x) expressed as fraction.
 const PACER_BANDWIDTH_NUM: u64 = 5;
 const PACER_BANDWIDTH_DENOM: u64 = 4;
+
+comptime {
+    // The initial window lies between the floor and the ceiling of the window.
+    assert(MIN_WINDOW_PACKETS <= 2);
+    assert(MIN_WINDOW_PACKETS <= INITIAL_WINDOW_PACKETS);
+    assert(INITIAL_WINDOW_PACKETS <= MAX_WINDOW_PACKETS);
+    assert(INITIAL_WINDOW_FLOOR <= MAX_WINDOW_PACKETS * DEFAULT_MAX_DATAGRAM_SIZE);
+    // A decrease that does not decrease would never leave congestion.
+    assert(NEWRENO_BETA < NEWRENO_BETA_DENOM);
+    assert(Cubic.BETA_NUM < Cubic.BETA_DENOM);
+    assert(MAX_BURST_PACKETS >= 1);
+    assert(PACER_BANDWIDTH_DENOM > 0);
+    assert(PACER_BANDWIDTH_NUM >= PACER_BANDWIDTH_DENOM);
+    assert(DEFAULT_MAX_DATAGRAM_SIZE > 0);
+}
 
 /// Congestion controller using NewReno algorithm (RFC 9002 Appendix B).
 ///
@@ -126,6 +145,7 @@ pub const NewReno = struct {
             }
         }
         self.congestion_window = @min(self.congestion_window, MAX_WINDOW_PACKETS * self.max_datagram_size);
+        assert(self.congestion_window <= MAX_WINDOW_PACKETS * self.max_datagram_size);
     }
 
     /// Called on congestion event (packet loss detected).
@@ -144,6 +164,9 @@ pub const NewReno = struct {
             MIN_WINDOW_PACKETS * self.max_datagram_size,
         );
         self.bytes_acked_in_round = 0;
+        assert(self.congestion_window >= MIN_WINDOW_PACKETS * self.max_datagram_size);
+        // Out of slow start: growth from here is linear.
+        assert(!self.inSlowStart());
     }
 
     // Persistent congestion detected (RFC 9002 §7.6.2).
@@ -270,28 +293,40 @@ pub const Cubic = struct {
             self.cubicUpdate(acked_bytes, now);
         }
         self.congestion_window = @min(self.congestion_window, MAX_WINDOW_PACKETS * self.max_datagram_size);
+        assert(self.congestion_window <= MAX_WINDOW_PACKETS * self.max_datagram_size);
+    }
+
+    /// Begin a CUBIC epoch at `now`: K, and the TCP-friendly estimate.
+    fn cubicUpdateStartEpoch(self: *Cubic, now: i64) void {
+        assert(self.epoch_start == null);
+        assert(self.max_datagram_size > 0);
+        self.epoch_start = now;
+        if (self.congestion_window < self.w_max) {
+            // Compute K = cbrt(W_max * (1-beta) / C) in MSS units, then convert to nanoseconds
+            // K_mss = cbrt((W_max/MSS) * 0.3 / 0.4) = cbrt((W_max/MSS) * 3/4)
+            const w_max_mss = self.w_max / self.max_datagram_size;
+            const numerator = w_max_mss * 3; // (1 - beta) = 0.3, scaled by 10 = 3
+            const denominator: u64 = 4; // C = 0.4, scaled by 10 = 4
+            const k_mss_cubed = numerator / denominator;
+            // cbrt using integer approximation
+            self.k_ns = @intCast(icbrt(k_mss_cubed) * 1_000_000_000); // seconds → ns
+        } else {
+            self.k_ns = 0;
+        }
+        // Initialize TCP-friendly estimate
+        self.w_est = self.congestion_window;
     }
 
     /// CUBIC window update during congestion avoidance.
     fn cubicUpdate(self: *Cubic, acked_bytes: u64, now: i64) void {
+        assert(!self.inSlowStart());
+        // Both are divisors below.
+        assert(self.max_datagram_size > 0);
+        assert(self.congestion_window > 0);
         // Initialize epoch on first ACK after congestion event
-        if (self.epoch_start == null) {
-            self.epoch_start = now;
-            if (self.congestion_window < self.w_max) {
-                // Compute K = cbrt(W_max * (1-beta) / C) in MSS units, then convert to nanoseconds
-                // K_mss = cbrt((W_max/MSS) * 0.3 / 0.4) = cbrt((W_max/MSS) * 3/4)
-                const w_max_mss = self.w_max / self.max_datagram_size;
-                const numerator = w_max_mss * 3; // (1 - beta) = 0.3, scaled by 10 = 3
-                const denominator: u64 = 4; // C = 0.4, scaled by 10 = 4
-                const k_mss_cubed = numerator / denominator;
-                // cbrt using integer approximation
-                self.k_ns = @intCast(icbrt(k_mss_cubed) * 1_000_000_000); // seconds → ns
-            } else {
-                self.k_ns = 0;
-            }
-            // Initialize TCP-friendly estimate
-            self.w_est = self.congestion_window;
-        }
+        if (self.epoch_start == null) self.cubicUpdateStartEpoch(now);
+        assert(self.epoch_start != null);
+        assert(self.k_ns >= 0);
 
         const t_ns = now - (self.epoch_start orelse now); // time since epoch start in ns
 
@@ -307,6 +342,7 @@ pub const Cubic = struct {
         // In 0.1 second units, capped so its cube fits an i64: an epoch lasts
         // as long as the peer avoids congestion, hours if it likes.
         const t_minus_k_sec_10 = @min(@divTrunc(t_minus_k_ns, 100_000_000), 1 << 20);
+        comptime assert((1 << 20) * (1 << 20) * (1 << 20) <= std.math.maxInt(i64));
 
         // (t-K)^3 in units of 0.001 seconds^3
         const t_cubed = t_minus_k_sec_10 * t_minus_k_sec_10 * t_minus_k_sec_10;
@@ -365,6 +401,10 @@ pub const Cubic = struct {
             MIN_WINDOW_PACKETS * self.max_datagram_size,
         );
         self.bytes_acked_in_round = 0;
+        assert(self.congestion_window >= MIN_WINDOW_PACKETS * self.max_datagram_size);
+        assert(!self.inSlowStart());
+        // cubicUpdate starts its epoch on the next ACK.
+        assert(self.epoch_start == null);
     }
 
     /// Persistent congestion: reset to minimum window (RFC 9002 §7.6.2).
@@ -426,9 +466,12 @@ fn icbrt(x: u64) u64 {
 
     // Verify and adjust
     while (guess * guess * guess > x) {
+        assert(guess > 0); // terminates: 0 is never above x
         guess -= 1;
     }
 
+    assert(guess >= 1);
+    assert(guess * guess * guess <= x);
     return guess;
 }
 
@@ -484,6 +527,7 @@ pub const Pacer = struct {
             MAX_BURST_PACKETS * self.max_datagram_size,
             (self.bandwidth_shifted *| PACER_BURST_NS) >> BANDWIDTH_SHIFT,
         );
+        assert(self.max_burst >= MAX_BURST_PACKETS * self.max_datagram_size);
     }
 
     /// Called when a packet is sent. Deducts from the budget.
@@ -506,6 +550,8 @@ pub const Pacer = struct {
         const budget = self.budgetAt(now);
         if (budget >= self.max_datagram_size or self.bandwidth_shifted == 0) return 0;
         // Time (ns) = deficit / bandwidth_bpns = (deficit << SHIFT) / bandwidth_shifted
+        assert(budget < self.max_datagram_size);
+        assert(self.bandwidth_shifted > 0);
         const deficit = self.max_datagram_size - budget;
         return @intCast((deficit << BANDWIDTH_SHIFT) / self.bandwidth_shifted);
     }
@@ -529,6 +575,9 @@ pub const Pacer = struct {
         }
         // Advance only by the time the whole bytes took, so the fraction
         // of a byte earned so far is not lost to frequent checks.
+        // Below the cap, crediting only adds.
+        assert(budget >= self.budget);
+        assert(self.bandwidth_shifted > 0);
         const earned = budget - self.budget;
         self.budget = budget;
         self.credited_at += @intCast((earned << BANDWIDTH_SHIFT) / self.bandwidth_shifted);

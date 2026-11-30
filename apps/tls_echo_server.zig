@@ -81,6 +81,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try sys.listen(listener, 128);
     log.info("listening on 127.0.0.1:{d}", .{port});
 
+    // The accept loop runs until the process is killed.
     while (true) {
         const fd = sys.accept(listener) catch continue;
         const t = std.Thread.spawn(.{}, serve, .{ gpa, &config, fd }) catch {
@@ -113,7 +114,7 @@ fn serve(gpa: std.mem.Allocator, config: *const tls_server.Config, fd: sys.socke
         }
         fed catch |err| {
             log.warn("feed: {t}", .{err});
-            flush(&conn, fd) catch {};
+            flush(&conn, fd) catch {}; // closing either way
             return;
         };
 
@@ -129,7 +130,7 @@ fn serve(gpa: std.mem.Allocator, config: *const tls_server.Config, fd: sys.socke
                     const response = std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
                     conn.write(response) catch return;
                     conn.close();
-                    flush(&conn, fd) catch {};
+                    flush(&conn, fd) catch {}; // closing either way
                     return;
                 }
             } else {
@@ -139,7 +140,7 @@ fn serve(gpa: std.mem.Allocator, config: *const tls_server.Config, fd: sys.socke
         flush(&conn, fd) catch return;
         if (conn.peerClosed()) {
             conn.close();
-            flush(&conn, fd) catch {};
+            flush(&conn, fd) catch {}; // closing either way
             return;
         }
     }

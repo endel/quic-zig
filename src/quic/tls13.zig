@@ -5,6 +5,7 @@
 // X.509 certificate chain validation via std.crypto.Certificate.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const sys = @import("../sys.zig");
 const io = @import("../io_compat.zig");
 const crypto = std.crypto;
@@ -217,6 +218,7 @@ const Tlv = struct { tag: u8, start: usize, end: usize };
 /// One element at `pos`, its contents within `limit`. Single-byte tags only,
 /// as std reads them; definite lengths of up to four bytes.
 fn readTlv(b: []const u8, pos: usize, limit: usize) ?Tlv {
+    assert(limit <= b.len);
     if (pos >= limit or limit - pos < 2) return null;
     const tag = b[pos];
     if (tag & 0x1f == 0x1f) return null;
@@ -231,11 +233,14 @@ fn readTlv(b: []const u8, pos: usize, limit: usize) ?Tlv {
         i += n;
     }
     if (len > limit - i) return null;
+    assert(i > pos); // every element is at least its two header bytes: walks end
     return .{ .tag = tag, .start = i, .end = i + len };
 }
 
 /// The range is a sequence of elements, constructed ones recursively so.
 fn tlvsWellFormed(b: []const u8, start: usize, end: usize, depth: u8) bool {
+    assert(start <= end);
+    assert(end <= b.len);
     if (depth > 16) return false;
     var pos = start;
     while (pos < end) {
@@ -447,6 +452,7 @@ fn derHeader(tag: u8, len: usize, buf: *[6]u8) []const u8 {
         buf[1] = @intCast(len);
         return buf[0..2];
     }
+    assert(len <= std.math.maxInt(u32)); // a bundle indexes its bytes with u32
     var n: u8 = 0;
     var v = len;
     while (v > 0) : (v >>= 8) n += 1;
@@ -650,49 +656,60 @@ fn parseX509Extensions(cert_der: []const u8) X509Extensions {
 
         if (elem.identifier.class == .context_specific) {
             if (@backingInt(elem.identifier.tag) == 3) {
-                // Extensions SEQUENCE
-                const extensions = der.Element.parse(cert_der, elem.slice.start) catch return result;
-                var ext_i = extensions.slice.start;
-                while (ext_i < extensions.slice.end) {
-                    const extension = der.Element.parse(cert_der, ext_i) catch return result;
-                    ext_i = extension.slice.end;
-
-                    const oid_elem = der.Element.parse(cert_der, extension.slice.start) catch continue;
-                    if (oid_elem.identifier.tag != .object_identifier) continue;
-
-                    // Skip optional critical BOOLEAN
-                    const next_elem = der.Element.parse(cert_der, oid_elem.slice.end) catch continue;
-                    const value_elem = if (next_elem.identifier.tag == .boolean)
-                        der.Element.parse(cert_der, next_elem.slice.end) catch continue
-                    else
-                        next_elem;
-
-                    // value_elem should be OCTET STRING wrapping the extension value
-                    if (value_elem.identifier.tag != .octetstring) continue;
-
-                    const oid_bytes = cert_der[oid_elem.slice.start..oid_elem.slice.end];
-
-                    // basicConstraints: OID 2.5.29.19 = { 0x55, 0x1D, 0x13 }
-                    if (oid_bytes.len == 3 and oid_bytes[0] == 0x55 and oid_bytes[1] == 0x1D and oid_bytes[2] == 0x13) {
-                        parseBasicConstraints(cert_der, value_elem, &result);
-                    }
-
-                    // keyUsage: OID 2.5.29.15 = { 0x55, 0x1D, 0x0F }
-                    if (oid_bytes.len == 3 and oid_bytes[0] == 0x55 and oid_bytes[1] == 0x1D and oid_bytes[2] == 0x0F) {
-                        parseKeyUsage(cert_der, value_elem, &result);
-                    }
-
-                    // extendedKeyUsage: OID 2.5.29.37
-                    if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x25 })) {
-                        parseExtendedKeyUsage(cert_der, value_elem, &result);
-                    }
-                }
+                parseX509ExtensionsList(cert_der, elem, &result);
                 break;
             }
         }
     }
 
     return result;
+}
+
+/// The extensions we act on, from the [3] EXPLICIT element that wraps a
+/// certificate's Extensions; one that does not parse ends the walk.
+fn parseX509ExtensionsList(
+    cert_der: []const u8,
+    wrapper: Certificate.der.Element,
+    result: *X509Extensions,
+) void {
+    const der = Certificate.der;
+    // Extensions SEQUENCE
+    const extensions = der.Element.parse(cert_der, wrapper.slice.start) catch return;
+    var ext_i = extensions.slice.start;
+    while (ext_i < extensions.slice.end) {
+        const extension = der.Element.parse(cert_der, ext_i) catch return;
+        ext_i = extension.slice.end;
+
+        const oid_elem = der.Element.parse(cert_der, extension.slice.start) catch continue;
+        if (oid_elem.identifier.tag != .object_identifier) continue;
+
+        // Skip optional critical BOOLEAN
+        const next_elem = der.Element.parse(cert_der, oid_elem.slice.end) catch continue;
+        const value_elem = if (next_elem.identifier.tag == .boolean)
+            der.Element.parse(cert_der, next_elem.slice.end) catch continue
+        else
+            next_elem;
+
+        // value_elem should be OCTET STRING wrapping the extension value
+        if (value_elem.identifier.tag != .octetstring) continue;
+
+        const oid_bytes = cert_der[oid_elem.slice.start..oid_elem.slice.end];
+
+        // basicConstraints: OID 2.5.29.19 = { 0x55, 0x1D, 0x13 }
+        if (oid_bytes.len == 3 and oid_bytes[0] == 0x55 and oid_bytes[1] == 0x1D and oid_bytes[2] == 0x13) {
+            parseBasicConstraints(cert_der, value_elem, result);
+        }
+
+        // keyUsage: OID 2.5.29.15 = { 0x55, 0x1D, 0x0F }
+        if (oid_bytes.len == 3 and oid_bytes[0] == 0x55 and oid_bytes[1] == 0x1D and oid_bytes[2] == 0x0F) {
+            parseKeyUsage(cert_der, value_elem, result);
+        }
+
+        // extendedKeyUsage: OID 2.5.29.37
+        if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x25 })) {
+            parseExtendedKeyUsage(cert_der, value_elem, result);
+        }
+    }
 }
 
 fn parseBasicConstraints(cert_der: []const u8, octet_elem: Certificate.der.Element, result: *X509Extensions) void {
@@ -1161,6 +1178,7 @@ fn writeKeylogLine(file: @import("../sys.zig").File, label: []const u8, client_r
     // Format: "LABEL <client_random_hex> <secret_hex>\n"
     var buf: [256]u8 = undefined;
     var pos: usize = 0;
+    assert(label.len + 1 + 2 * client_random.len + 1 + 2 * secret.len + 1 <= buf.len);
 
     @memcpy(buf[pos..][0..label.len], label);
     pos += label.len;
@@ -1185,7 +1203,7 @@ fn writeKeylogLine(file: @import("../sys.zig").File, label: []const u8, client_r
     buf[pos] = '\n';
     pos += 1;
 
-    file.writeAll(buf[0..pos]) catch {};
+    file.writeAll(buf[0..pos]) catch {}; // a debugging aid: its failure is not the handshake's
 }
 
 // ─── Handshake state machine ─────────────────────────────────────────
@@ -1375,6 +1393,14 @@ pub const Tls13Handshake = struct {
     hrr_cookie: [512]u8 = undefined,
     hrr_cookie_len: u16 = 0,
 
+    comptime {
+        // Flights are built in locals of these sizes, then copied to out_buf.
+        assert(limits.tls_handshake_out >= client_hello_buf_len);
+        assert(limits.tls_handshake_out >= 8 + rsa.max_signature_len + 36);
+        // CRYPTO data is staged in in_buf before any of it is read.
+        assert(limits.tls_handshake_in <= limits.max_crypto_stream_offset);
+    }
+
     /// The protocol in force: what the server matched, or — on a client,
     /// or before a match — the first one we offered.
     pub fn negotiatedAlpn(self: *const @This()) []const u8 {
@@ -1434,6 +1460,7 @@ pub const Tls13Handshake = struct {
         var tp_fbs = io.fixedBufferStream(&self.tp_encoded);
         local_tp.encode(&tp_fbs) catch {};
         self.tp_encoded_len = tp_fbs.seek;
+        assert(self.tp_encoded_len <= self.tp_encoded.len);
 
         // Generate X25519 key pair
         sys.randomBytes(&self.x25519_secret);
@@ -1443,6 +1470,7 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&self.p256_secret);
         self.p256_public = (P256.basePoint.mulPublic(self.p256_secret, .big) catch blk: {
             sys.randomBytes(&self.p256_secret);
+            // Two random scalars in a row outside [1, n): about 2^-64.
             break :blk P256.basePoint.mulPublic(self.p256_secret, .big) catch unreachable;
         }).toUncompressedSec1();
         self.negotiated_group = .x25519;
@@ -1512,6 +1540,7 @@ pub const Tls13Handshake = struct {
         var tp_fbs = io.fixedBufferStream(&self.tp_encoded);
         local_tp.encode(&tp_fbs) catch {};
         self.tp_encoded_len = tp_fbs.seek;
+        assert(self.tp_encoded_len <= self.tp_encoded.len);
 
         // Generate X25519 key pair
         sys.randomBytes(&self.x25519_secret);
@@ -1536,6 +1565,8 @@ pub const Tls13Handshake = struct {
     }
 
     pub fn provideData(self: *Tls13Handshake, data: []const u8) void {
+        assert(self.in_offset <= self.in_len);
+        assert(self.in_len <= self.in_buf.len);
         // Compact buffer if we've consumed some data and need space
         if (self.in_offset > 0 and self.in_len - self.in_offset + data.len > self.in_buf.len - self.in_offset) {
             const remaining = self.in_len - self.in_offset;
@@ -1549,65 +1580,13 @@ pub const Tls13Handshake = struct {
         const copy_len = @min(data.len, available);
         @memcpy(self.in_buf[self.in_len..][0..copy_len], data[0..copy_len]);
         self.in_len += copy_len;
+        assert(self.in_len <= self.in_buf.len);
     }
 
     // Step the handshake state machine. Returns an action for the caller.
     // Call repeatedly until you get wait_for_data or complete.
     pub fn step(self: *Tls13Handshake) !Action {
-        // If we need to install early (0-RTT) keys, do that first
-        if (self.pending_install_early) {
-            self.pending_install_early = false;
-            const cs = self.negotiated_cipher_suite;
-            const qv = self.config.quic_version;
-            return Action{ .install_keys = .{
-                .level = .early_data,
-                .open = KeySchedule.makeOpenFull(self.key_schedule.client_early_traffic_secret, cs, qv),
-                .seal = KeySchedule.makeSealFull(self.key_schedule.client_early_traffic_secret, cs, qv),
-            } };
-        }
-
-        // If we need to install handshake keys, do that first
-        // Handshake keys use the negotiated cipher suite (only Initial keys use AES-128-GCM)
-        if (self.pending_install_handshake) {
-            self.pending_install_handshake = false;
-            self.handshake_keys_installed = true;
-            const cs = self.negotiated_cipher_suite;
-            const qv = self.config.quic_version;
-            if (self.is_server) {
-                return Action{ .install_keys = .{
-                    .level = .handshake,
-                    .open = KeySchedule.makeOpenFull(self.key_schedule.client_handshake_traffic_secret, cs, qv),
-                    .seal = KeySchedule.makeSealFull(self.key_schedule.server_handshake_traffic_secret, cs, qv),
-                } };
-            } else {
-                return Action{ .install_keys = .{
-                    .level = .handshake,
-                    .open = KeySchedule.makeOpenFull(self.key_schedule.server_handshake_traffic_secret, cs, qv),
-                    .seal = KeySchedule.makeSealFull(self.key_schedule.client_handshake_traffic_secret, cs, qv),
-                } };
-            }
-        }
-
-        // If we need to install app keys, use the negotiated cipher suite
-        if (self.pending_install_app) {
-            self.pending_install_app = false;
-            self.app_keys_installed = true;
-            const cs = self.negotiated_cipher_suite;
-            const qv = self.config.quic_version;
-            if (self.is_server) {
-                return Action{ .install_keys = .{
-                    .level = .application,
-                    .open = KeySchedule.makeOpenFull(self.key_schedule.client_app_traffic_secret, cs, qv),
-                    .seal = KeySchedule.makeSealFull(self.key_schedule.server_app_traffic_secret, cs, qv),
-                } };
-            } else {
-                return Action{ .install_keys = .{
-                    .level = .application,
-                    .open = KeySchedule.makeOpenFull(self.key_schedule.server_app_traffic_secret, cs, qv),
-                    .seal = KeySchedule.makeSealFull(self.key_schedule.client_app_traffic_secret, cs, qv),
-                } };
-            }
-        }
+        if (self.stepPendingInstall()) |action| return action;
 
         switch (self.state) {
             .client_start => return self.clientBuildHello(),
@@ -1637,21 +1616,90 @@ pub const Tls13Handshake = struct {
             .server_wait_client_finished => return self.serverProcessClientFinished(),
             .server_send_ticket => return self.serverSendTicket(),
 
-            .connected => {
-                // Check for post-handshake messages
-                if (self.readHandshakeMsg()) |msg| {
-                    // RFC 9001 §6: KeyUpdate (24) MUST NOT be used in QUIC
-                    if (msg[0] == 24) return error.UnexpectedMessage;
-                    // RFC 9001 §8.3: EndOfEarlyData (5) MUST NOT be sent in QUIC
-                    if (msg[0] == 5) return error.UnexpectedMessage;
-                    if (!self.is_server and msg[0] == @backingInt(tls.HandshakeType.new_session_ticket)) {
-                        self.parseNewSessionTicket(msg);
-                        return ._continue;
-                    }
-                }
-                return .complete;
-            },
+            .connected => return self.stepConnected(),
         }
+    }
+
+    /// Keys derived but not yet handed to the caller, lowest level first.
+    fn stepPendingInstall(self: *Tls13Handshake) ?Action {
+        // If we need to install early (0-RTT) keys, do that first
+        if (self.pending_install_early) {
+            self.pending_install_early = false;
+            assert(!self.handshake_keys_installed);
+            const cs = self.negotiated_cipher_suite;
+            const qv = self.config.quic_version;
+            return Action{ .install_keys = .{
+                .level = .early_data,
+                .open = KeySchedule.makeOpenFull(self.key_schedule.client_early_traffic_secret, cs, qv),
+                .seal = KeySchedule.makeSealFull(self.key_schedule.client_early_traffic_secret, cs, qv),
+            } };
+        }
+
+        // If we need to install handshake keys, do that first
+        // Handshake keys use the negotiated cipher suite (only Initial keys use AES-128-GCM)
+        if (self.pending_install_handshake) {
+            self.pending_install_handshake = false;
+            assert(self.key_schedule.computed_handshake);
+            assert(!self.handshake_keys_installed);
+            self.handshake_keys_installed = true;
+            const cs = self.negotiated_cipher_suite;
+            const qv = self.config.quic_version;
+            if (self.is_server) {
+                return Action{ .install_keys = .{
+                    .level = .handshake,
+                    .open = KeySchedule.makeOpenFull(self.key_schedule.client_handshake_traffic_secret, cs, qv),
+                    .seal = KeySchedule.makeSealFull(self.key_schedule.server_handshake_traffic_secret, cs, qv),
+                } };
+            } else {
+                return Action{ .install_keys = .{
+                    .level = .handshake,
+                    .open = KeySchedule.makeOpenFull(self.key_schedule.server_handshake_traffic_secret, cs, qv),
+                    .seal = KeySchedule.makeSealFull(self.key_schedule.client_handshake_traffic_secret, cs, qv),
+                } };
+            }
+        }
+
+        // If we need to install app keys, use the negotiated cipher suite
+        if (self.pending_install_app) {
+            self.pending_install_app = false;
+            assert(self.key_schedule.computed_app);
+            assert(self.handshake_keys_installed);
+            assert(!self.app_keys_installed);
+            self.app_keys_installed = true;
+            const cs = self.negotiated_cipher_suite;
+            const qv = self.config.quic_version;
+            if (self.is_server) {
+                return Action{ .install_keys = .{
+                    .level = .application,
+                    .open = KeySchedule.makeOpenFull(self.key_schedule.client_app_traffic_secret, cs, qv),
+                    .seal = KeySchedule.makeSealFull(self.key_schedule.server_app_traffic_secret, cs, qv),
+                } };
+            } else {
+                return Action{ .install_keys = .{
+                    .level = .application,
+                    .open = KeySchedule.makeOpenFull(self.key_schedule.server_app_traffic_secret, cs, qv),
+                    .seal = KeySchedule.makeSealFull(self.key_schedule.client_app_traffic_secret, cs, qv),
+                } };
+            }
+        }
+
+        return null;
+    }
+
+    fn stepConnected(self: *Tls13Handshake) !Action {
+        assert(self.state == .connected);
+        // Check for post-handshake messages
+        if (self.readHandshakeMsg()) |msg| {
+            // RFC 9001 §6: KeyUpdate (24) MUST NOT be used in QUIC
+            if (msg[0] == 24) return error.UnexpectedMessage;
+            // RFC 9001 §8.3: EndOfEarlyData (5) MUST NOT be sent in QUIC
+            if (msg[0] == 5) return error.UnexpectedMessage;
+            if (!self.is_server and msg[0] == @backingInt(tls.HandshakeType.new_session_ticket)) {
+                self.parseNewSessionTicket(msg);
+                return ._continue;
+            }
+        }
+        return .complete;
     }
 
     pub fn isComplete(self: *const Tls13Handshake) bool {
@@ -1675,25 +1723,18 @@ pub const Tls13Handshake = struct {
     // ─── Client states ───────────────────────────────────────────────
 
     fn clientBuildHello(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_start);
         sys.randomBytes(&self.client_random);
 
-        var buf: [4096]u8 = undefined;
+        var buf: [client_hello_buf_len]u8 = undefined;
         const msg = buildClientHello(&buf, self.clientHelloParams(self.config.key_share_groups, null)) catch
             return error.InternalError;
 
         self.transcript.update(msg);
 
         // If we have a session ticket, derive early data secret for 0-RTT
-        if (self.config.session_ticket != null) {
-            const transcript_hash = self.transcript.current();
-            self.key_schedule.deriveEarlyDataSecret(transcript_hash);
-            self.pending_install_early = true;
-
-            // SSLKEYLOGFILE: write early traffic secret
-            if (self.config.keylog_file) |f| {
-                writeKeylogLine(f, "CLIENT_EARLY_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.client_early_traffic_secret);
-            }
-        }
+        if (self.config.session_ticket != null) self.deriveEarlyDataSecret();
 
         @memcpy(self.out_buf[0..msg.len], msg);
         self.out_len = msg.len;
@@ -1706,6 +1747,8 @@ pub const Tls13Handshake = struct {
     }
 
     fn clientProcessServerHello(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_wait_server_hello);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         if (msg[0] != @backingInt(tls.HandshakeType.server_hello)) return error.UnexpectedMessage;
@@ -1745,9 +1788,37 @@ pub const Tls13Handshake = struct {
         pos += 2;
         if (ext_len > body.len - pos) return error.DecodeError;
 
+        const ext_data = body[pos..][0..ext_len];
+        const found_key_share = try self.clientProcessServerHelloExtensions(ext_data);
+        if (!found_key_share) return error.NoKeyShare;
+
+        // Update transcript with ServerHello
+        self.transcript.update(msg);
+
+        // Compute shared secret based on negotiated group
+        const shared_secret = try self.ecdhSharedSecret();
+
+        // Derive handshake secrets
+        const transcript_hash = self.transcript.current();
+        self.key_schedule.deriveHandshakeSecrets(&shared_secret, transcript_hash);
+
+        // SSLKEYLOGFILE: write handshake traffic secrets
+        if (self.config.keylog_file) |f| {
+            writeKeylogLine(f, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.client_handshake_traffic_secret);
+            writeKeylogLine(f, "SERVER_HANDSHAKE_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.server_handshake_traffic_secret);
+        }
+
+        // Signal to install handshake keys
+        self.pending_install_handshake = true;
+        self.state = .client_wait_encrypted_extensions;
+        return ._continue;
+    }
+
+    /// Takes the server's key share and its answer to a PSK we offered;
+    /// whether there was a key share.
+    fn clientProcessServerHelloExtensions(self: *Tls13Handshake, ext_data: []const u8) !bool {
         var found_key_share = false;
         var ext_pos: usize = 0;
-        const ext_data = body[pos..][0..ext_len];
         while (ext_pos + 4 <= ext_data.len) {
             const etype = readU16(ext_data[ext_pos..]);
             ext_pos += 2;
@@ -1784,36 +1855,25 @@ pub const Tls13Handshake = struct {
             ext_pos += elen;
         }
 
-        if (!found_key_share) return error.NoKeyShare;
+        return found_key_share;
+    }
 
-        // Update transcript with ServerHello
-        self.transcript.update(msg);
-
-        // Compute shared secret based on negotiated group
+    /// The (EC)DHE secret for `negotiated_group`, from our private key and
+    /// the peer's share.
+    fn ecdhSharedSecret(self: *const Tls13Handshake) error{KeyScheduleError}![32]u8 {
         var shared_secret: [32]u8 = undefined;
         if (self.negotiated_group == .secp256r1) {
+            // P-256 ECDH: multiply peer's public key by our secret
             const peer_point = P256.fromSec1(self.peer_p256_public[0..65]) catch return error.KeyScheduleError;
             const shared_point = peer_point.mulPublic(self.p256_secret, .big) catch return error.KeyScheduleError;
+            // Extract X coordinate (bytes 1..33 of uncompressed point)
             const shared_uncompressed = shared_point.toUncompressedSec1();
             @memcpy(&shared_secret, shared_uncompressed[1..33]);
         } else {
+            assert(self.negotiated_group == .x25519);
             shared_secret = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.KeyScheduleError;
         }
-
-        // Derive handshake secrets
-        const transcript_hash = self.transcript.current();
-        self.key_schedule.deriveHandshakeSecrets(&shared_secret, transcript_hash);
-
-        // SSLKEYLOGFILE: write handshake traffic secrets
-        if (self.config.keylog_file) |f| {
-            writeKeylogLine(f, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.client_handshake_traffic_secret);
-            writeKeylogLine(f, "SERVER_HANDSHAKE_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.server_handshake_traffic_secret);
-        }
-
-        // Signal to install handshake keys
-        self.pending_install_handshake = true;
-        self.state = .client_wait_encrypted_extensions;
-        return ._continue;
+        return shared_secret;
     }
 
     fn clientHelloParams(self: *const Tls13Handshake, shares: []const tls.NamedGroup, retry_transcript: ?*const TranscriptHash) ClientHelloParams {
@@ -1846,8 +1906,11 @@ pub const Tls13Handshake = struct {
     /// its cookie back). The second ClientHello carries that one share, and
     /// the transcript restarts from a message_hash of the first (4.4.1).
     fn clientProcessHelloRetryRequest(self: *Tls13Handshake, msg: []const u8) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_wait_server_hello);
         if (self.hrr_seen) return error.UnexpectedMessage;
         const body = msg[4..];
+        assert(body.len >= 2 + 32 + 1); // the caller read the random and checked this far
         var pos: usize = 2 + 32;
         pos += 1 + @as(usize, body[pos]); // legacy_session_id_echo
         if (pos + 5 > body.len) return error.DecodeError;
@@ -1897,7 +1960,7 @@ pub const Tls13Handshake = struct {
         self.hrr_seen = true;
         self.hrr_group = group;
         const shares: []const tls.NamedGroup = if (self.hrr_group) |*g| g[0..1] else self.config.key_share_groups;
-        var buf: [4096]u8 = undefined;
+        var buf: [client_hello_buf_len]u8 = undefined;
         const ch2 = buildClientHello(&buf, self.clientHelloParams(shares, &self.transcript)) catch
             return error.InternalError;
         self.transcript.update(ch2);
@@ -1910,6 +1973,8 @@ pub const Tls13Handshake = struct {
     }
 
     fn clientProcessEncryptedExtensions(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_wait_encrypted_extensions);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         if (msg[0] != @backingInt(tls.HandshakeType.encrypted_extensions)) return error.UnexpectedMessage;
@@ -1931,6 +1996,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn clientProcessCertificate(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_wait_certificate);
+        assert(!self.using_psk); // resumption skips the certificate
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         // RFC 8446 4.3.2: a server that wants a client certificate asks here,
@@ -1938,16 +2006,7 @@ pub const Tls13Handshake = struct {
         // edge does — `cdn.moq.dev` failed at this message — and refusing it
         // ends the handshake over a request we are allowed to decline.
         if (msg[0] == @backingInt(tls.HandshakeType.certificate_request)) {
-            if (self.certificate_requested) return error.UnexpectedMessage;
-            const offered = parseCertificateRequest(msg[4..]) catch |err| return switch (err) {
-                error.MissingExtension => error.MissingExtension,
-                error.IllegalParameter => error.IllegalParameter,
-                error.DecodeError => error.DecodeError,
-            };
-            self.certificate_requested = true;
-            if (self.config.client_certificate) |c| self.client_sig_scheme = signatureSchemeFor(c.private_key_algorithm, offered);
-            self.transcript.update(msg);
-            return ._continue;
+            return self.clientProcessCertificateRequest(msg);
         }
 
         if (msg[0] != @backingInt(tls.HandshakeType.certificate)) return error.UnexpectedMessage;
@@ -1988,60 +2047,10 @@ pub const Tls13Handshake = struct {
             if (self.config.cert_hashes) |hashes| {
                 // Pinned by leaf fingerprint: only the leaf is examined, and
                 // only to lift the public key CertificateVerify needs.
-                if (cert_index == 0) {
-                    if (!certificateWellFormed(cert_der)) return error.BadCertificate;
-                    const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
-                    const parsed = cert.parse() catch return error.BadCertificate;
-                    const pub_key = parsed.pubKey();
-                    // Unstored, CertificateVerify could not be checked.
-                    if (pub_key.len > self.leaf_pub_key_buf.len) return error.BadCertificate;
-                    @memcpy(self.leaf_pub_key_buf[0..pub_key.len], pub_key);
-                    self.leaf_pub_key_len = @intCast(pub_key.len);
-                    self.leaf_pub_key_algo = std.meta.activeTag(parsed.pub_key_algo);
-
-                    var digest: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(cert_der, &digest, .{});
-                    var matched = false;
-                    for (hashes) |h| {
-                        if (std.mem.eql(u8, &h, &digest)) matched = true;
-                    }
-                    if (!matched) return error.BadCertificate;
-                }
+                if (cert_index == 0) try self.clientProcessCertificatePinned(cert_der, hashes);
             } else if (!self.config.skip_cert_verify) {
-                if (!certificateWellFormed(cert_der)) return error.BadCertificate;
-                const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
-                const parsed = cert.parse() catch return error.BadCertificate;
-
-                if (cert_index == 0) {
-                    // Leaf cert: extract public key for CertificateVerify
-                    const pub_key = parsed.pubKey();
-                    // Unstored, CertificateVerify could not be checked.
-                    if (pub_key.len > self.leaf_pub_key_buf.len) return error.BadCertificate;
-                    @memcpy(self.leaf_pub_key_buf[0..pub_key.len], pub_key);
-                    self.leaf_pub_key_len = @intCast(pub_key.len);
-                    self.leaf_pub_key_algo = std.meta.activeTag(parsed.pub_key_algo);
-
-                    // Verify hostname if SNI was set
-                    if (self.config.server_name) |server_name| {
-                        parsed.verifyHostName(server_name) catch return error.BadCertificate;
-                    }
-                }
-
-                // Chain validation: verify each cert against its issuer
-                if (prev_parsed) |prev| {
-                    const now_sec = sys.realtimeSeconds();
-                    prev.verify(parsed, now_sec) catch return error.BadCertificate;
-                    if (!issuerConstraintsOk(cert_der, cert_index)) return error.BadCertificate;
-                }
-
-                // The chain has to end at an anchor: without one, it proves
-                // only that someone made a certificate with this name.
-                if (pos >= cert_list_end) {
-                    const bundle = self.config.ca_bundle orelse return error.BadCertificate;
-                    bundle.verify(parsed, sys.realtimeSeconds()) catch return error.BadCertificate;
-                }
-
-                prev_parsed = parsed;
+                const is_last = pos >= cert_list_end;
+                try self.clientProcessCertificateLink(cert_der, cert_index, &prev_parsed, is_last);
             }
 
             cert_index += 1;
@@ -2052,7 +2061,101 @@ pub const Tls13Handshake = struct {
         return ._continue;
     }
 
+    /// The server asks for a client certificate; its own Certificate follows.
+    fn clientProcessCertificateRequest(self: *Tls13Handshake, msg: []const u8) !Action {
+        if (self.certificate_requested) return error.UnexpectedMessage;
+        const offered = parseCertificateRequest(msg[4..]) catch |err| return switch (err) {
+            error.MissingExtension => error.MissingExtension,
+            error.IllegalParameter => error.IllegalParameter,
+            error.DecodeError => error.DecodeError,
+        };
+        self.certificate_requested = true;
+        if (self.config.client_certificate) |c| self.client_sig_scheme = signatureSchemeFor(c.private_key_algorithm, offered);
+        self.transcript.update(msg);
+        return ._continue;
+    }
+
+    /// Keeps the leaf's public key for CertificateVerify.
+    fn clientProcessCertificateLeafKey(
+        self: *Tls13Handshake,
+        parsed: *const Certificate.Parsed,
+    ) error{BadCertificate}!void {
+        const pub_key = parsed.pubKey();
+        // Unstored, CertificateVerify could not be checked.
+        if (pub_key.len > self.leaf_pub_key_buf.len) return error.BadCertificate;
+        @memcpy(self.leaf_pub_key_buf[0..pub_key.len], pub_key);
+        self.leaf_pub_key_len = @intCast(pub_key.len);
+        self.leaf_pub_key_algo = std.meta.activeTag(parsed.pub_key_algo);
+    }
+
+    /// The leaf of a chain pinned by `config.cert_hashes`: its fingerprint
+    /// has to be one of `hashes`.
+    fn clientProcessCertificatePinned(
+        self: *Tls13Handshake,
+        cert_der: []const u8,
+        hashes: []const [32]u8,
+    ) !void {
+        if (!certificateWellFormed(cert_der)) return error.BadCertificate;
+        const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
+        const parsed = cert.parse() catch return error.BadCertificate;
+        try self.clientProcessCertificateLeafKey(&parsed);
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(cert_der, &digest, .{});
+        var matched = false;
+        for (hashes) |h| {
+            if (std.mem.eql(u8, &h, &digest)) matched = true;
+        }
+        if (!matched) return error.BadCertificate;
+    }
+
+    /// One certificate of a chain verified against `config.ca_bundle`:
+    /// signed by the one after it (`prev_parsed` is the one before), and the
+    /// last by a trust anchor.
+    fn clientProcessCertificateLink(
+        self: *Tls13Handshake,
+        cert_der: []const u8,
+        cert_index: usize,
+        prev_parsed: *?Certificate.Parsed,
+        is_last: bool,
+    ) !void {
+        if (cert_index == 0) assert(prev_parsed.* == null);
+        if (cert_index > 0) assert(prev_parsed.* != null);
+        if (!certificateWellFormed(cert_der)) return error.BadCertificate;
+        const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
+        const parsed = cert.parse() catch return error.BadCertificate;
+
+        if (cert_index == 0) {
+            // Leaf cert: extract public key for CertificateVerify
+            try self.clientProcessCertificateLeafKey(&parsed);
+
+            // Verify hostname if SNI was set
+            if (self.config.server_name) |server_name| {
+                parsed.verifyHostName(server_name) catch return error.BadCertificate;
+            }
+        }
+
+        // Chain validation: verify each cert against its issuer
+        if (prev_parsed.*) |prev| {
+            const now_sec = sys.realtimeSeconds();
+            prev.verify(parsed, now_sec) catch return error.BadCertificate;
+            if (!issuerConstraintsOk(cert_der, cert_index)) return error.BadCertificate;
+        }
+
+        // The chain has to end at an anchor: without one, it proves
+        // only that someone made a certificate with this name.
+        if (is_last) {
+            const bundle = self.config.ca_bundle orelse return error.BadCertificate;
+            bundle.verify(parsed, sys.realtimeSeconds()) catch return error.BadCertificate;
+        }
+
+        prev_parsed.* = parsed;
+    }
+
     fn clientProcessCertificateVerify(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_wait_certificate_verify);
+        assert(self.leaf_pub_key_len <= self.leaf_pub_key_buf.len);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         if (msg[0] != @backingInt(tls.HandshakeType.certificate_verify)) return error.UnexpectedMessage;
@@ -2097,6 +2200,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn clientProcessFinished(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_wait_finished);
+        assert(self.key_schedule.computed_handshake);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         if (msg[0] != @backingInt(tls.HandshakeType.finished)) return error.UnexpectedMessage;
@@ -2137,6 +2243,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn clientSendFinished(self: *Tls13Handshake) !Action {
+        assert(!self.is_server);
+        assert(self.state == .client_send_finished);
+        if (self.client_sig_scheme != null) assert(self.certificate_requested);
         var pos: usize = 0;
 
         // RFC 8446 4.4.2: having been asked, the client answers with its
@@ -2182,6 +2291,7 @@ pub const Tls13Handshake = struct {
 
         self.transcript.update(&msg);
 
+        assert(pos + 36 <= self.out_buf.len);
         @memcpy(self.out_buf[pos..][0..36], &msg);
         self.out_len = pos + 36;
 
@@ -2194,7 +2304,22 @@ pub const Tls13Handshake = struct {
 
     // ─── Server states ───────────────────────────────────────────────
 
+    /// What a ClientHello's extensions say that is not stored in the
+    /// handshake as they are read.
+    const ClientHelloExtensions = struct {
+        found_key_share: bool = false,
+        key_share_count: u32 = 0,
+        lists_x25519: bool = false,
+        lists_p256: bool = false,
+        sni: ?[]const u8 = null,
+        sig_algs: ?[]const u8 = null,
+        /// The pre_shared_key extension's body.
+        psk: ?[]const u8 = null,
+    };
+
     fn serverProcessClientHello(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_wait_client_hello);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         if (msg[0] != @backingInt(tls.HandshakeType.client_hello)) return error.UnexpectedMessage;
@@ -2204,6 +2329,80 @@ pub const Tls13Handshake = struct {
         // The second, after a HelloRetryRequest, is the one we asked for.
         if (!self.hrr_seen) if (self.config.fingerprint_filter) |f| if (!f.admits(body, .quic, &self.fp)) return error.HandshakeFailure;
 
+        const ext_data = try self.serverProcessClientHelloLegacyFields(body);
+        const exts = try self.serverProcessClientHelloExtensions(ext_data);
+
+        try self.serverProcessClientHelloCertificate(&exts);
+
+        // RFC 9001 §8.2: quic_transport_parameters extension MUST be present
+        if (self.peer_transport_params == null) {
+            return error.MissingExtension;
+        }
+
+        if (self.hrr_seen) {
+            // RFC 8446 4.1.2: one share, in the group asked for, and no
+            // early_data (4.2.10).
+            if (!exts.found_key_share or exts.key_share_count != 1 or self.negotiated_group != self.hrr_group.?) return error.IllegalParameter;
+            if (self.early_data_offered) return error.IllegalParameter;
+        } else if (!exts.found_key_share) {
+            // OpenSSL's `-groups A:B` sends a share for A alone.
+            const group: tls.NamedGroup = if (exts.lists_x25519) .x25519 else if (exts.lists_p256) .secp256r1 else return error.NoKeyShare;
+            return self.serverSendHelloRetryRequest(msg, group);
+        }
+
+        // Try to process PSK extension if present and we have a ticket key.
+        // A ticket carries no client identity: with client auth, always a full handshake.
+        if (exts.psk != null and self.config.ticket_key != null and self.client_auth == null) {
+            std.log.debug("PSK extension found, attempting PSK processing", .{});
+            self.tryProcessPsk(msg, exts.psk.?);
+            if (self.using_psk) {
+                std.log.debug("PSK accepted, using resumption", .{});
+            } else {
+                std.log.debug("PSK rejected, full handshake", .{});
+            }
+        }
+
+        if (!self.using_psk) {
+            // RFC 8446 §4.2.3: certificate authentication needs a scheme the client offered.
+            const offered = exts.sig_algs orelse return error.MissingExtension;
+            self.server_sig_scheme = signatureSchemeFor(self.server_cert.private_key_algorithm, offered) orelse
+                return error.HandshakeFailure;
+        }
+
+        // Update transcript with ClientHello
+        self.transcript.update(msg);
+        std.log.debug("transcript after CH: {f}", .{&self.transcript});
+
+        // If PSK accepted, derive early data secret for 0-RTT decryption.
+        // Not after a retry: that rejected 0-RTT (RFC 8446 4.2.10).
+        if (self.using_psk and !self.hrr_seen) self.deriveEarlyDataSecret();
+
+        self.serverProcessClientHelloCompatibleVersion();
+
+        assert(self.peer_transport_params != null);
+        self.state = .server_send_server_hello;
+        return ._continue;
+    }
+
+    /// Settles which certificate answers this ClientHello, and with it the
+    /// client-auth policy.
+    fn serverProcessClientHelloCertificate(
+        self: *Tls13Handshake,
+        exts: *const ClientHelloExtensions,
+    ) error{InternalError}!void {
+        self.client_auth = self.config.client_auth;
+        if (self.config.certs.len > 0) {
+            const entry = selectCertificateFor(self.config.certs, exts.sni, exts.sig_algs).?.entry;
+            self.server_cert = entry.cert;
+            self.client_auth = entry.client_auth;
+        }
+        if (self.client_auth != null and self.allocator == null) return error.InternalError;
+    }
+
+    /// The fields before the extensions: random, session id, cipher suites
+    /// and compression methods. Returns the extensions block.
+    fn serverProcessClientHelloLegacyFields(self: *Tls13Handshake, body: []const u8) ![]const u8 {
+        assert(body.len >= 2 + 32 + 1);
         var pos: usize = 0;
         pos += 2; // legacy_version
         @memcpy(&self.client_random, body[pos..][0..32]);
@@ -2240,16 +2439,15 @@ pub const Tls13Handshake = struct {
         const ext_len = readU16(body[pos..]);
         pos += 2;
 
-        var found_key_share = false;
-        var key_share_count: usize = 0;
-        var lists_x25519 = false;
-        var lists_p256 = false;
-        var sni: ?[]const u8 = null;
-        var sig_algs: ?[]const u8 = null;
-        var psk_ext_offset: ?usize = null; // offset into ext_data where PSK extension starts
-        var psk_ext_len: usize = 0;
+        return body[pos..][0..@min(ext_len, body.len - pos)];
+    }
+
+    fn serverProcessClientHelloExtensions(
+        self: *Tls13Handshake,
+        ext_data: []const u8,
+    ) !ClientHelloExtensions {
+        var exts: ClientHelloExtensions = .{};
         var ext_pos: usize = 0;
-        const ext_data = body[pos..][0..@min(ext_len, body.len - pos)];
         while (ext_pos + 4 <= ext_data.len) {
             const etype = readU16(ext_data[ext_pos..]);
             ext_pos += 2;
@@ -2257,147 +2455,117 @@ pub const Tls13Handshake = struct {
             ext_pos += 2;
 
             if (ext_pos + elen > ext_data.len) break;
+            const data = ext_data[ext_pos..][0..elen];
 
-            if (etype == @backingInt(tls.ExtensionType.key_share)) {
-                // client_shares_len(2) + [named_group(2) + key_len(2) + key(...)]
-                // Prefer X25519, fall back to secp256r1 (P-256)
-                if (elen >= 2) {
-                    var found_x25519 = false;
-                    var found_p256 = false;
-                    var share_pos: usize = 2; // skip client_shares_len
-                    while (share_pos + 4 <= elen) {
-                        const group = readU16(ext_data[ext_pos + share_pos ..]);
-                        const kelen = readU16(ext_data[ext_pos + share_pos + 2 ..]);
-                        share_pos += 4;
-                        key_share_count += 1;
-                        if (group == @backingInt(tls.NamedGroup.x25519) and kelen == 32 and share_pos + 32 <= elen) {
-                            @memcpy(&self.peer_x25519_public, ext_data[ext_pos + share_pos ..][0..32]);
-                            found_x25519 = true;
-                        } else if (group == @backingInt(tls.NamedGroup.secp256r1) and kelen == 65 and share_pos + 65 <= elen) {
-                            @memcpy(&self.peer_p256_public, ext_data[ext_pos + share_pos ..][0..65]);
-                            found_p256 = true;
-                        }
-                        share_pos += kelen;
-                    }
-                    if (found_x25519 or found_p256) {
-                        self.negotiated_group = if (found_x25519) .x25519 else .secp256r1;
-                        found_key_share = true;
-                    }
-                }
-            } else if (etype == @backingInt(tls.ExtensionType.supported_groups)) {
-                var gp: usize = 2;
-                while (gp + 2 <= elen) : (gp += 2) {
-                    const g = readU16(ext_data[ext_pos + gp ..]);
-                    if (g == @backingInt(tls.NamedGroup.x25519)) lists_x25519 = true;
-                    if (g == @backingInt(tls.NamedGroup.secp256r1)) lists_p256 = true;
-                }
-            } else if (etype == @backingInt(tls.ExtensionType.quic_transport_parameters)) {
-                const tp_data = ext_data[ext_pos..][0..elen];
-                self.peer_transport_params = transport_params.TransportParams.decode(tp_data) catch {
-                    return error.TransportParameterError;
-                };
-            } else if (etype == @backingInt(tls.ExtensionType.application_layer_protocol_negotiation)) {
-                // Parse client's ALPN list and try to match with our configured ALPNs
-                if (elen >= 2) {
-                    const list_len = readU16(ext_data[ext_pos..]);
-                    var alpn_pos: usize = 2;
-                    var matched = false;
-                    while (alpn_pos < 2 + list_len and alpn_pos + 1 <= elen) {
-                        const proto_len = ext_data[ext_pos + alpn_pos];
-                        alpn_pos += 1;
-                        if (alpn_pos + proto_len > elen) break;
-                        const proto = ext_data[ext_pos + alpn_pos ..][0..proto_len];
-                        for (self.config.alpn) |our_proto| {
-                            if (std.mem.eql(u8, proto, our_proto)) {
-                                matched = true;
-                                const n = @min(proto.len, self.selected_alpn.len);
-                                @memcpy(self.selected_alpn[0..n], proto[0..n]);
-                                self.selected_alpn_len = n;
-                                break;
-                            }
-                        }
-                        if (matched) break;
-                        alpn_pos += proto_len;
-                    }
-                    if (!matched and self.config.alpn.len > 0) {
-                        return error.NoApplicationProtocol;
-                    }
-                }
-            } else if (etype == @backingInt(tls.ExtensionType.pre_shared_key)) {
+            switch (etype) {
+                @backingInt(tls.ExtensionType.key_share) => {
+                    self.serverProcessClientHelloKeyShare(data, &exts);
+                },
+                @backingInt(tls.ExtensionType.supported_groups) => {
+                    serverProcessClientHelloGroups(data, &exts);
+                },
+                @backingInt(tls.ExtensionType.quic_transport_parameters) => {
+                    self.peer_transport_params = transport_params.TransportParams.decode(data) catch {
+                        return error.TransportParameterError;
+                    };
+                },
+                @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => {
+                    try self.serverProcessClientHelloAlpn(data);
+                },
                 // PSK extension must be the last one (RFC 8446 §4.2.11)
-                psk_ext_offset = ext_pos;
-                psk_ext_len = elen;
-            } else if (etype == @backingInt(tls.ExtensionType.early_data)) {
-                self.early_data_offered = true;
-            } else if (etype == @backingInt(tls.ExtensionType.server_name)) {
-                sni = parseServerNameExtension(ext_data[ext_pos..][0..elen]) catch return error.DecodeError;
-            } else if (etype == @backingInt(tls.ExtensionType.signature_algorithms)) {
-                if (elen < 2 or @as(usize, readU16(ext_data[ext_pos..])) + 2 != elen or elen % 2 != 0) return error.DecodeError;
-                sig_algs = ext_data[ext_pos + 2 ..][0 .. elen - 2];
+                @backingInt(tls.ExtensionType.pre_shared_key) => exts.psk = data,
+                @backingInt(tls.ExtensionType.early_data) => self.early_data_offered = true,
+                @backingInt(tls.ExtensionType.server_name) => {
+                    exts.sni = parseServerNameExtension(data) catch return error.DecodeError;
+                },
+                @backingInt(tls.ExtensionType.signature_algorithms) => {
+                    if (elen < 2 or @as(usize, readU16(data)) + 2 != elen or elen % 2 != 0) return error.DecodeError;
+                    exts.sig_algs = data[2..];
+                },
+                else => {},
             }
             ext_pos += elen;
         }
+        return exts;
+    }
 
-        self.client_auth = self.config.client_auth;
-        if (self.config.certs.len > 0) {
-            const entry = selectCertificateFor(self.config.certs, sni, sig_algs).?.entry;
-            self.server_cert = entry.cert;
-            self.client_auth = entry.client_auth;
-        }
-        if (self.client_auth != null and self.allocator == null) return error.InternalError;
-
-        // RFC 9001 §8.2: quic_transport_parameters extension MUST be present
-        if (self.peer_transport_params == null) {
-            return error.MissingExtension;
-        }
-
-        if (self.hrr_seen) {
-            // RFC 8446 4.1.2: one share, in the group asked for, and no
-            // early_data (4.2.10).
-            if (!found_key_share or key_share_count != 1 or self.negotiated_group != self.hrr_group.?) return error.IllegalParameter;
-            if (self.early_data_offered) return error.IllegalParameter;
-        } else if (!found_key_share) {
-            // OpenSSL's `-groups A:B` sends a share for A alone.
-            const group: tls.NamedGroup = if (lists_x25519) .x25519 else if (lists_p256) .secp256r1 else return error.NoKeyShare;
-            return self.serverSendHelloRetryRequest(msg, group);
-        }
-
-        // Try to process PSK extension if present and we have a ticket key.
-        // A ticket carries no client identity: with client auth, always a full handshake.
-        if (psk_ext_offset != null and self.config.ticket_key != null and self.client_auth == null) {
-            std.log.debug("PSK extension found, attempting PSK processing", .{});
-            self.tryProcessPsk(msg, body, pos, ext_data, psk_ext_offset.?, psk_ext_len);
-            if (self.using_psk) {
-                std.log.debug("PSK accepted, using resumption", .{});
-            } else {
-                std.log.debug("PSK rejected, full handshake", .{});
+    fn serverProcessClientHelloKeyShare(
+        self: *Tls13Handshake,
+        data: []const u8,
+        exts: *ClientHelloExtensions,
+    ) void {
+        const elen = data.len;
+        // client_shares_len(2) + [named_group(2) + key_len(2) + key(...)]
+        // Prefer X25519, fall back to secp256r1 (P-256)
+        if (elen >= 2) {
+            var found_x25519 = false;
+            var found_p256 = false;
+            var share_pos: usize = 2; // skip client_shares_len
+            while (share_pos + 4 <= elen) {
+                const group = readU16(data[share_pos..]);
+                const kelen = readU16(data[share_pos + 2 ..]);
+                share_pos += 4;
+                exts.key_share_count += 1;
+                if (group == @backingInt(tls.NamedGroup.x25519) and kelen == 32 and share_pos + 32 <= elen) {
+                    @memcpy(&self.peer_x25519_public, data[share_pos..][0..32]);
+                    found_x25519 = true;
+                } else if (group == @backingInt(tls.NamedGroup.secp256r1) and kelen == 65 and share_pos + 65 <= elen) {
+                    @memcpy(&self.peer_p256_public, data[share_pos..][0..65]);
+                    found_p256 = true;
+                }
+                share_pos += kelen;
+            }
+            if (found_x25519 or found_p256) {
+                self.negotiated_group = if (found_x25519) .x25519 else .secp256r1;
+                exts.found_key_share = true;
             }
         }
+    }
 
-        if (!self.using_psk) {
-            // RFC 8446 §4.2.3: certificate authentication needs a scheme the client offered.
-            const offered = sig_algs orelse return error.MissingExtension;
-            self.server_sig_scheme = signatureSchemeFor(self.server_cert.private_key_algorithm, offered) orelse
-                return error.HandshakeFailure;
+    fn serverProcessClientHelloGroups(data: []const u8, exts: *ClientHelloExtensions) void {
+        const elen = data.len;
+        var gp: usize = 2;
+        while (gp + 2 <= elen) : (gp += 2) {
+            const g = readU16(data[gp..]);
+            if (g == @backingInt(tls.NamedGroup.x25519)) exts.lists_x25519 = true;
+            if (g == @backingInt(tls.NamedGroup.secp256r1)) exts.lists_p256 = true;
         }
+    }
 
-        // Update transcript with ClientHello
-        self.transcript.update(msg);
-        std.log.debug("transcript after CH: {f}", .{&self.transcript});
-
-        // If PSK accepted, derive early data secret for 0-RTT decryption.
-        // Not after a retry: that rejected 0-RTT (RFC 8446 4.2.10).
-        if (self.using_psk and !self.hrr_seen) {
-            const transcript_hash = self.transcript.current();
-            self.key_schedule.deriveEarlyDataSecret(transcript_hash);
-            self.pending_install_early = true;
-
-            // SSLKEYLOGFILE: write early traffic secret
-            if (self.config.keylog_file) |f| {
-                writeKeylogLine(f, "CLIENT_EARLY_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.client_early_traffic_secret);
+    fn serverProcessClientHelloAlpn(
+        self: *Tls13Handshake,
+        data: []const u8,
+    ) error{NoApplicationProtocol}!void {
+        const elen = data.len;
+        // Parse client's ALPN list and try to match with our configured ALPNs
+        if (elen >= 2) {
+            const list_len = readU16(data);
+            var alpn_pos: usize = 2;
+            var matched = false;
+            while (alpn_pos < 2 + list_len and alpn_pos + 1 <= elen) {
+                const proto_len = data[alpn_pos];
+                alpn_pos += 1;
+                if (alpn_pos + proto_len > elen) break;
+                const proto = data[alpn_pos..][0..proto_len];
+                for (self.config.alpn) |our_proto| {
+                    if (std.mem.eql(u8, proto, our_proto)) {
+                        matched = true;
+                        const n = @min(proto.len, self.selected_alpn.len);
+                        @memcpy(self.selected_alpn[0..n], proto[0..n]);
+                        self.selected_alpn_len = n;
+                        break;
+                    }
+                }
+                if (matched) break;
+                alpn_pos += proto_len;
+            }
+            if (!matched and self.config.alpn.len > 0) {
+                return error.NoApplicationProtocol;
             }
         }
+    }
 
+    fn serverProcessClientHelloCompatibleVersion(self: *Tls13Handshake) void {
         // RFC 9368: Compatible Version Negotiation
         // If client sent version_information advertising v2 and we support v2, switch.
         if (self.peer_transport_params) |peer_tp| {
@@ -2417,15 +2585,29 @@ pub const Tls13Handshake = struct {
                 }
             }
         }
+    }
 
-        self.state = .server_send_server_hello;
-        return ._continue;
+    /// The 0-RTT secret, from the transcript up to the ClientHello, and the
+    /// keys to install for it.
+    fn deriveEarlyDataSecret(self: *Tls13Handshake) void {
+        assert(!self.handshake_keys_installed);
+        const transcript_hash = self.transcript.current();
+        self.key_schedule.deriveEarlyDataSecret(transcript_hash);
+        self.pending_install_early = true;
+
+        // SSLKEYLOGFILE: write early traffic secret
+        if (self.config.keylog_file) |f| {
+            writeKeylogLine(f, "CLIENT_EARLY_TRAFFIC_SECRET", &self.client_random, &self.key_schedule.client_early_traffic_secret);
+        }
     }
 
     /// RFC 8446 4.1.4: no share in a group we do, but the client lists one;
     /// ask for it. The transcript goes on from a message_hash standing in for
     /// this ClientHello (4.4.1), and the next arrives in another Initial.
     fn serverSendHelloRetryRequest(self: *Tls13Handshake, client_hello: []const u8, group: tls.NamedGroup) !Action {
+        assert(self.is_server);
+        assert(!self.hrr_seen);
+        assert(group == .x25519 or group == .secp256r1);
         var ch1_hash: [32]u8 = undefined;
         Sha256.hash(client_hello, &ch1_hash, .{});
         self.transcript = TranscriptHash.init();
@@ -2460,6 +2642,10 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverBuildServerHello(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_server_hello);
+        assert(self.peer_session_id_len <= self.peer_session_id.len);
+        if (self.using_psk) assert(self.client_auth == null);
         sys.randomBytes(&self.server_random);
 
         // Prepare key share based on negotiated group
@@ -2490,17 +2676,7 @@ pub const Tls13Handshake = struct {
         std.log.debug("server transcript after SH ({d} bytes): {f}", .{ msg.len, &self.transcript });
 
         // Compute shared secret based on negotiated group
-        var shared_secret: [32]u8 = undefined;
-        if (self.negotiated_group == .secp256r1) {
-            // P-256 ECDH: multiply peer's public key by our secret
-            const peer_point = P256.fromSec1(self.peer_p256_public[0..65]) catch return error.KeyScheduleError;
-            const shared_point = peer_point.mulPublic(self.p256_secret, .big) catch return error.KeyScheduleError;
-            // Extract X coordinate (bytes 1..33 of uncompressed point)
-            const shared_uncompressed = shared_point.toUncompressedSec1();
-            @memcpy(&shared_secret, shared_uncompressed[1..33]);
-        } else {
-            shared_secret = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.KeyScheduleError;
-        }
+        const shared_secret = try self.ecdhSharedSecret();
 
         // Derive handshake secrets
         const transcript_hash = self.transcript.current();
@@ -2525,6 +2701,13 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverBuildEncryptedExtensions(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_encrypted_extensions);
+        assert(self.selected_alpn_len <= self.selected_alpn.len);
+        assert(self.tp_encoded_len <= self.tp_encoded.len);
+        // 0-RTT is only ever accepted with the PSK it came under, when asked for.
+        if (self.zero_rtt_accepted) assert(self.using_psk);
+        if (self.zero_rtt_accepted) assert(self.early_data_offered);
         var buf: [1024]u8 = undefined;
         // RFC 7301 §3.1: exactly the one protocol selected, never our list.
         const selected = [_][]const u8{self.selected_alpn[0..self.selected_alpn_len]};
@@ -2556,6 +2739,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverBuildCertificateRequest(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_certificate_request);
+        assert(!self.using_psk);
         const msg = buildCertificateRequest(&self.out_buf, self.client_auth.?) catch return error.InternalError;
         self.out_len = msg.len;
         self.transcript.update(msg);
@@ -2567,6 +2753,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverBuildCertificate(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_certificate);
+        assert(!self.using_psk);
         // Built straight into out_buf: a local of the same size would be a
         // 32 KB stack duplicate of a field we already own.
         const msg = buildCertificate(&self.out_buf, self.server_cert.cert_chain_der) catch return error.InternalError;
@@ -2583,6 +2772,8 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverBuildCertificateVerify(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_certificate_verify);
         const transcript_hash = self.transcript.current();
 
         var buf: [8 + rsa.max_signature_len]u8 = undefined;
@@ -2607,6 +2798,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverBuildFinished(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_finished);
+        assert(self.key_schedule.computed_handshake);
         const transcript_hash = self.transcript.current();
         const verify_data = KeySchedule.computeFinishedVerifyData(
             self.key_schedule.server_handshake_traffic_secret,
@@ -2644,6 +2838,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverProcessClientFinished(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_wait_client_finished);
+        assert(self.key_schedule.computed_app);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
 
         if (msg[0] != @backingInt(tls.HandshakeType.finished)) return error.UnexpectedMessage;
@@ -2676,6 +2873,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverProcessClientCertificate(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_wait_client_certificate);
+        assert(self.peer_cert == null);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
         if (msg[0] != @backingInt(tls.HandshakeType.certificate)) return error.UnexpectedMessage;
         const auth = self.client_auth.?;
@@ -2696,6 +2896,9 @@ pub const Tls13Handshake = struct {
     }
 
     fn serverProcessClientCertificateVerify(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_wait_client_certificate_verify);
+        assert(self.client_auth != null);
         const msg = self.readHandshakeMsg() orelse return .wait_for_data;
         if (msg[0] != @backingInt(tls.HandshakeType.certificate_verify)) return error.UnexpectedMessage;
         const body = msg[4..];
@@ -2741,7 +2944,25 @@ pub const Tls13Handshake = struct {
     const ticket_sealed_min = ticket_overhead + ticket_plain_min;
     const ticket_sealed_max = ticket_overhead + ticket_plain_max;
 
+    /// A NewSessionTicket less its ticket: header(4) + lifetime(4) +
+    /// ticket_age_add(4) + nonce_len(1) + nonce(4) + ticket_len(2) +
+    /// extensions_len(2) + early_data extension(8).
+    const new_session_ticket_fixed = 4 + 4 + 4 + 1 + 4 + 2 + 2 + 8;
+    const new_session_ticket_max = new_session_ticket_fixed + ticket_sealed_max;
+
+    comptime {
+        assert(ticket_plain_min <= ticket_plain_max);
+        assert(ticket_sealed_min <= ticket_sealed_max);
+        // A client stores what it is sent: ours has to fit a SessionTicket.
+        assert(ticket_sealed_max <= @sizeOf(@FieldType(SessionTicket, "ticket")));
+        assert(new_session_ticket_max <= limits.tls_handshake_out);
+    }
+
     fn serverSendTicket(self: *Tls13Handshake) !Action {
+        assert(self.is_server);
+        assert(self.state == .server_send_ticket);
+        // A ticket carries no client identity, so none goes out with client auth.
+        assert(self.client_auth == null);
         const ticket_key = self.config.ticket_key orelse return error.InternalError;
 
         // Derive resumption master secret
@@ -2761,19 +2982,45 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&ticket_age_add_bytes);
         const ticket_age_add = std.mem.readInt(u32, &ticket_age_add_bytes, .big);
 
+        var encrypted_ticket: [ticket_sealed_max]u8 = undefined;
+        const alpn = self.negotiatedAlpn();
+        const encrypted_len = serverSendTicketSeal(&encrypted_ticket, ticket_key, psk, alpn);
+        const sealed = encrypted_ticket[0..encrypted_len];
+
+        var nst: [new_session_ticket_max]u8 = undefined;
+        const nst_pos = serverSendTicketBuild(&nst, nonce_buf, ticket_age_add, sealed);
+
+        @memcpy(self.out_buf[0..nst_pos], nst[0..nst_pos]);
+        self.out_len = nst_pos;
+
+        self.state = .connected;
+        return Action{ .send_data = .{
+            .level = .application,
+            .data = self.out_buf[0..self.out_len],
+        } };
+    }
+
+    /// Seals a ticket for `psk` into `encrypted_ticket`; returns its length,
+    /// within the bounds `tryProcessPskOpenTicket` accepts back.
+    fn serverSendTicketSeal(
+        encrypted_ticket: *[ticket_sealed_max]u8,
+        ticket_key: [16]u8,
+        psk: [32]u8,
+        alpn_bytes: []const u8,
+    ) usize {
         // Build ticket plaintext: psk(32) || creation_time(8) || alpn_len(1) || alpn
         var ticket_plain: [ticket_plain_max]u8 = @splat(0);
         @memcpy(ticket_plain[0..32], &psk);
         const now_sec = sys.realtimeSeconds();
         std.mem.writeInt(i64, ticket_plain[32..40], now_sec, .big);
-        const alpn_bytes = self.negotiatedAlpn();
         const alpn_copy_len: u8 = @intCast(@min(alpn_bytes.len, 16));
         ticket_plain[40] = alpn_copy_len;
         @memcpy(ticket_plain[41..][0..alpn_copy_len], alpn_bytes[0..alpn_copy_len]);
         const plaintext_len = 41 + @as(usize, alpn_copy_len);
 
+        assert(plaintext_len <= ticket_plain_max);
+
         // The key outlives this connection, so every ticket needs its own nonce.
-        var encrypted_ticket: [ticket_sealed_max]u8 = undefined;
         const nonce = encrypted_ticket[0..Aes128Gcm.nonce_length];
         sys.randomBytes(nonce);
         Aes128Gcm.encrypt(
@@ -2785,7 +3032,21 @@ pub const Tls13Handshake = struct {
             ticket_key,
         );
         const encrypted_len = ticket_overhead + plaintext_len;
+        assert(encrypted_len >= ticket_sealed_min);
+        assert(encrypted_len <= ticket_sealed_max);
+        return encrypted_len;
+    }
 
+    /// Writes the NewSessionTicket carrying `encrypted_ticket` into `nst`;
+    /// returns its length.
+    fn serverSendTicketBuild(
+        nst: *[new_session_ticket_max]u8,
+        nonce_buf: [4]u8,
+        ticket_age_add: u32,
+        encrypted_ticket: []const u8,
+    ) usize {
+        const encrypted_len = encrypted_ticket.len;
+        assert(encrypted_len <= ticket_sealed_max);
         // Build NewSessionTicket message (RFC 8446 §4.6.1):
         // type(1) + length(3) + lifetime(4) + ticket_age_add(4) + nonce_len(1) + nonce(4) +
         // ticket_len(2) + ticket(N) + extensions_len(2) + early_data_ext(type=42, len=2+4, max=0xffffffff)
@@ -2793,7 +3054,6 @@ pub const Tls13Handshake = struct {
         const ext_data_len: u16 = 4 + 4; // type(2) + len(2) + max_early_data(4)
         const nst_body_len: u24 = @intCast(4 + 4 + 1 + 4 + 2 + encrypted_len + 2 + ext_data_len);
 
-        var nst: [256]u8 = undefined;
         var nst_pos: usize = 0;
 
         nst[0] = @backingInt(tls.HandshakeType.new_session_ticket);
@@ -2819,7 +3079,7 @@ pub const Tls13Handshake = struct {
         // ticket
         writeU16(nst[nst_pos..], @intCast(encrypted_len));
         nst_pos += 2;
-        @memcpy(nst[nst_pos..][0..encrypted_len], encrypted_ticket[0..encrypted_len]);
+        @memcpy(nst[nst_pos..][0..encrypted_len], encrypted_ticket);
         nst_pos += encrypted_len;
 
         // extensions: early_data with max_early_data_size = 0xffffffff
@@ -2832,61 +3092,63 @@ pub const Tls13Handshake = struct {
         std.mem.writeInt(u32, nst[nst_pos..][0..4], 0xffffffff, .big);
         nst_pos += 4;
 
-        @memcpy(self.out_buf[0..nst_pos], nst[0..nst_pos]);
-        self.out_len = nst_pos;
-
-        self.state = .connected;
-        return Action{ .send_data = .{
-            .level = .application,
-            .data = self.out_buf[0..self.out_len],
-        } };
+        assert(nst_pos == new_session_ticket_fixed + encrypted_len);
+        return nst_pos;
     }
 
     // ─── Server: Try to process PSK from ClientHello ────────────────
 
-    fn tryProcessPsk(
-        self: *Tls13Handshake,
-        msg: []const u8,
-        body: []const u8,
-        ext_start_in_body: usize,
-        ext_data: []const u8,
-        psk_ext_offset: usize,
-        psk_ext_len: usize,
-    ) void {
-        const ticket_key = self.config.ticket_key orelse return;
+    /// The first identity a pre_shared_key extension offers and the binder
+    /// that goes with it.
+    const PskOffer = struct {
+        identity: []const u8,
+        binder: *const [32]u8,
+        /// The binders list, which the binder's own hash leaves out.
+        binders_len: u16,
+    };
 
-        if (psk_ext_len < 6) return;
-        const psk_data = ext_data[psk_ext_offset..][0..psk_ext_len];
+    /// Null for an extension body too malformed to hold an identity and a
+    /// 32-byte binder.
+    fn tryProcessPskParse(psk_data: []const u8) ?PskOffer {
+        const psk_ext_len = psk_data.len;
+        if (psk_ext_len < 6) return null;
 
         // Parse identities list
         const identities_len = readU16(psk_data[0..]);
-        if (2 + identities_len > psk_ext_len) return;
+        if (2 + identities_len > psk_ext_len) return null;
 
         // Parse first identity
         var id_pos: usize = 2;
-        if (id_pos + 2 > 2 + identities_len) return;
+        if (id_pos + 2 > 2 + identities_len) return null;
         const identity_len = readU16(psk_data[id_pos..]);
         id_pos += 2;
-        if (id_pos + identity_len + 4 > 2 + identities_len) return;
+        if (id_pos + identity_len + 4 > 2 + identities_len) return null;
         const identity = psk_data[id_pos..][0..identity_len];
 
         // Parse binders list (after identities)
         var binders_start: usize = 2 + identities_len;
-        if (binders_start + 2 > psk_ext_len) return;
+        if (binders_start + 2 > psk_ext_len) return null;
         const binders_len = readU16(psk_data[binders_start..]);
         binders_start += 2;
-        if (binders_start + binders_len > psk_ext_len) return;
+        if (binders_start + binders_len > psk_ext_len) return null;
 
         // First binder
-        if (binders_start >= psk_ext_len) return;
+        if (binders_start >= psk_ext_len) return null;
         const binder_len = psk_data[binders_start];
-        if (binder_len != 32) return;
-        if (binders_start + 1 + 32 > psk_ext_len) return;
+        if (binder_len != 32) return null;
+        if (binders_start + 1 + 32 > psk_ext_len) return null;
         const received_binder = psk_data[binders_start + 1 ..][0..32];
 
-        // Decrypt ticket identity to get PSK
-        if (identity_len < ticket_sealed_min or identity_len > ticket_sealed_max) return;
+        return .{ .identity = identity, .binder = received_binder, .binders_len = binders_len };
+    }
+
+    /// The PSK inside a ticket of ours, null for anything else.
+    fn tryProcessPskOpenTicket(ticket_key: [16]u8, identity: []const u8) ?[32]u8 {
+        const identity_len = identity.len;
+        if (identity_len < ticket_sealed_min or identity_len > ticket_sealed_max) return null;
         const ciphertext_len = identity_len - ticket_overhead;
+        assert(ciphertext_len >= ticket_plain_min);
+        assert(ciphertext_len <= ticket_plain_max);
         var decrypted: [ticket_plain_max]u8 = undefined;
         Aes128Gcm.decrypt(
             decrypted[0..ciphertext_len],
@@ -2895,8 +3157,20 @@ pub const Tls13Handshake = struct {
             "",
             identity[0..Aes128Gcm.nonce_length].*,
             ticket_key,
-        ) catch return;
-        const found_psk: [32]u8 = decrypted[0..32].*;
+        ) catch return null;
+        return decrypted[0..32].*;
+    }
+
+    fn tryProcessPsk(self: *Tls13Handshake, msg: []const u8, psk_data: []const u8) void {
+        assert(self.is_server);
+        assert(!self.using_psk);
+        assert(psk_data.len <= msg.len);
+        const ticket_key = self.config.ticket_key orelse return;
+
+        const offer = tryProcessPskParse(psk_data) orelse return;
+        // The binders list is inside the extension, and so inside the message.
+        assert(@as(usize, offer.binders_len) + 2 <= psk_data.len);
+        const found_psk = tryProcessPskOpenTicket(ticket_key, offer.identity) orelse return;
 
         // Compute binder key from PSK WITHOUT modifying self.key_schedule yet
         // (if binder fails, we must leave key_schedule untouched)
@@ -2909,9 +3183,7 @@ pub const Tls13Handshake = struct {
 
         // Partial ClientHello = up to and including identities field (RFC 8446 §4.2.11.2)
         // Exclude: binders_len_field(2) + binder_entries(binders_len)
-        const partial_len = msg.len - @as(usize, binders_len) - 2;
-        _ = body;
-        _ = ext_start_in_body;
+        const partial_len = msg.len - @as(usize, offer.binders_len) - 2;
 
         // After a HelloRetryRequest the binder covers the transcript so far
         // (message_hash, the retry request) as well (RFC 8446 4.2.11.2).
@@ -2923,7 +3195,7 @@ pub const Tls13Handshake = struct {
         _ = &partial_transcript;
 
         // Constant-time compare of the PSK binder HMAC (RFC 8446 §4.2.11.2).
-        if (!crypto.timing_safe.eql([expected_binder.len]u8, received_binder.*, expected_binder)) {
+        if (!crypto.timing_safe.eql([expected_binder.len]u8, offer.binder.*, expected_binder)) {
             std.log.warn("PSK binder verification failed, falling back to full handshake", .{});
             return;
         }
@@ -2940,6 +3212,8 @@ pub const Tls13Handshake = struct {
     // ─── Client: Parse NewSessionTicket ──────────────────────────────
 
     fn parseNewSessionTicket(self: *Tls13Handshake, msg: []const u8) void {
+        assert(!self.is_server);
+        assert(self.state == .connected);
         const body = msg[4..];
         if (body.len < 13) return; // minimum: lifetime(4) + age_add(4) + nonce_len(1) + nonce(>=0) + ticket_len(2)
 
@@ -2967,20 +3241,8 @@ pub const Tls13Handshake = struct {
         if (pos + 2 <= body.len) {
             const ext_len = readU16(body[pos..]);
             pos += 2;
-            var ext_pos: usize = 0;
             const ext_end = @min(pos + ext_len, body.len);
-            const ext_buf = body[pos..ext_end];
-            while (ext_pos + 4 <= ext_buf.len) {
-                const etype = readU16(ext_buf[ext_pos..]);
-                ext_pos += 2;
-                const elen = readU16(ext_buf[ext_pos..]);
-                ext_pos += 2;
-                if (ext_pos + elen > ext_buf.len) break;
-                if (etype == @backingInt(tls.ExtensionType.early_data) and elen >= 4) {
-                    max_early_data = std.mem.readInt(u32, ext_buf[ext_pos..][0..4], .big);
-                }
-                ext_pos += elen;
-            }
+            max_early_data = parseNewSessionTicketExtensions(body[pos..ext_end]);
         }
 
         // Derive PSK from resumption_master_secret + nonce
@@ -3001,6 +3263,33 @@ pub const Tls13Handshake = struct {
         @memcpy(ticket.ticket[0..copy_len], ticket_data[0..copy_len]);
         ticket.ticket_len = copy_len;
 
+        self.parseNewSessionTicketRemember(&ticket);
+
+        self.received_ticket = ticket;
+    }
+
+    /// max_early_data_size from a NewSessionTicket's extensions, 0 without
+    /// an early_data extension.
+    fn parseNewSessionTicketExtensions(ext_buf: []const u8) u32 {
+        var max_early_data: u32 = 0;
+        var ext_pos: usize = 0;
+        while (ext_pos + 4 <= ext_buf.len) {
+            const etype = readU16(ext_buf[ext_pos..]);
+            ext_pos += 2;
+            const elen = readU16(ext_buf[ext_pos..]);
+            ext_pos += 2;
+            if (ext_pos + elen > ext_buf.len) break;
+            if (etype == @backingInt(tls.ExtensionType.early_data) and elen >= 4) {
+                max_early_data = std.mem.readInt(u32, ext_buf[ext_pos..][0..4], .big);
+            }
+            ext_pos += elen;
+        }
+        return max_early_data;
+    }
+
+    /// What a later 0-RTT attempt with `ticket` has to go by: our ALPN and
+    /// the server's transport parameters.
+    fn parseNewSessionTicketRemember(self: *const Tls13Handshake, ticket: *SessionTicket) void {
         // Store ALPN from config
         if (self.config.alpn.len > 0) {
             const alpn_src = self.config.alpn[0];
@@ -3019,8 +3308,6 @@ pub const Tls13Handshake = struct {
             ticket.initial_max_streams_uni = peer_tp.initial_max_streams_uni;
             ticket.active_connection_id_limit = peer_tp.active_connection_id_limit;
         }
-
-        self.received_ticket = ticket;
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────
@@ -3028,6 +3315,8 @@ pub const Tls13Handshake = struct {
     // Try to read a complete handshake message from the input buffer.
     // Returns the full message (type + 3-byte length + body) or null.
     fn readHandshakeMsg(self: *Tls13Handshake) ?[]const u8 {
+        assert(self.in_offset <= self.in_len);
+        assert(self.in_len <= self.in_buf.len);
         const available = self.in_len - self.in_offset;
         if (available < 4) return null;
 
@@ -3040,6 +3329,8 @@ pub const Tls13Handshake = struct {
 
         const msg = self.in_buf[self.in_offset..][0..total_len];
         self.in_offset += total_len;
+        assert(self.in_offset <= self.in_len);
+        assert(msg.len >= 4); // every caller reads the header unchecked
 
         // Compact the buffer if we've consumed everything
         if (self.in_offset == self.in_len) {
@@ -3089,6 +3380,9 @@ pub const Tls13Handshake = struct {
 
 // ─── Message builders ────────────────────────────────────────────────
 
+/// What a ClientHello is built in, before it is copied to `out_buf`.
+const client_hello_buf_len = 4096;
+
 const ClientHelloParams = struct {
     client_random: *const [32]u8,
     x25519_pub: *const [32]u8,
@@ -3110,12 +3404,69 @@ const ClientHelloParams = struct {
 };
 
 fn buildClientHello(buf: []u8, params: ClientHelloParams) ![]const u8 {
-    const client_random = params.client_random;
-    const alpn_list = params.alpn_list;
-    const server_name = params.server_name;
     const tp_encoded_data = params.tp_encoded_data;
-    const session_ticket = params.session_ticket;
-    const key_schedule = params.key_schedule;
+
+    var pos = buildClientHelloLegacyFields(buf, params);
+
+    // Extensions
+    const ext_start = pos;
+    pos += 2; // extensions length placeholder
+
+    pos = buildClientHelloNegotiation(buf, pos, params);
+
+    // SNI extension
+    if (params.server_name) |sni| pos = buildClientHelloSni(buf, pos, sni);
+
+    // ALPN extension
+    if (params.alpn_list.len > 0) pos = buildClientHelloAlpn(buf, pos, params.alpn_list);
+
+    // QUIC transport parameters extension (pre-encoded)
+    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.quic_transport_parameters), tp_encoded_data.len);
+    @memcpy(buf[pos..][0..tp_encoded_data.len], tp_encoded_data);
+    pos += tp_encoded_data.len;
+
+    // psk_key_exchange_modes extension (type=45) — always included so
+    // servers know we support session tickets and can send NewSessionTicket.
+    // modes_list_len(1) + mode(1)=0x01 (psk_dhe_ke)
+    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.psk_key_exchange_modes), 2);
+    buf[pos] = 1; // modes list length
+    pos += 1;
+    buf[pos] = 0x01; // psk_dhe_ke
+    pos += 1;
+
+    if (params.cookie) |cookie| {
+        pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.cookie), 2 + cookie.len);
+        writeU16(buf[pos..], @intCast(cookie.len));
+        @memcpy(buf[pos + 2 ..][0..cookie.len], cookie);
+        pos += 2 + cookie.len;
+    }
+
+    // PSK extensions (must be last, per RFC 8446 §4.2.11)
+    var binder_value_offset: ?usize = null;
+    if (params.session_ticket) |ticket| {
+        // early_data extension (RFC 8446 §4.2.10) — empty payload in ClientHello
+        // Tells the server we intend to send 0-RTT data; never after a retry.
+        if (params.retry_transcript == null) {
+            pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.early_data), 0);
+        }
+        pos = buildClientHelloPreSharedKey(buf, pos, ticket);
+        binder_value_offset = pos - client_hello_binder_len;
+    }
+
+    // Fill in extensions length and message header BEFORE computing binder
+    const ext_len: u16 = @intCast(pos - ext_start - 2);
+    writeU16(buf[ext_start..], ext_len);
+    writeHandshakeHeader(buf, .client_hello, pos);
+
+    if (binder_value_offset) |at| buildClientHelloBinder(buf[0..pos], at, params);
+
+    assert(pos <= buf.len);
+    return buf[0..pos];
+}
+
+/// Everything before the extensions; returns where they start.
+fn buildClientHelloLegacyFields(buf: []u8, params: ClientHelloParams) usize {
+    const client_random = params.client_random;
     const cipher_suite_only = params.cipher_suite_only;
 
     // Build the body first, then wrap with type + length
@@ -3158,9 +3509,17 @@ fn buildClientHello(buf: []u8, params: ClientHelloParams) ![]const u8 {
     buf[pos] = 0;
     pos += 1;
 
-    // Extensions
-    const ext_start = pos;
-    pos += 2; // extensions length placeholder
+    return pos;
+}
+
+/// The one PSK binder a ClientHello carries: HMAC-SHA256.
+const client_hello_binder_len = Sha256.digest_length;
+
+/// supported_versions, key_share, signature_algorithms and supported_groups.
+/// Their order is part of what peers fingerprint. Returns the position
+/// after them.
+fn buildClientHelloNegotiation(buf: []u8, start: usize, params: ClientHelloParams) usize {
+    var pos = start;
 
     // supported_versions extension
     pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.supported_versions), 3);
@@ -3206,144 +3565,124 @@ fn buildClientHello(buf: []u8, params: ClientHelloParams) ![]const u8 {
     writeU16(buf[pos..], @backingInt(tls.NamedGroup.secp256r1));
     pos += 2;
 
-    // SNI extension
-    if (server_name) |sni| {
-        const sni_ext_len = 2 + 1 + 2 + sni.len; // server_name_list_len + type + host_name_len + host_name
-        pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.server_name), sni_ext_len);
-        const list_len: u16 = @intCast(1 + 2 + sni.len);
-        writeU16(buf[pos..], list_len);
-        pos += 2;
-        buf[pos] = 0; // host_name type
-        pos += 1;
-        writeU16(buf[pos..], @intCast(sni.len));
-        pos += 2;
-        @memcpy(buf[pos..][0..sni.len], sni);
-        pos += sni.len;
-    }
+    assert(pos > start);
+    return pos;
+}
 
-    // ALPN extension
-    if (alpn_list.len > 0) {
-        var alpn_total: usize = 0;
-        for (alpn_list) |proto| {
-            alpn_total += 1 + proto.len;
-        }
-        pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.application_layer_protocol_negotiation), 2 + alpn_total);
-        writeU16(buf[pos..], @intCast(alpn_total));
-        pos += 2;
-        for (alpn_list) |proto| {
-            buf[pos] = @intCast(proto.len);
-            pos += 1;
-            @memcpy(buf[pos..][0..proto.len], proto);
-            pos += proto.len;
-        }
-    }
-
-    // QUIC transport parameters extension (pre-encoded)
-    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.quic_transport_parameters), tp_encoded_data.len);
-    @memcpy(buf[pos..][0..tp_encoded_data.len], tp_encoded_data);
-    pos += tp_encoded_data.len;
-
-    // psk_key_exchange_modes extension (type=45) — always included so
-    // servers know we support session tickets and can send NewSessionTicket.
-    // modes_list_len(1) + mode(1)=0x01 (psk_dhe_ke)
-    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.psk_key_exchange_modes), 2);
-    buf[pos] = 1; // modes list length
+fn buildClientHelloSni(buf: []u8, start: usize, sni: []const u8) usize {
+    var pos = start;
+    const sni_ext_len = 2 + 1 + 2 + sni.len; // server_name_list_len + type + host_name_len + host_name
+    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.server_name), sni_ext_len);
+    const list_len: u16 = @intCast(1 + 2 + sni.len);
+    writeU16(buf[pos..], list_len);
+    pos += 2;
+    buf[pos] = 0; // host_name type
     pos += 1;
-    buf[pos] = 0x01; // psk_dhe_ke
-    pos += 1;
+    writeU16(buf[pos..], @intCast(sni.len));
+    pos += 2;
+    @memcpy(buf[pos..][0..sni.len], sni);
+    pos += sni.len;
+    assert(pos == start + 4 + 5 + sni.len);
+    return pos;
+}
 
-    if (params.cookie) |cookie| {
-        pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.cookie), 2 + cookie.len);
-        writeU16(buf[pos..], @intCast(cookie.len));
-        @memcpy(buf[pos + 2 ..][0..cookie.len], cookie);
-        pos += 2 + cookie.len;
+fn buildClientHelloAlpn(buf: []u8, start: usize, alpn_list: []const []const u8) usize {
+    var pos = start;
+    var alpn_total: usize = 0;
+    for (alpn_list) |proto| {
+        alpn_total += 1 + proto.len;
     }
-
-    // PSK extensions (must be last, per RFC 8446 §4.2.11)
-    if (session_ticket) |ticket| {
-        // early_data extension (RFC 8446 §4.2.10) — empty payload in ClientHello
-        // Tells the server we intend to send 0-RTT data; never after a retry.
-        if (params.retry_transcript == null) {
-            pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.early_data), 0);
-        }
-
-        // pre_shared_key extension (type=41) - MUST be last
-        const ticket_bytes = ticket.getTicket();
-        const obfuscated_age: u32 = blk: {
-            const now_sec = sys.realtimeSeconds();
-            // RFC 8446 4.2.11: the obfuscated age is mod 2^32, so a ticket
-            // older than ~49 days wraps rather than aborting.
-            const age_ms: u32 = @truncate(@as(u64, @intCast(@max(0, now_sec - ticket.creation_time))) *% 1000);
-            break :blk age_ms +% ticket.ticket_age_add;
-        };
-
-        // identities: identities_len(2) + [identity_len(2) + identity + obfuscated_age(4)]
-        const identities_len: u16 = @intCast(2 + ticket_bytes.len + 4);
-        // binders: binders_len(2) + [binder_len(1) + binder(32)]
-        const binders_len: u16 = 1 + 32;
-        const psk_ext_total: u16 = 2 + identities_len + 2 + binders_len;
-
-        pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.pre_shared_key), psk_ext_total);
-
-        // Identities
-        writeU16(buf[pos..], identities_len);
-        pos += 2;
-        writeU16(buf[pos..], @intCast(ticket_bytes.len));
-        pos += 2;
-        @memcpy(buf[pos..][0..ticket_bytes.len], ticket_bytes);
-        pos += ticket_bytes.len;
-        std.mem.writeInt(u32, buf[pos..][0..4], obfuscated_age, .big);
-        pos += 4;
-
-        // Binders placeholder (32 zero bytes, will be replaced)
-        writeU16(buf[pos..], binders_len);
-        pos += 2;
-        buf[pos] = 32; // binder length
+    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.application_layer_protocol_negotiation), 2 + alpn_total);
+    writeU16(buf[pos..], @intCast(alpn_total));
+    pos += 2;
+    for (alpn_list) |proto| {
+        buf[pos] = @intCast(proto.len);
         pos += 1;
-        const binder_value_offset = pos;
-        @memset(buf[pos..][0..32], 0);
-        pos += 32;
-
-        // Fill in extensions length and message header BEFORE computing binder
-        const ext_len: u16 = @intCast(pos - ext_start - 2);
-        writeU16(buf[ext_start..], ext_len);
-
-        const body_len: u24 = @intCast(pos - 4);
-        buf[0] = @backingInt(tls.HandshakeType.client_hello);
-        buf[1] = @intCast(body_len >> 16);
-        buf[2] = @intCast((body_len >> 8) & 0xff);
-        buf[3] = @intCast(body_len & 0xff);
-
-        // Now compute the real binder
-        // binder_key = Derive-Secret(early_secret, "res binder", Hash(""))
-        const empty_hash = tls.emptyHash(Sha256);
-        const binder_key = quic_crypto.hkdfExpandLabel(key_schedule.early_secret, "res binder", &empty_hash, 32);
-
-        // partial_ch = everything up to and including identities (RFC 8446 §4.2.11.2)
-        // Exclude: binders_len_field(2) + binder_len(1) + binder_value(32) = 35 bytes
-        const partial_len = pos - 2 - binders_len;
-        var partial_hasher = if (params.retry_transcript) |t| t.state else Sha256.init(.{});
-        partial_hasher.update(buf[0..partial_len]);
-        const partial_hash = partial_hasher.finalResult();
-
-        const binder = KeySchedule.computeFinishedVerifyData(binder_key, partial_hash);
-        @memcpy(buf[binder_value_offset..][0..32], &binder);
-
-        return buf[0..pos];
+        @memcpy(buf[pos..][0..proto.len], proto);
+        pos += proto.len;
     }
+    assert(pos == start + 4 + 2 + alpn_total);
+    return pos;
+}
 
-    // Fill in extensions length
-    const ext_len: u16 = @intCast(pos - ext_start - 2);
-    writeU16(buf[ext_start..], ext_len);
+/// The pre_shared_key extension offering `ticket`, its binder zeroed until
+/// `buildClientHelloBinder` can hash the finished message. The binder is the
+/// last `client_hello_binder_len` bytes written.
+fn buildClientHelloPreSharedKey(buf: []u8, start: usize, ticket: *const SessionTicket) usize {
+    var pos = start;
+    // pre_shared_key extension (type=41) - MUST be last
+    const ticket_bytes = ticket.getTicket();
+    const obfuscated_age: u32 = blk: {
+        const now_sec = sys.realtimeSeconds();
+        // RFC 8446 4.2.11: the obfuscated age is mod 2^32, so a ticket
+        // older than ~49 days wraps rather than aborting.
+        const age_ms: u32 = @truncate(@as(u64, @intCast(@max(0, now_sec - ticket.creation_time))) *% 1000);
+        break :blk age_ms +% ticket.ticket_age_add;
+    };
 
-    // Fill in message header
-    const body_len: u24 = @intCast(pos - 4);
-    buf[0] = @backingInt(tls.HandshakeType.client_hello);
+    // identities: identities_len(2) + [identity_len(2) + identity + obfuscated_age(4)]
+    const identities_len: u16 = @intCast(2 + ticket_bytes.len + 4);
+    // binders: binders_len(2) + [binder_len(1) + binder(32)]
+    const binders_len: u16 = 1 + 32;
+    const psk_ext_total: u16 = 2 + identities_len + 2 + binders_len;
+
+    pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.pre_shared_key), psk_ext_total);
+
+    // Identities
+    writeU16(buf[pos..], identities_len);
+    pos += 2;
+    writeU16(buf[pos..], @intCast(ticket_bytes.len));
+    pos += 2;
+    @memcpy(buf[pos..][0..ticket_bytes.len], ticket_bytes);
+    pos += ticket_bytes.len;
+    std.mem.writeInt(u32, buf[pos..][0..4], obfuscated_age, .big);
+    pos += 4;
+
+    // Binders placeholder (32 zero bytes, will be replaced)
+    writeU16(buf[pos..], binders_len);
+    pos += 2;
+    buf[pos] = 32; // binder length
+    pos += 1;
+    const binder_value_offset = pos;
+    @memset(buf[pos..][0..32], 0);
+    pos += 32;
+
+    assert(pos == binder_value_offset + client_hello_binder_len);
+    assert(pos == start + 4 + psk_ext_total);
+    return pos;
+}
+
+/// Fills in the binder at `binder_value_offset` of `msg`, a ClientHello
+/// complete but for it: the header and extension lengths are hashed too.
+fn buildClientHelloBinder(msg: []u8, binder_value_offset: usize, params: ClientHelloParams) void {
+    // The binder ends the message: pre_shared_key is the last extension.
+    assert(binder_value_offset + client_hello_binder_len == msg.len);
+
+    // binder_key = Derive-Secret(early_secret, "res binder", Hash(""))
+    const empty_hash = tls.emptyHash(Sha256);
+    const early_secret = params.key_schedule.early_secret;
+    const binder_key = quic_crypto.hkdfExpandLabel(early_secret, "res binder", &empty_hash, 32);
+
+    // partial_ch = everything up to and including identities (RFC 8446 §4.2.11.2)
+    // Exclude: binders_len_field(2) + binder_len(1) + binder_value(32) = 35 bytes
+    const partial_len = binder_value_offset - 2 - 1;
+    var partial_hasher = if (params.retry_transcript) |t| t.state else Sha256.init(.{});
+    partial_hasher.update(msg[0..partial_len]);
+    const partial_hash = partial_hasher.finalResult();
+
+    const binder = KeySchedule.computeFinishedVerifyData(binder_key, partial_hash);
+    @memcpy(msg[binder_value_offset..][0..32], &binder);
+}
+
+/// Fills in a handshake message's type and 3-byte length; `end` is where the
+/// message, header included, stops.
+fn writeHandshakeHeader(buf: []u8, kind: tls.HandshakeType, end: usize) void {
+    assert(end >= 4);
+    const body_len: u24 = @intCast(end - 4);
+    buf[0] = @backingInt(kind);
     buf[1] = @intCast(body_len >> 16);
     buf[2] = @intCast((body_len >> 8) & 0xff);
     buf[3] = @intCast(body_len & 0xff);
-
-    return buf[0..pos];
 }
 
 fn buildServerHello(
@@ -3355,6 +3694,15 @@ fn buildServerHello(
     using_psk: bool,
     cipher_suite: quic_crypto.CipherSuite,
 ) ![]const u8 {
+    assert(session_id_echo.len <= 32);
+    // No share (a HelloRetryRequest), X25519's or P-256's.
+    assert(key_share_data.len == 0 or key_share_data.len == 32 or key_share_data.len == 65);
+    const key_share_len: usize = if (key_share_data.len == 0) 4 + 2 else 4 + 4 + key_share_data.len;
+    const psk_len: usize = if (using_psk) 4 + 2 else 0;
+    const fixed_len = 4 + 2 + 32 + 1 + 2 + 1 + 2 + (4 + 2); // through supported_versions
+    const total = fixed_len + session_id_echo.len + key_share_len + psk_len;
+    assert(buf.len >= total);
+
     var pos: usize = 4; // reserve for header
 
     // legacy_version = 0x0303
@@ -3386,6 +3734,28 @@ fn buildServerHello(
     const ext_start = pos;
     pos += 2; // extensions length placeholder
 
+    pos = buildServerHelloExtensions(buf, pos, key_share_group, key_share_data, using_psk);
+
+    // Fill in extensions length
+    const ext_len: u16 = @intCast(pos - ext_start - 2);
+    writeU16(buf[ext_start..], ext_len);
+
+    // Fill in message header
+    writeHandshakeHeader(buf, .server_hello, pos);
+
+    assert(pos == total);
+    return buf[0..pos];
+}
+
+fn buildServerHelloExtensions(
+    buf: []u8,
+    start: usize,
+    key_share_group: tls.NamedGroup,
+    key_share_data: []const u8,
+    using_psk: bool,
+) usize {
+    var pos = start;
+
     // supported_versions
     pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.supported_versions), 2);
     writeU16(buf[pos..], @backingInt(tls.ProtocolVersion.tls_1_3));
@@ -3415,18 +3785,7 @@ fn buildServerHello(
         pos += 2;
     }
 
-    // Fill in extensions length
-    const ext_len: u16 = @intCast(pos - ext_start - 2);
-    writeU16(buf[ext_start..], ext_len);
-
-    // Fill in message header
-    const body_len: u24 = @intCast(pos - 4);
-    buf[0] = @backingInt(tls.HandshakeType.server_hello);
-    buf[1] = @intCast(body_len >> 16);
-    buf[2] = @intCast((body_len >> 8) & 0xff);
-    buf[3] = @intCast(body_len & 0xff);
-
-    return buf[0..pos];
+    return pos;
 }
 
 fn buildEncryptedExtensionsFromEncoded(
@@ -3436,6 +3795,7 @@ fn buildEncryptedExtensionsFromEncoded(
     include_early_data: bool,
 ) ![]const u8 {
     var pos: usize = 4; // reserve for header
+    assert(buf.len >= pos + 2);
 
     // Extensions list
     const ext_list_start = pos;
@@ -3473,11 +3833,7 @@ fn buildEncryptedExtensionsFromEncoded(
     writeU16(buf[ext_list_start..], ext_len);
 
     // Fill in message header
-    const body_len: u24 = @intCast(pos - 4);
-    buf[0] = @backingInt(tls.HandshakeType.encrypted_extensions);
-    buf[1] = @intCast(body_len >> 16);
-    buf[2] = @intCast((body_len >> 8) & 0xff);
-    buf[3] = @intCast(body_len & 0xff);
+    writeHandshakeHeader(buf, .encrypted_extensions, pos);
 
     return buf[0..pos];
 }
@@ -3578,6 +3934,7 @@ fn buildCertificateVerify(
     var sign_content: [64 + 33 + 1 + 32]u8 = undefined;
     @memset(sign_content[0..64], 0x20);
     const context_str = if (is_server) "TLS 1.3, server CertificateVerify" else "TLS 1.3, client CertificateVerify";
+    comptime assert(context_str.len == 33);
     @memcpy(sign_content[64..][0..33], context_str);
     sign_content[64 + 33] = 0x00;
     @memcpy(sign_content[64 + 34 ..][0..32], &transcript_hash);
@@ -3586,6 +3943,9 @@ fn buildCertificateVerify(
     const sig = try signCertificateVerify(scheme, private_key_bytes, &sign_content, &sig_storage);
     const sig_algo: u16 = @backingInt(scheme);
     const sig_len = sig.len;
+
+    assert(sig_len <= rsa.max_signature_len);
+    assert(buf.len >= 8 + sig_len);
 
     // Build message
     var pos: usize = 4; // reserve for header

@@ -7,6 +7,7 @@ const tls = crypto.tls;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const aes_gcm = @import("../quic/aes_gcm.zig");
+const assert = std.debug.assert;
 
 /// Errors the shared helpers can return; a subset of both endpoints' sets.
 pub const Error = error{
@@ -96,6 +97,17 @@ pub fn hashLen(cs: CipherSuite) usize {
 /// Big enough for any suite's hash / secret; only the first `hashLen` bytes count.
 pub const Secret = [48]u8;
 
+comptime {
+    for (std.enums.values(CipherSuite)) |cs| {
+        const S = Suite(cs);
+        assert(S.hash_len <= @sizeOf(Secret));
+        assert(S.Aead.key_length <= @sizeOf(@FieldType(TrafficKeys, "key")));
+        assert(S.Aead.nonce_length == @sizeOf(@FieldType(TrafficKeys, "iv")));
+        // A full record's inner plaintext and tag fit the scratch buffer.
+        assert(max_plaintext + 1 + S.Aead.tag_length <= tls.max_ciphertext_len);
+    }
+}
+
 pub const Transcript = union(enum) {
     sha256: crypto.hash.sha2.Sha256,
     sha384: crypto.hash.sha2.Sha384,
@@ -169,6 +181,12 @@ pub const TrafficKeys = struct {
 pub const Buffers = struct {
     in: [tls.max_ciphertext_record_len]u8,
     scratch: [tls.max_ciphertext_len]u8,
+
+    comptime {
+        // A full `in` always holds one whole record, so feeding never stalls.
+        assert(tls.max_ciphertext_record_len == tls.record_header_len + tls.max_ciphertext_len);
+        assert(tls.max_ciphertext_len >= max_plaintext + 1);
+    }
 };
 
 // ─── Record protection and key schedule ──────────────────────────────
@@ -182,7 +200,10 @@ pub fn sealedLen(cs: CipherSuite, content_len: usize) usize {
 /// Seals `content` as one TLSCiphertext into `dst` (exactly `sealedLen`
 /// bytes), staging the inner plaintext in `scratch`.
 pub fn sealInto(cs: CipherSuite, keys: *TrafficKeys, inner: tls.ContentType, content: []const u8, scratch: []u8, dst: []u8) void {
-    std.debug.assert(content.len <= max_plaintext);
+    assert(content.len <= max_plaintext);
+    assert(scratch.len >= content.len + 1);
+    assert(dst.len == sealedLen(cs, content.len));
+    assert(keys.seq < std.math.maxInt(u64));
     const pt = scratch[0 .. content.len + 1];
     @memcpy(pt[0..content.len], content);
     pt[content.len] = @backingInt(inner);
@@ -206,6 +227,8 @@ pub fn sealInto(cs: CipherSuite, keys: *TrafficKeys, inner: tls.ContentType, con
 /// Opens one TLSCiphertext into `out`; returns the TLSInnerPlaintext.
 pub fn openWith(cs: CipherSuite, keys: *TrafficKeys, record: []const u8, out: []u8) Error![]u8 {
     if (keys.seq == std.math.maxInt(u64)) return error.UnexpectedMessage;
+    assert(record.len >= tls.record_header_len);
+    assert(out.len >= max_plaintext + 1);
     const payload = record[tls.record_header_len..];
     const plain = switch (cs) {
         inline else => |c| blk: {
@@ -283,6 +306,7 @@ pub const Parser = struct {
     pos: usize = 0,
 
     pub fn rest(p: *const Parser) usize {
+        assert(p.pos <= p.buf.len);
         return p.buf.len - p.pos;
     }
     pub fn take(p: *Parser, n: usize) Error![]const u8 {
@@ -348,6 +372,8 @@ pub const Builder = struct {
     }
     pub fn end(b: *Builder, comptime Len: type, start: usize) Error!void {
         const n = @divExact(@typeInfo(Len).int.bits, 8);
+        assert(start >= n);
+        assert(start <= b.list.items.len);
         const len = b.list.items.len - start;
         if (len > std.math.maxInt(Len)) return error.InternalError;
         mem.writeInt(Len, b.list.items[start - n ..][0..n], @intCast(len), .big);

@@ -27,6 +27,7 @@ const builtin = @import("builtin");
 const posix = std.posix;
 const c = std.c;
 const windows = @import("sys/windows.zig");
+const assert = std.debug.assert;
 
 const is_windows = builtin.target.os.tag == .windows;
 
@@ -155,11 +156,11 @@ pub fn socket(domain: u32, sock_type: u32, protocol: u32) SocketError!socket_t {
     const fd: socket_t = @intCast(rc);
     if (darwin_family and (sock_type & posix.SOCK.NONBLOCK) != 0) {
         const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
-        _ = c.fcntl(fd, posix.F.SETFL, nonblock);
+        _ = c.fcntl(fd, posix.F.SETFL, nonblock); // a descriptor just made, a flag it takes
     }
     if (darwin_family and (sock_type & posix.SOCK.CLOEXEC) != 0) {
         const cloexec: c_int = posix.FD_CLOEXEC;
-        _ = c.fcntl(fd, posix.F.SETFD, cloexec);
+        _ = c.fcntl(fd, posix.F.SETFD, cloexec); // as above
     }
     return fd;
 }
@@ -185,6 +186,7 @@ pub fn udpSocket(family: u32, options: UdpSocketOptions) SocketError!socket_t {
     errdefer close(fd);
     if (family == posix.AF.INET6) {
         const v6only: c_int = @intFromBool(!options.dual_stack);
+        // Best effort: a stack that refuses keeps its default, and the bind still works.
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, std.mem.asBytes(&v6only)) catch {};
     }
     if (options.reuse_addr) setReuseAddr(fd);
@@ -210,6 +212,7 @@ pub fn setsockopt(sock: socket_t, level: i32, optname: u32, opt: []const u8) Set
 /// port that is still in use.
 pub fn setReuseAddr(sock: socket_t) void {
     if (is_windows) return;
+    // Best effort: refused, a quick restart may find the port still in use.
     setsockopt(sock, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};
 }
 
@@ -222,6 +225,7 @@ pub fn setReusePort(sock: socket_t) SetSockOptError!void {
 
 /// Let an IPv6 socket carry IPv4 too, as v4-mapped addresses.
 pub fn setDualStack(sock: socket_t) void {
+    // Best effort: refused, the socket keeps the system's default.
     setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &std.mem.toBytes(@as(c_int, 0))) catch {};
 }
 
@@ -229,6 +233,7 @@ pub fn setNonBlocking(sock: socket_t) void {
     if (is_windows) return windows.setNonBlocking(sock);
     const nonblock: u32 = @bitCast(c.O{ .NONBLOCK = true });
     const flags = c.fcntl(sock, c.F.GETFL, @as(c_int, 0));
+    // Fails only for a descriptor that is not open: the caller's next call says so.
     _ = c.fcntl(sock, c.F.SETFL, flags | @as(c_int, @bitCast(nonblock)));
 }
 
@@ -243,7 +248,7 @@ pub fn send(sock: socket_t, bytes: []const u8, flags: c_int) isize {
 pub fn sendVec(sock: socket_t, parts: []const []const u8, flags: c_int) isize {
     if (is_windows) return windows.sendVec(sock, parts);
     var iov: [4]posix.iovec_const = undefined;
-    std.debug.assert(parts.len <= iov.len);
+    assert(parts.len <= iov.len);
     for (parts, 0..) |part, i| iov[i] = .{ .base = part.ptr, .len = part.len };
     const msg: c.msghdr_const = .{
         .name = null,
@@ -283,6 +288,7 @@ pub fn connectState(sock: socket_t) ConnectState {
     if (c.getpeername(sock, @ptrCast(&peer), &peer_len) == 0) return .connected;
     var err: c_int = 0;
     var len: socklen_t = @sizeOf(c_int);
+    // If the query itself fails `err` stays 0, which reads as pending.
     _ = c.getsockopt(sock, posix.SOL.SOCKET, posix.SO.ERROR, &err, &len);
     return if (err == 0) .pending else .failed;
 }
@@ -293,6 +299,7 @@ pub const ShutdownHow = enum { send, receive, both };
 /// the socket's event loop.
 pub fn shutdown(sock: socket_t, how: ShutdownHow) void {
     if (is_windows) return windows.shutdown(sock, how);
+    // Ignored: ENOTCONN, the usual failure, means it is already down.
     _ = c.shutdown(sock, switch (how) {
         .send => posix.SHUT.WR,
         .receive => posix.SHUT.RD,
@@ -404,6 +411,7 @@ pub fn recvfrom(
 /// Raw write(2) — replaces `posix.write` for TCP streams etc.
 pub fn write(fd: fd_t, bytes: []const u8) WriteError!usize {
     if (is_windows) return windows.write(fd, bytes);
+    // Goes round again only for EINTR.
     while (true) {
         const rc = c.write(fd, bytes.ptr, bytes.len);
         if (rc < 0) switch (posix.errno(rc)) {
@@ -424,6 +432,7 @@ pub fn write(fd: fd_t, bytes: []const u8) WriteError!usize {
 /// Raw read(2) — replaces `posix.read` for TCP streams etc.
 pub fn read(fd: fd_t, dest: []u8) ReadError!usize {
     if (is_windows) return windows.read(fd, dest);
+    // Goes round again only for EINTR.
     while (true) {
         const rc = c.read(fd, dest.ptr, dest.len);
         if (rc < 0) switch (posix.errno(rc)) {
@@ -503,6 +512,7 @@ pub fn resolveHost(host: []const u8, port: u16) ResolveError!posix.sockaddr.stor
     const host_z: [*:0]const u8 = @ptrCast(&host_buf);
 
     var port_buf: [8]u8 = undefined;
+    // Never taken: a u16 prints as at most five digits.
     const port_str = std.fmt.bufPrint(&port_buf, "{d}", .{port}) catch return error.Unexpected;
     if (port_str.len >= port_buf.len) return error.Unexpected;
     port_buf[port_str.len] = 0;
@@ -583,6 +593,7 @@ pub fn sleepNs(ns: u64) void {
         .nsec = @intCast(ns % std.time.ns_per_s),
     };
     var rem: timespec = undefined;
+    // An interrupted sleep resumes with what was left, so this ends.
     while (c.nanosleep(&req, &rem) == -1) {
         switch (posix.errno(@as(c_int, -1))) {
             .INTR => {
@@ -794,6 +805,7 @@ pub const File = struct {
 
     pub fn read(self: File, dest: []u8) ReadError!usize {
         if (is_windows) return windows.readFile(self.fd, dest);
+        // Goes round again only for EINTR.
         while (true) {
             const rc = c.read(self.fd, dest.ptr, dest.len);
             if (rc < 0) {
@@ -825,7 +837,7 @@ pub const File = struct {
         if (end < 0) switch (posix.errno(end)) {
             else => |err| return unexpected(err),
         };
-        // Restore original position.
+        // Restore original position. The same seek just worked twice.
         _ = c.lseek(self.fd, cur, std.c.SEEK.SET);
         return .{ .size = @intCast(end) };
     }
@@ -869,7 +881,7 @@ pub fn stderr() File {
 
 fn closeFd(fd: fd_t) void {
     if (is_windows) return windows.closeFile(fd);
-    _ = c.close(fd);
+    _ = c.close(fd); // see `close`
 }
 
 /// Null-terminate a path onto a stack buffer. Errors if the path would
@@ -1002,16 +1014,18 @@ pub fn readFileAlloc(
         const cur = c.lseek(fd, 0, std.c.SEEK.CUR);
         const end = c.lseek(fd, 0, std.c.SEEK.END);
         if (cur >= 0 and end >= 0) {
-            _ = c.lseek(fd, cur, std.c.SEEK.SET);
+            _ = c.lseek(fd, cur, std.c.SEEK.SET); // the same seek just worked twice
             const size: usize = @intCast(end);
             if (size > max_bytes) return error.StreamTooLong;
             if (size > 0) initial_size = size;
         }
     }
 
+    assert(initial_size > 0);
     var buf = try gpa.alloc(u8, initial_size);
     errdefer gpa.free(buf);
     var len: usize = 0;
+    // Ends at EOF or one byte past `max_bytes`; only EINTR and EAGAIN repeat a pass.
     while (true) {
         // Grow if the buffer is full. Read one extra byte past `max_bytes`
         // on the final grow so we can distinguish "file is exactly
@@ -1022,6 +1036,8 @@ pub fn readFileAlloc(
             const new_size = if (buf.len >= max_bytes) max_bytes + 1 else @min(buf.len * 2, max_bytes);
             buf = try gpa.realloc(buf, new_size);
         }
+        // Never a zero-length read: that would look like EOF.
+        assert(len < buf.len);
         const rc = c.read(fd, buf[len..].ptr, buf.len - len);
         if (rc < 0) switch (posix.errno(rc)) {
             .INTR => continue,

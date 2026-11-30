@@ -22,6 +22,7 @@
 const std = @import("std");
 const io = @import("../io_compat.zig");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub const Error = error{
     InvalidVarInt, // 7-byte encoding or malformed prefix
@@ -42,6 +43,26 @@ pub fn varIntLength(value: u64) usize {
     if (value <= 0x03_FFFF_FFFF_FF) return 6;
     if (value <= 0xFF_FFFF_FFFF_FFFF) return 8; // 7-byte encoding skipped
     return 9;
+}
+
+comptime {
+    // Each length's last value and the next one's first; no 7-byte form.
+    assert(varIntLength(0) == 1);
+    assert(varIntLength((1 << 7) - 1) == 1);
+    assert(varIntLength(1 << 7) == 2);
+    assert(varIntLength((1 << 14) - 1) == 2);
+    assert(varIntLength(1 << 14) == 3);
+    assert(varIntLength((1 << 21) - 1) == 3);
+    assert(varIntLength(1 << 21) == 4);
+    assert(varIntLength((1 << 28) - 1) == 4);
+    assert(varIntLength(1 << 28) == 5);
+    assert(varIntLength((1 << 35) - 1) == 5);
+    assert(varIntLength(1 << 35) == 6);
+    assert(varIntLength((1 << 42) - 1) == 6);
+    assert(varIntLength(1 << 42) == 8);
+    assert(varIntLength((1 << 56) - 1) == 8);
+    assert(varIntLength(1 << 56) == 9);
+    assert(varIntLength(std.math.maxInt(u64)) == 9);
 }
 
 pub fn writeVarInt(writer: anytype, value: u64) !void {
@@ -107,6 +128,7 @@ pub fn readVarInt(reader: anytype) !u64 {
     @setEvalBranchQuota(10000);
     const first = reader.takeByte() catch return Error.BufferTooShort;
     const leading: u4 = @intCast(@clz(~first));
+    assert(leading <= 8);
     return switch (leading) {
         0 => @as(u64, first),
         1 => blk: {
@@ -178,9 +200,11 @@ pub fn readVarBytesZc(fbs: *io.FixedBufferStream([]const u8)) ![]const u8 {
     // Compare by subtraction, never `seek + len`: a hostile 64-bit length
     // wraps the addition and passes the check. Same rule as frame.body().
     const len = std.math.cast(usize, try readVarInt(fbs)) orelse return Error.BufferTooShort;
+    assert(fbs.seek <= fbs.buffer.len);
     if (len > fbs.buffer.len - fbs.seek) return Error.BufferTooShort;
     const slice = fbs.buffer[fbs.seek..][0..len];
     fbs.seek += len;
+    assert(fbs.seek <= fbs.buffer.len);
     return slice;
 }
 
@@ -206,6 +230,7 @@ pub fn encodeKvList(writer: anytype, entries: []const KvEntry) !void {
     var first = true;
     for (entries) |e| {
         if (!first and e.key <= prev) return Error.KeyOrderViolation;
+        if (!first) assert(e.key > prev);
         const delta = if (first) e.key else e.key - prev;
         try writeVarInt(writer, delta);
         switch (e.value) {
@@ -237,6 +262,7 @@ pub const KvIterator = struct {
     pub fn next(self: *KvIterator) !?KvEntry {
         if (self.fbs.seek >= self.fbs.buffer.len) return null;
         const delta = try readVarInt(&self.fbs);
+        if (self.first) assert(self.prev == 0);
         const key = if (self.first) delta else blk: {
             const sum = std.math.add(u64, self.prev, delta) catch
                 return Error.DeltaOverflow;
@@ -273,12 +299,14 @@ pub fn readTuple(fbs: *io.FixedBufferStream([]const u8), out: [][]const u8) ![][
     const count = try readVarInt(fbs);
     if (count > out.len) return Error.ValueTooLong;
     const n: usize = @intCast(count);
+    assert(n <= out.len);
     var total: usize = 0;
     for (0..n) |i| {
         out[i] = try readVarBytesZc(fbs);
         total += out[i].len;
         if (total > MAX_TUPLE_BYTES) return Error.ValueTooLong;
     }
+    assert(total <= MAX_TUPLE_BYTES);
     return out[0..n];
 }
 
@@ -320,10 +348,12 @@ pub fn flattenNamespace(parts: []const []const u8, buf: []u8) ?usize {
             } else buf[off] = c;
             off += n;
         }
+        assert(off <= buf.len);
         if (off == buf.len) return null;
         buf[off] = '/';
         off += 1;
     }
+    assert(off <= buf.len);
     return off;
 }
 
@@ -347,7 +377,10 @@ pub fn splitNamespace(flat: []const u8, out: [][]const u8, buf: []u8) [][]const 
             i += 2;
         } else buf[w] = c;
         w += 1;
+        assert(w <= i + 1); // unescaping never grows the text
     }
+    assert(start <= w);
+    assert(n <= out.len);
     return out[0..n];
 }
 

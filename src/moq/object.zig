@@ -19,6 +19,8 @@ const codes = @import("message_codes.zig");
 const track = @import("track.zig");
 const version = @import("version.zig");
 
+const assert = std.debug.assert;
+
 pub const Error = error{
     InvalidStreamType,
     InvalidDatagramType,
@@ -71,6 +73,7 @@ pub fn writeSubgroupHeader(writer: anytype, h: SubgroupHeader, draft: version.Dr
     try wire.writeVarInt(writer, flags);
     try wire.writeVarInt(writer, h.track_alias);
     try wire.writeVarInt(writer, h.group);
+    if (mode == .explicit) assert(h.subgroup != null);
     if (mode == .explicit) try wire.writeVarInt(writer, h.subgroup.?);
     if (h.publisher_priority) |p| try writer.writeByte(p);
 }
@@ -159,6 +162,7 @@ pub fn readSubgroupObject(data: []const u8, prev: ?track.ObjectId, with_properti
     var properties: []const u8 = &.{};
     if (with_properties) {
         const len = wire.readVarInt(&fbs) catch |e| return partial(e);
+        assert(fbs.seek <= data.len);
         if (len > data.len - fbs.seek) return null;
         properties = data[fbs.seek..][0..@intCast(len)];
         fbs.seek += @intCast(len);
@@ -166,8 +170,10 @@ pub fn readSubgroupObject(data: []const u8, prev: ?track.ObjectId, with_properti
     const payload_len = wire.readVarInt(&fbs) catch |e| return partial(e);
     var status: u64 = 0;
     if (payload_len == 0) status = wire.readVarInt(&fbs) catch |e| return partial(e);
+    assert(fbs.seek <= data.len);
     if (payload_len > data.len - fbs.seek) return null;
     const payload = data[fbs.seek..][0..@intCast(payload_len)];
+    assert(fbs.seek + payload.len <= data.len);
     return .{
         .object = .{ .id = id, .properties = properties, .status = status, .payload = payload },
         .consumed = fbs.seek + payload.len,
@@ -237,8 +243,9 @@ pub fn readDatagramObject(data: []const u8) !DatagramObject {
         const raw = try wire.readVarInt(reader);
         const s = track.ObjectStatus.fromInt(raw) orelse return Error.InvalidObjectHeader;
         break :blk .{ .status = s };
-    } else .{
-        .payload = data[fbs.seek..],
+    } else blk: {
+        assert(fbs.seek <= data.len);
+        break :blk .{ .payload = data[fbs.seek..] };
     };
 
     return .{
@@ -297,6 +304,18 @@ const FETCH_PRIORITY: u64 = 0x10;
 const FETCH_PROPERTIES: u64 = 0x20;
 const FETCH_DATAGRAM: u64 = 0x40;
 
+comptime {
+    // Serialization Flags fill the seven low bits; an End of Range is told
+    // from them by being 128 or more, and names both IDs.
+    assert(FETCH_SUBGROUP_MASK | FETCH_OBJECT_ID | FETCH_GROUP_ID | FETCH_PRIORITY |
+        FETCH_PROPERTIES | FETCH_DATAGRAM == 0x7F);
+    const both = FETCH_GROUP_ID | FETCH_OBJECT_ID;
+    for (std.enums.values(FetchRangeKind)) |k| {
+        assert(@backingInt(k) >= 128);
+        assert(@backingInt(k) & both == both);
+    }
+}
+
 /// The prior item on one FETCH stream, which the next is encoded against.
 pub const FetchCursor = struct {
     deltas: bool,
@@ -324,10 +343,12 @@ pub const FetchCursor = struct {
         if (at.group != p.group) {
             const step = if (self.descending) std.math.sub(u64, p.group, at.group) else std.math.sub(u64, at.group, p.group);
             const s = step catch return Error.InvalidObjectHeader;
+            assert(s > 0); // the groups differ
             return .{ .flags = FETCH_GROUP_ID | FETCH_OBJECT_ID, .group = s - 1, .object = at.object };
         }
         if (at.object <= p.object) return Error.InvalidObjectHeader;
         if (at.object == p.object + 1) return .{ .flags = 0 };
+        assert(at.object - p.object >= 2);
         return .{ .flags = FETCH_OBJECT_ID, .object = at.object - p.object };
     }
 
@@ -451,13 +472,16 @@ pub fn readFetchItem(data: []const u8, c: *FetchCursor) !?ReadFetchItem {
     var properties: ?[]const u8 = null;
     if (flags & FETCH_PROPERTIES != 0) {
         const len = wire.readVarInt(&fbs) catch |e| return partialFetch(e);
+        assert(fbs.seek <= data.len);
         if (len > data.len - fbs.seek) return null;
         properties = data[fbs.seek..][0..@intCast(len)];
         fbs.seek += @intCast(len);
     }
     const payload_len = wire.readVarInt(&fbs) catch |e| return partialFetch(e);
+    assert(fbs.seek <= data.len);
     if (payload_len > data.len - fbs.seek) return null;
     const payload = data[fbs.seek..][0..@intCast(payload_len)];
+    assert(fbs.seek + payload.len <= data.len);
 
     const at = try c.decodeIds(group, object);
     c.at = at;

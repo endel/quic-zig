@@ -16,6 +16,8 @@ const codes = @import("message_codes.zig");
 const track = @import("track.zig");
 const version = @import("version.zig");
 
+const assert = std.debug.assert;
+
 pub const MAX_PAYLOAD_LEN: usize = std.math.maxInt(u16);
 
 // Backing store for a decoded Track Namespace tuple. Decoders that return a
@@ -42,6 +44,7 @@ pub const Envelope = struct {
 
 pub fn writeEnvelope(writer: anytype, msg_type: u64, payload: []const u8) !void {
     if (payload.len > MAX_PAYLOAD_LEN) return Error.PayloadTooLarge;
+    comptime assert(MAX_PAYLOAD_LEN == std.math.maxInt(u16)); // Length is a u16
     try wire.writeVarInt(writer, msg_type);
     var len_be: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_be, @as(u16, @intCast(payload.len)), .big);
@@ -55,11 +58,15 @@ pub fn parseEnvelope(data: []const u8) !struct { env: Envelope, consumed: usize 
     var fbs = io.fixedBufferStream(data);
     const t = try wire.readVarInt(&fbs);
     if (codes.isReservedLegacyMessageType(t)) return Error.ReservedLegacyMessage;
+    assert(fbs.seek > 0);
+    assert(fbs.seek <= data.len);
     if (fbs.seek + 2 > data.len) return Error.BufferTooShort;
     const len = std.mem.readInt(u16, data[fbs.seek..][0..2], .big);
     const payload_start = fbs.seek + 2;
     const payload_end = payload_start + len;
     if (payload_end > data.len) return Error.BufferTooShort;
+    assert(payload_start <= payload_end);
+    assert(payload_end - payload_start <= MAX_PAYLOAD_LEN);
     return .{
         .env = .{ .type = t, .payload = data[payload_start..payload_end] },
         .consumed = payload_end,
@@ -79,6 +86,11 @@ pub const SetupOptions = struct {
 
 pub fn encodeSetupPayload(writer: anytype, opts: SetupOptions) !void {
     // Build a KV list sorted by key.
+    comptime {
+        assert(codes.OPT_PATH < codes.OPT_MAX_AUTH_TOKEN_CACHE_SIZE);
+        assert(codes.OPT_MAX_AUTH_TOKEN_CACHE_SIZE < codes.OPT_AUTHORITY);
+        assert(codes.OPT_AUTHORITY < codes.OPT_MOQT_IMPLEMENTATION);
+    }
     var kvs: [8]wire.KvEntry = undefined;
     var n: usize = 0;
     if (opts.path) |p| {
@@ -97,6 +109,7 @@ pub fn encodeSetupPayload(writer: anytype, opts: SetupOptions) !void {
         kvs[n] = .{ .key = codes.OPT_MOQT_IMPLEMENTATION, .value = .{ .bytes = i } };
         n += 1;
     }
+    assert(n <= kvs.len);
     try wire.encodeKvList(writer, kvs[0..n]);
 }
 
@@ -246,7 +259,9 @@ pub const LocationFilter = struct {
     fn write(self: LocationFilter, writer: anytype) !void {
         try wire.writeVarInt(writer, self.type);
         const fields = [_]u64{ self.start_group, self.start_object, self.end_group_delta, self.end_object };
-        for (fields[0 .. fieldCount(self.type) orelse return Error.MalformedMessage]) |v| try wire.writeVarInt(writer, v);
+        const n = fieldCount(self.type) orelse return Error.MalformedMessage;
+        assert(n <= fields.len);
+        for (fields[0..n]) |v| try wire.writeVarInt(writer, v);
     }
 
     /// The Locations it spans, for a publisher whose Largest Object is
@@ -275,6 +290,7 @@ pub const LocationFilter = struct {
     /// Drafts 17 and 18's Standalone Start and End Location.
     fn fromStartEnd(start: track.Location, end: track.Location) !LocationFilter {
         if (end.group < start.group) return Error.ProtocolViolation;
+        assert(end.group >= start.group);
         var lf = LocationFilter{
             .start_group = start.group,
             .start_object = start.object,
@@ -308,6 +324,7 @@ pub const LocationFilter = struct {
         var lf = LocationFilter{ .type = try wire.readVarInt(fbs) };
         const n = fieldCount(lf.type) orelse return Error.ProtocolViolation;
         const fields = [_]*u64{ &lf.start_group, &lf.start_object, &lf.end_group_delta, &lf.end_object };
+        assert(n <= fields.len);
         for (fields[0..n]) |f| f.* = try wire.readVarInt(fbs);
         return lf;
     }
@@ -329,11 +346,28 @@ pub const Param = struct {
 
 pub const MAX_PARAMS: usize = 16;
 
+comptime {
+    // Subscribe.buildParams fills at most nine, the most of any message.
+    assert(MAX_PARAMS >= 9);
+    // §9.3 wants ascending Types; this is the order the writers fill them in.
+    const order = [_]u64{
+        ParamType.DELIVERY_TIMEOUT,          ParamType.RENDEZVOUS_TIMEOUT,
+        ParamType.SUBGROUP_DELIVERY_TIMEOUT, ParamType.EXPIRES,
+        ParamType.LARGEST_OBJECT,            ParamType.FORWARD,
+        ParamType.SUBSCRIBER_PRIORITY,       ParamType.SUBSCRIPTION_FILTER,
+        ParamType.GROUP_ORDER,               ParamType.FILL_PARAMETERS,
+        ParamType.NEW_GROUP_REQUEST,
+    };
+    for (order[1..], order[0 .. order.len - 1]) |t, prev| assert(prev < t);
+    assert(ParamType.LOCATION_FILTER == ParamType.SUBSCRIPTION_FILTER);
+}
+
 pub fn writeParams(writer: anytype, params: []const Param) !void {
     try wire.writeVarInt(writer, params.len);
     var prev: u64 = 0;
     for (params, 0..) |p, i| {
         if (i > 0 and p.type <= prev) return Error.MalformedMessage; // ascending order
+        if (i > 0) assert(p.type > prev);
         try wire.writeVarInt(writer, if (i == 0) p.type else p.type - prev);
         prev = p.type;
         switch (p.value) {
@@ -353,6 +387,7 @@ pub fn writeParams(writer: anytype, params: []const Param) !void {
 pub fn readParams(fbs: *io.FixedBufferStream([]const u8), out: []Param, draft: version.Draft) ![]Param {
     const count = try wire.readVarInt(fbs);
     if (count > out.len) return Error.MalformedMessage;
+    assert(fbs.seek <= fbs.buffer.len);
     var prev: u64 = 0;
     for (0..@as(usize, @intCast(count))) |i| {
         const delta = try wire.readVarInt(fbs);
@@ -374,6 +409,8 @@ pub fn readParams(fbs: *io.FixedBufferStream([]const u8), out: []Param, draft: v
                     const start = fbs.seek;
                     var scratch: NamespaceBuf = undefined;
                     _ = wire.readTuple(fbs, &scratch) catch return Error.MalformedMessage;
+                    assert(start < fbs.seek); // a tuple is at least its count
+                    assert(fbs.seek <= fbs.buffer.len);
                     break :blk .{ .bytes = fbs.buffer[start..fbs.seek] };
                 },
             },
@@ -418,6 +455,7 @@ pub const Filter = struct {
             try wire.writeVarInt(&fbs, l.object);
         }
         if (self.end_group_delta) |d| try wire.writeVarInt(&fbs, d);
+        assert(fbs.seek <= buf.len);
         return buf[0..fbs.seek];
     }
 
@@ -589,12 +627,16 @@ pub const Subscribe = struct {
                 ps[n] = .{ .type = ParamType.GROUP_ORDER, .value = .{ .uint8 = @backingInt(v) } };
                 n += 1;
             }
+            assert(n <= ps.len);
             try writeParams(&fbs, ps[0..n]);
+            assert(fbs.seek <= buf.len);
             return buf[0..fbs.seek];
         }
 
         /// A counted parameter block, as a message's own (§9.20.15).
         fn decode(bytes: []const u8, draft: version.Draft) !Fill {
+            // FILL_PARAMETERS has a shape only where 0x21 is the typed filter.
+            assert(version.Rules.of(draft).location_filter);
             var f = Fill{};
             if (bytes.len == 0) return f;
             var fbs = io.fixedBufferStream(bytes);
@@ -613,6 +655,7 @@ pub const Subscribe = struct {
     };
 
     fn buildParams(self: Subscribe, out: []Param, filter_buf: []u8, fill_buf: []u8, draft: version.Draft) ![]Param {
+        assert(out.len >= 9); // one slot per field below
         var n: usize = 0;
         // Ascending Type order is required by §9.3.
         if (self.object_timeout_ms) |v| {
@@ -651,6 +694,7 @@ pub const Subscribe = struct {
             out[n] = .{ .type = ParamType.NEW_GROUP_REQUEST, .value = .{ .varint = v } };
             n += 1;
         };
+        assert(n <= 9);
         return out[0..n];
     }
 
@@ -741,6 +785,7 @@ pub const SubscribeOk = struct {
     largest: ?track.Location = null,
 
     fn buildParams(self: SubscribeOk, out: []Param) []Param {
+        assert(out.len >= 2);
         var n: usize = 0;
         if (self.expires_ms) |v| {
             out[n] = .{ .type = ParamType.EXPIRES, .value = .{ .varint = v } };
@@ -1109,6 +1154,7 @@ pub fn decodeFetch(payload: []const u8, ns_buf: *NamespaceBuf, draft: version.Dr
         f.group_order = track.GroupOrder.fromInt(v.uint8) orelse return Error.ProtocolViolation;
     }
     if (in_filter) if (findParam(parsed, ParamType.LOCATION_FILTER)) |v| {
+        assert(kind == .standalone);
         f.body.standalone.range = v.location_filter;
     };
     return f;

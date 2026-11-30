@@ -13,9 +13,10 @@
 
 const std = @import("std");
 const mem = std.mem;
+const assert = std.debug.assert;
 
 pub fn FixedBufferStream(comptime Buffer: type) type {
-    comptime std.debug.assert(@typeInfo(Buffer) == .pointer);
+    comptime assert(@typeInfo(Buffer) == .pointer);
     const is_const_buf = @typeInfo(Buffer).pointer.attrs.@"const";
     const Slice = if (is_const_buf) []const u8 else []u8;
 
@@ -38,6 +39,7 @@ pub fn FixedBufferStream(comptime Buffer: type) type {
 
         pub fn takeInt(self: *Self, comptime T: type, endian: std.lang.Endian) error{EndOfStream}!T {
             const n = @divExact(@typeInfo(T).int.bits, 8);
+            assert(self.seek <= self.buffer.len);
             if (self.buffer.len - self.seek < n) return error.EndOfStream;
             const slice = self.buffer[self.seek..][0..n];
             self.seek += n;
@@ -45,12 +47,14 @@ pub fn FixedBufferStream(comptime Buffer: type) type {
         }
 
         pub fn readSliceAll(self: *Self, dest: []u8) error{EndOfStream}!void {
+            assert(self.seek <= self.buffer.len);
             if (self.buffer.len - self.seek < dest.len) return error.EndOfStream;
             @memcpy(dest, self.buffer[self.seek..][0..dest.len]);
             self.seek += dest.len;
         }
 
         pub fn readSliceShort(self: *Self, dest: []u8) ReadError!usize {
+            assert(self.seek <= self.buffer.len);
             const n = @min(dest.len, self.buffer.len - self.seek);
             @memcpy(dest[0..n], self.buffer[self.seek..][0..n]);
             self.seek += n;
@@ -58,6 +62,7 @@ pub fn FixedBufferStream(comptime Buffer: type) type {
         }
 
         pub fn takeArray(self: *Self, comptime n: usize) error{EndOfStream}!*[n]u8 {
+            assert(self.seek <= self.buffer.len);
             if (self.buffer.len - self.seek < n) return error.EndOfStream;
             const ptr: *[n]u8 = @ptrCast(self.buffer[self.seek..][0..n].ptr);
             self.seek += n;
@@ -66,6 +71,7 @@ pub fn FixedBufferStream(comptime Buffer: type) type {
 
         pub fn writeAll(self: *Self, bytes: []const u8) WriteError!void {
             if (comptime is_const) return;
+            assert(self.seek <= self.buffer.len);
             if (bytes.len > self.buffer.len - self.seek) return error.NoSpaceLeft;
             @memcpy(self.buffer[self.seek..][0..bytes.len], bytes);
             self.seek += bytes.len;
@@ -81,6 +87,7 @@ pub fn FixedBufferStream(comptime Buffer: type) type {
         pub fn writeInt(self: *Self, comptime T: type, value: T, endian: std.lang.Endian) WriteError!void {
             if (comptime is_const) return;
             const n = @divExact(@typeInfo(T).int.bits, 8);
+            assert(self.seek <= self.buffer.len);
             if (self.buffer.len - self.seek < n) return error.NoSpaceLeft;
             mem.writeInt(T, self.buffer[self.seek..][0..n], value, endian);
             self.seek += n;
@@ -91,6 +98,7 @@ pub fn FixedBufferStream(comptime Buffer: type) type {
         }
 
         pub fn seekBy(self: *Self, offset: usize) error{NoSpaceLeft}!void {
+            assert(self.seek <= self.buffer.len);
             if (offset > self.buffer.len - self.seek) return error.NoSpaceLeft;
             self.seek += offset;
         }

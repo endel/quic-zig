@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const assert = std.debug.assert;
 
 pub const Version = enum(u8) {
     lite_03 = 3,
@@ -51,8 +52,15 @@ pub const ALL: []const Version = &.{ .lite_05, .lite_04, .lite_03 };
 
 pub const DEFAULT: Version = .lite_05;
 
+comptime {
+    assert(ALL.len == std.enums.values(Version).len);
+    assert(PREFERRED.len > 0);
+    assert(PREFERRED[0] == DEFAULT);
+}
+
 pub fn alpnOffer(versions: []const Version, out: [][]const u8) [][]const u8 {
     const n = @min(versions.len, out.len);
+    assert(n <= out.len);
     for (versions[0..n], out[0..n]) |v, *slot| slot.* = v.alpn();
     return out[0..n];
 }

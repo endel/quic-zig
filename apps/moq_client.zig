@@ -8,6 +8,7 @@
 //   zig-out/bin/moq-client --addr localhost:4443 --ns moq-clock --track seconds
 
 const std = @import("std");
+const assert = std.debug.assert;
 const quic = @import("quic");
 const io_compat = @import("quic").io_compat;
 const sys = quic.sys;
@@ -53,7 +54,7 @@ const MoqClientHandler = struct {
     track_name: []const u8,
     // Multi-subscribe: tracks the client wants to subscribe to in subscribe mode.
     tracks: [MAX_TRACKS_PER_SESSION]TrackSub = undefined,
-    track_count: usize = 0,
+    track_count: u32 = 0,
 
     control_out: ?u64 = null,
     peer_control: ?u64 = null,
@@ -331,48 +332,48 @@ const MoqClientHandler = struct {
     }
 };
 
-pub fn main(init: std.process.Init.Minimal) !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+const Options = struct {
+    address: []const u8 = "127.0.0.1",
+    port: u16 = 4443,
+    server_name: []const u8 = "localhost",
+    ns_str: []const u8 = "moq-clock",
+    track_name: []const u8 = "seconds",
+    mode: Mode = .subscribe,
+    use_datagrams: bool = false,
+    draft: moq_version.Draft = moq_version.DEFAULT,
+};
 
-    var address: []const u8 = "127.0.0.1";
-    var port: u16 = 4443;
-    var server_name: []const u8 = "localhost";
-    var ns_str: []const u8 = "moq-clock";
-    var track_name: []const u8 = "seconds";
-    var mode: Mode = .subscribe;
-    var use_datagrams = false;
-    var draft: moq_version.Draft = moq_version.DEFAULT;
-
-    // For multi-track subscribe: repeated --track flags accumulate here.
-    var track_names = std.ArrayList([]const u8).empty;
-    defer track_names.deinit(alloc);
-
+/// Repeated --track flags accumulate in `track_names`.
+fn parseArgs(
+    alloc: std.mem.Allocator,
+    init: std.process.Init.Minimal,
+    track_names: *std.ArrayList([]const u8),
+) !Options {
+    var opts: Options = .{};
     var args = sys.argsIterator(init.args);
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--addr")) {
             if (args.next()) |v| {
                 if (std.mem.lastIndexOf(u8, v, ":")) |colon| {
-                    address = v[0..colon];
-                    port = std.fmt.parseInt(u16, v[colon + 1 ..], 10) catch 4443;
+                    opts.address = v[0..colon];
+                    opts.port = std.fmt.parseInt(u16, v[colon + 1 ..], 10) catch 4443;
                 } else {
-                    address = v;
+                    opts.address = v;
                 }
             }
         } else if (std.mem.eql(u8, arg, "--ns")) {
-            if (args.next()) |v| ns_str = v;
+            if (args.next()) |v| opts.ns_str = v;
         } else if (std.mem.eql(u8, arg, "--track")) {
             if (args.next()) |v| {
-                track_name = v;
+                opts.track_name = v;
                 try track_names.append(alloc, v);
             }
         } else if (std.mem.eql(u8, arg, "--server-name")) {
-            if (args.next()) |v| server_name = v;
+            if (args.next()) |v| opts.server_name = v;
         } else if (std.mem.eql(u8, arg, "--draft")) {
             if (args.next()) |v| {
-                draft = switch (std.fmt.parseInt(u8, v, 10) catch 0) {
+                opts.draft = switch (std.fmt.parseInt(u8, v, 10) catch 0) {
                     17 => .draft_17,
                     18 => .draft_18,
                     22 => .draft_22,
@@ -380,47 +381,64 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 };
             }
         } else if (std.mem.eql(u8, arg, "--datagrams")) {
-            use_datagrams = true;
+            opts.use_datagrams = true;
         } else if (std.mem.eql(u8, arg, "--mode")) {
             if (args.next()) |v| {
-                if (std.mem.eql(u8, v, "publish")) mode = .publish;
+                if (std.mem.eql(u8, v, "publish")) opts.mode = .publish;
             }
         }
     }
+    return opts;
+}
 
-    // If no --track was given explicitly, use the default.
-    if (track_names.items.len == 0) {
-        try track_names.append(alloc, track_name);
-    }
-
-    // Parse namespace: "moq-clock" → ["moq-clock"], "a,b" → ["a","b"]
-    var ns_list = std.ArrayList([]const u8).empty;
-    var ns_it = std.mem.splitScalar(u8, ns_str, ',');
-    while (ns_it.next()) |part| {
-        if (part.len > 0) try ns_list.append(alloc, part);
-    }
-
+fn printBanner(opts: Options, ns_parts: []const []const u8, track_names: []const []const u8) void {
     std.debug.print("\n=== MoQ Client (raw QUIC) ===\n", .{});
-    std.debug.print("Target: {s}:{d}  ALPN: {s}\n", .{ address, port, draft.alpn() });
+    std.debug.print("Target: {s}:{d}  ALPN: {s}\n", .{ opts.address, opts.port, opts.draft.alpn() });
     std.debug.print("Namespace: [", .{});
-    for (ns_list.items, 0..) |p, i| {
+    for (ns_parts, 0..) |p, i| {
         if (i > 0) std.debug.print(",", .{});
         std.debug.print("{s}", .{p});
     }
     std.debug.print("]\n", .{});
-    std.debug.print("Tracks ({d}): ", .{track_names.items.len});
-    for (track_names.items, 0..) |n, i| {
+    std.debug.print("Tracks ({d}): ", .{track_names.len});
+    for (track_names, 0..) |n, i| {
         if (i > 0) std.debug.print(", ", .{});
         std.debug.print("{s}", .{n});
     }
     std.debug.print("\n\n", .{});
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // For multi-track subscribe: repeated --track flags accumulate here.
+    var track_names = std.ArrayList([]const u8).empty;
+    defer track_names.deinit(alloc);
+
+    const opts = try parseArgs(alloc, init, &track_names);
+
+    // If no --track was given explicitly, use the default.
+    if (track_names.items.len == 0) {
+        try track_names.append(alloc, opts.track_name);
+    }
+
+    // Parse namespace: "moq-clock" → ["moq-clock"], "a,b" → ["a","b"]
+    var ns_list = std.ArrayList([]const u8).empty;
+    var ns_it = std.mem.splitScalar(u8, opts.ns_str, ',');
+    while (ns_it.next()) |part| {
+        if (part.len > 0) try ns_list.append(alloc, part);
+    }
+
+    printBanner(opts, ns_list.items, track_names.items);
 
     var handler = MoqClientHandler{
-        .mode = mode,
-        .draft = draft,
-        .use_datagrams = use_datagrams,
+        .mode = opts.mode,
+        .draft = opts.draft,
+        .use_datagrams = opts.use_datagrams,
         .ns_parts = ns_list.items,
-        .track_name = track_name,
+        .track_name = opts.track_name,
     };
     for (track_names.items) |n| {
         if (handler.track_count >= MAX_TRACKS_PER_SESSION) break;
@@ -430,12 +448,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         };
         handler.track_count += 1;
     }
+    assert(handler.track_count >= 1);
+    assert(handler.track_count <= MAX_TRACKS_PER_SESSION);
 
     var client = try event_loop.Client(MoqClientHandler).init(alloc, &handler, .{
-        .address = address,
-        .port = port,
-        .server_name = server_name,
-        .alpn = draft.alpn(),
+        .address = opts.address,
+        .port = opts.port,
+        .server_name = opts.server_name,
+        .alpn = opts.draft.alpn(),
         .skip_cert_verify = true,
     });
     defer client.deinit();

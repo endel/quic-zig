@@ -26,8 +26,8 @@ const EchoHandler = struct {
 
     pub fn onWsMessage(_: *EchoHandler, ws: *event_loop.WsConn, data: []const u8, kind: event_loop.WsMessageKind) void {
         switch (kind) {
-            .binary => ws.send(data) catch {},
-            .text => ws.sendText(data) catch {},
+            .binary => ws.send(data) catch {}, // echo is best effort
+            .text => ws.sendText(data) catch {}, // echo is best effort
         }
     }
 
