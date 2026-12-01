@@ -7,6 +7,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `h3.authorityOf`: a request's `:authority` from a host and a port, the port
+  left out when it is 443 and an IPv6 host in brackets. It replaces
+  `moq.url.Locator.authority`, which did not bracket and is removed.
 - `ClientSession.exportKeyingMaterial` and `Session.exportKeyingMaterial`:
   keying material both ends of a WebTransport session derive alike from a
   label and a context (draft-ietf-webtrans-http3 §4.8, the W3C

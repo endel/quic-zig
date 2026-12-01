@@ -9,6 +9,7 @@ const packet = @import("../quic/packet.zig");
 const h3_frame = @import("frame.zig");
 const qpack = @import("qpack.zig");
 const priority = @import("priority.zig");
+const net = @import("../sockaddr.zig");
 
 /// Re-export the frame module so library consumers can reach `quic.h3.frame`.
 pub const frame = h3_frame;
@@ -122,6 +123,31 @@ const WritableWait = struct {
 const ResponseState = enum { informational, final };
 /// How far a stream's received header sections have got (RFC 9114 §4.1).
 const HeaderPhase = enum { interim, final, trailers };
+
+/// Room for what `authorityOf` writes: the longest host name, brackets and a port.
+pub const max_authority_len = 253 + "[]:65535".len;
+
+/// A request's `:authority` (RFC 9110 §7.2): the host, bracketed when it is
+/// an IPv6 address, and the port unless it is https's own. A host too long
+/// for `buf` goes as it is.
+pub fn authorityOf(buf: []u8, host: []const u8, port: u16) []const u8 {
+    const bare_v6 = if (net.Ip6Address.parse(host, 0)) |_| true else |_| false;
+    const open: []const u8, const close: []const u8 = if (bare_v6) .{ "[", "]" } else .{ "", "" };
+    if (port == 443) return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ open, host, close }) catch host;
+    return std.fmt.bufPrint(buf, "{s}{s}{s}:{d}", .{ open, host, close, port }) catch host;
+}
+
+test "authorityOf: the port unless it is 443, an IPv6 host in brackets" {
+    var buf: [max_authority_len]u8 = undefined;
+    try testing.expectEqualStrings("example.com:8443", authorityOf(&buf, "example.com", 8443));
+    try testing.expectEqualStrings("example.com", authorityOf(&buf, "example.com", 443));
+    try testing.expectEqualStrings("[::1]:4433", authorityOf(&buf, "::1", 4433));
+    try testing.expectEqualStrings("[::1]", authorityOf(&buf, "::1", 443));
+    try testing.expectEqualStrings("[::1]:4433", authorityOf(&buf, "[::1]", 4433));
+    // Only an address is bracketed, not any host with a colon in it.
+    try testing.expectEqualStrings("example.com:8443:4433", authorityOf(&buf, "example.com:8443", 4433));
+    try testing.expectEqualStrings("127.0.0.1:4433", authorityOf(&buf, "127.0.0.1", 4433));
+}
 
 pub const H3Connection = struct {
     allocator: Allocator,
