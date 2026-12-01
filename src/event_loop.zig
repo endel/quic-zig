@@ -3203,27 +3203,6 @@ fn announced(advertise: bool, credit: u64) ?u64 {
     return if (advertise) credit else null;
 }
 
-const max_authority_len = 253 + "[]:65535".len;
-
-/// A request's `:authority` (RFC 9110 §7.2): the host, bracketed when it is
-/// an IPv6 address, and the port unless it is https's own. A host too long
-/// for `buf` goes as it is.
-fn authorityOf(buf: []u8, host: []const u8, port: u16) []const u8 {
-    const bare_v6 = std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[';
-    const open: []const u8, const close: []const u8 = if (bare_v6) .{ "[", "]" } else .{ "", "" };
-    if (port == 443) return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ open, host, close }) catch host;
-    return std.fmt.bufPrint(buf, "{s}{s}{s}:{d}", .{ open, host, close, port }) catch host;
-}
-
-test "authorityOf: the port unless it is 443, an IPv6 host in brackets" {
-    var buf: [max_authority_len]u8 = undefined;
-    try testing.expectEqualStrings("example.com:8443", authorityOf(&buf, "example.com", 8443));
-    try testing.expectEqualStrings("example.com", authorityOf(&buf, "example.com", 443));
-    try testing.expectEqualStrings("[::1]:4433", authorityOf(&buf, "::1", 4433));
-    try testing.expectEqualStrings("[::1]", authorityOf(&buf, "::1", 443));
-    try testing.expectEqualStrings("[::1]:4433", authorityOf(&buf, "[::1]", 4433));
-}
-
 pub const ClientConfig = struct {
     // Target server
     address: []const u8 = "127.0.0.1",
@@ -4334,8 +4313,8 @@ pub fn Client(comptime Handler: type) type {
 
             // The server's SETTINGS pick the CONNECT's upgrade token.
             if (self.session_id == null and wtc.h3.peer_settings_received and self.conn.isEstablished()) {
-                var authority_buf: [max_authority_len]u8 = undefined;
-                self.session_id = wtc.connectWithHeaders(authorityOf(&authority_buf, self.server_name, self.port), self.path, self.connect_headers) catch
+                var authority_buf: [h3.max_authority_len]u8 = undefined;
+                self.session_id = wtc.connectWithHeaders(h3.authorityOf(&authority_buf, self.server_name, self.port), self.path, self.connect_headers) catch
                     return self.conn.close(@backingInt(h3.H3Error.internal_error), "CONNECT failed");
             }
         }

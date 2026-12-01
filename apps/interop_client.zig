@@ -694,10 +694,11 @@ fn downloadH3(
 
     // Send all requests
     for (urls) |url| {
+        var authority_buf: [h3.max_authority_len]u8 = undefined;
         const req_headers = [_]qpack.Header{
             .{ .name = ":method", .value = "GET" },
             .{ .name = ":scheme", .value = "https" },
-            .{ .name = ":authority", .value = url.host },
+            .{ .name = ":authority", .value = h3.authorityOf(&authority_buf, url.host, url.port) },
             .{ .name = ":path", .value = url.path },
         };
         const stream_id = h3c.sendRequest(&req_headers, null) catch |err| {

@@ -62,12 +62,6 @@ pub const Locator = struct {
         }
         return std.fmt.bufPrint(buf, "https://{s}:{d}{s}", .{ self.host, self.port, self.path });
     }
-
-    /// The `:authority` for the CONNECT: host, plus port when non-default.
-    pub fn authority(self: Locator, buf: []u8) ![]const u8 {
-        if (self.port == DEFAULT_PORT) return std.fmt.bufPrint(buf, "{s}", .{self.host});
-        return std.fmt.bufPrint(buf, "{s}:{d}", .{ self.host, self.port });
-    }
 };
 
 pub const DEFAULT_PORT: u16 = 443;
@@ -187,12 +181,6 @@ test "moqt derives the https URI for a WebTransport CONNECT" {
 
     const ported = try parse("moqt://example.com:4443/path");
     try testing.expectEqualStrings("https://example.com:4443/path", try ported.httpsUri(&buf));
-}
-
-test "authority elides the default port" {
-    var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("example.com", try (try parse("https://example.com/x")).authority(&buf));
-    try testing.expectEqualStrings("example.com:4443", try (try parse("https://example.com:4443/x")).authority(&buf));
 }
 
 test "ipv6 literals keep their brackets until the socket layer" {

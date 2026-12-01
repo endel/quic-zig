@@ -123,6 +123,28 @@ const ResponseState = enum { informational, final };
 /// How far a stream's received header sections have got (RFC 9114 §4.1).
 const HeaderPhase = enum { interim, final, trailers };
 
+/// Room for what `authorityOf` writes: the longest host name, brackets and a port.
+pub const max_authority_len = 253 + "[]:65535".len;
+
+/// A request's `:authority` (RFC 9110 §7.2): the host, bracketed when it is
+/// an IPv6 address, and the port unless it is https's own. A host too long
+/// for `buf` goes as it is.
+pub fn authorityOf(buf: []u8, host: []const u8, port: u16) []const u8 {
+    const bare_v6 = std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[';
+    const open: []const u8, const close: []const u8 = if (bare_v6) .{ "[", "]" } else .{ "", "" };
+    if (port == 443) return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ open, host, close }) catch host;
+    return std.fmt.bufPrint(buf, "{s}{s}{s}:{d}", .{ open, host, close, port }) catch host;
+}
+
+test "authorityOf: the port unless it is 443, an IPv6 host in brackets" {
+    var buf: [max_authority_len]u8 = undefined;
+    try testing.expectEqualStrings("example.com:8443", authorityOf(&buf, "example.com", 8443));
+    try testing.expectEqualStrings("example.com", authorityOf(&buf, "example.com", 443));
+    try testing.expectEqualStrings("[::1]:4433", authorityOf(&buf, "::1", 4433));
+    try testing.expectEqualStrings("[::1]", authorityOf(&buf, "::1", 443));
+    try testing.expectEqualStrings("[::1]:4433", authorityOf(&buf, "[::1]", 4433));
+}
+
 pub const H3Connection = struct {
     allocator: Allocator,
     quic_conn: *quic_connection.Connection,
