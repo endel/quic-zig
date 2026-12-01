@@ -174,9 +174,11 @@ only. The connection keeps the 32-byte exporter secret for its lifetime, since
 a server frees its handshake once complete.
 
 Chromium, Firefox (neqo) and pywebtransport serialize the same context.
-**Caveat:** our two ends agree with each other, and the bytes are checked
-against the layout above, but no export has been compared with another
-implementation's.
+Checked on 1 Dec 2026 against Go's `crypto/tls` through webtransport-go 0.10:
+our client's export equalled the server's raw TLS exporter over a context
+serialized by hand, as did a plain `Connection.exportKeyingMaterial`.
+**Caveat:** no implementation that builds the context itself (Firefox) has
+been compared, and only our client's side was.
 
 ## Not implemented
 
