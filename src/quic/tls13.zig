@@ -953,32 +953,6 @@ pub const KeySchedule = struct {
     }
 };
 
-test "exportKeyingMaterial: RFC 8446 section 7.5's two steps" {
-    // Any secret will do. The expected bytes are the two HKDF steps written
-    // out with std's HKDF-Expand-Label, apart from the code under test.
-    const exp_master = [_]u8{
-        0xfe, 0x22, 0xf8, 0x81, 0x17, 0x6e, 0xda, 0x18, 0xeb, 0x8f, 0x44, 0x52, 0x9e, 0x67, 0x92, 0xc5,
-        0x0c, 0x9a, 0x3f, 0x89, 0x45, 0x2f, 0x68, 0xd8, 0xae, 0x31, 0x1b, 0x43, 0x09, 0xd3, 0xcf, 0x50,
-    };
-    var out: [100]u8 = undefined;
-    try exportKeyingMaterial(exp_master, "EXPORTER-test", "ctx", &out);
-
-    const derived = tls.hkdfExpandLabel(HkdfSha256, exp_master, "EXPORTER-test", &tls.emptyHash(Sha256), 32);
-    var context_hash: [32]u8 = undefined;
-    Sha256.hash("ctx", &context_hash, .{});
-    const want = tls.hkdfExpandLabel(HkdfSha256, derived, "exporter", &context_hash, 100);
-    try std.testing.expectEqualSlices(u8, &want, &out);
-
-    // The same secret gives a longer export the shorter one's bytes anew: the length is in the label.
-    var longer: [max_exported_len]u8 = undefined;
-    try exportKeyingMaterial(exp_master, "EXPORTER-test", "ctx", &longer);
-    try std.testing.expect(!std.mem.eql(u8, &out, longer[0..100]));
-    var too_long: [max_exported_len + 1]u8 = undefined;
-    try std.testing.expectError(error.OutputTooLong, exportKeyingMaterial(exp_master, "EXPORTER-test", "", &too_long));
-    const long_label: [250]u8 = @splat('x');
-    try std.testing.expectError(error.LabelTooLong, exportKeyingMaterial(exp_master, &long_label, "", &out));
-}
-
 /// The longest keying material one export gives: HKDF-Expand's limit.
 pub const max_exported_len = 255 * Sha256.digest_length;
 
@@ -1002,6 +976,40 @@ pub fn exportKeyingMaterial(exporter_master_secret: [32]u8, label: []const u8, c
     info[3 + exporter_label.len] = Sha256.digest_length;
     @memcpy(info[4 + exporter_label.len ..], &context_hash);
     HkdfSha256.expand(out, &info, derived);
+}
+
+test "exportKeyingMaterial: RFC 8446 section 7.5's two steps" {
+    // Any secret will do. The expected bytes are the two HKDF steps written
+    // out with std's HKDF-Expand-Label, apart from the code under test.
+    const exp_master = [_]u8{
+        0xfe, 0x22, 0xf8, 0x81, 0x17, 0x6e, 0xda, 0x18, 0xeb, 0x8f, 0x44, 0x52, 0x9e, 0x67, 0x92, 0xc5,
+        0x0c, 0x9a, 0x3f, 0x89, 0x45, 0x2f, 0x68, 0xd8, 0xae, 0x31, 0x1b, 0x43, 0x09, 0xd3, 0xcf, 0x50,
+    };
+    var out: [100]u8 = undefined;
+    try exportKeyingMaterial(exp_master, "EXPORTER-test", "ctx", &out);
+
+    const derived = tls.hkdfExpandLabel(HkdfSha256, exp_master, "EXPORTER-test", &tls.emptyHash(Sha256), 32);
+    var context_hash: [32]u8 = undefined;
+    Sha256.hash("ctx", &context_hash, .{});
+    const want = tls.hkdfExpandLabel(HkdfSha256, derived, "exporter", &context_hash, 100);
+    try std.testing.expectEqualSlices(u8, &want, &out);
+
+    // The length is in the label, so a longer export shares no prefix.
+    var longer: [max_exported_len]u8 = undefined;
+    try exportKeyingMaterial(exp_master, "EXPORTER-test", "ctx", &longer);
+    try std.testing.expect(!std.mem.eql(u8, &out, longer[0..100]));
+
+    // Another label or context exports apart.
+    var other: [100]u8 = undefined;
+    try exportKeyingMaterial(exp_master, "EXPORTER-other", "ctx", &other);
+    try std.testing.expect(!std.mem.eql(u8, &out, &other));
+    try exportKeyingMaterial(exp_master, "EXPORTER-test", "", &other);
+    try std.testing.expect(!std.mem.eql(u8, &out, &other));
+
+    var too_long: [max_exported_len + 1]u8 = undefined;
+    try std.testing.expectError(error.OutputTooLong, exportKeyingMaterial(exp_master, "EXPORTER-test", "", &too_long));
+    const long_label: [250]u8 = @splat('x');
+    try std.testing.expectError(error.LabelTooLong, exportKeyingMaterial(exp_master, &long_label, "", &out));
 }
 
 // ─── Session Ticket (0-RTT resumption) ───────────────────────────────
@@ -5603,16 +5611,7 @@ fn runLoopback(client: *Tls13Handshake, server: *Tls13Handshake) !struct { clien
     try std.testing.expectEqualSlices(u8, &client.key_schedule.client_app_traffic_secret, &server.key_schedule.client_app_traffic_secret);
     try std.testing.expectEqualSlices(u8, &client.key_schedule.server_app_traffic_secret, &server.key_schedule.server_app_traffic_secret);
 
-    // Both ends export alike, and a label or a context of its own exports apart.
-    var ours: [48]u8 = undefined;
-    var theirs: [48]u8 = undefined;
-    try exportKeyingMaterial(client.key_schedule.exporter_master_secret, "EXPORTER-test", "context", &ours);
-    try exportKeyingMaterial(server.key_schedule.exporter_master_secret, "EXPORTER-test", "context", &theirs);
-    try std.testing.expectEqualSlices(u8, &ours, &theirs);
-    try exportKeyingMaterial(server.key_schedule.exporter_master_secret, "EXPORTER-other", "context", &theirs);
-    try std.testing.expect(!std.mem.eql(u8, &ours, &theirs));
-    try exportKeyingMaterial(server.key_schedule.exporter_master_secret, "EXPORTER-test", "", &theirs);
-    try std.testing.expect(!std.mem.eql(u8, &ours, &theirs));
+    try std.testing.expectEqualSlices(u8, &client.key_schedule.exporter_master_secret, &server.key_schedule.exporter_master_secret);
     return .{ .client_early = client_early, .server_early = server_early };
 }
 

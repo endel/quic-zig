@@ -152,6 +152,32 @@ does; its WebTransport layer, events and handler still wait for the handshake.
 At 100 ms RTT that took session setup from about 310 ms to 210 ms, for our
 client and for webtransport-go's alike.
 
+## Keying material exporters (§4.7; §4.8 from draft-14)
+
+`exportKeyingMaterial(session_id, label, context, out)` on `Session` and
+`ClientSession` is the TLS exporter of RFC 8446 §7.5 with the label
+`EXPORTER-WebTransport` and this context, unchanged from draft-12 to draft-17:
+
+```
+Session ID (64) | Label Length (8) | Label | Context Length (8) | Context
+```
+
+The session id is eight bytes, not a varint, and an absent context still has
+its zero length byte. Label and context are at most 255 bytes each; an empty
+label is taken, as the W3C API and its tests have it, though the draft's
+`(8..)` asks for one byte. The W3C limits on the output (1 to at least 4096
+bytes) are the binding's to enforce: here the limit is HKDF's, 8160.
+
+`Connection.exportKeyingMaterial` is the exporter beneath it, for any QUIC
+connection. Only SHA-256 suites are negotiated, so the exporter is SHA-256
+only. The connection keeps the 32-byte exporter secret for its lifetime, since
+a server frees its handshake once complete.
+
+Chromium, Firefox (neqo) and pywebtransport serialize the same context.
+**Caveat:** our two ends agree with each other, and the bytes are checked
+against the layout above, but no export has been compared with another
+implementation's.
+
 ## Not implemented
 
 | Item | Note |

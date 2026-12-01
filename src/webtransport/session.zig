@@ -647,7 +647,8 @@ pub const WebTransportConnection = struct {
     /// draft-ietf-webtrans-http3 §4.8: a TLS exporter of the session's own,
     /// labelled "EXPORTER-WebTransport", its context the session id and the
     /// application's label and context, each behind a length byte.
-    pub fn exportKeyingMaterial(self: *const WebTransportConnection, session_id: u64, label: []const u8, context: []const u8, out: []u8) !void {
+    pub fn exportKeyingMaterial(self: *WebTransportConnection, session_id: u64, label: []const u8, context: []const u8, out: []u8) !void {
+        if (self.getSession(session_id) == null) return error.SessionGone;
         if (label.len > 255 or context.len > 255) return error.ExporterInputTooLong;
         var exporter_context: [8 + 1 + 255 + 1 + 255]u8 = undefined;
         std.mem.writeInt(u64, exporter_context[0..8], session_id, .big);
@@ -2013,7 +2014,7 @@ pub const WebTransportConnection = struct {
                         // Check status code
                         for (hdr.headers) |h_item| {
                             if (std.mem.eql(u8, h_item.name, ":status")) {
-                                // Any 2xx opens the session, as for a CONNECT (RFC 9114 §4.4).
+                                // Any 2xx opens the session (draft-ietf-webtrans-http3 §3.2).
                                 if (h_item.value.len == 3 and h_item.value[0] == '2') {
                                     session.state = .active;
                                     // Exclude CONNECT stream from H3 — WT layer owns it now
@@ -2200,8 +2201,12 @@ fn buildConnectRequestFor(buf: []u8, path: []const u8, token: []const u8) usize 
 
 // Build a QPACK-encoded 200 response
 fn buildConnectResponse(buf: []u8) usize {
+    return buildStatusResponse(buf, "200");
+}
+
+fn buildStatusResponse(buf: []u8, status: []const u8) usize {
     const headers = [_]qpack.Header{
-        .{ .name = ":status", .value = "200" },
+        .{ .name = ":status", .value = status },
     };
     var qpack_buf: [256]u8 = undefined;
     const qpack_len = qpack.encodeHeaders(&headers, &qpack_buf) catch unreachable;
@@ -2843,20 +2848,41 @@ test "WT integration: any 2xx opens the client's session" {
 
     const session_id = try wt.connect("example.com", "/wt");
 
-    const resp_headers = [_]qpack.Header{
-        .{ .name = ":status", .value = "204" },
-    };
-    var qpack_buf: [256]u8 = undefined;
-    const qpack_len = qpack.encodeHeaders(&resp_headers, &qpack_buf) catch unreachable;
-    var frame_buf: [512]u8 = undefined;
-    var fbs = io.fixedBufferStream(&frame_buf);
-    h3_frame.write(.{ .headers = qpack_buf[0..qpack_len] }, &fbs) catch unreachable;
-
+    var resp: [64]u8 = undefined;
     const stream = quic_conn.streams.getStream(session_id).?;
-    try stream.recv.handleStreamFrame(stream.recv.sorter.highestReceived(), fbs.buffered(), false);
+    try stream.recv.handleStreamFrame(stream.recv.sorter.highestReceived(), resp[0..buildStatusResponse(&resp, "204")], false);
 
     const ev = try pollFor(&wt, .session_ready);
     try testing.expectEqual(session_id, ev.session_ready.session_id);
+}
+
+test "WT exportKeyingMaterial: per session, and only for a session there is" {
+    var quic_conn = createTestQuicConn(false);
+    defer quic_conn.deinit();
+    quic_conn.exporter_secret = @splat(7);
+    var h3 = h3_conn.H3Connection.init(testing.allocator, &quic_conn, false);
+    defer h3.deinit();
+    h3.local_settings.enable_connect_protocol = true;
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3, false);
+    var wt = WebTransportConnection.init(testing.allocator, &h3, &quic_conn, false);
+    defer wt.deinit();
+
+    const first = try wt.connect("example.com", "/wt");
+    const second = try wt.connect("example.com", "/wt");
+    var a: [32]u8 = undefined;
+    var b: [32]u8 = undefined;
+    try wt.exportKeyingMaterial(first, "label", "context", &a);
+    try wt.exportKeyingMaterial(second, "label", "context", &b);
+    try testing.expect(!std.mem.eql(u8, &a, &b));
+
+    // §4.8's context, written out: the session id, then label and context behind a length byte each.
+    const exporter_context = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 } ++ [_]u8{5} ++ "label" ++ [_]u8{7} ++ "context";
+    try testing.expectEqual(@as(u64, 0), first);
+    try quic_conn.exportKeyingMaterial("EXPORTER-WebTransport", exporter_context, &b);
+    try testing.expectEqualSlices(u8, &b, &a);
+
+    try testing.expectError(error.SessionGone, wt.exportKeyingMaterial(second + 4, "label", "context", &a));
 }
 
 test "WT integration: client receives session_rejected on non-200" {
@@ -2872,19 +2898,9 @@ test "WT integration: client receives session_rejected on non-200" {
 
     const session_id = try wt.connect("example.com", "/wt");
 
-    // Inject 403 response
-    const resp_headers = [_]qpack.Header{
-        .{ .name = ":status", .value = "403" },
-    };
-    var qpack_buf: [256]u8 = undefined;
-    const qpack_len = qpack.encodeHeaders(&resp_headers, &qpack_buf) catch unreachable;
-    var frame_buf: [512]u8 = undefined;
-    var fbs = io.fixedBufferStream(&frame_buf);
-    h3_frame.write(.{ .headers = qpack_buf[0..qpack_len] }, &fbs) catch unreachable;
-
+    var resp: [64]u8 = undefined;
     const stream = quic_conn.streams.getStream(session_id).?;
-    const offset = stream.recv.sorter.highestReceived();
-    try stream.recv.handleStreamFrame(offset, fbs.buffered(), false);
+    try stream.recv.handleStreamFrame(stream.recv.sorter.highestReceived(), resp[0..buildStatusResponse(&resp, "403")], false);
 
     const ev = try wt.poll();
     try testing.expect(ev != null);

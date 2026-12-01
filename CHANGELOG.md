@@ -84,8 +84,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   is 443, and brackets an IPv6 host. It sent the host alone, which a server
   matching `:authority` against its own address refused or echoed back
   short.
-- A WebTransport client's session opens on any 2xx answer to its CONNECT,
-  as RFC 9114 §4.4 has it. Only 200 did, and a 204 was a rejection.
+- A WebTransport client's session opens on any 2xx answer to its CONNECT
+  (draft-ietf-webtrans-http3 §3.2). Only 200 did, and a 204 was a rejection.
 
 - `xev_backend.PortWatch` no longer reorders a tick's completions: it took
   the first packet off the port and posted it back, behind any that came
