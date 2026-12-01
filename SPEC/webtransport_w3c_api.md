@@ -113,7 +113,7 @@ fixed, and the `server-drain` scenario now covers it.
 |---|---|---|---|
 | `getStats()` | Firefox 158+ with real values; Safari 26.4–27.0 resolves all zeros; Chrome behind a flag (target 159). Firefox 157 and older throw | `getStats`, `getSendStreamStats`, `getRecvStreamStats` | we are ahead |
 | `responseHeaders` | Safari preview | the 4-arity `onSessionReady` receives them | we are ahead |
-| `exportKeyingMaterial()` | Firefox only | — | **skip** until a second engine wants it |
+| `exportKeyingMaterial()` | Firefox only | `exportKeyingMaterial` on `ClientSession` and `Session`, by draft-ietf-webtrans-http3 §4.8 | done for porth's `WebTransport`, whose web-platform-tests ask for it; no browser has been run against it |
 | `anticipatedConcurrentIncoming*` | Safari 26.4+ (no floor of 100); Chrome 158, which can only raise the limit above 100. Not in Firefox | — | **skip**: a pre-allocation hint |
 | `supportsReliableOnly` | Safari only | — | not applicable to a native client |
 

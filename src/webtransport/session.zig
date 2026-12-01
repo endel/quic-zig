@@ -644,6 +644,20 @@ pub const WebTransportConnection = struct {
         try self.quic.sendDatagramParts(&.{ fbs.buffered(), data });
     }
 
+    /// draft-ietf-webtrans-http3 §4.8: a TLS exporter of the session's own,
+    /// labelled "EXPORTER-WebTransport", its context the session id and the
+    /// application's label and context, each behind a length byte.
+    pub fn exportKeyingMaterial(self: *const WebTransportConnection, session_id: u64, label: []const u8, context: []const u8, out: []u8) !void {
+        if (label.len > 255 or context.len > 255) return error.ExporterInputTooLong;
+        var exporter_context: [8 + 1 + 255 + 1 + 255]u8 = undefined;
+        std.mem.writeInt(u64, exporter_context[0..8], session_id, .big);
+        exporter_context[8] = @intCast(label.len);
+        @memcpy(exporter_context[9..][0..label.len], label);
+        exporter_context[9 + label.len] = @intCast(context.len);
+        @memcpy(exporter_context[10 + label.len ..][0..context.len], context);
+        return self.quic.exportKeyingMaterial("EXPORTER-WebTransport", exporter_context[0 .. 10 + label.len + context.len], out);
+    }
+
     /// Returns connection-level statistics (matches browser WebTransport.getStats()).
     pub fn getStats(self: *const WebTransportConnection) quic_connection.Connection.Stats {
         return self.quic.getStats();
@@ -1999,7 +2013,8 @@ pub const WebTransportConnection = struct {
                         // Check status code
                         for (hdr.headers) |h_item| {
                             if (std.mem.eql(u8, h_item.name, ":status")) {
-                                if (std.mem.eql(u8, h_item.value, "200")) {
+                                // Any 2xx opens the session, as for a CONNECT (RFC 9114 §4.4).
+                                if (h_item.value.len == 3 and h_item.value[0] == '2') {
                                     session.state = .active;
                                     // Exclude CONNECT stream from H3 — WT layer owns it now
                                     self.h3.excluded_streams.put(hdr.stream_id, {}) catch {};
@@ -2813,6 +2828,35 @@ test "WT integration: a close arriving with the 200 is not lost" {
     const closed = try pollFor(&wt, .session_closed);
     try testing.expectEqual(@as(u32, 42), closed.session_closed.error_code);
     try testing.expectEqualStrings("test", closed.session_closed.reason);
+}
+
+test "WT integration: any 2xx opens the client's session" {
+    var quic_conn = createTestQuicConn(false);
+    defer quic_conn.deinit();
+    var h3 = h3_conn.H3Connection.init(testing.allocator, &quic_conn, false);
+    defer h3.deinit();
+    h3.local_settings.enable_connect_protocol = true;
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3, false);
+    var wt = WebTransportConnection.init(testing.allocator, &h3, &quic_conn, false);
+    defer wt.deinit();
+
+    const session_id = try wt.connect("example.com", "/wt");
+
+    const resp_headers = [_]qpack.Header{
+        .{ .name = ":status", .value = "204" },
+    };
+    var qpack_buf: [256]u8 = undefined;
+    const qpack_len = qpack.encodeHeaders(&resp_headers, &qpack_buf) catch unreachable;
+    var frame_buf: [512]u8 = undefined;
+    var fbs = io.fixedBufferStream(&frame_buf);
+    h3_frame.write(.{ .headers = qpack_buf[0..qpack_len] }, &fbs) catch unreachable;
+
+    const stream = quic_conn.streams.getStream(session_id).?;
+    try stream.recv.handleStreamFrame(stream.recv.sorter.highestReceived(), fbs.buffered(), false);
+
+    const ev = try pollFor(&wt, .session_ready);
+    try testing.expectEqual(session_id, ev.session_ready.session_id);
 }
 
 test "WT integration: client receives session_rejected on non-200" {
