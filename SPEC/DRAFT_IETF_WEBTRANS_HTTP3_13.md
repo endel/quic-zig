@@ -139,6 +139,13 @@ Other clients each send one fixed token (from their sources, Nov 2026):
   Without WT_ENABLED from the client, xquic falls back to draft-07 and takes
   `webtransport`.
 
+- pywebtransport 0.23 speaks draft-17 alone: it wants `SETTINGS_WT_ENABLED`
+  at draft-17's codepoint, 0x20b8933b, and closes the connection on our
+  SETTINGS, which carry draft-15's 0x2c7cf000. A reader sees only
+  CONNECTION_CLOSE 0xc and no CONNECT. With that one codepoint changed it
+  opens a session with our server. **We do not send or read 0x20b8933b**;
+  what else draft-17 changed has not been checked.
+
 Both wait for the server's SETTINGS before sending the CONNECT.
 
 Our server accepts either token. `bench_wt` connects before the SETTINGS
@@ -174,11 +181,16 @@ only. The connection keeps the 32-byte exporter secret for its lifetime, since
 a server frees its handshake once complete.
 
 Chromium, Firefox (neqo) and pywebtransport serialize the same context.
-Checked on 1 Dec 2026 against Go's `crypto/tls` through webtransport-go 0.10:
-our client's export equalled the server's raw TLS exporter over a context
-serialized by hand, as did a plain `Connection.exportKeyingMaterial`.
-**Caveat:** no implementation that builds the context itself (Firefox) has
-been compared, and only our client's side was.
+Checked on 1 Dec 2026 against two other stacks:
+
+- Our client against Go's `crypto/tls` through webtransport-go 0.10: its
+  export equalled the server's raw TLS exporter over a context serialized by
+  hand, as did a plain `Connection.exportKeyingMaterial`.
+- Our server against pywebtransport 0.23 (quinn, rustls), which builds the
+  context itself: equal bytes. That took a build of ours sending draft-17's
+  `SETTINGS_WT_ENABLED`, see below.
+
+Firefox has not been compared.
 
 ## Not implemented
 
