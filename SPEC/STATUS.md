@@ -455,8 +455,9 @@ cross-impl byte-exact UTF-8 header check.
 | — | Session flow control (§5.3-§5.6) | ✅ Done | `WT_MAX_STREAMS` / `WT_MAX_DATA` and their `*_BLOCKED` partners, granted per session and raised as the peer spends them. Binds only when both endpoints sent the draft-13 `WT_MAX_SESSIONS` above one (§5.1), which is what keeps it invisible to Chrome and quic-go. This is what lets Safari 26.4 open a client-initiated stream |
 | — | draft-13 §5.5 initial credits in SETTINGS | ⚠️ Partial | `WT_INITIAL_MAX_DATA` / `_STREAMS_BIDI` / `_STREAMS_UNI` serialize and are configurable, but are **not advertised by default**: Safari 26.4 refuses the session outright when it sees them. The same credit reaches every peer as a capsule instead — `SPEC/DRAFT_IETF_WEBTRANS_HTTP3_13.md` |
 | — | RESET_STREAM_AT reliable reset | ✅ Done | A reset of a data stream we opened covers its header (draft-16 §4.4), a session's end included; see Reliable Stream Reset below. xquic refused our server without the transport parameter |
+| — | Keying material exporters (§4.8) | ✅ Done | `exportKeyingMaterial` on `Session` and `ClientSession`: RFC 8446 §7.5's exporter, labelled `EXPORTER-WebTransport`, over the session id and the application's label and context. `Connection.exportKeyingMaterial` is the plain TLS exporter. Matches Go's `crypto/tls` (our client, context serialized by hand) and pywebtransport (our server); Firefox's has not been compared — `SPEC/DRAFT_IETF_WEBTRANS_HTTP3_13.md` |
 
-### Summary — WebTransport: 23 done, 1 partial, 1 missing
+### Summary — WebTransport: 24 done, 1 partial, 1 missing
 
 | Status | Count |
 |--------|-------|
@@ -647,7 +648,7 @@ lives in [`src/sys/windows.zig`](../src/sys/windows.zig).
 | RFC 9221 (QUIC DG) | 3 | 0 | 0 | 100% |
 | RFC 9368 (Version Neg) | 3 | 0 | 0 | 100% |
 | RFC 9369 (QUIC v2) | 7 | 0 | 0 | 100% |
-| WebTransport | 23 | 1 | 1 | 92% |
+| WebTransport | 24 | 1 | 1 | 92% |
 | RFC 6455 (WebSocket, server) | 6 | 0 | 2 | 75% |
 | ACK Frequency | 7 | 0 | 0 | 100% |
 | Reliable Stream Reset | 4 | 0 | 0 | 100% |

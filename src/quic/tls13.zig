@@ -809,6 +809,8 @@ pub const KeySchedule = struct {
     client_app_traffic_secret: [32]u8,
     server_app_traffic_secret: [32]u8,
     resumption_master_secret: [32]u8 = @splat(0),
+    /// RFC 8446 §7.5, valid once `computed_app`.
+    exporter_master_secret: [32]u8 = @splat(0),
     client_early_traffic_secret: [32]u8 = @splat(0),
     computed_handshake: bool = false,
     computed_app: bool = false,
@@ -818,6 +820,7 @@ pub const KeySchedule = struct {
         ks.computed_handshake = false;
         ks.computed_app = false;
         ks.resumption_master_secret = @splat(0);
+        ks.exporter_master_secret = @splat(0);
         ks.client_early_traffic_secret = @splat(0);
         // early_secret = HKDF-Extract(salt=0, IKM=0)
         const zero_key: [32]u8 = @splat(0);
@@ -831,6 +834,7 @@ pub const KeySchedule = struct {
         ks.computed_handshake = false;
         ks.computed_app = false;
         ks.resumption_master_secret = @splat(0);
+        ks.exporter_master_secret = @splat(0);
         ks.client_early_traffic_secret = @splat(0);
         // early_secret = HKDF-Extract(salt=0, IKM=PSK)
         ks.early_secret = HkdfSha256.extract(&@as([1]u8, @splat(0)), &psk);
@@ -880,6 +884,9 @@ pub const KeySchedule = struct {
 
         // s_ap_traffic = Derive-Secret(master_secret, "s ap traffic", transcript)
         self.server_app_traffic_secret = deriveSecret(self.master_secret, "s ap traffic", transcript_hash);
+
+        // exp_master = Derive-Secret(master_secret, "exp master", transcript)
+        self.exporter_master_secret = deriveSecret(self.master_secret, "exp master", transcript_hash);
 
         self.computed_app = true;
     }
@@ -945,6 +952,65 @@ pub const KeySchedule = struct {
         return quic_crypto.hkdfExpandLabel(secret, label, &transcript_hash, 32);
     }
 };
+
+/// The longest keying material one export gives: HKDF-Expand's limit.
+pub const max_exported_len = 255 * Sha256.digest_length;
+
+/// RFC 8446 §7.5's TLS-Exporter, from a connection's `exporter_master_secret`:
+/// HKDF-Expand-Label(Derive-Secret(secret, label, ""), "exporter", Hash(context), out.len).
+/// Both ends of a connection get the same bytes for the same label and context.
+pub fn exportKeyingMaterial(exporter_master_secret: [32]u8, label: []const u8, context: []const u8, out: []u8) error{ LabelTooLong, OutputTooLong }!void {
+    // HkdfLabel's label is one length byte's worth, "tls13 " included.
+    if (label.len > 255 - "tls13 ".len) return error.LabelTooLong;
+    if (out.len > max_exported_len) return error.OutputTooLong;
+    const derived = quic_crypto.hkdfExpandLabel(exporter_master_secret, label, &tls.emptyHash(Sha256), 32);
+    var context_hash: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(context, &context_hash, .{});
+
+    // HkdfLabel: uint16 length, opaque label<7..255> = "tls13 exporter", opaque context<0..255>
+    const exporter_label = "tls13 exporter";
+    var info: [2 + 1 + exporter_label.len + 1 + Sha256.digest_length]u8 = undefined;
+    std.mem.writeInt(u16, info[0..2], @intCast(out.len), .big);
+    info[2] = exporter_label.len;
+    @memcpy(info[3..][0..exporter_label.len], exporter_label);
+    info[3 + exporter_label.len] = Sha256.digest_length;
+    @memcpy(info[4 + exporter_label.len ..], &context_hash);
+    HkdfSha256.expand(out, &info, derived);
+}
+
+test "exportKeyingMaterial: RFC 8446 section 7.5's two steps" {
+    // Any secret will do. The expected bytes are the two HKDF steps written
+    // out with std's HKDF-Expand-Label, apart from the code under test.
+    const exp_master = [_]u8{
+        0xfe, 0x22, 0xf8, 0x81, 0x17, 0x6e, 0xda, 0x18, 0xeb, 0x8f, 0x44, 0x52, 0x9e, 0x67, 0x92, 0xc5,
+        0x0c, 0x9a, 0x3f, 0x89, 0x45, 0x2f, 0x68, 0xd8, 0xae, 0x31, 0x1b, 0x43, 0x09, 0xd3, 0xcf, 0x50,
+    };
+    var out: [100]u8 = undefined;
+    try exportKeyingMaterial(exp_master, "EXPORTER-test", "ctx", &out);
+
+    const derived = tls.hkdfExpandLabel(HkdfSha256, exp_master, "EXPORTER-test", &tls.emptyHash(Sha256), 32);
+    var context_hash: [32]u8 = undefined;
+    Sha256.hash("ctx", &context_hash, .{});
+    const want = tls.hkdfExpandLabel(HkdfSha256, derived, "exporter", &context_hash, 100);
+    try std.testing.expectEqualSlices(u8, &want, &out);
+
+    // The length is in the label, so a longer export shares no prefix.
+    var longer: [max_exported_len]u8 = undefined;
+    try exportKeyingMaterial(exp_master, "EXPORTER-test", "ctx", &longer);
+    try std.testing.expect(!std.mem.eql(u8, &out, longer[0..100]));
+
+    // Another label or context exports apart.
+    var other: [100]u8 = undefined;
+    try exportKeyingMaterial(exp_master, "EXPORTER-other", "ctx", &other);
+    try std.testing.expect(!std.mem.eql(u8, &out, &other));
+    try exportKeyingMaterial(exp_master, "EXPORTER-test", "", &other);
+    try std.testing.expect(!std.mem.eql(u8, &out, &other));
+
+    var too_long: [max_exported_len + 1]u8 = undefined;
+    try std.testing.expectError(error.OutputTooLong, exportKeyingMaterial(exp_master, "EXPORTER-test", "", &too_long));
+    const long_label: [250]u8 = @splat('x');
+    try std.testing.expectError(error.LabelTooLong, exportKeyingMaterial(exp_master, &long_label, "", &out));
+}
 
 // ─── Session Ticket (0-RTT resumption) ───────────────────────────────
 
@@ -5544,6 +5610,8 @@ fn runLoopback(client: *Tls13Handshake, server: *Tls13Handshake) !struct { clien
     };
     try std.testing.expectEqualSlices(u8, &client.key_schedule.client_app_traffic_secret, &server.key_schedule.client_app_traffic_secret);
     try std.testing.expectEqualSlices(u8, &client.key_schedule.server_app_traffic_secret, &server.key_schedule.server_app_traffic_secret);
+
+    try std.testing.expectEqualSlices(u8, &client.key_schedule.exporter_master_secret, &server.key_schedule.exporter_master_secret);
     return .{ .client_early = client_early, .server_early = server_early };
 }
 

@@ -749,6 +749,9 @@ pub const Connection = struct {
     /// NewSessionTicket after the handshake; a server, which has nothing left
     /// to read, lets it go once the handshake completes (`releaseHandshake`).
     tls13_hs: ?*tls13.Tls13Handshake = null,
+    /// RFC 8446 §7.5's exporter master secret, kept past the handshake's
+    /// release for `exportKeyingMaterial`. Null until the handshake has it.
+    exporter_secret: ?[32]u8 = null,
     /// What a released handshake leaves for `negotiatedAlpn`, `peerCertificate`
     /// and `clientAuth`.
     alpn_buf: [32]u8 = undefined,
@@ -2949,6 +2952,7 @@ pub const Connection = struct {
 
                     // Initialize KeyUpdateManager from TLS traffic secrets (RFC 9001 Section 6)
                     if (hs.key_schedule.computed_app) {
+                        self.exporter_secret = hs.key_schedule.exporter_master_secret;
                         const recv_secret = if (self.is_server)
                             hs.key_schedule.client_app_traffic_secret
                         else
@@ -4670,6 +4674,14 @@ pub const Connection = struct {
 
     pub fn isEstablished(self: *const Connection) bool {
         return self.state == .connected;
+    }
+
+    /// RFC 8446 §7.5's TLS-Exporter: `out.len` bytes that both ends derive
+    /// alike from the label and context. `error.NotReady` before the
+    /// handshake's secrets are there.
+    pub fn exportKeyingMaterial(self: *const Connection, label: []const u8, context: []const u8, out: []u8) error{ NotReady, LabelTooLong, OutputTooLong }!void {
+        const secret = self.exporter_secret orelse return error.NotReady;
+        return tls13.exportKeyingMaterial(secret, label, context, out);
     }
 
     /// Where the idle timer last restarted (RFC 9000 §10.1): a packet

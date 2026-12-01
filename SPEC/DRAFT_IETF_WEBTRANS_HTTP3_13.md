@@ -139,6 +139,13 @@ Other clients each send one fixed token (from their sources, Nov 2026):
   Without WT_ENABLED from the client, xquic falls back to draft-07 and takes
   `webtransport`.
 
+- pywebtransport 0.23 speaks draft-17 alone: it wants `SETTINGS_WT_ENABLED`
+  at draft-17's codepoint, 0x20b8933b, and closes the connection on our
+  SETTINGS, which carry draft-15's 0x2c7cf000. A reader sees only
+  CONNECTION_CLOSE 0xc and no CONNECT. With that one codepoint changed it
+  opens a session with our server. **We do not send or read 0x20b8933b**;
+  what else draft-17 changed has not been checked.
+
 Both wait for the server's SETTINGS before sending the CONNECT.
 
 Our server accepts either token. `bench_wt` connects before the SETTINGS
@@ -151,6 +158,39 @@ Our server builds its HTTP/3 layer as soon as it has 1-RTT keys, as quic-go's
 does; its WebTransport layer, events and handler still wait for the handshake.
 At 100 ms RTT that took session setup from about 310 ms to 210 ms, for our
 client and for webtransport-go's alike.
+
+## Keying material exporters (§4.7; §4.8 from draft-14)
+
+`exportKeyingMaterial(session_id, label, context, out)` on `Session` and
+`ClientSession` is the TLS exporter of RFC 8446 §7.5 with the label
+`EXPORTER-WebTransport` and this context, unchanged from draft-12 to draft-17:
+
+```
+Session ID (64) | Label Length (8) | Label | Context Length (8) | Context
+```
+
+The session id is eight bytes, not a varint, and an absent context still has
+its zero length byte. Label and context are at most 255 bytes each; an empty
+label is taken, as the W3C API and its tests have it, though the draft's
+`(8..)` asks for one byte. The W3C limits on the output (1 to at least 4096
+bytes) are the binding's to enforce: here the limit is HKDF's, 8160.
+
+`Connection.exportKeyingMaterial` is the exporter beneath it, for any QUIC
+connection. Only SHA-256 suites are negotiated, so the exporter is SHA-256
+only. The connection keeps the 32-byte exporter secret for its lifetime, since
+a server frees its handshake once complete.
+
+Chromium, Firefox (neqo) and pywebtransport serialize the same context.
+Checked on 1 Dec 2026 against two other stacks:
+
+- Our client against Go's `crypto/tls` through webtransport-go 0.10: its
+  export equalled the server's raw TLS exporter over a context serialized by
+  hand, as did a plain `Connection.exportKeyingMaterial`.
+- Our server against pywebtransport 0.23 (quinn, rustls), which builds the
+  context itself: equal bytes. That took a build of ours sending draft-17's
+  `SETTINGS_WT_ENABLED`, see below.
+
+Firefox has not been compared.
 
 ## Not implemented
 

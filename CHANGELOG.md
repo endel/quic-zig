@@ -7,6 +7,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `ClientSession.exportKeyingMaterial` and `Session.exportKeyingMaterial`:
+  keying material both ends of a WebTransport session derive alike from a
+  label and a context (draft-ietf-webtrans-http3 §4.8, the W3C
+  `exportKeyingMaterial`). `Connection.exportKeyingMaterial` is the TLS
+  exporter beneath it (RFC 8446 §7.5), for any QUIC connection.
 - `onHttpHead`, `onHttpBody`, `onHttpEnd` and `onHttpGone`: a handler takes
   each request at its head, its body as it arrives (sized or chunked), and
   answers in one go or streamed (`event_loop.Exchange`), over HTTP/1.1 and
@@ -74,6 +79,13 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   per 16 KiB, and `http1.sharedReadBuffer()` returns that buffer there too.
 
 ### Fixed
+
+- A WebTransport client's CONNECT names its port in `:authority` unless it
+  is 443, and brackets an IPv6 host. It sent the host alone, which a server
+  matching `:authority` against its own address refused or echoed back
+  short.
+- A WebTransport client's session opens on any 2xx answer to its CONNECT
+  (draft-ietf-webtrans-http3 §3.2). Only 200 did, and a 204 was a rejection.
 
 - `xev_backend.PortWatch` no longer reorders a tick's completions: it took
   the first packet off the port and posted it back, behind any that came
