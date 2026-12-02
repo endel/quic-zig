@@ -19,6 +19,15 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   a listener under `reuse_port`; elsewhere one listens and deals its
   connections to the rest in turn (`Server.share`), since macOS gives every
   connection of such a group to one listener.
+- `http1.Pool`'s `balance = .shared`: its threads share the connections,
+  each request going to whichever is free, so a slow handler holds up its
+  own request and not the others its loop would have had. A connection's
+  callbacks then come from different threads, one at a time
+  (`http1/shared.zig` says what that asks of a handler); WebSockets, and
+  handlers with `onHttpExchange` or `onRawOpen`, are served from loops
+  beside the queue (`Options.loops`). Linux and macOS; `auto` doesn't pick
+  it yet. `Pool.count` is the threads that call a handler, the queue's
+  workers first (`Pool.queued`).
 - `h3.authorityOf`: a request's `:authority` from a host and a port, the port
   left out when it is 443 and an IPv6 host in brackets. It replaces
   `moq.url.Locator.authority`, which did not bracket and is removed.

@@ -11,6 +11,14 @@
 //! get none. macOS gives every connection to one listener. Dealing takes
 //! turns exactly, on any system, for a hop between threads per connection:
 //! about 6% fewer requests per second when every request opens its own.
+//!
+//! `shared` keeps no connection on a thread at all (`shared.zig`): its
+//! workers wait on one queue of every socket, and a request goes to
+//! whichever is free. A server per thread leaves a request waiting behind
+//! the work of its own loop while others idle; this doesn't, for a wake-up
+//! of some thread per request rather than of the one that has the
+//! connection in its cache. What needs a thread to itself, a WebSocket
+//! above all, still gets a server on a loop: `Options.loops` of them.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,12 +26,21 @@ const sys = @import("../sys.zig");
 const xev = @import("../xev_backend.zig").xev;
 const server_mod = @import("server.zig");
 const Server = server_mod.Server;
+const Shared = @import("shared.zig").Shared;
 
 const log = std.log.scoped(.http1);
 
 pub const Pool = struct {
     alloc: std.mem.Allocator,
+    /// The servers on loops: all of them, or beside a shared queue those
+    /// that take what it can't serve.
     workers: []Worker,
+    shared: ?*Shared = null,
+    /// The servers, as the queue is given them.
+    loops: []*Server = &.{},
+    /// The queue's workers have stopped, or there is none: nothing more
+    /// reaches the loops.
+    queue_done: std.atomic.Value(bool) = .init(true),
     /// The latest a drain may run to, in nanoseconds.
     drain_until: std.atomic.Value(i64) = .init(0),
 
@@ -35,12 +52,20 @@ pub const Pool = struct {
         /// One listener, its connections dealt to the servers in turn
         /// (`Server.share`).
         deal,
+        /// One queue of every connection, each request to whichever
+        /// worker is free. Not on Windows.
+        shared,
     };
 
     pub const Options = struct {
         /// Servers, each with its thread. 0: one per core.
         workers: u32 = 0,
         balance: Balance = .auto,
+        /// With `shared`: servers on loops, each with its thread, for
+        /// WebSockets and for handlers with `onHttpExchange` or
+        /// `onRawOpen`. Null: as many as workers. 0 only for handlers
+        /// that take none of those.
+        loops: ?u32 = null,
     };
 
     const Worker = struct {
@@ -72,7 +97,8 @@ pub const Pool = struct {
 
         /// Stops a drain that's done, or past its time; else looks again soon.
         fn check(w: *Worker, loop: *xev.Loop) void {
-            if (w.server.isDrained() or sys.nanoTimestamp() >= w.pool.drain_until.load(.acquire)) return w.server.stop();
+            const drained = w.server.isDrained() and w.pool.queue_done.load(.acquire);
+            if (drained or sys.nanoTimestamp() >= w.pool.drain_until.load(.acquire)) return w.server.stop();
             w.timer.run(loop, &w.timer_c, 20, Worker, w, onTimer);
         }
 
@@ -84,15 +110,18 @@ pub const Pool = struct {
     };
 
     /// Binds; nothing runs until `start`. `config.max_connections` is each
-    /// server's. A Unix socket is dealt, whatever `opts.balance`. Without a
-    /// `config.ticket_key` the servers share one drawn here, so a TLS
-    /// session resumes on whichever takes the client next.
+    /// server's. A Unix socket is dealt, whatever `opts.balance`, unless
+    /// shared. Without a `config.ticket_key` the servers share one drawn
+    /// here, so a TLS session resumes on whichever takes the client next.
+    /// `alloc` is used from every thread.
     pub fn create(alloc: std.mem.Allocator, config: server_mod.Config, listen: server_mod.ListenOptions, opts: Options) !*Pool {
-        const n: usize = if (opts.workers > 0) opts.workers else std.Thread.getCpuCount() catch 1;
+        const threads: usize = if (opts.workers > 0) opts.workers else std.Thread.getCpuCount() catch 1;
+        const shared = opts.balance == .shared;
+        const n: usize = if (shared) opts.loops orelse threads else threads;
         const kernel = n > 1 and config.unix_path == null and switch (opts.balance) {
             .auto => builtin.target.os.tag == .linux,
             .kernel => true,
-            .deal => false,
+            .deal, .shared => false,
         };
         var cfg = config;
         if (cfg.ticket_key == null) {
@@ -104,12 +133,16 @@ pub const Pool = struct {
         errdefer alloc.destroy(self);
         self.* = .{ .alloc = alloc, .workers = try alloc.alloc(Worker, n) };
         errdefer alloc.free(self.workers);
+        if (shared) self.shared = try .create(alloc, cfg, listen, threads);
+        errdefer if (self.shared) |s| s.destroy();
+        // The queue has the port, and the path of a Unix socket.
+        if (shared) cfg.unix_path = null;
         var made: usize = 0;
         errdefer for (self.workers[0..made]) |*w| close(w);
         for (self.workers, 0..) |*w, i| {
             var lo = listen;
             lo.reuse_port = listen.reuse_port or kernel;
-            lo.listen = kernel or i == 0;
+            lo.listen = !shared and (kernel or i == 0);
             if (i > 0 and kernel) {
                 // The port the first was given, when it asked for any.
                 cfg.port = self.workers[0].server.port();
@@ -122,8 +155,9 @@ pub const Pool = struct {
             errdefer w.timer.deinit();
             w.server = try .init(alloc, cfg, lo);
             made += 1;
+            if (shared) try w.server.takeArrivals();
         }
-        if (!kernel and n > 1) {
+        if (!shared and !kernel and n > 1) {
             const peers = try alloc.alloc(*Server, n - 1);
             defer alloc.free(peers);
             for (peers, self.workers[1..]) |*p, *w| p.* = &w.server;
@@ -132,40 +166,70 @@ pub const Pool = struct {
         return self;
     }
 
+    /// Threads that call a handler, and handlers `start` takes: the
+    /// servers, and with `shared` the queue's workers before them.
     pub fn count(self: *const Pool) usize {
-        return self.workers.len;
+        return self.workers.len + self.queued();
+    }
+
+    /// How many of `count` are a shared queue's workers: the first ones.
+    pub fn queued(self: *const Pool) usize {
+        return if (self.shared) |s| s.count() else 0;
     }
 
     /// The TCP port the servers share; 0 on a Unix socket.
     pub fn port(self: *const Pool) u16 {
+        if (self.shared) |s| return s.port();
         return self.workers[0].server.port();
     }
 
-    /// Server `i`, for what `Server` reports. Once started, its state is
-    /// its own thread's.
+    /// Server `i` of those on loops, for what `Server` reports. Once
+    /// started, its state is its own thread's.
     pub fn server(self: *Pool, i: usize) *Server {
         return &self.workers[i].server;
     }
 
-    /// Starts every server on a thread of its own: `handlers[i]` is server
-    /// `i`'s, called on that thread only. One per server (`count`).
+    /// Starts every thread: `handlers[i]` is called on thread `i` only,
+    /// one per thread (`count`). With `shared`, a connection's callbacks
+    /// come from whichever of the first `queued` has it, a different one
+    /// each time (`shared.zig` says what that asks of a handler).
     pub fn start(self: *Pool, handlers: []const server_mod.Handlers) !void {
-        std.debug.assert(handlers.len == self.workers.len);
-        for (self.workers, handlers) |*w, h| {
+        std.debug.assert(handlers.len == self.count());
+        const q = self.queued();
+        if (self.workers.len == 0) for (handlers) |h| {
+            if (Shared.needsLoops(h)) return error.SharedQueueNeedsLoops;
+        };
+        for (self.workers, handlers[q..]) |*w, h| {
             try w.server.start(&w.loop, h, null);
             // Before its thread starts: the loop is this thread's till then.
             w.wake.wait(&w.loop, &w.wake_c, Worker, w, Worker.onWake);
         }
         errdefer self.drain(0);
         for (self.workers) |*w| w.thread = try std.Thread.spawn(.{}, Worker.run, .{w});
+        if (self.shared) |s| {
+            if (self.loops.len == 0) self.loops = try self.alloc.alloc(*Server, self.workers.len);
+            for (self.loops, self.workers) |*l, *w| l.* = &w.server;
+            self.queue_done.store(false, .release);
+            errdefer self.queue_done.store(true, .release);
+            try s.start(handlers[0..q], self.loops);
+        }
     }
 
     /// Any thread: every server stops taking connections, and stops once
     /// those it has are done (`Server.drain`), or `grace_ms` has passed.
     /// Returns when all have stopped. Then `destroy`.
     pub fn drain(self: *Pool, grace_ms: u32) void {
-        self.drain_until.store(sys.nanoTimestamp() + @as(i64, grace_ms) * std.time.ns_per_ms, .release);
+        const until = sys.nanoTimestamp() + @as(i64, grace_ms) * std.time.ns_per_ms;
+        self.drain_until.store(until, .release);
         for (self.workers) |*w| if (w.thread != null) w.wake.notify() catch {};
+        if (self.shared) |s| if (!self.queue_done.load(.acquire)) {
+            s.drain();
+            while (sys.nanoTimestamp() < until and !s.isDrained()) sys.sleepNs(2 * std.time.ns_per_ms);
+            s.stop();
+            s.join();
+            // The loops stop once what it passed them is done too.
+            self.queue_done.store(true, .release);
+        };
         for (self.workers) |*w| if (w.thread) |t| {
             t.join();
             w.thread = null;
@@ -176,7 +240,9 @@ pub const Pool = struct {
     pub fn destroy(self: *Pool) void {
         self.drain(0);
         // Once every thread is done: the first deals to the rest until then.
+        if (self.shared) |s| s.destroy();
         for (self.workers) |*w| close(w);
+        self.alloc.free(self.loops);
         self.alloc.free(self.workers);
         self.alloc.destroy(self);
     }

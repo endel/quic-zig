@@ -11,7 +11,8 @@
 //!
 //! Valid from `onHttpHead` until `finish` or `abort` returns, or until
 //! `onHttpGone` says the peer left first; no callback for it follows
-//! either. Use it on the loop's thread only.
+//! either. Use it on the loop's thread only: on the HTTP/1.1 shared queue,
+//! which has none, inside its own callbacks and posts to its `mailbox`.
 
 const std = @import("std");
 const posix = std.posix;
@@ -34,6 +35,8 @@ pub const Exchange = struct {
     /// `pass` was called in `onHttpHead`: the transport serves it.
     passed: bool = false,
     /// Its loop's: work done on another thread posts its answer back here.
+    /// On the HTTP/1.1 shared queue it is the connection's own, a post run
+    /// by whichever worker takes it, as the request's callbacks are.
     mailbox: ?*Mailbox = null,
     answer: Answer = .none,
     impl: *anyopaque,
