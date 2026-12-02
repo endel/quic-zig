@@ -83,7 +83,7 @@ const Worker = struct {
     thread: ?std.Thread = null,
     index: u32,
     /// Time spent off the queue, in all; and since when, if it is now.
-    busy_ns: std.atomic.Value(u64) = .init(0),
+    busy_ns: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0), // off its neighbour's line
     since: std.atomic.Value(i64) = .init(0),
 
     fn main(w: *Worker) void {
@@ -206,7 +206,7 @@ pub const Shared = struct {
             .queue = try .init(),
             .listen_fd = fd,
             .unix_addr = unix_addr,
-            .bound_port = if (unix_addr == null) boundPort(fd) else 0,
+            .bound_port = if (unix_addr == null) server_mod.boundPort(fd) else 0,
             .listener = .{ .queue = &self.queue },
             .workers = &.{},
             .seats = &.{},
@@ -257,7 +257,7 @@ pub const Shared = struct {
     }
 
     /// Whether `h` takes requests the queue passes to a loop.
-    pub fn needsLoops(h: server_mod.Handlers) bool {
+    fn needsLoops(h: server_mod.Handlers) bool {
         return h.upgrade != null or h.exchange != null or h.raw != null;
     }
 
@@ -398,7 +398,7 @@ pub const Shared = struct {
                 w.settle();
             };
             if (b & want.deadline != 0) {
-                t.fireSlot(&seat.slot, timers.nowMs());
+                timers.Timers.fireSlot(&seat.slot, timers.nowMs());
                 w.settle();
             }
             if (b & want.post != 0) {
@@ -624,16 +624,15 @@ pub const Shared = struct {
         const word = self.awake.load(.seq_cst);
         if (word & all_awake != 0) return;
         const have = word & awake_mask;
-        if (needed >= have) self.calm = 0;
-        var next = have;
-        if (needed > have) {
-            next = needed;
-        } else if (needed < have) {
+        if (needed >= have) {
+            self.calm = 0;
+            if (needed == have) return;
+        } else {
             self.calm += 1;
             if (self.calm < calm_windows) return;
             self.calm = 0;
-            next = have - 1;
-        } else return;
+        }
+        const next = if (needed > have) needed else have - 1;
         // Lost to a stop or a doze: the next window decides again.
         if (self.awake.cmpxchgStrong(word, (word & ~awake_mask) | next, .seq_cst, .seq_cst) != null) return;
         queue.wakeAll(&self.awake);
@@ -683,10 +682,3 @@ pub const Shared = struct {
         }
     }
 };
-
-fn boundPort(fd: posix.socket_t) u16 {
-    var addr: net.Address = undefined;
-    var len: posix.socklen_t = @sizeOf(net.Address);
-    sys.getsockname(fd, &addr.any, &len) catch return 0;
-    return addr.getPort();
-}

@@ -216,9 +216,6 @@ pub const Pool = struct {
     pub fn start(self: *Pool, handlers: []const server_mod.Handlers) !void {
         std.debug.assert(handlers.len == self.count());
         const q = self.queued();
-        if (self.workers.len == 0) for (handlers) |h| {
-            if (Shared.needsLoops(h)) return error.SharedQueueNeedsLoops;
-        };
         for (self.workers, handlers[q..]) |*w, h| {
             try w.server.start(&w.loop, h, null);
             // Before its thread starts: the loop is this thread's till then.

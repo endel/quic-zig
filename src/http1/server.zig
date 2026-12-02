@@ -307,8 +307,6 @@ fn checkHeads(comptime H: type) void {
     }
 }
 
-/// Connections another server's listener accepted for this one, from that
-/// server's thread to this one's loop.
 /// Connections a shared queue's workers pass this server, from their
 /// threads: a request that needs a loop, still unread (`Conn.arrive`).
 const Arrivals = struct {
@@ -319,6 +317,8 @@ const Arrivals = struct {
     cancel_c: xev.Completion = .{},
 };
 
+/// Connections another server's listener accepted for this one, from that
+/// server's thread to this one's loop.
 const Inbox = struct {
     fds: [256]posix.socket_t = undefined,
     /// Taken up to here, by the loop.
@@ -679,10 +679,7 @@ pub const Server = struct {
     /// The TCP port the listener is bound to; 0 on a Unix socket.
     pub fn port(self: *const Server) u16 {
         if (self.listen_fd == closed_fd or self.unix_addr != null) return 0;
-        var addr: net.Address = undefined;
-        var len: posix.socklen_t = @sizeOf(net.Address);
-        sys.getsockname(self.listen_fd, &addr.any, &len) catch return 0;
-        return addr.getPort();
+        return boundPort(self.listen_fd);
     }
 
     // ─── For connections ─────────────────────────────────────────────
@@ -779,6 +776,14 @@ pub const Server = struct {
         self.conn_count += 1;
     }
 };
+
+/// The port `fd` is bound to; 0 when it can't be told.
+pub fn boundPort(fd: posix.socket_t) u16 {
+    var addr: net.Address = undefined;
+    var len: posix.socklen_t = @sizeOf(net.Address);
+    sys.getsockname(fd, &addr.any, &len) catch return 0;
+    return addr.getPort();
+}
 
 pub fn openListener(opts: ListenOptions, tcp_port: u16) !posix.socket_t {
     const addr = if (opts.ipv6)

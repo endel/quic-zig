@@ -194,7 +194,7 @@ pub const Timers = struct {
 
     /// Fire `slot`'s deadline if its time has come: by the worker serving
     /// its connection, after the sweep found it due.
-    pub fn fireSlot(_: *Timers, slot: *Slot, now_ms: i64) void {
+    pub fn fireSlot(slot: *Slot, now_ms: i64) void {
         const d = slot.deadline orelse return;
         const at = slot.at_ms.load(.seq_cst);
         if (at == 0 or at > now_ms) return;

@@ -67,17 +67,23 @@ pub const Mailbox = struct {
 
     /// Any thread: `p.run` runs on the loop's thread, soon.
     pub fn post(self: *Mailbox, p: *Post) void {
-        if (self.hook != null) _ = self.posting.fetchAdd(1, .acquire);
-        defer if (self.hook != null) {
-            _ = self.posting.fetchSub(1, .release);
+        const h = self.hook orelse {
+            self.push(p);
+            self.wake.notify() catch {};
+            return;
         };
+        _ = self.posting.fetchAdd(1, .acquire);
+        defer _ = self.posting.fetchSub(1, .release);
+        self.push(p);
+        h.wake(h.ctx);
+    }
+
+    fn push(self: *Mailbox, p: *Post) void {
         var head = self.posted.load(.monotonic);
         while (true) {
             p.next = head;
             head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse break;
         }
-        if (self.hook) |h| return h.wake(h.ctx);
-        self.wake.notify() catch {};
     }
 
     /// Once its loop has stopped: waits for what's owed, and runs it here.

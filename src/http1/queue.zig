@@ -48,12 +48,16 @@ pub const Lock = struct {
     }
 };
 
+fn timespecOf(ms: u32) linux.timespec {
+    return .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms) };
+}
+
 /// Sleeps while `word` is `seen`, until `wakeAll` or `ms` have passed;
 /// null waits for the wake alone. It may return early: callers look
 /// at the word again.
 pub fn waitWhile(word: *const std.atomic.Value(u32), seen: u32, ms: ?u32) void {
     if (comptime is_linux) {
-        const ts: linux.timespec = if (ms) |m| .{ .sec = @intCast(m / 1000), .nsec = @intCast(@as(u64, m % 1000) * std.time.ns_per_ms) } else undefined;
+        const ts: linux.timespec = if (ms) |m| timespecOf(m) else undefined;
         _ = linux.futex_4arg(word, .{ .cmd = .WAIT, .private = true }, seen, if (ms != null) &ts else null);
         return;
     }
@@ -113,6 +117,8 @@ pub const Queue = struct {
     /// A handle isn't an fd where there is no queue.
     const Fd = if (supported) posix.fd_t else i32;
 
+    /// A socket's input and its peer's end, once per change.
+    const watch_in = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ET;
     const wake_tag = 1;
     const tick_tag = 2;
 
@@ -151,7 +157,7 @@ pub const Queue = struct {
     /// already there is reported too.
     pub fn add(q: Queue, fd: posix.socket_t, cell: *Cell) !void {
         if (comptime !supported) return error.SharedQueueUnsupported;
-        if (comptime is_linux) return q.ctl(linux.EPOLL.CTL_ADD, fd, linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ET, @intFromPtr(cell));
+        if (comptime is_linux) return q.ctl(linux.EPOLL.CTL_ADD, fd, watch_in, @intFromPtr(cell));
         return q.change(@intCast(fd), c.EVFILT.READ, c.EV.ADD | c.EV.CLEAR, 0, 0, @intFromPtr(cell));
     }
 
@@ -159,7 +165,7 @@ pub const Queue = struct {
     pub fn armWrite(q: Queue, fd: posix.socket_t, cell: *Cell) !void {
         if (comptime !supported) return error.SharedQueueUnsupported;
         // The change itself reports a socket that has made room since.
-        if (comptime is_linux) return q.ctl(linux.EPOLL.CTL_MOD, fd, linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.OUT | linux.EPOLL.ET, @intFromPtr(cell));
+        if (comptime is_linux) return q.ctl(linux.EPOLL.CTL_MOD, fd, watch_in | linux.EPOLL.OUT, @intFromPtr(cell));
         return q.change(@intCast(fd), c.EVFILT.WRITE, c.EV.ADD | c.EV.ONESHOT, 0, 0, @intFromPtr(cell));
     }
 
@@ -194,7 +200,7 @@ pub const Queue = struct {
         if (comptime is_linux) {
             const spec: linux.itimerspec = .{
                 .it_interval = .{ .sec = 0, .nsec = 0 },
-                .it_value = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms) },
+                .it_value = timespecOf(ms),
             };
             _ = linux.timerfd_settime(q.timer_fd, .{ .ABSTIME = false }, &spec, null);
             return;
