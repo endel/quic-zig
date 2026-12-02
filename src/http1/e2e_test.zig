@@ -2098,6 +2098,7 @@ test "http1: a streamed answer its client stops reading is cut off after stall_t
 
 /// Answers with its server's number.
 const PoolHandler = struct {
+    pub const protocol: event_loop.Protocol = .h3;
     index: usize,
 
     const names = [_][]const u8{ "0", "1", "2", "3" };
@@ -2202,4 +2203,45 @@ test "pool: drain closes idle connections and the port, on every server" {
     var late: TestClient = .{};
     defer late.deinit();
     try testing.expectError(error.ConnectionRefused, late.connect(port, false));
+}
+
+fn quicPoolDealsTcp(balance: event_loop.Pool(PoolHandler).Balance) ![4]u32 {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const pool: *event_loop.Pool(PoolHandler) = try .create(testing.allocator, .{
+        .port = 0,
+        .tls_config = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .certs = certs.entries[0..1], .alpn = &.{"h3"} },
+        .http1 = .{ .tls = true },
+    }, .{ .workers = 4, .balance = balance });
+    defer pool.destroy();
+    var handlers: [4]PoolHandler = undefined;
+    var each: [4]*PoolHandler = undefined;
+    for (&handlers, &each, 0..) |*h, *e, i| {
+        h.* = .{ .index = i };
+        e.* = h;
+    }
+    try pool.start(&each);
+
+    var clients: [8]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    var taken: [4]u32 = @splat(0);
+    for (&clients) |*c| {
+        try c.connect(pool.port(), true);
+        const by = try PoolHarness.ask(c);
+        taken[by] += 1;
+        // Keep-alive: a connection's next request is the same server's.
+        try testing.expectEqual(by, try PoolHarness.ask(c));
+    }
+    return taken;
+}
+
+test "pool: a QUIC pool's HTTP/1.1 listener over TLS is dealt to its servers in turn" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    try testing.expectEqualSlices(u32, &.{ 2, 2, 2, 2 }, &try quicPoolDealsTcp(.deal));
+}
+
+test "pool: a QUIC pool's HTTP/1.1 listeners, one per server where the kernel spreads" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const taken = try quicPoolDealsTcp(.kernel);
+    try testing.expectEqual(@as(u32, 8), taken[0] + taken[1] + taken[2] + taken[3]);
 }

@@ -64,4 +64,5 @@ test {
     _ = @import("quic/ca_bundle.zig");
     _ = @import("h0/connection.zig");
     _ = @import("event_loop.zig");
+    _ = @import("pool.zig");
 }

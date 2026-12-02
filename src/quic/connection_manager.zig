@@ -511,6 +511,12 @@ pub const ConnectionManager = struct {
     /// out. Never asked about a datagram handed in (`recvHandedOver`), so
     /// two draining servers can't pass one back and forth.
     hand_new: ?HandNew = null,
+    /// Offered every datagram that would open a connection here, or carries
+    /// one's first packets (an Initial or 0-RTT packet for a DCID we don't
+    /// know), before anything is spent on it: true means a sibling server
+    /// takes it, false keeps it. For servers on one port where the kernel
+    /// doesn't spread peers. Never asked about a datagram handed in.
+    deal_new: ?HandNew = null,
     /// Connections refused at `max_connections` since the last warning.
     refused_full: u64 = 0,
     refused_full_warned_at: ?i64 = null,
@@ -1178,6 +1184,13 @@ pub const ConnectionManager = struct {
                     if (steer) if (self.foreignServerId(header.dcid)) |id| return .{ .foreign = id };
                     // A CID of ours, or one steered here, whose connection moved on.
                     if (self.movedTo(header.dcid)) |id| return if (id.len > 0) .{ .foreign = id } else .{ .dropped = {} };
+                }
+                // Every Initial datagram is full-size (RFC 9000 14.1); 0-RTT
+                // follows its Initial to wherever that went.
+                if (!handed_in and current_entry == null and
+                    ((header.packet_type == .initial and bytes.len >= MIN_INITIAL_DATAGRAM) or header.packet_type == .zero_rtt))
+                {
+                    if (self.deal_new) |h| if (h.func(h.ctx, bytes, &from, &local, ecn_val)) return .{ .dropped = {} };
                 }
                 if (header.packet_type != .initial) {
                     // Short-header for unknown CID: stateless reset (RFC 9000 §10.3)
@@ -2021,6 +2034,60 @@ test "refuse_new turns away new connections while existing ones keep routing" {
     var out: [1500]u8 = undefined;
     try std.testing.expect(mgr.recvDatagram(buf[0..client.len], addr, addr, 0, &out) == .send_response);
     try std.testing.expectEqual(@as(usize, 0), mgr.connectionCount());
+}
+
+test "deal_new is offered a new connection's datagrams before they cost anything, but never one handed in" {
+    const alloc = std.testing.allocator;
+    var mgr = testManager(alloc);
+    defer mgr.deinit();
+    const Dealer = struct {
+        var offered: usize = 0;
+        var take: bool = true;
+        fn deal(_: ?*anyopaque, _: []const u8, _: *const posix.sockaddr.storage, _: *const posix.sockaddr.storage, _: u2) bool {
+            offered += 1;
+            return take;
+        }
+    };
+    mgr.deal_new = .{ .func = Dealer.deal };
+    const addr = std.mem.zeroes(posix.sockaddr.storage);
+    var out: [1500]u8 = undefined;
+
+    var buf: [1500]u8 = undefined;
+    const client = try clientInitial(alloc, &buf);
+    defer {
+        client.conn.deinit();
+        alloc.destroy(client.conn);
+    }
+    var copy: [1500]u8 = undefined;
+    @memcpy(copy[0..client.len], buf[0..client.len]);
+
+    // Taken by a sibling: nothing opens here.
+    try std.testing.expect(mgr.recvDatagram(copy[0..client.len], addr, addr, 0, &out) == .dropped);
+    try std.testing.expectEqual(@as(usize, 1), Dealer.offered);
+    try std.testing.expectEqual(@as(usize, 0), mgr.connectionCount());
+
+    // An Initial too short to open anything isn't worth a sibling's time.
+    @memcpy(copy[0..client.len], buf[0..client.len]);
+    try std.testing.expect(mgr.recvDatagram(copy[0 .. MIN_INITIAL_DATAGRAM - 1], addr, addr, 0, &out) == .dropped);
+    try std.testing.expectEqual(@as(usize, 1), Dealer.offered);
+
+    // Handed in, it is ours: not offered again.
+    @memcpy(copy[0..client.len], buf[0..client.len]);
+    try std.testing.expect(mgr.recvHandedOver(copy[0..client.len], addr, addr, 0, &out) == .processed);
+    try std.testing.expectEqual(@as(usize, 1), Dealer.offered);
+    try std.testing.expectEqual(@as(usize, 1), mgr.connectionCount());
+
+    // Kept: the dealer's own share opens here.
+    Dealer.take = false;
+    var again: [1500]u8 = undefined;
+    const other = try clientInitial(alloc, &again);
+    defer {
+        other.conn.deinit();
+        alloc.destroy(other.conn);
+    }
+    try std.testing.expect(mgr.recvDatagram(again[0..other.len], addr, addr, 0, &out) == .processed);
+    try std.testing.expectEqual(@as(usize, 2), Dealer.offered);
+    try std.testing.expectEqual(@as(usize, 2), mgr.connectionCount());
 }
 
 test "hand_new spares a draining server's refusal, but is never offered a datagram handed in" {

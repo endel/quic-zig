@@ -7,6 +7,13 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `event_loop.Pool`: several QUIC servers on one port, each on an event loop
+  and thread of its own, with the HTTP/1.1 listener spread the same way and
+  a drain that stops them all. Connections stay with the server that took
+  them; a datagram that reaches another's socket is passed to its owner.
+  Where the kernel doesn't spread a port's peers (macOS gives them all to
+  one socket), new connections are dealt by peer address:
+  `Config.deal_new` is the hook for a server set up by hand.
 - `http1.Pool`: several HTTP/1.1 servers on one port, each on an event loop
   and thread of its own, with a drain that stops them all. On Linux each has
   a listener under `reuse_port`; elsewhere one listens and deals its
