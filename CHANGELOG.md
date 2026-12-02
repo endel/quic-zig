@@ -7,6 +7,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `http1.Pool`: several HTTP/1.1 servers on one port, each on an event loop
+  and thread of its own, with a drain that stops them all. On Linux each has
+  a listener under `reuse_port`; elsewhere one listens and deals its
+  connections to the rest in turn (`Server.share`), since macOS gives every
+  connection of such a group to one listener.
 - `h3.authorityOf`: a request's `:authority` from a host and a port, the port
   left out when it is 443 and an IPv6 host in brackets. It replaces
   `moq.url.Locator.authority`, which did not bracket and is removed.
