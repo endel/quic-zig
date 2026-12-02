@@ -348,6 +348,10 @@ pub fn mapV4ToV6(storage: *posix.sockaddr.storage) void {
 /// which is what nginx's `quic_gso` buys. Where UDP_SEGMENT is unavailable
 /// every packet is its own message. Other platforms send one `sendmsg` per
 /// packet.
+///
+/// A packet may leave on a socket of its own, one connected to its peer
+/// (`commitOn`), queued here with the rest so that packets go out in the
+/// order they were written.
 pub const SendBatch = struct {
     const MAX_BATCH: usize = 64;
     /// GSO needs every segment but the last to be the same size, and the whole
@@ -368,6 +372,8 @@ pub const SendBatch = struct {
     offsets: [MAX_BATCH]u32 = undefined, // offset into data_buf
     lengths: [MAX_BATCH]u32 = undefined, // length of each packet
     ecn_marks: [MAX_BATCH]u2 = undefined,
+    /// The socket each leaves on: `sockfd`, or a connected one.
+    fds: [MAX_BATCH]posix.socket_t = undefined,
 
     // Contiguous buffer holding all packet data
     data_buf: [MAX_BATCH * max_packet]u8 = undefined,
@@ -395,6 +401,30 @@ pub const SendBatch = struct {
         self.addrs[idx] = @as(*const posix.sockaddr.storage, @ptrCast(@alignCast(addr))).*;
         self.addr_lens[idx] = addr_len;
         self.ecn_marks[idx] = ecn;
+        self.fds[idx] = self.sockfd;
+        self.count += 1;
+    }
+
+    /// `flush`, keeping the packet just written into `reserve`'s slot, `len`
+    /// bytes of it, for the commit that follows: for a caller that learns
+    /// from writing a packet that what is queued must leave first.
+    pub fn flushReserved(self: *SendBatch, len: usize) void {
+        const at = self.data_len;
+        self.flush();
+        std.mem.copyForwards(u8, self.data_buf[0..len], self.data_buf[at..][0..len]);
+    }
+
+    /// `commit` for a packet that leaves on `fd`, a socket connected to its
+    /// peer. The caller keeps that socket's ECN mark: it must be `ecn` by
+    /// the time the batch is flushed.
+    pub fn commitOn(self: *SendBatch, fd: posix.socket_t, len: usize, ecn: u2) void {
+        const idx = self.count;
+        self.offsets[idx] = @intCast(self.data_len);
+        self.lengths[idx] = @intCast(len);
+        self.data_len += len;
+        self.addr_lens[idx] = 0;
+        self.ecn_marks[idx] = ecn;
+        self.fds[idx] = fd;
         self.count += 1;
     }
 
@@ -411,6 +441,7 @@ pub const SendBatch = struct {
         self.addrs[idx] = @as(*const posix.sockaddr.storage, @ptrCast(@alignCast(addr))).*;
         self.addr_lens[idx] = addr_len;
         self.ecn_marks[idx] = ecn;
+        self.fds[idx] = self.sockfd;
         self.count += 1;
     }
 
@@ -420,14 +451,16 @@ pub const SendBatch = struct {
             self.count = 0;
             self.data_len = 0;
         }
-        // Packets that share an ECN mark go out together: changing the mark is
-        // a setsockopt. A server sends one packet to each of many peers a pass,
-        // and those runs of one cost a syscall apiece when split by address.
+        // Packets that share a socket and an ECN mark go out together:
+        // changing the mark is a setsockopt. A server sends one packet to each
+        // of many peers a pass, and those runs of one cost a syscall apiece
+        // when split by address.
         var start: usize = 0;
         while (start < self.count) {
+            const fd = self.fds[start];
             var end = start + 1;
-            while (end < self.count and self.ecn_marks[end] == self.ecn_marks[start]) : (end += 1) {}
-            if (self.ecn_marks[start] != self.current_ecn) {
+            while (end < self.count and self.fds[end] == fd and self.ecn_marks[end] == self.ecn_marks[start]) : (end += 1) {}
+            if (fd == self.sockfd and self.ecn_marks[start] != self.current_ecn) {
                 self.current_ecn = self.ecn_marks[start];
                 setEcnMark(self.sockfd, self.current_ecn) catch {};
             }
@@ -448,10 +481,16 @@ pub const SendBatch = struct {
     fn sendEach(self: *SendBatch, from: usize, to: usize) void {
         for (from..to) |i| {
             const data = self.data_buf[self.offsets[i]..][0..self.lengths[i]];
-            sendDatagram(self.sockfd, data, &self.addrs[i], self.addr_lens[i]);
+            sendDatagram(self.fds[i], data, &self.addrs[i], self.addr_lens[i]);
         }
     }
 
+    /// A connected socket's packets carry no address.
+    fn nameOf(self: *SendBatch, i: usize) ?*posix.sockaddr {
+        return if (self.addr_lens[i] == 0) null else @ptrCast(&self.addrs[i]);
+    }
+
+    /// Packets `from` to `to`, all on one socket.
     fn sendRun(self: *SendBatch, from: usize, to: usize) void {
         if (!is_linux or to - from == 1) return self.sendEach(from, to);
         if (!self.gso) return self.sendMany(from, to);
@@ -476,7 +515,7 @@ pub const SendBatch = struct {
             iovs[n] = .{ .base = self.data_buf[self.offsets[i]..].ptr, .len = bytes };
             msgs[n] = .{
                 .hdr = .{
-                    .name = @ptrCast(&self.addrs[i]),
+                    .name = self.nameOf(i),
                     .namelen = self.addr_lens[i],
                     .iov = @ptrCast(&iovs[n]),
                     .iovlen = 1,
@@ -505,7 +544,7 @@ pub const SendBatch = struct {
         // Partial sends are normal: keep going from where it stopped.
         var sent: usize = 0;
         while (sent < n) {
-            const rc = std.c.sendmmsg(self.sockfd, msgs[sent..].ptr, @intCast(n - sent), 0);
+            const rc = std.c.sendmmsg(self.fds[from], msgs[sent..].ptr, @intCast(n - sent), 0);
             if (rc > 0) {
                 sent += @intCast(rc);
                 continue;
@@ -552,7 +591,7 @@ pub const SendBatch = struct {
             iovs[k] = .{ .base = self.data_buf[self.offsets[i]..].ptr, .len = self.lengths[i] };
             msgs[k] = .{
                 .hdr = .{
-                    .name = @ptrCast(&self.addrs[i]),
+                    .name = self.nameOf(i),
                     .namelen = self.addr_lens[i],
                     .iov = @ptrCast(&iovs[k]),
                     .iovlen = 1,
@@ -566,7 +605,7 @@ pub const SendBatch = struct {
         // Partial sends are normal: keep going from where it stopped.
         var sent: usize = 0;
         while (sent < n) {
-            const rc = std.c.sendmmsg(self.sockfd, msgs[sent..].ptr, @intCast(n - sent), 0);
+            const rc = std.c.sendmmsg(self.fds[from], msgs[sent..].ptr, @intCast(n - sent), 0);
             if (rc <= 0) return self.sendEach(from + sent, to);
             sent += @intCast(rc);
         }
@@ -595,7 +634,7 @@ fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.soc
         .len = data.len,
     }};
     const msg = std.c.msghdr_const{
-        .name = @ptrCast(addr),
+        .name = if (addr_len == 0) null else @ptrCast(addr),
         .namelen = addr_len,
         .iov = &iov,
         .iovlen = 1,
@@ -865,5 +904,61 @@ test "SendBatch: a refused segment larger than every path carries leaves GSO on"
             try std.testing.expectEqual(tag, buf[0]);
             tag += 1;
         }
+    }
+}
+
+test "SendBatch: packets on a connected socket and on the shared one, interleaved, arrive in order" {
+    if (comptime is_windows) return error.SkipZigTest;
+    const any = try net.Address.parseIp4("127.0.0.1", 0);
+    var rx: [2]posix.socket_t = undefined;
+    var to: [2]posix.sockaddr.storage = undefined;
+    for (&rx, &to) |*fd, *addr| {
+        fd.* = try sys.udpSocket(posix.AF.INET, .{});
+        try sys.bind(fd.*, &any.any, any.getOsSockLen());
+        var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(fd.*, @ptrCast(addr), &len));
+    }
+    defer for (rx) |fd| sys.close(fd);
+    const addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+
+    const shared = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(shared);
+    const connected = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(connected);
+    try std.testing.expect(sys.connect(connected, @ptrCast(&to[0]), addr_len));
+    var batch = SendBatch.init(shared);
+
+    // More than one flush's worth, with stretches GSO would take on each.
+    const total = 150;
+    var sent: [2]usize = .{ 0, 0 };
+    for (0..total) |i| {
+        const on_connected = (i / 3) % 2 == 0;
+        const len: usize = if (i % 7 == 0) 80 else 1200;
+        const slot = batch.reserve();
+        const peer: usize = if (on_connected) 0 else 1;
+        @memset(slot[0..len], @intCast(sent[peer]));
+        // As a caller changing its socket's mark would.
+        if (i % 40 == 39) batch.flushReserved(len);
+        if (on_connected) batch.commitOn(connected, len, 0) else batch.commit(len, @ptrCast(&to[1]), addr_len, 0);
+        sent[peer] += 1;
+    }
+    batch.flush();
+
+    var buf: [1500]u8 = undefined;
+    for (rx, sent) |fd, want| {
+        var got: usize = 0;
+        var tries: usize = 0;
+        while (got < want and tries < 1000) : (tries += 1) {
+            _ = recvmsgEcn(fd, &buf) catch |err| switch (err) {
+                error.WouldBlock => {
+                    sys.sleepNs(std.time.ns_per_ms);
+                    continue;
+                },
+                else => return err,
+            };
+            try std.testing.expectEqual(@as(u8, @intCast(got)), buf[0]);
+            got += 1;
+        }
+        try std.testing.expectEqual(want, got);
     }
 }
