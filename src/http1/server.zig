@@ -22,6 +22,11 @@
 //! A WebSocket can move to a listener on another loop and thread
 //! (`WsConn.handOver`, `onWsHandover`, `Server.adopt`): servers that share a
 //! port under `reuse_port` send each to the one that serves its peer.
+//!
+//! Every core: `Pool` (`pool.zig`) runs several servers on one port, each on
+//! a loop and thread of its own. The kernel spreads connections over their
+//! listeners where it can (`reuse_port`, on Linux); elsewhere one server
+//! listens and deals what it accepts to the rest (`Server.share`).
 
 const std = @import("std");
 const posix = std.posix;
@@ -59,6 +64,7 @@ pub const WsCloseCode = websocket.CloseCode;
 pub const mimeType = conn_mod.mimeType;
 pub const Exchange = @import("../http/exchange.zig").Exchange;
 const Mailbox = @import("../mailbox.zig").Mailbox;
+pub const Pool = @import("pool.zig").Pool;
 
 pub const Config = struct {
     /// Directory GET and HEAD are served from. Null serves none: requests
@@ -127,6 +133,9 @@ pub const ListenOptions = struct {
     /// Alt-Svc advertises.
     quic_port: u16,
     reuse_port: bool = false,
+    /// False opens no socket: the server's connections are those another's
+    /// listener deals it (`Server.share`).
+    listen: bool = true,
     /// Certificates for TLS; required unless `Config.tls` is false. The
     /// slices must outlive the listener.
     certs: ?Certs = null,
@@ -295,6 +304,36 @@ fn checkHeads(comptime H: type) void {
     }
 }
 
+/// Connections another server's listener accepted for this one, from that
+/// server's thread to this one's loop.
+const Inbox = struct {
+    fds: [256]posix.socket_t = undefined,
+    /// Taken up to here, by the loop.
+    head: std.atomic.Value(u32) = .init(0),
+    /// Given up to here, by the one thread that gives.
+    tail: std.atomic.Value(u32) = .init(0),
+    wake: xev.Async,
+    wake_c: xev.Completion = .{},
+    cancel_c: xev.Completion = .{},
+
+    fn push(self: *Inbox, fd: posix.socket_t) bool {
+        const t = self.tail.load(.monotonic);
+        if (t -% self.head.load(.acquire) == self.fds.len) return false;
+        self.fds[t % self.fds.len] = fd;
+        self.tail.store(t +% 1, .release);
+        self.wake.notify() catch {};
+        return true;
+    }
+
+    fn pop(self: *Inbox) ?posix.socket_t {
+        const h = self.head.load(.monotonic);
+        if (h == self.tail.load(.acquire)) return null;
+        const fd = self.fds[h % self.fds.len];
+        self.head.store(h +% 1, .release);
+        return fd;
+    }
+};
+
 pub const Server = struct {
     alloc: std.mem.Allocator,
     config: Config,
@@ -319,6 +358,12 @@ pub const Server = struct {
     ticket_key: [16]u8,
     own_next_id: u64 = 1,
 
+    /// Set without a listener: what a sharing server deals this one.
+    inbox: ?Inbox = null,
+    /// The servers this one's listener deals to, itself among them (`share`).
+    dealt: []const *Server = &.{},
+    deal_next: usize = 0,
+
     conns: ?*Conn = null,
     conn_count: usize = 0,
     ws_count: usize = 0,
@@ -335,8 +380,15 @@ pub const Server = struct {
     pub fn init(alloc: std.mem.Allocator, config: Config, opts: ListenOptions) !Server {
         if (config.tls and opts.certs == null) return error.Http1TlsNeedsCertificate;
         const unix_addr: ?posix.sockaddr.un = if (config.unix_path) |path| try unixAddress(path) else null;
-        const fd = if (unix_addr) |*addr| try openUnixListener(addr) else try openListener(opts, config.port orelse opts.quic_port);
-        errdefer sys.close(fd);
+        const fd = if (!opts.listen)
+            closed_fd
+        else if (unix_addr) |*addr|
+            try openUnixListener(addr)
+        else
+            try openListener(opts, config.port orelse opts.quic_port);
+        errdefer if (fd != closed_fd) sys.close(fd);
+        var mailbox = try Mailbox.init();
+        errdefer mailbox.deinit();
 
         var self: Server = .{
             .alloc = alloc,
@@ -344,7 +396,9 @@ pub const Server = struct {
             .listen_fd = fd,
             .listen_file = xev.File.initFd(fd),
             .unix_addr = unix_addr,
-            .mailbox = try Mailbox.init(),
+            .mailbox = mailbox,
+            .inbox = if (opts.listen) null else .{ .wake = try xev.Async.init() },
+            .listening = opts.listen,
             .certs = if (config.tls) opts.certs else null,
             // Our own key: a QUIC ticket must not resume a TCP session.
             .ticket_key = config.ticket_key orelse undefined,
@@ -373,8 +427,24 @@ pub const Server = struct {
             };
             self.tls_conf = .{ .certs = entries, .alpn = &.{"http/1.1"}, .ticket_key = self.ticket_key };
         }
-        self.listen_file.poll(loop, &self.poll_c, .read, Server, self, onListenReadable);
+        if (self.listening) self.listen_file.poll(loop, &self.poll_c, .read, Server, self, onListenReadable);
+        if (self.inbox) |*in| in.wake.wait(loop, &in.wake_c, Server, self, onInbox);
         self.started = true;
+    }
+
+    /// Deal the connections this server's listener accepts over itself and
+    /// `peers` in turn, each served on its own loop and thread from then
+    /// on: an even spread where the kernel gives one listener of a
+    /// `reuse_port` group every connection (macOS). Before any of them
+    /// starts; `peers` were opened with `ListenOptions.listen` false, and
+    /// outlive this server's loop. A peer that can take no more just now is
+    /// passed over.
+    pub fn share(self: *Server, peers: []const *Server) !void {
+        std.debug.assert(!self.started and self.dealt.len == 0);
+        const all = try self.alloc.alloc(*Server, peers.len + 1);
+        all[0] = self;
+        @memcpy(all[1..], peers);
+        self.dealt = all;
     }
 
     /// Stop taking new work, closing nothing in use. The listening socket
@@ -442,6 +512,7 @@ pub const Server = struct {
         if (!self.started) return;
         // After a drain, its own cancel took the watch.
         if (self.listening) xev_backend.cancelCompletion(self.loop, &self.poll_c, &self.poll_cancel_c);
+        if (self.inbox) |*in| xev_backend.cancelCompletion(self.loop, &in.wake_c, &in.cancel_c);
         var it = self.conns;
         while (it) |c| {
             it = c.next;
@@ -453,7 +524,8 @@ pub const Server = struct {
     pub fn isStopped(self: *const Server) bool {
         if (!self.started) return true;
         return self.stopping and self.conn_count == 0 and self.timers.isIdle() and
-            self.poll_c.state() == .dead and self.poll_cancel_c.state() == .dead and !self.mailbox.watching;
+            self.poll_c.state() == .dead and self.poll_cancel_c.state() == .dead and !self.mailbox.watching and
+            (if (self.inbox) |*in| in.wake_c.state() == .dead and in.cancel_c.state() == .dead else true);
     }
 
     /// Frees everything. On a loop that will run again, `isStopped` must be
@@ -473,6 +545,11 @@ pub const Server = struct {
         }
         self.mailbox.deinit();
         self.closeListenFd();
+        if (self.inbox) |*in| {
+            while (in.pop()) |fd| sys.close(fd);
+            in.wake.deinit();
+        }
+        if (self.dealt.len > 0) self.alloc.free(self.dealt);
     }
 
     /// Take in a WebSocket another server let go of (`WsConn.handOver`) and
@@ -543,8 +620,28 @@ pub const Server = struct {
         var n: usize = 0;
         while (n < 64) : (n += 1) {
             const fd = socket.acceptNow(self.listen_fd) orelse break;
-            self.serve(fd);
+            self.deal(fd);
         }
+        return .rearm;
+    }
+
+    /// To whose turn it is, or the next with room; to this server past them all.
+    fn deal(self: *Server, fd: posix.socket_t) void {
+        for (0..self.dealt.len) |_| {
+            const to = self.dealt[self.deal_next];
+            self.deal_next = (self.deal_next + 1) % self.dealt.len;
+            if (to == self) break;
+            if (to.inbox.?.push(fd)) return;
+        }
+        self.serve(fd);
+    }
+
+    fn onInbox(ud: ?*Server, _: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
+        const self = ud orelse return .disarm;
+        _ = r catch {};
+        if (self.stopping) return .disarm; // `deinit` closes what's left
+        const in = &self.inbox.?;
+        while (in.pop()) |fd| self.serve(fd);
         return .rearm;
     }
 

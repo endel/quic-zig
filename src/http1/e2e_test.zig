@@ -2093,3 +2093,155 @@ test "http1: a streamed answer its client stops reading is cut off after stall_t
     try h.spinUntil(&h, W.gone); // never reading
     try testing.expect(h.handler.sent < HeadHandler.stream_total);
 }
+
+// ─── Pool ────────────────────────────────────────────────────────────
+
+/// Answers with its server's number.
+const PoolHandler = struct {
+    pub const protocol: event_loop.Protocol = .h3;
+    index: usize,
+
+    const names = [_][]const u8{ "0", "1", "2", "3" };
+
+    pub fn onHttpRequest(self: *PoolHandler, req: *event_loop.HttpRequest, _: []const u8) void {
+        req.respond(200, "text/plain", names[self.index]);
+    }
+};
+
+const PoolHarness = struct {
+    pool: *http1.Pool,
+    handlers: [4]PoolHandler,
+
+    fn init(self: *PoolHarness, balance: http1.Pool.Balance) !void {
+        self.pool = try .create(testing.allocator, .{ .tls = false, .alt_svc = false }, .{ .quic_port = 0 }, .{ .workers = 4, .balance = balance });
+        errdefer self.pool.destroy();
+        var bound: [4]http1.Handlers = undefined;
+        for (&self.handlers, &bound, 0..) |*h, *b, i| {
+            h.* = .{ .index = i };
+            b.* = http1.handlersFor(PoolHandler, h);
+        }
+        try self.pool.start(&bound);
+    }
+
+    /// Which server answers a request on `c`.
+    fn ask(c: *TestClient) !usize {
+        const from = c.in.items.len;
+        try c.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+        while (true) {
+            c.poll();
+            const got = c.in.items[from..];
+            if (std.mem.indexOf(u8, got, "\r\n\r\n")) |end| if (got.len > end + 4) {
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+                return got[end + 4] - '0';
+            };
+            if (c.eof) return error.EndOfStream;
+            if (sys.nanoTimestamp() > deadline) return error.Timeout;
+            sys.sleepNs(50 * std.time.ns_per_us);
+        }
+    }
+};
+
+test "pool: one listener deals its connections to the servers in turn, and each keeps its own" {
+    // A socket stays on its first completion port.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var h: PoolHarness = undefined;
+    try h.init(.deal);
+    defer h.pool.destroy();
+    try testing.expect(h.pool.port() != 0);
+
+    var clients: [8]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    var taken: [4]u32 = @splat(0);
+    var by: [8]usize = undefined;
+    for (&clients, &by) |*c, *i| {
+        try c.connect(h.pool.port(), false);
+        i.* = try PoolHarness.ask(c);
+        taken[i.*] += 1;
+    }
+    try testing.expectEqualSlices(u32, &.{ 2, 2, 2, 2 }, &taken);
+    // Keep-alive: a connection's next request is the same server's.
+    for (&clients, by) |*c, i| try testing.expectEqual(i, try PoolHarness.ask(c));
+}
+
+test "pool: listeners sharing the port the first was given, every connection answered" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var h: PoolHarness = undefined;
+    try h.init(.kernel);
+    defer h.pool.destroy();
+    for (0..4) |i| try testing.expectEqual(h.pool.port(), h.pool.server(i).port());
+
+    var clients: [16]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    var taken: [4]u32 = @splat(0);
+    for (&clients) |*c| {
+        try c.connect(h.pool.port(), false);
+        taken[try PoolHarness.ask(c)] += 1;
+    }
+    // Linux spreads by hash; macOS gives one listener all of them.
+    try testing.expectEqual(@as(u32, 16), taken[0] + taken[1] + taken[2] + taken[3]);
+}
+
+test "pool: drain closes idle connections and the port, on every server" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var h: PoolHarness = undefined;
+    try h.init(.deal);
+    defer h.pool.destroy();
+    const port = h.pool.port();
+
+    var clients: [4]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.connect(port, false);
+        _ = try PoolHarness.ask(c);
+    }
+    h.pool.drain(5_000);
+    for (&clients) |*c| {
+        c.poll();
+        try testing.expect(c.eof);
+    }
+    var late: TestClient = .{};
+    defer late.deinit();
+    try testing.expectError(error.ConnectionRefused, late.connect(port, false));
+}
+
+fn quicPoolDealsTcp(balance: event_loop.Pool(PoolHandler).Balance) ![4]u32 {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const pool: *event_loop.Pool(PoolHandler) = try .create(testing.allocator, .{
+        .port = 0,
+        .tls_config = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .certs = certs.entries[0..1], .alpn = &.{"h3"} },
+        .http1 = .{ .tls = true },
+    }, .{ .workers = 4, .balance = balance });
+    defer pool.destroy();
+    var handlers: [4]PoolHandler = undefined;
+    var each: [4]*PoolHandler = undefined;
+    for (&handlers, &each, 0..) |*h, *e, i| {
+        h.* = .{ .index = i };
+        e.* = h;
+    }
+    try pool.start(&each);
+
+    var clients: [8]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    var taken: [4]u32 = @splat(0);
+    for (&clients) |*c| {
+        try c.connect(pool.port(), true);
+        const by = try PoolHarness.ask(c);
+        taken[by] += 1;
+        // Keep-alive: a connection's next request is the same server's.
+        try testing.expectEqual(by, try PoolHarness.ask(c));
+    }
+    return taken;
+}
+
+test "pool: a QUIC pool's HTTP/1.1 listener over TLS is dealt to its servers in turn" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    try testing.expectEqualSlices(u32, &.{ 2, 2, 2, 2 }, &try quicPoolDealsTcp(.deal));
+}
+
+test "pool: a QUIC pool's HTTP/1.1 listeners, one per server where the kernel spreads" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const taken = try quicPoolDealsTcp(.kernel);
+    try testing.expectEqual(@as(u32, 8), taken[0] + taken[1] + taken[2] + taken[3]);
+}

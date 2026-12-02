@@ -112,6 +112,10 @@ A server that runs one `event_loop.Server` per thread, all bound to the same
 port with `Config.reuse_port`, needs no separate load balancer: the kernel
 spreads new connections across workers, and QUIC-LB CIDs steer the rest.
 
+`event_loop.Pool` is all of what follows, done: the servers, their threads,
+the shared keys, the queues between them and a drain. The rest of this
+section is for a server that sets the pieces up itself.
+
 - Give every worker the same `Config.quic_lb` with its own `server_id`.
 - Give them one `tls_config` (its session-ticket key), `retry_token_key`
   (Retry and NEW_TOKEN tokens) and `http1.ticket_key`: a client's next
@@ -125,8 +129,13 @@ spreads new connections across workers, and QUIC-LB CIDs steer the rest.
   `Server.injectDatagram` there. The owner answers from its own socket, which
   has the same address.
 
-Initials are never steered: whichever worker receives one accepts the
-connection. A datagram handed over is never handed on again by its id, so a
+Initials are never steered by id: whichever worker receives one accepts the
+connection, unless `Config.deal_new` passes it on. That hook is for systems
+whose kernel doesn't spread a port's peers (macOS gives every datagram to
+the socket bound last): it is offered each datagram that would open a
+connection, and deals by the peer's address, so that a handshake's
+datagrams, which don't carry the worker's CIDs until the client has heard
+from it, all reach one worker. A datagram handed over is never handed on again by its id, so a
 CID nobody owns gets a stateless reset from the worker it was steered to.
 
 On Linux the kernel can do the steering: `quic_lb.steerReuseportGroup(fd,

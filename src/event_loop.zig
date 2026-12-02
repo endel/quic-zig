@@ -80,6 +80,10 @@ pub const Exchange = http.Exchange;
 pub const WsMessageKind = http1.WsMessageKind;
 pub const WsCloseCode = http1.WsCloseCode;
 
+/// Several servers on one port, each on a loop and thread of its own; see
+/// `pool.zig`.
+pub const Pool = @import("pool.zig").Pool;
+
 /// The largest datagram we can receive whole. It has to be whatever we tell
 /// peers they may send — a longer one is truncated by recvmsg and then fails
 /// AEAD authentication, which reads as a decryption bug rather than a short
@@ -238,6 +242,10 @@ pub const Config = struct {
     /// advertising HTTP/3.
     /// Required when the handler declares `onWsUpgrade`.
     http1: ?Http1Config = null,
+    /// False opens no TCP listener for `http1`: this server's HTTP/1.1
+    /// connections are those a sibling's listener deals it
+    /// (`http1.Server.share`), as `Pool` arranges.
+    http1_listen: bool = true,
 
     /// ALPN protocols offered in the handshake when the server loads its
     /// certificate from `cert_path`/`key_path`. Null means `{"h3"}`. The
@@ -316,6 +324,21 @@ pub const Config = struct {
     /// The peer's later packets carry its new server's connection ids, which
     /// `foreign_datagram` steers.
     new_while_draining: ?NewDatagramHook = null,
+
+    /// Offered every datagram that would open a connection here, before any
+    /// state or decryption is spent on it, and each 0-RTT datagram for a
+    /// connection this server doesn't have: true once it is on its way to a
+    /// sibling server, which takes it in through `injectDatagram`; false
+    /// keeps it. `server_id` is empty, and the bytes are valid only for the
+    /// call. A datagram that came in through `injectDatagram` is never
+    /// offered.
+    ///
+    /// For servers on one port where the kernel doesn't spread peers over
+    /// their sockets (macOS gives every datagram to the socket bound last).
+    /// Deal by the peer's address, so that every datagram of a handshake
+    /// reaches one server: they don't carry its connection ids until the
+    /// client has heard from it. `Pool` does all of this.
+    deal_new: ?NewDatagramHook = null,
 
     /// The CIDs of connections handed between the servers on this port,
     /// shared by all of them: with it, `Session.handOver` moves a connection
@@ -1229,6 +1252,7 @@ pub fn Server(comptime Handler: type) type {
 
         foreign_hook: ?ForeignDatagramHook,
         new_hook: ?NewDatagramHook,
+        deal_hook: ?NewDatagramHook,
 
         /// WebTransport SETTINGS advertised to every peer, and what is done
         /// with a connection its sessions are over with, from Config.
@@ -1255,39 +1279,8 @@ pub fn Server(comptime Handler: type) type {
             // Determine TLS config: use advanced or build from cert/key paths
             var owned_tls: ?OwnedTlsMaterial = null;
             const tls_config: tls13.TlsConfig = if (config.tls_config) |tc| tc else blk: {
-                // Read cert files
-                const server_cert_pem = try sys.readFileAlloc(alloc, config.cert_path, 8192);
-                const server_key_pem = try sys.readFileAlloc(alloc, config.key_path, 8192);
-
-                // Parse PEM -> DER (supports certificate chains, e.g. Let's Encrypt fullchain.pem)
-                const cert_chain = try tls13.parsePemCertChain(alloc, server_cert_pem);
-
-                var key_der_buf: [4096]u8 = undefined;
-                const key_der = try tls13.parsePemPrivateKey(server_key_pem, &key_der_buf);
-                const key = try tls13.extractPrivateKey(key_der);
-                const private_key = try alloc.dupe(u8, key.bytes);
-
-                const default_alpn = [_][]const u8{"h3"};
-                const alpn = try alloc.dupe([]const u8, config.alpn orelse &default_alpn);
-
-                var ticket_key: [16]u8 = undefined;
-                sys.randomBytes(&ticket_key);
-
-                owned_tls = .{
-                    .cert_pem = server_cert_pem,
-                    .key_pem = server_key_pem,
-                    .cert_chain = cert_chain,
-                    .private_key = private_key,
-                    .alpn = alpn,
-                };
-
-                break :blk .{
-                    .cert_chain_der = cert_chain,
-                    .private_key_bytes = private_key,
-                    .private_key_algorithm = key.algorithm,
-                    .alpn = alpn,
-                    .ticket_key = ticket_key,
-                };
+                owned_tls, const loaded = try OwnedTlsMaterial.load(alloc, &config);
+                break :blk loaded;
             };
             errdefer if (owned_tls) |*o| o.deinit(alloc);
 
@@ -1384,6 +1377,7 @@ pub fn Server(comptime Handler: type) type {
                     .ipv6 = config.ipv6,
                     .quic_port = local_addr.getPort(), // the kernel's pick for port 0
                     .reuse_port = config.reuse_port,
+                    .listen = config.http1_listen,
                     .certs = .{
                         .entries = tls_config.certs,
                         .single = .{
@@ -1435,6 +1429,7 @@ pub fn Server(comptime Handler: type) type {
                 .stall_timeout_ms = config.stall_timeout_ms,
                 .foreign_hook = config.foreign_datagram,
                 .new_hook = config.new_while_draining,
+                .deal_hook = config.deal_new,
                 .wt_settings = .{
                     .max_sessions = config.webtransport_max_sessions,
                     .legacy = config.wt_legacy_settings,
@@ -1494,6 +1489,8 @@ pub fn Server(comptime Handler: type) type {
                 log.warn("built without the AES instructions this CPU has, so TLS uses ChaCha20 in software: build with -Dcpu=native, or a CPU model that has AES", .{});
             }
             const loop = self.eventLoop();
+            // Here, not at init: `self` has stopped moving by now.
+            if (self.deal_hook != null) self.conn_mgr.deal_new = .{ .ctx = self, .func = offerDeal };
             // Register socket readability watch
             self.file.poll(loop, &self.poll_completion, .read, Self, self, onReadable);
             // Register preferred socket if present
@@ -1696,6 +1693,13 @@ pub fn Server(comptime Handler: type) type {
         fn offerNew(ctx: ?*anyopaque, bytes: []const u8, peer: *const posix.sockaddr.storage, local: *const posix.sockaddr.storage, ecn: u2) bool {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             const hook = self.new_hook orelse return false;
+            const dg: ForeignDatagram = .{ .bytes = bytes, .peer = peer.*, .local = local.*, .ecn = ecn, .server_id = &.{} };
+            return hook.func(hook.ctx, &dg);
+        }
+
+        fn offerDeal(ctx: ?*anyopaque, bytes: []const u8, peer: *const posix.sockaddr.storage, local: *const posix.sockaddr.storage, ecn: u2) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            const hook = self.deal_hook orelse return false;
             const dg: ForeignDatagram = .{ .bytes = bytes, .peer = peer.*, .local = local.*, .ecn = ecn, .server_id = &.{} };
             return hook.func(hook.ctx, &dg);
         }
@@ -3278,14 +3282,56 @@ pub const ClientConfig = struct {
 /// convenience methods as the server-side Session.
 /// TLS material a Server allocated for itself in init(), so deinit() can give
 /// it back. Absent when the caller supplied an in-memory `tls_config`.
-const OwnedTlsMaterial = struct {
+pub const OwnedTlsMaterial = struct {
     cert_pem: []u8,
     key_pem: []u8,
     cert_chain: [][]const u8,
     private_key: []u8,
     alpn: [][]const u8,
 
-    fn deinit(self: *OwnedTlsMaterial, alloc: std.mem.Allocator) void {
+    /// What `config.cert_path` and `key_path` name, and a TLS config that
+    /// points into it, with a session ticket key drawn here.
+    pub fn load(alloc: std.mem.Allocator, config: *const Config) !struct { OwnedTlsMaterial, tls13.TlsConfig } {
+        const cert_pem = try sys.readFileAlloc(alloc, config.cert_path, 8192);
+        errdefer alloc.free(cert_pem);
+        const key_pem = try sys.readFileAlloc(alloc, config.key_path, 8192);
+        errdefer alloc.free(key_pem);
+
+        // A chain too: Let's Encrypt's fullchain.pem, say.
+        const cert_chain = try tls13.parsePemCertChain(alloc, cert_pem);
+        errdefer {
+            for (cert_chain) |der| alloc.free(der);
+            alloc.free(cert_chain);
+        }
+
+        var key_der_buf: [4096]u8 = undefined;
+        const key_der = try tls13.parsePemPrivateKey(key_pem, &key_der_buf);
+        const key = try tls13.extractPrivateKey(key_der);
+        const private_key = try alloc.dupe(u8, key.bytes);
+        errdefer alloc.free(private_key);
+
+        const default_alpn = [_][]const u8{"h3"};
+        const alpn = try alloc.dupe([]const u8, config.alpn orelse &default_alpn);
+
+        var ticket_key: [16]u8 = undefined;
+        sys.randomBytes(&ticket_key);
+
+        return .{ .{
+            .cert_pem = cert_pem,
+            .key_pem = key_pem,
+            .cert_chain = cert_chain,
+            .private_key = private_key,
+            .alpn = alpn,
+        }, .{
+            .cert_chain_der = cert_chain,
+            .private_key_bytes = private_key,
+            .private_key_algorithm = key.algorithm,
+            .alpn = alpn,
+            .ticket_key = ticket_key,
+        } };
+    }
+
+    pub fn deinit(self: *OwnedTlsMaterial, alloc: std.mem.Allocator) void {
         alloc.free(self.cert_pem);
         alloc.free(self.key_pem);
         for (self.cert_chain) |der| alloc.free(der); // each DER is its own alloc
@@ -9053,6 +9099,225 @@ test "e2e: a draining worker hands a new connection to one taking them" {
     try testing.expectEqual(router.handed_new.load(.monotonic) + router.forwarded.load(.monotonic), router.workers[1].injected);
     try testing.expectEqual(@as(usize, 0), router.workers[0].injected);
     try testing.expectEqual(@as(usize, 0), router.workers[0].server.conn_mgr.connectionCount());
+}
+
+/// Answers "hello" and counts: one for each of a pool's servers.
+const PoolHello = struct {
+    pub const protocol: Protocol = .h3;
+    served: std.atomic.Value(usize) = .init(0),
+
+    pub fn onRequest(self: *@This(), session: *Session, stream_id: u64, _: []const qpack.Header) void {
+        _ = self.served.fetchAdd(1, .monotonic);
+        session.sendResponse(stream_id, &.{.{ .name = ":status", .value = "200" }}, "hello") catch unreachable;
+    }
+};
+
+const PoolE2e = struct {
+    pool: *Pool(PoolHello),
+    handlers: [4]PoolHello = @splat(.{}),
+
+    fn init(self: *PoolE2e, balance: Pool(PoolHello).Balance) !void {
+        self.* = .{ .pool = try .create(testing.allocator, .{ .port = 0, .tls_config = makeTestTlsConfig() }, .{ .workers = 4, .balance = balance }) };
+        errdefer self.pool.destroy();
+        var each: [4]*PoolHello = undefined;
+        for (&each, &self.handlers) |*e, *h| e.* = h;
+        try self.pool.start(&each);
+    }
+
+    /// Servers that answered a request.
+    fn busy(self: *const PoolE2e) usize {
+        var n: usize = 0;
+        for (&self.handlers) |*h| n += @intFromBool(h.served.load(.monotonic) > 0);
+        return n;
+    }
+
+    fn served(self: *const PoolE2e) usize {
+        var n: usize = 0;
+        for (&self.handlers) |*h| n += h.served.load(.monotonic);
+        return n;
+    }
+};
+
+const PoolClients = struct {
+    handlers: [12]CheckingClient = @splat(.{}),
+    clients: [12]Client(CheckingClient) = undefined,
+
+    fn allDone(self: *PoolClients) bool {
+        for (&self.handlers) |*h| if (!h.finished) return false;
+        return true;
+    }
+
+    fn allStopped(self: *PoolClients) bool {
+        for (&self.clients) |*c| if (!c.isStopped()) return false;
+        return true;
+    }
+};
+
+fn poolSpreads(balance: Pool(PoolHello).Balance) !void {
+    var e: PoolE2e = undefined;
+    try e.init(balance);
+    defer e.pool.destroy();
+    try testing.expect(e.pool.port() != 0);
+    for (0..4) |i| try testing.expectEqual(e.pool.port(), e.pool.server(i).port());
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var c: PoolClients = .{};
+    var made: usize = 0;
+    defer for (c.clients[0..made]) |*client| client.deinit();
+    for (&c.clients, &c.handlers) |*client, *h| {
+        client.* = try .init(testing.allocator, h, .{ .port = e.pool.port(), .skip_cert_verify = true, .loop = &loop });
+        made += 1;
+        client.start();
+    }
+    const got = runUntil(&loop, &c, PoolClients.allDone, 10_000);
+    // A second request each: its packets carry the owner's connection ids.
+    const again: anyerror!void = if (got) |_| blk: {
+        for (&c.clients, &c.handlers) |*client, *h| {
+            h.finished = false;
+            h.received = 0;
+            var cs = client.clientSession();
+            h.stream_id = try cs.sendRequest(&get_request, null);
+        }
+        break :blk runUntil(&loop, &c, PoolClients.allDone, 10_000);
+    } else |err| err;
+    for (c.clients[0..made]) |*client| client.stop();
+    runUntil(&loop, &c, PoolClients.allStopped, 5000) catch {};
+
+    try got;
+    try again;
+    for (&c.handlers) |*h| try testing.expectEqualStrings("hello", h.body[0..h.received]);
+    try testing.expectEqual(@as(usize, 24), e.served());
+    // Twelve peers on four servers, by a hash of each one's port: all on
+    // one would be a chance in four million.
+    try testing.expect(e.busy() >= 2);
+    try testing.expectEqual(@as(u64, 0), e.pool.dropped());
+}
+
+test "pool: made and destroyed without a start, and refused what it must set up itself" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const P = Pool(PoolHello);
+    const tls = makeTestTlsConfig();
+    const pool = try P.create(testing.allocator, .{ .port = 0, .tls_config = tls }, .{ .workers = 3 });
+    try testing.expectEqual(@as(usize, 3), pool.count());
+    pool.destroy();
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    try testing.expectError(error.PoolRunsItsLoops, P.create(testing.allocator, .{ .port = 0, .tls_config = tls, .loop = &loop }, .{ .workers = 2 }));
+    try testing.expectError(error.PoolSteersItself, P.create(testing.allocator, .{
+        .port = 0,
+        .tls_config = tls,
+        .foreign_datagram = .{ .func = SteerRouter.onForeign },
+    }, .{ .workers = 2 }));
+    try testing.expectError(error.TooManyWorkers, P.create(testing.allocator, .{ .port = 0, .tls_config = tls }, .{ .workers = 257 }));
+}
+
+test "pool: connections open on several servers, and each stays with the one that took it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // no SO_REUSEPORT
+    try poolSpreads(.auto);
+}
+
+test "pool: dealt by peer address, whichever socket the kernel gives a datagram to" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    try poolSpreads(.deal);
+}
+
+test "pool: a peer whose address changes still reaches the server that has its connection" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var e: PoolE2e = undefined;
+    try e.init(.auto);
+    defer e.pool.destroy();
+
+    // Both of the relay's upstream sockets send to the pool's port: after
+    // the rebind the client's packets come from another one.
+    const to = try net.Address.parseIp4("127.0.0.1", e.pool.port());
+    var relay: RebindingRelay = .{
+        .front = try RebindingRelay.udp(0),
+        .up = .{ try RebindingRelay.udp(0), try RebindingRelay.udp(0) },
+        .targets = .{ to, to },
+    };
+    defer for ([_]posix.socket_t{ relay.front, relay.up[0], relay.up[1] }) |fd| sys.close(fd);
+    const relay_thread = try std.Thread.spawn(.{}, RebindingRelay.run, .{&relay});
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var client_handler = CheckingClient{};
+    var client = try Client(CheckingClient).init(testing.allocator, &client_handler, .{
+        .port = (try boundAddress(relay.front)).getPort(),
+        .skip_cert_verify = true,
+        .loop = &loop,
+    });
+    client.start();
+    const first = runUntil(&loop, &client_handler, CheckingClient.done, 10_000);
+
+    relay.rebound.store(true, .release);
+    const second: anyerror!void = if (first) |_| blk: {
+        client_handler.finished = false;
+        client_handler.received = 0;
+        var cs = client.clientSession();
+        client_handler.stream_id = try cs.sendRequest(&get_request, null);
+        break :blk runUntil(&loop, &client_handler, CheckingClient.done, 10_000);
+    } else |err| err;
+
+    client.stop();
+    runUntil(&loop, &client, Client(CheckingClient).isStopped, 5000) catch {};
+    client.deinit();
+    relay.quit.store(true, .release);
+    relay_thread.join();
+
+    try first;
+    try second;
+    try testing.expectEqualStrings("hello", client_handler.body[0..client_handler.received]);
+    // One connection, so one server answered both.
+    try testing.expectEqual(@as(usize, 1), e.busy());
+    try testing.expectEqual(@as(usize, 2), e.served());
+}
+
+test "pool: drain ends an idle connection on whichever server has it, and stops them all" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var e: PoolE2e = undefined;
+    try e.init(.auto);
+    defer e.pool.destroy();
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var client_handler = CheckingClient{};
+    var client = try Client(CheckingClient).init(testing.allocator, &client_handler, .{
+        .port = e.pool.port(),
+        .skip_cert_verify = true,
+        .loop = &loop,
+    });
+    client.start();
+    const got = runUntil(&loop, &client_handler, CheckingClient.done, 10_000);
+
+    // On a thread of its own: the client has the GOAWAY to acknowledge
+    // before its server takes the connection for done.
+    const Drain = struct {
+        fn run(pool: *Pool(PoolHello), took: *i64) void {
+            const began = sys.nanoTimestamp();
+            pool.drain(8_000);
+            took.* = sys.nanoTimestamp() - began;
+        }
+    };
+    var took: i64 = 0;
+    const drain_thread = try std.Thread.spawn(.{}, Drain.run, .{ e.pool, &took });
+    const Closed = struct {
+        fn yes(c: *Client(CheckingClient)) bool {
+            return c.conn.isClosed() or c.conn.state == .draining;
+        }
+    };
+    const told = runUntil(&loop, &client, Closed.yes, 5000);
+    drain_thread.join();
+    client.stop();
+    runUntil(&loop, &client, Client(CheckingClient).isStopped, 5000) catch {};
+    client.deinit();
+
+    try got;
+    // Nothing was in flight, so nothing waited for the grace to run out.
+    try testing.expect(took < 4 * std.time.ns_per_s);
+    for (0..4) |i| try testing.expect(e.pool.server(i).isStopping());
+    try told;
 }
 
 test "client: run() returns once its connection closes on its own" {
