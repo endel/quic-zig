@@ -42,6 +42,13 @@ const accept_burst = 64;
 /// Reads and writes of one connection before it does: a peer that sends
 /// as fast as it is read would keep its worker otherwise.
 const serve_rounds = 16;
+/// How often the work done is weighed against the workers awake.
+const window_ns = 10 * std.time.ns_per_ms;
+/// The share of its time an awake worker may be busy before another is
+/// woken: over it, a request waits for a thread too often.
+const busy_percent = 60;
+/// Windows that needed fewer workers before one is parked.
+const calm_windows = 5;
 
 const Seat = struct {
     cell: queue.Cell,
@@ -74,20 +81,36 @@ const Worker = struct {
     /// Where it reads, unless the thread's reads share a buffer already.
     read_buf: []u8,
     thread: ?std.Thread = null,
+    index: u32,
+    /// Time spent off the queue, in all; and since when, if it is now.
+    busy_ns: std.atomic.Value(u64) = .init(0),
+    since: std.atomic.Value(i64) = .init(0),
 
     fn main(w: *Worker) void {
         const s = w.shared;
         while (true) {
-            switch (s.queue.wait()) {
+            if (s.follows_load) s.parkWhileSurplus(w);
+            if (s.finished()) {
+                // On to the next waiter.
+                s.queue.wake();
+                return;
+            }
+            const ev = s.queue.wait();
+            const began = sys.nanoTimestamp();
+            if (s.follows_load) {
+                w.since.store(began, .seq_cst);
+                s.rouse();
+                s.weigh(began);
+            }
+            switch (ev) {
                 .cell => |e| s.run(w, e.cell, e.want),
                 .wake => if (s.popKicked()) |cell| s.run(w, cell, 0),
                 .tick => s.sweep(w),
                 .none => {},
             }
-            if (s.finished()) {
-                // On to the next waiter.
-                s.queue.wake();
-                return;
+            if (s.follows_load) {
+                _ = w.busy_ns.fetchAdd(@intCast(@max(0, sys.nanoTimestamp() - began)), .monotonic);
+                w.since.store(0, .seq_cst);
             }
         }
     }
@@ -139,6 +162,29 @@ pub const Shared = struct {
     /// A sweep is on its way.
     ticking: std.atomic.Value(bool) = .init(false),
 
+    /// Whether the workers awake follow the work there is (`weigh`).
+    follows_load: bool = true,
+    /// How many workers wait on the queue, the first ones; the rest are
+    /// parked. With `all_awake` every one is, and `dozing` says the first
+    /// parked has stopped watching until a worker has something to do.
+    awake: std.atomic.Value(u32),
+    /// The last window: when it ended, the busy time counted by then, and
+    /// how many in a row needed fewer workers. `weighing` guards them.
+    weighing: queue.Lock = .{},
+    window_at: std.atomic.Value(i64) = .init(0),
+    window_busy: u64 = 0,
+    calm: u32 = 0,
+
+    /// One parked worker has the watch (`parkWhileSurplus`).
+    watching: std.atomic.Value(bool) = .init(false),
+
+    /// Flipped when the watch is given up, so no parked worker sleeps
+    /// through it.
+    const watch_free: u32 = 1 << 16;
+    const all_awake: u32 = 1 << 30;
+    const dozing: u32 = 1 << 31;
+    const awake_mask: u32 = 0xffff;
+
     /// Binds; nothing runs until `start`. `config.max_connections` is a
     /// worker's share: the queue holds that many times `workers`.
     /// `config.ticket_key` must be set, and `alloc` safe to use from
@@ -164,6 +210,7 @@ pub const Shared = struct {
             .listener = .{ .queue = &self.queue },
             .workers = &.{},
             .seats = &.{},
+            .awake = .init(@intCast(workers)),
         };
         errdefer self.queue.deinit();
         self.seats = try alloc.alloc(*Seat, @as(usize, config.max_connections) *| workers);
@@ -172,10 +219,10 @@ pub const Shared = struct {
         errdefer alloc.free(self.workers);
         var made: usize = 0;
         errdefer for (self.workers[0..made]) |*w| alloc.free(w.read_buf);
-        for (self.workers) |*w| {
+        for (self.workers, 0..) |*w, i| {
             const buf = try alloc.alloc(u8, if (socket.sharedReadBuffer() == null) 64 * 1024 else 0);
             errdefer alloc.free(buf);
-            w.* = .{ .shared = self, .server = try .initWorker(alloc, config, listen, self), .read_buf = buf };
+            w.* = .{ .shared = self, .server = try .initWorker(alloc, config, listen, self), .read_buf = buf, .index = @intCast(i) };
             made += 1;
         }
         return self;
@@ -239,6 +286,9 @@ pub const Shared = struct {
     /// end once all are closed and no post is owed any; `join` waits.
     pub fn stop(self: *Shared) void {
         if (self.stopping.swap(true, .seq_cst)) return;
+        // Each has to see the end to leave.
+        _ = self.awake.fetchOr(all_awake, .seq_cst);
+        queue.wakeAll(&self.awake);
         self.kickAll(want.stop);
         self.queue.wake();
     }
@@ -288,6 +338,10 @@ pub const Shared = struct {
     pub fn unlink(self: *Shared, c: *Conn) void {
         Seat.of(c.sock.cell.?).conn = null;
         _ = self.conn_count.fetchSub(1, .seq_cst);
+    }
+
+    pub fn hasLoops(self: *const Shared) bool {
+        return self.loops.len != 0;
     }
 
     /// `c` is parked with a request that needs a loop: it goes to one,
@@ -469,6 +523,120 @@ pub const Shared = struct {
             if (at > now) armed = true else self.run(w, &seat.cell, want.deadline);
         }
         if (armed) onArmed(self);
+    }
+
+    // ─── Workers awake ───────────────────────────────────────────────
+    //
+    // Every worker waiting on the queue is woken in its turn, so with
+    // more of them than the work needs each wakes cold. The work of the
+    // last window says how many it needs; the rest are parked off the
+    // queue, where no event reaches them and no connection is theirs.
+
+    /// Any thread: how many workers wait on the queue now.
+    pub fn awakeWorkers(self: *const Shared) usize {
+        return self.awakeCount(self.awake.load(.seq_cst));
+    }
+
+    fn awakeCount(self: *const Shared, word: u32) u32 {
+        return if (word & all_awake != 0) @intCast(self.workers.len) else word & awake_mask;
+    }
+
+    /// Returns once `w` is among the awake. One of the parked has the
+    /// watch: it keeps the windows going while the awake are busy past
+    /// one, which they can't see themselves. After a window with no work
+    /// at all it dozes until `rouse`, so an idle server wakes nobody.
+    fn parkWhileSurplus(self: *Shared, w: *Worker) void {
+        var watch = false;
+        defer if (watch) {
+            self.watching.store(false, .seq_cst);
+            _ = self.awake.fetchXor(watch_free, .seq_cst);
+            queue.wakeAll(&self.awake);
+        };
+        var seen_busy: u64 = std.math.maxInt(u64);
+        while (true) {
+            var word = self.awake.load(.seq_cst);
+            if (w.index < self.awakeCount(word)) return;
+            if (!watch) watch = !self.watching.swap(true, .seq_cst);
+            if (!watch) {
+                queue.waitWhile(&self.awake, word, null);
+                continue;
+            }
+            const busy = self.busyDone();
+            const quiet = busy == seen_busy;
+            seen_busy = busy;
+            if (word & dozing == 0 and quiet and !self.anyRunning()) {
+                // Set before the look: a worker that starts after it
+                // sees the bit, one that started before is seen here.
+                if (self.awake.cmpxchgStrong(word, word | dozing, .seq_cst, .seq_cst) != null) continue;
+                word |= dozing;
+                if (self.anyRunning()) {
+                    self.rouse();
+                    continue;
+                }
+            }
+            queue.waitWhile(&self.awake, word, if (word & dozing != 0) null else window_ns / std.time.ns_per_ms);
+            self.weigh(sys.nanoTimestamp());
+        }
+    }
+
+    fn busyDone(self: *Shared) u64 {
+        var busy: u64 = 0;
+        for (self.workers) |*w| busy += w.busy_ns.load(.monotonic);
+        return busy;
+    }
+
+    fn anyRunning(self: *Shared) bool {
+        for (self.workers) |*w| if (w.since.load(.seq_cst) != 0) return true;
+        return false;
+    }
+
+    /// A worker has something to do: the first parked watches again.
+    fn rouse(self: *Shared) void {
+        if (self.awake.load(.seq_cst) & dozing == 0) return;
+        _ = self.awake.fetchAnd(~dozing, .seq_cst);
+        queue.wakeAll(&self.awake);
+    }
+
+    /// Once a window: as many awake as would be `busy_percent` busy with
+    /// the work it had, and one more. More at once, fewer one at a time
+    /// and only after `calm_windows` agree.
+    fn weigh(self: *Shared, now: i64) void {
+        const at = self.window_at.load(.monotonic);
+        if (now - at < window_ns or !self.weighing.tryLock()) return;
+        defer self.weighing.unlock();
+        if (self.window_at.load(.monotonic) != at) return;
+        self.window_at.store(now, .monotonic);
+
+        var busy: u64 = 0;
+        for (self.workers) |*w| {
+            busy += w.busy_ns.load(.monotonic);
+            const since = w.since.load(.seq_cst);
+            // What it is in the middle of counts as it goes.
+            if (since != 0 and now > since) busy += @intCast(now - since);
+        }
+        // The two reads of a worker can catch a callback's end between
+        // them and count it twice: never below the last total.
+        const done = busy -| self.window_busy;
+        self.window_busy = @max(busy, self.window_busy);
+        const span: u64 = @intCast(@min(now - at, 100 * window_ns));
+        const needed: u32 = @intCast(@min(self.workers.len, 1 + done * 100 / (span * busy_percent)));
+
+        const word = self.awake.load(.seq_cst);
+        if (word & all_awake != 0) return;
+        const have = word & awake_mask;
+        if (needed >= have) self.calm = 0;
+        var next = have;
+        if (needed > have) {
+            next = needed;
+        } else if (needed < have) {
+            self.calm += 1;
+            if (self.calm < calm_windows) return;
+            self.calm = 0;
+            next = have - 1;
+        } else return;
+        // Lost to a stop or a doze: the next window decides again.
+        if (self.awake.cmpxchgStrong(word, (word & ~awake_mask) | next, .seq_cst, .seq_cst) != null) return;
+        queue.wakeAll(&self.awake);
     }
 
     fn finished(self: *Shared) bool {

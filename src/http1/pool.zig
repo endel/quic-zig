@@ -19,6 +19,8 @@
 //! of some thread per request rather than of the one that has the
 //! connection in its cache. What needs a thread to itself, a WebSocket
 //! above all, still gets a server on a loop: `Options.loops` of them.
+//! Its workers are woken in turn, so more of them waiting than the load
+//! keeps warm cost it cache and latency: those it parks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -55,6 +57,12 @@ pub const Pool = struct {
         /// One queue of every connection, each request to whichever
         /// worker is free. Not on Windows.
         shared,
+
+        /// What serves handlers that keep to `shared`'s contract best
+        /// here: the queue on macOS, where a loop a thread leaves requests
+        /// waiting behind a loop the scheduler hasn't run yet; a listener
+        /// each on Linux, which costs less a request and has no such tail.
+        pub const preferred: Balance = if (builtin.target.os.tag.isDarwin()) .shared else .auto;
     };
 
     pub const Options = struct {
@@ -66,6 +74,11 @@ pub const Pool = struct {
         /// `onRawOpen`. Null: as many as workers. 0 only for handlers
         /// that take none of those.
         loops: ?u32 = null,
+        /// With `shared`: park the workers the load doesn't need. Every
+        /// waiting worker is woken in its turn, cold if there are more
+        /// than the work keeps warm; parked ones come back within about
+        /// 10 ms of being needed.
+        follow_load: bool = true,
     };
 
     const Worker = struct {
@@ -134,6 +147,7 @@ pub const Pool = struct {
         self.* = .{ .alloc = alloc, .workers = try alloc.alloc(Worker, n) };
         errdefer alloc.free(self.workers);
         if (shared) self.shared = try .create(alloc, cfg, listen, threads);
+        if (self.shared) |q| q.follows_load = opts.follow_load;
         errdefer if (self.shared) |s| s.destroy();
         // The queue has the port, and the path of a Unix socket.
         if (shared) cfg.unix_path = null;
@@ -170,6 +184,12 @@ pub const Pool = struct {
     /// servers, and with `shared` the queue's workers before them.
     pub fn count(self: *const Pool) usize {
         return self.workers.len + self.queued();
+    }
+
+    /// Any thread: how many of a shared queue's workers are awake, the
+    /// rest parked until the load needs them (`Options.follow_load`).
+    pub fn awake(self: *const Pool) usize {
+        return if (self.shared) |s| s.awakeWorkers() else 0;
     }
 
     /// How many of `count` are a shared queue's workers: the first ones.

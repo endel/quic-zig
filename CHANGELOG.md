@@ -32,8 +32,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   (`http1/shared.zig` says what that asks of a handler); WebSockets, and
   handlers with `onHttpExchange` or `onRawOpen`, are served from loops
   beside the queue (`Options.loops`). Linux and macOS; `auto` doesn't pick
-  it yet. `Pool.count` is the threads that call a handler, the queue's
-  workers first (`Pool.queued`).
+  it, and `Balance.preferred` is what suits each system. `Pool.count` is
+  the threads that call a handler, the queue's workers first
+  (`Pool.queued`). Workers the load doesn't need are parked
+  (`Options.follow_load`, `Pool.awake`), back within about 10 ms of being
+  needed.
 - `h3.authorityOf`: a request's `:authority` from a host and a port, the port
   left out when it is 443 and an IPv6 host in brackets. It replaces
   `moq.url.Locator.authority`, which did not bracket and is removed.

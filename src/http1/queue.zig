@@ -48,6 +48,29 @@ pub const Lock = struct {
     }
 };
 
+/// Sleeps while `word` is `seen`, until `wakeAll` or `ms` have passed;
+/// null waits for the wake alone. It may return early: callers look
+/// at the word again.
+pub fn waitWhile(word: *const std.atomic.Value(u32), seen: u32, ms: ?u32) void {
+    if (comptime is_linux) {
+        const ts: linux.timespec = if (ms) |m| .{ .sec = @intCast(m / 1000), .nsec = @intCast(@as(u64, m % 1000) * std.time.ns_per_ms) } else undefined;
+        _ = linux.futex_4arg(word, .{ .cmd = .WAIT, .private = true }, seen, if (ms != null) &ts else null);
+        return;
+    }
+    if (comptime !supported) return;
+    _ = c.__ulock_wait(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, word, seen, if (ms) |m| m * 1000 else 0);
+}
+
+/// Every thread in `waitWhile` on `word` returns.
+pub fn wakeAll(word: *const std.atomic.Value(u32)) void {
+    if (comptime is_linux) {
+        _ = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+        return;
+    }
+    if (comptime !supported) return;
+    _ = c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .WAKE_ALL = true, .NO_ERRNO = true }, word, 0);
+}
+
 /// Bits of `Cell.pending`.
 pub const want = struct {
     pub const read: u8 = 1 << 0;
@@ -255,6 +278,14 @@ test "queue: a socket's input once, a wake as one however often, a tick in time"
     q.tickIn(20);
     try std.testing.expect(q.wait() == .tick);
     try std.testing.expect(sys.nanoTimestamp() - before >= 15 * std.time.ns_per_ms);
+
+    // A word that changed is not waited on; one that hasn't, for its time.
+    var word: std.atomic.Value(u32) = .init(1);
+    waitWhile(&word, 0, null);
+    const slept = sys.nanoTimestamp();
+    waitWhile(&word, 1, 20);
+    try std.testing.expect(sys.nanoTimestamp() - slept >= 15 * std.time.ns_per_ms);
+    wakeAll(&word);
 
     // More input is a new report; a send that would be taken, one of its own.
     _ = try sys.write(pair[1], "c");

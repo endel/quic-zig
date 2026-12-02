@@ -2323,6 +2323,11 @@ const QueueHandler = struct {
         _ = self.stats.heads[self.index].fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, ex.target, "/pass")) return ex.pass();
         if (std.mem.eql(u8, ex.target, "/who")) return ex.respond(200, &.{}, names[self.index]);
+        if (std.mem.eql(u8, ex.target, "/block")) {
+            // A handler that keeps its thread.
+            sys.sleepNs(80 * std.time.ns_per_ms);
+            return ex.respond(200, &.{}, names[self.index]);
+        }
         const r = testing.allocator.create(Req) catch unreachable;
         r.* = .{ .stats = self.stats, .ex = ex };
         if (std.mem.eql(u8, ex.target, "/later")) {
@@ -2593,6 +2598,40 @@ test "shared: a body of many reads is taken whole, its worker shared meanwhile" 
     try testing.expectEqualStrings("meanwhile", (try nextAnswer(&other)).body);
     try c.send(body[body.len / 2 ..]);
     try testing.expectEqualSlices(u8, body, (try nextAnswer(&c)).body);
+}
+
+test "shared: idle workers are parked, and back for requests that keep the awake ones" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 4, 0);
+    defer h.pool.destroy();
+    try testing.expectEqual(@as(usize, 4), h.pool.awake());
+
+    var clients: [3]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| try c.connect(h.pool.port(), false);
+    // A request now and then keeps one worker, which answers them all.
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (h.pool.awake() > 1) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        try clients[0].send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+        _ = try nextAnswer(&clients[0]);
+        sys.sleepNs(std.time.ns_per_ms);
+    }
+    // One still on the queue leaves it with the next event it is given.
+    var in_a_row: u32 = 0;
+    while (in_a_row < 20) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        try clients[0].send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+        in_a_row = if ((try nextAnswer(&clients[0])).body[0] == '0') in_a_row + 1 else 0;
+    }
+
+    // Three that each hold a thread: no two wait for the same one.
+    for (&clients) |*c| try c.send("GET /block HTTP/1.1\r\nHost: a\r\n\r\n");
+    var who: [3]u8 = undefined;
+    for (&clients, &who) |*c, *w| w.* = (try nextAnswer(c)).body[0];
+    // By one parked and woken, or one that had not left the queue yet.
+    try testing.expect(who[0] != who[1] and who[1] != who[2] and who[0] != who[2]);
 }
 
 test "shared: a WebSocket upgrade takes its connection to a loop, the requests before it answered on the queue" {

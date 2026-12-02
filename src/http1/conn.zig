@@ -980,7 +980,9 @@ pub const Conn = struct {
     /// any request, so that none is offered twice.
     fn needsLoop(self: *const Conn, head: *const parser.RequestHead) bool {
         const h = self.server.handlers;
-        return h.exchange != null or h.raw != null or (h.upgrade != null and websocket.isUpgrade(head));
+        if (h.exchange != null or h.raw != null) return true;
+        // The loops' handlers answer an upgrade, whatever this worker's do.
+        return websocket.isUpgrade(head) and (h.upgrade != null or self.server.shared.?.hasLoops());
     }
 
     /// Where `Server.give` took it: off a shared queue and onto `server`'s
