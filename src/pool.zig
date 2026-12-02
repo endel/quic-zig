@@ -19,6 +19,12 @@
 //! keeping its own share: a hop between threads for every datagram of the
 //! other servers' connections.
 //!
+//! Where they are dealt, each connection also gets a socket of its own once
+//! its handshake is done (`Config.connected_sockets`), and from then on the
+//! kernel delivers its datagrams to its server; what still passes between
+//! threads is a handshake's datagrams and those of a peer that has just
+//! moved.
+//!
 //! An HTTP/1.1 listener (`Config.http1`) is spread the same way: a listener
 //! per server where the kernel spreads, else one that deals what it accepts
 //! (`http1.Server.share`).
@@ -379,7 +385,8 @@ pub fn Pool(comptime Handler: type) type {
         /// Binds; nothing runs until `start`. `alloc` is used from every
         /// server's thread. `config` is each server's, `max_connections`
         /// included, with these the pool's to set: `reuse_port`, `id_base`,
-        /// the steering hooks, and the keys the servers must share where
+        /// the steering hooks, `connected_sockets` where `config` leaves it
+        /// null (on where connections are dealt), and the keys the servers must share where
         /// `config` names none (`retry_token_key`, a reset key, the TLS
         /// ticket key, the HTTP/1.1 listener's).
         ///
@@ -394,10 +401,12 @@ pub fn Pool(comptime Handler: type) type {
             const n: usize = if (opts.workers > 0) opts.workers else std.Thread.getCpuCount() catch 1;
             if (n > 256) return error.TooManyWorkers;
             const deal = n > 1 and switch (opts.balance) {
-                .auto => builtin.target.os.tag != .linux,
+                // Connected sockets in the port's group skew the kernel's choice.
+                .auto => builtin.target.os.tag != .linux or config.connected_sockets == true,
                 .kernel => false,
                 .deal => true,
             };
+            if (n > 1 and !deal and config.connected_sockets == true) return error.ConnectedSocketsNeedDealing;
 
             const self = try alloc.create(Self);
             errdefer alloc.destroy(self);
@@ -412,6 +421,8 @@ pub fn Pool(comptime Handler: type) type {
 
             var cfg = config;
             cfg.reuse_port = true;
+            // Not on Linux unless asked: before 6.13 it scans the port's sockets per datagram.
+            if (cfg.connected_sockets == null) cfg.connected_sockets = deal and builtin.target.os.tag != .linux;
             if (cfg.tls_config == null) {
                 self.owned_tls, cfg.tls_config = try event_loop.OwnedTlsMaterial.load(alloc, &config);
             }

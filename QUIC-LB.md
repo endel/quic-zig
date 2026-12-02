@@ -138,6 +138,19 @@ datagrams, which don't carry the worker's CIDs until the client has heard
 from it, all reach one worker. A datagram handed over is never handed on again by its id, so a
 CID nobody owns gets a stateless reset from the worker it was steered to.
 
+There, `Config.connected_sockets` keeps the rest of a connection's datagrams
+off that path: once its handshake is done, the worker opens a socket on the
+port connected to the connection's peer, and the kernel gives that socket
+the peer's datagrams ahead of any other on the port. What still goes through
+the hooks is a handshake, a peer that has just changed address (its
+connection's socket follows once the new address is validated), and whatever
+a new socket was given before it was connected. One file descriptor a
+connection; a connection that can't have one stays on the shared socket.
+`Pool` turns it on where it deals. On Linux it is left off: the kernel
+already delivers by connection id, a group with connected sockets in it
+gives most new peers to its first socket, and before 6.13 every datagram
+looks through all of the port's sockets.
+
 On Linux the kernel can do the steering: `quic_lb.steerReuseportGroup(fd,
 &config, n)` attaches a classic BPF program to the port's SO_REUSEPORT group
 (SO_ATTACH_REUSEPORT_CBPF, Linux 4.5+, no privilege needed), and each

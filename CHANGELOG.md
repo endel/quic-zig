@@ -14,6 +14,12 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   Where the kernel doesn't spread a port's peers (macOS gives them all to
   one socket), new connections are dealt by peer address:
   `Config.deal_new` is the hook for a server set up by hand.
+- `Config.connected_sockets`: a UDP socket for each established connection,
+  connected to its peer, so the kernel delivers a connection's datagrams to
+  the server that has it. `Pool` turns it on where it deals new connections
+  (macOS), and a connection's datagrams then stop passing between threads
+  once its handshake is done. It costs a file descriptor a connection: raise
+  `ulimit -n` to cover `max_connections`.
 - `http1.Pool`: several HTTP/1.1 servers on one port, each on an event loop
   and thread of its own, with a drain that stops them all. On Linux each has
   a listener under `reuse_port`; elsewhere one listens and deals its
