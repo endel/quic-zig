@@ -45,8 +45,10 @@ const serve_rounds = 16;
 /// How often the work done is weighed against the workers awake.
 const window_ns = 10 * std.time.ns_per_ms;
 /// The share of its time an awake worker may be busy before another is
-/// woken: over it, a request waits for a thread too often.
-const busy_percent = 60;
+/// woken: over it, a request waits for a thread too often. Higher on
+/// macOS, where waking a thread that waits on the queue costs more than
+/// the wait for a busy one: the fewer asleep between requests the better.
+const busy_percent = if (builtin.os.tag.isDarwin()) 85 else 60;
 /// Windows that needed fewer workers before one is parked.
 const calm_windows = 5;
 
