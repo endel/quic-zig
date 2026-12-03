@@ -113,6 +113,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- HTTP/1.1: `HttpRequest.respond` and `HttpExchange.respond` send a
+  response's head and body in one system call, where `respond` made two:
+  a quarter more requests per second on small answers.
 - A WebTransport client's CONNECT names its port in `:authority` unless it
   is 443, and brackets an IPv6 host. It sent the host alone, which a server
   matching `:authority` against its own address refused or echoed back

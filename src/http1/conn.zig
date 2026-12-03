@@ -320,8 +320,7 @@ pub const HttpRequest = struct {
             w.writeAll("\r\n") catch break :blk null;
             break :blk w.buffered();
         } orelse return c.respond(500, "Internal server error", .close, null);
-        c.output(head);
-        if (!c.head_only) c.output(body);
+        c.outputBoth(head, if (c.head_only) "" else body);
         c.responseDone();
     }
 };
@@ -784,6 +783,16 @@ pub const Conn = struct {
         }
     }
 
+    /// A response's head and body in one send, uncopied where the kernel
+    /// takes both: a send each is the dearest thing a small answer does.
+    fn outputBoth(self: *Conn, head: []const u8, body: []const u8) void {
+        if (self.tls == null) return self.sock.writeVec(&.{ head, body });
+        self.sock.cork();
+        self.output(head);
+        self.output(body);
+        self.sock.uncork();
+    }
+
     fn flushTls(self: *Conn) void {
         const t = self.tls orelse return;
         const pending = t.pendingOutput();
@@ -1040,10 +1049,7 @@ pub const Conn = struct {
             w.writeAll("\r\n") catch break :blk null;
             break :blk w.buffered();
         } orelse return self.respond(500, "Response headers too long", .close, null);
-        self.sock.cork();
-        self.output(head);
-        if (!self.head_only) self.output(body);
-        self.sock.uncork();
+        self.outputBoth(head, if (self.head_only) "" else body);
         self.responseDone();
     }
 
