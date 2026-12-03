@@ -68,21 +68,22 @@ pub const Mailbox = struct {
     /// Any thread: `p.run` runs on the loop's thread, soon.
     pub fn post(self: *Mailbox, p: *Post) void {
         const h = self.hook orelse {
-            self.push(p);
-            self.wake.notify() catch {};
+            // Behind another, the wake that one made finds both.
+            if (self.push(p)) self.wake.notify() catch {};
             return;
         };
         _ = self.posting.fetchAdd(1, .acquire);
         defer _ = self.posting.fetchSub(1, .release);
-        self.push(p);
+        _ = self.push(p);
         h.wake(h.ctx);
     }
 
-    fn push(self: *Mailbox, p: *Post) void {
+    /// True when it is the only one there.
+    fn push(self: *Mailbox, p: *Post) bool {
         var head = self.posted.load(.monotonic);
         while (true) {
             p.next = head;
-            head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse break;
+            head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse return p.next == null;
         }
     }
 

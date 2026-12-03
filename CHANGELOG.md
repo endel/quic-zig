@@ -99,6 +99,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.
+- `Mailbox.post` wakes its loop only when nothing else was waiting there,
+  not once a post: a thread posting many in a row made a system call each.
 - HTTP/1.1's shared queue serves work posted to many connections at once,
   a broadcast's writes say, in bursts: one wake for the lot where each
   cost a wake and a wait.
