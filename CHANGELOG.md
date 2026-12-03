@@ -122,6 +122,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- HTTP/1.1: out of file descriptors, a server with a loop per thread no
+  longer spends every core retrying `accept`: it looks again in 50 ms.
 - HTTP/1.1: a streamed response whose client has gone now ends, with
   `onHttpGone`, at the first write that fails. It stayed open, taking
   writes, when the request had been read whole.

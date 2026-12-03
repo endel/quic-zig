@@ -613,6 +613,16 @@ pub fn acceptNow(listen_fd: std.posix.socket_t) ?std.posix.socket_t {
     return fd;
 }
 
+/// After `acceptNow` gave nothing: whether a connection was waiting that
+/// the process or the system had no descriptor for.
+pub fn acceptRefused() bool {
+    if (comptime builtin.target.os.tag == .windows) return false;
+    return switch (std.posix.errno(-1)) {
+        .MFILE, .NFILE, .NOBUFS, .NOMEM => true,
+        else => false,
+    };
+}
+
 pub fn setNoDelay(fd: std.posix.socket_t) void {
     sys.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
 }

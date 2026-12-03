@@ -2822,3 +2822,45 @@ test "shared: many clients at once, each answered with its own" {
     try testing.expectEqual(@as(u32, 0), failed.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), h.stats.gone.load(.monotonic));
 }
+
+test "http1: an accept with no descriptor left pauses the listener, which comes back" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init(29631, .{ .tls = false });
+    defer h.deinit();
+
+    // The client's socket is the last one the process may open.
+    var limit: std.c.rlimit = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.NOFILE, &limit));
+    const next = std.c.dup(0);
+    _ = std.c.close(next);
+    var low = limit;
+    low.cur = @intCast(next + 1);
+    try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &low));
+    var restored = false;
+    defer if (!restored) {
+        _ = std.c.setrlimit(.NOFILE, &limit);
+    };
+
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(29631, false);
+    try c.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    // Not a spin on a backlog it can't take: the watch is off.
+    try h.spinUntil(&h, struct {
+        fn paused(hh: *Harness) bool {
+            return hh.server.http1_server.?.accept_paused;
+        }
+    }.paused);
+
+    _ = std.c.setrlimit(.NOFILE, &limit);
+    restored = true;
+    // Whether the one that waited is still there is the kernel's choice
+    // (Linux keeps it, macOS has dropped it): the next is served.
+    var again: TestClient = .{};
+    defer again.deinit();
+    try again.connect(29631, false);
+    try again.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try h.head(&again), "HTTP/1.1 200"));
+    try testing.expect(!h.server.http1_server.?.accept_paused);
+}

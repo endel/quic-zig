@@ -347,6 +347,10 @@ const Inbox = struct {
     }
 };
 
+/// How long the listener is left alone after an `accept` the process had
+/// no descriptor for.
+const accept_pause_ms = 50;
+
 pub const Server = struct {
     alloc: std.mem.Allocator,
     config: Config,
@@ -355,6 +359,9 @@ pub const Server = struct {
     /// Set on a Unix socket: what `closeListenFd` removes.
     unix_addr: ?posix.sockaddr.un = null,
     poll_c: xev.Completion = .{},
+    /// The listener's watch is off until this fires: `accept` had no descriptor to give.
+    accept_pause: timers.Deadline = .{ .callback = onAcceptPause },
+    accept_paused: bool = false,
     poll_cancel_c: xev.Completion = .{},
 
     // Set by start(), once the server has its final address.
@@ -575,6 +582,12 @@ pub const Server = struct {
     fn closeListener(self: *Server) void {
         if (!self.listening) return;
         self.listening = false;
+        if (self.accept_paused) {
+            // No watch to take off.
+            self.accept_paused = false;
+            self.timers.clear(&self.accept_pause);
+            return self.closeListenFd();
+        }
         if (!self.started or !xev_backend.cancelCompletionThen(self.loop, &self.poll_c, &self.poll_cancel_c, self, onListenerCancelled)) self.closeListenFd();
     }
 
@@ -731,10 +744,24 @@ pub const Server = struct {
         // Several per wakeup, capped so a storm can't starve the loop.
         var n: usize = 0;
         while (n < 64) : (n += 1) {
-            const fd = socket.acceptNow(self.listen_fd) orelse break;
+            const fd = socket.acceptNow(self.listen_fd) orelse {
+                if (!socket.acceptRefused()) break;
+                // Out of descriptors: the backlog stays readable, and the
+                // watch would spin on it. Looked at again in a while.
+                self.accept_paused = true;
+                self.timers.set(&self.accept_pause, accept_pause_ms);
+                return .disarm;
+            };
             self.deal(fd);
         }
         return .rearm;
+    }
+
+    fn onAcceptPause(d: *timers.Deadline) void {
+        const self: *Server = @alignCast(@fieldParentPtr("accept_pause", d));
+        self.accept_paused = false;
+        if (self.stopping or !self.listening) return;
+        self.listen_file.poll(self.loop, &self.poll_c, .read, Server, self, onListenReadable);
     }
 
     /// To whose turn it is, or the next with room; to this server past them all.
