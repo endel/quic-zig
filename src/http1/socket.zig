@@ -279,11 +279,21 @@ pub fn Socket(comptime Owner: type) type {
                 }
                 // An error (not EAGAIN) resurfaces on the queued write below.
             }
-            self.pending.appendSlice(self.alloc, data) catch {
-                self.abort();
-                return;
-            };
+            self.enqueue(data) catch return self.abort();
             self.kickWrite();
+        }
+
+        fn enqueue(self: *Self, data: []const u8) !void {
+            // The drained buffer's room, not a second one as large: the
+            // two trade places at each send, so both would grow to it.
+            if (!self.writing and self.pending.items.len == 0 and self.active_off >= self.active.items.len and
+                self.active.capacity > self.pending.capacity)
+            {
+                self.active.clearRetainingCapacity();
+                self.active_off = 0;
+                std.mem.swap(std.ArrayList(u8), &self.active, &self.pending);
+            }
+            try self.pending.appendSlice(self.alloc, data);
         }
 
         /// `write` for several pieces: one `sendmsg` when the kernel takes
@@ -302,10 +312,7 @@ pub fn Socket(comptime Owner: type) type {
                     sent -= part.len;
                     continue;
                 }
-                self.pending.appendSlice(self.alloc, part[sent..]) catch {
-                    self.abort();
-                    return;
-                };
+                self.enqueue(part[sent..]) catch return self.abort();
                 sent = 0;
                 queued = true;
             }
