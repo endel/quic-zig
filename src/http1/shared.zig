@@ -56,6 +56,13 @@ const calm_windows = 5;
 
 /// Set on the queue's own threads.
 threadlocal var on_worker = false;
+/// What this thread spent serving its own posts (`Seat.onDeliver`) in the
+/// window that began at `guest_since`.
+threadlocal var guest_since: i64 = 0;
+threadlocal var guest_ns: i64 = 0;
+const guest_window_ns = 10 * std.time.ns_per_ms;
+/// The part of a window a poster may spend so: a quarter.
+const guest_share = 4;
 
 const Seat = struct {
     cell: queue.Cell,
@@ -88,10 +95,21 @@ const Seat = struct {
         const seat: *Seat = @ptrCast(@alignCast(ctx));
         const s = seat.shared;
         const before = seat.cell.pending.fetchOr(want.post, .seq_cst);
-        if (before == 0 and !on_worker) if (s.borrow()) |w| {
-            defer w.in_use.unlock();
-            return s.run(w, &seat.cell, 0);
-        };
+        if (before == 0 and !on_worker) inline_serve: {
+            // Up to a share of the poster's time: past it the workers are
+            // busy enough to be awake, and they write side by side.
+            const now = sys.nanoTimestamp();
+            if (now - guest_since > guest_window_ns) {
+                guest_since = now;
+                guest_ns = 0;
+            }
+            if (guest_ns > guest_window_ns / guest_share) break :inline_serve;
+            const w = s.borrow() orelse break :inline_serve;
+            s.run(w, &seat.cell, 0);
+            w.in_use.unlock();
+            guest_ns += sys.nanoTimestamp() - now;
+            return;
+        }
         s.kick(&seat.cell);
     }
 };
