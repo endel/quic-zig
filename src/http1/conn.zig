@@ -675,7 +675,9 @@ pub const Conn = struct {
             // Half-closed after its request: it still gets the answer, then
             // the connection ends.
             .exchange => self.keep_alive = false,
-            .stream => if (self.stream.body.done) {
+            // Unless it is a write that failed: an answer still being made
+            // has no one to go to, and its handler is told so.
+            .stream => if (self.stream.body.done and !self.sock.write_failed) {
                 self.keep_alive = false;
             } else self.finish(websocket.CloseCode.abnormal, .abort),
             // A failed write: the new server reads the end.

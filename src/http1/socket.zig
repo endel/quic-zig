@@ -99,6 +99,8 @@ pub fn Socket(comptime Owner: type) type {
         writing: bool = false,
         /// Leaving this loop: nothing more is armed on it while open.
         parked: bool = false,
+        /// A write failed: the peer takes no more, whatever it still sends.
+        write_failed: bool = false,
         /// Writes only queue until `uncork`, which sends them in one go.
         corked: bool = false,
         /// `batch`: the owner's own hold, apart from its user's `cork`.
@@ -435,6 +437,7 @@ pub fn Socket(comptime Owner: type) type {
                 return;
             }
             const n = r catch {
+                self.write_failed = true;
                 self.dropOutput();
                 if (self.state == .open) Owner.onSocketEof(self.owner) else self.abort();
                 self.maybeFinishClose();

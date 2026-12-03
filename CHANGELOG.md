@@ -113,6 +113,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- HTTP/1.1: a streamed response whose client has gone now ends, with
+  `onHttpGone`, at the first write that fails. It stayed open, taking
+  writes, when the request had been read whole.
 - HTTP/1.1: `HttpRequest.respond` and `HttpExchange.respond` send a
   response's head and body in one system call, where `respond` made two:
   a quarter more requests per second on small answers.
