@@ -42,6 +42,8 @@ const accept_burst = 64;
 /// Reads and writes of one connection before it does: a peer that sends
 /// as fast as it is read would keep its worker otherwise.
 const serve_rounds = 16;
+/// Kicked connections served before the queue's other events get a turn.
+const kick_burst = 32;
 /// How often the work done is weighed against the workers awake.
 const window_ns = 10 * std.time.ns_per_ms;
 /// The share of its time an awake worker may be busy before another is
@@ -106,7 +108,7 @@ const Worker = struct {
             }
             switch (ev) {
                 .cell => |e| s.run(w, e.cell, e.want),
-                .wake => if (s.popKicked()) |cell| s.run(w, cell, 0),
+                .wake => s.serveKicked(w),
                 .tick => s.sweep(w),
                 .none => {},
             }
@@ -647,19 +649,36 @@ pub const Shared = struct {
     // ─── Kicks ───────────────────────────────────────────────────────
 
     /// Any thread: have a worker serve `cell` for what is pending on it.
+    /// A wake only for the first on the list: whoever takes it serves
+    /// those that join meanwhile, so a tick's posts to a thousand
+    /// connections are one wake, not one each.
     fn kick(self: *Shared, cell: *queue.Cell) void {
         if (cell.kicked.swap(true, .seq_cst)) return;
         self.kick_lock.lock();
         cell.kick_next = null;
+        const first = self.kick_head == null;
         if (self.kick_tail) |tail| tail.kick_next = cell else self.kick_head = cell;
         self.kick_tail = cell;
         self.kick_lock.unlock();
-        self.queue.wake();
+        if (first) self.queue.wake();
     }
 
-    /// One, and a wake for the next waiter when more are left: the wakes
-    /// that kicked them may have counted as one.
-    fn popKicked(self: *Shared) ?*queue.Cell {
+    /// The kicked, until none is left or `kick_burst` were served: then
+    /// the rest are the next waiter's, after the events that came since.
+    fn serveKicked(self: *Shared, w: *Worker) void {
+        var served: u32 = 0;
+        while (served < kick_burst) : (served += 1) {
+            // One wake as it starts, so another worker shares a long list.
+            const cell = self.popKicked(served == 0) orelse return;
+            self.run(w, cell, 0);
+        }
+        self.kick_lock.lock();
+        const more = self.kick_head != null;
+        self.kick_lock.unlock();
+        if (more) self.queue.wake();
+    }
+
+    fn popKicked(self: *Shared, share: bool) ?*queue.Cell {
         self.kick_lock.lock();
         const cell = self.kick_head orelse {
             self.kick_lock.unlock();
@@ -671,7 +690,7 @@ pub const Shared = struct {
         self.kick_lock.unlock();
         // Before it is served: a kick from here on queues it again.
         cell.kicked.store(false, .seq_cst);
-        if (more) self.queue.wake();
+        if (more and share) self.queue.wake();
         return cell;
     }
 

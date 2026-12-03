@@ -99,6 +99,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.
+- HTTP/1.1's shared queue serves work posted to many connections at once,
+  a broadcast's writes say, in bursts: one wake for the lot where each
+  cost a wake and a wait.
 - A WebSocket's answers to frames that arrive together leave in one send,
   not a syscall each: pipelined echo runs 6× faster or more. In
   `onWsMessage`, `uncork` now sends with the rest of that read's answers.
