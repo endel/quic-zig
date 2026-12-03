@@ -28,6 +28,9 @@ pub const Mailbox = struct {
         ctx: *anyopaque,
         /// From the posting thread, after each post.
         wake: *const fn (ctx: *anyopaque) void,
+        /// In `wake`'s place after a `deliver`: runs what was posted on
+        /// the posting thread if nothing else has the receiver.
+        serve: ?*const fn (ctx: *anyopaque) void = null,
     };
 
     pub const Post = struct {
@@ -76,6 +79,17 @@ pub const Mailbox = struct {
         defer _ = self.posting.fetchSub(1, .release);
         _ = self.push(p);
         h.wake(h.ctx);
+    }
+
+    /// `post`, for a caller that would as soon run `p` itself: where the
+    /// hook can (`Hook.serve`), `p.run` has run on this thread by the time
+    /// this returns, with no thread woken for it. A post otherwise.
+    pub fn deliver(self: *Mailbox, p: *Post) void {
+        const h = self.hook orelse return self.post(p);
+        _ = self.posting.fetchAdd(1, .acquire);
+        defer _ = self.posting.fetchSub(1, .release);
+        _ = self.push(p);
+        (h.serve orelse h.wake)(h.ctx);
     }
 
     /// True when it is the only one there.

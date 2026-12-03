@@ -54,6 +54,9 @@ const busy_percent = if (builtin.os.tag.isDarwin()) 85 else 60;
 /// Windows that needed fewer workers before one is parked.
 const calm_windows = 5;
 
+/// Set on the queue's own threads.
+threadlocal var on_worker = false;
+
 const Seat = struct {
     cell: queue.Cell,
     shared: *Shared,
@@ -76,6 +79,21 @@ const Seat = struct {
         _ = seat.cell.pending.fetchOr(want.post, .seq_cst);
         seat.shared.kick(&seat.cell);
     }
+
+    /// The post served here, on a worker's context that worker isn't
+    /// using: no thread is woken for it, and none has to come. Left to
+    /// the workers when it comes from one, when the connection has other
+    /// business waiting, or when every context is in use.
+    fn onDeliver(ctx: *anyopaque) void {
+        const seat: *Seat = @ptrCast(@alignCast(ctx));
+        const s = seat.shared;
+        const before = seat.cell.pending.fetchOr(want.post, .seq_cst);
+        if (before == 0 and !on_worker) if (s.borrow()) |w| {
+            defer w.in_use.unlock();
+            return s.run(w, &seat.cell, 0);
+        };
+        s.kick(&seat.cell);
+    }
 };
 
 const Worker = struct {
@@ -89,8 +107,12 @@ const Worker = struct {
     /// Time spent off the queue, in all; and since when, if it is now.
     busy_ns: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0), // off its neighbour's line
     since: std.atomic.Value(i64) = .init(0),
+    /// Held by whoever calls its server's handlers: its thread while it
+    /// has an event, or one that borrowed it meanwhile (`Shared.borrow`).
+    in_use: queue.Lock = .{},
 
     fn main(w: *Worker) void {
+        on_worker = true;
         const s = w.shared;
         while (true) {
             if (s.follows_load) s.parkWhileSurplus(w);
@@ -106,12 +128,14 @@ const Worker = struct {
                 s.rouse();
                 s.weigh(began);
             }
+            w.in_use.lock();
             switch (ev) {
                 .cell => |e| s.run(w, e.cell, e.want),
                 .wake => s.serveKicked(w),
                 .tick => s.sweep(w),
                 .none => {},
             }
+            w.in_use.unlock();
             if (s.follows_load) {
                 _ = w.busy_ns.fetchAdd(@intCast(@max(0, sys.nanoTimestamp() - began)), .monotonic);
                 w.since.store(0, .seq_cst);
@@ -447,7 +471,7 @@ pub const Shared = struct {
         seat.* = .{
             .cell = .{ .queue = &self.queue },
             .shared = self,
-            .mailbox = .initHooked(.{ .ctx = seat, .wake = Seat.onPost }),
+            .mailbox = .initHooked(.{ .ctx = seat, .wake = Seat.onPost, .serve = Seat.onDeliver }),
         };
         self.seats[n] = seat;
         self.seat_count.store(n + 1, .seq_cst);
@@ -640,6 +664,18 @@ pub const Shared = struct {
         // Lost to a stop or a doze: the next window decides again.
         if (self.awake.cmpxchgStrong(word, (word & ~awake_mask) | next, .seq_cst, .seq_cst) != null) return;
         queue.wakeAll(&self.awake);
+    }
+
+    /// A worker's context, locked, for a thread that isn't one: the last
+    /// first, the likeliest parked.
+    fn borrow(self: *Shared) ?*Worker {
+        var i = self.workers.len;
+        while (i > 0) {
+            i -= 1;
+            const w = &self.workers[i];
+            if (w.thread != null and w.in_use.tryLock()) return w;
+        }
+        return null;
     }
 
     fn finished(self: *Shared) bool {
