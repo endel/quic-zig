@@ -304,6 +304,10 @@ pub fn build(b: *std.Build) void {
     run_lb.addPassthruArgs();
     b.step("run-quic-lb", "Run QUIC load balancer").dependOn(&run_lb.step);
 
+    // The workload bench/quic-perf runs against quic-go and quiche.
+    const exe_perf = App.add(b, "perf", "apps/perf.zig", target, optimize, need_libc, lib_mod);
+    b.installArtifact(exe_perf);
+
     const exe_bench = App.add(b, "bench", "apps/bench.zig", target, optimize, need_libc, lib_mod);
     b.installArtifact(exe_bench);
     const run_bench = b.addRunArtifact(exe_bench);
