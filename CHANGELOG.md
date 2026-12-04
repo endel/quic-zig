@@ -84,6 +84,13 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Changed
 
+- Clients connect their UDP socket to the server, which makes each send
+  cheaper: 30% more round trips a second and twice the upload rate on macOS
+  loopback. A server that moves the client to its preferred address is
+  still followed.
+- `TlsConfig.key_share_groups` defaults to X25519 alone. A server that only
+  takes P-256 costs one more round trip (a HelloRetryRequest); list
+  `.secp256r1` to send its share up front as before.
 - `moq-test-client` says how a connection ended before SETUP, naming the TLS
   alert of a failed handshake (`TLS alert 120 no_application_protocol` for a
   relay that has moved to another draft), where it said "no connection".
@@ -122,6 +129,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A download no longer stalls for good when the one packet carrying its flow
+  control credit (MAX_STREAM_DATA or MAX_DATA) is lost with nothing else in
+  flight.
+- Closing a connection from the application before its handshake finished
+  sent a frame the peer had to reject; the peer now sees a clean close.
 - HTTP/1.1: out of file descriptors, a server with a loop per thread no
   longer spends every core retrying `accept`: it looks again in 50 ms.
 - HTTP/1.1: a streamed response whose client has gone now ends, with

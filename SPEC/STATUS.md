@@ -75,7 +75,7 @@
 | 10.2 | Immediate Close | ✅ Done | CONNECTION_CLOSE frame |
 | 10.2.1 | Closing Connection State | ✅ Done | Resends CONNECTION_CLOSE on the 1st, 2nd, 4th, 8th… packet received, not on every one; 3×PTO drain |
 | 10.2.2 | Draining Connection State | ✅ Done | Proper draining state after close |
-| 10.2.3 | Immediate Close during Handshake | ✅ Done | Can close at any handshake stage |
+| 10.2.3 | Immediate Close during Handshake | ✅ Done | Can close at any handshake stage. An application's close leaves Initial and Handshake packets as a transport CONNECTION_CLOSE with APPLICATION_ERROR, and as itself (0x1d, the application's code) only in 1-RTT |
 | 10.3 | Stateless Reset | ✅ Done | HMAC-SHA256 tokens, generation, detection |
 | 10.3.1 | Detecting a Stateless Reset | ✅ Done | Undecryptable short header checked against peer tokens → draining; server indexes tokens for resets with a random DCID |
 | 10.3.2 | Calculating a Stateless Reset Token | ✅ Done | Deterministic HMAC-SHA256 |
@@ -192,7 +192,7 @@
 | 2 | Notational Conventions | ✅ N/A | |
 | 3 | Protocol Overview | ✅ Done | TLS 1.3 integrated via tls13.zig |
 | 4 | Carrying TLS Messages | | |
-| 4.1 | Interface to TLS | ✅ Done | Action-based step() pattern. HelloRetryRequest both ways (X25519, P-256): the server asks for a share it can use, the client answers one; `TlsConfig.key_share_groups` sets the client's first shares |
+| 4.1 | Interface to TLS | ✅ Done | Action-based step() pattern. HelloRetryRequest both ways (X25519, P-256): the server asks for a share it can use, the client answers one; `TlsConfig.key_share_groups` sets the client's first shares, X25519 alone by default. The P-256 key pair is made only for a ClientHello that carries its share |
 | 4.2 | TLS Version | ✅ Done | TLS 1.3 only |
 | 4.3 | ClientHello Size | ✅ Done | Initial packet padded to 1200 bytes (RFC 9001 requires packet padding, not CH padding) |
 | 4.4 | Peer Authentication | ✅ Done | Chain validation, hostname verify, trust anchors via `ClientConfig.ca`; asks for client certificates per SNI entry (`ClientAuth`: required or optional, CA bundle, no tickets while it applies) and presents one as a client. The client verifies ECDSA P-256 and P-384, Ed25519 and RSA-PSS. The server signs with ECDSA P-256, Ed25519 or RSA-PSS, picking the scheme (and, among certificates for the same name, the certificate) from the client's `signature_algorithms`; `handshake_failure` when nothing fits. See [RFC5280_CHAIN_VALIDATION.md](RFC5280_CHAIN_VALIDATION.md) for what is still not checked |
@@ -260,7 +260,7 @@
 | 6.2.1 | Computing PTO | ✅ Done | srtt + max(4×rttvar, 1ms) + ack_delay; no Application-space timer before handshake confirmation |
 | 6.2.2 | Handshakes and New Paths | ✅ Done | No ack_delay for Initial/Handshake. The client's anti-deadlock probe (6.2.2.1) is the handshake-space PTO, armed with nothing in flight and backed off like any other |
 | 6.2.3 | Speeding Up Handshake Completion | ✅ Done | |
-| 6.2.4 | Sending Probe Packets | ✅ Done | PTO probes prefer data retransmit; CRYPTO data is resent only while a packet carrying it is in flight, else the probe is a PING. Probes bypass the congestion window. Past the record limit (the largest window so far in full-size packets, plus 1024) nothing else ack-eliciting goes out, and a probe is a bare PING that keeps no record |
+| 6.2.4 | Sending Probe Packets | ✅ Done | PTO probes prefer data retransmit; CRYPTO data is resent only while a packet carrying it is in flight, else the probe is a PING. Probes bypass the congestion window. Past the record limit (the largest window so far in full-size packets, plus 1024) nothing else ack-eliciting goes out, and a probe is a bare PING that keeps no record. With only control frames in flight (a lost MAX_STREAM_DATA and nothing behind it) the probe is a PING too: an ACK-only one would never have the loss declared |
 | 6.3 | Handling Retry Packets | ✅ Done | Reset RTT + congestion state |
 | 6.4 | Discarding Keys and Packet State | ✅ Done | Clear PN space on key discard |
 | 7 | Congestion Control | | |
