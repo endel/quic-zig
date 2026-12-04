@@ -1208,7 +1208,9 @@ pub const TlsConfig = struct {
     /// others we support (X25519, P-256) are only listed in supported_groups,
     /// and a server that wants one asks for it with a HelloRetryRequest.
     /// Empty leaves the choice to the server, at the cost of a round trip.
-    key_share_groups: []const tls.NamedGroup = &.{ .x25519, .secp256r1 },
+    /// A share is a key pair made whether or not the server picks it, so the
+    /// default sends the one nearly every server takes.
+    key_share_groups: []const tls.NamedGroup = &.{.x25519},
     quic_version: u32 = protocol.QUIC_V1, // QUIC version (affects HKDF labels)
     /// Server only: asked with the JA4 fingerprint of each connection's
     /// first ClientHello, before any key exchange; false fails the
@@ -1518,13 +1520,21 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&self.x25519_secret);
         self.x25519_public = X25519.recoverPublicKey(self.x25519_secret);
 
-        // Generate P-256 key pair (offered alongside X25519 in ClientHello)
-        sys.randomBytes(&self.p256_secret);
-        self.p256_public = (P256.basePoint.mulPublic(self.p256_secret, .big) catch blk: {
-            sys.randomBytes(&self.p256_secret);
-            break :blk P256.basePoint.mulPublic(self.p256_secret, .big) catch unreachable;
-        }).toUncompressedSec1();
+        // The P-256 pair costs four X25519 ones: made only for a ClientHello
+        // that carries its share.
+        for (config.key_share_groups) |g| {
+            if (g == .secp256r1) self.newP256KeyPair();
+        }
         self.negotiated_group = .x25519;
+    }
+
+    fn newP256KeyPair(self: *Tls13Handshake) void {
+        while (true) {
+            sys.randomBytes(&self.p256_secret);
+            const public = P256.basePoint.mulPublic(self.p256_secret, .big) catch continue;
+            self.p256_public = public.toUncompressedSec1();
+            return;
+        }
     }
 
     pub fn initClient(config: TlsConfig, local_tp: transport_params.TransportParams) Tls13Handshake {
@@ -2007,6 +2017,7 @@ pub const Tls13Handshake = struct {
 
         self.hrr_seen = true;
         self.hrr_group = group;
+        if (group == .secp256r1) self.newP256KeyPair();
         const shares: []const tls.NamedGroup = if (self.hrr_group) |*g| g[0..1] else self.config.key_share_groups;
         var buf: [4096]u8 = undefined;
         const ch2 = buildClientHello(&buf, self.clientHelloParams(shares, &self.transcript)) catch
@@ -5693,6 +5704,24 @@ test "loopback handshake through a HelloRetryRequest, fresh and resumed" {
     try std.testing.expect(client2.using_psk and server2.using_psk);
     try std.testing.expect(!r.server_early);
     try std.testing.expect(!client2.zero_rtt_accepted);
+}
+
+test "client: a HelloRetryRequest for P-256 gets a share made for it" {
+    // The default first ClientHello carries X25519 alone, and no P-256 pair
+    // exists until a server asks.
+    var buf: [256]u8 = undefined;
+    const for_p256 = try buildServerHello(&buf, &tls.hello_retry_request_sequence, .secp256r1, &.{}, "", false, .aes_128_gcm_sha256);
+    var client = Tls13Handshake.initClient(test_client_config, .{});
+    _ = try client.step();
+    client.provideData(for_p256);
+    const ch2 = switch (try client.step()) {
+        .send_data => |d| d.data,
+        else => return error.TestUnexpectedResult,
+    };
+    const share = std.mem.indexOf(u8, ch2, &client.p256_public) orelse return error.TestUnexpectedResult;
+    _ = try P256.fromSec1(ch2[share..][0..65]);
+    const derived = try P256.basePoint.mul(client.p256_secret, .big);
+    try std.testing.expectEqualSlices(u8, &derived.toUncompressedSec1(), &client.p256_public);
 }
 
 test "client: a HelloRetryRequest it cannot act on is refused" {
