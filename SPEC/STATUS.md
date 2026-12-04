@@ -273,7 +273,7 @@
 | 7.5 | Probe Timeout | ✅ Done | PTO sends don't reduce window |
 | 7.6 | Persistent Congestion | ✅ Done | 3×PTO threshold, reset to 2×MSS |
 | 7.7 | Pacing | ✅ Done | Token bucket, 1.25× cwnd; burst of 10 packets or 2 ms at the pacing rate, whichever is more (quic-go's rule) |
-| 7.8 | Under-utilizing the Congestion Window | ✅ Done | app_limited flag suppresses cwnd growth in NewReno + CUBIC |
+| 7.8 | Under-utilizing the Congestion Window | ✅ Done | An ACK grows the window only while it is in use: within three packets of full, or past half in slow start (Chromium and quic-go's rule), so a sender waiting on its pacer still counts |
 | B | NewReno Pseudocode | ✅ Done | Matches appendix B |
 | - | CUBIC (RFC 8312) | ✅ Done | Default CC algorithm, fast convergence |
 
