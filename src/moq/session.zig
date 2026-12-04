@@ -55,6 +55,7 @@ pub const Error = error{
 pub const ResetCode = struct {
     pub const INTERNAL_ERROR: u64 = 0x0;
     pub const CANCELLED: u64 = 0x1;
+    pub const EXCESSIVE_LOAD: u64 = 0x9;
 };
 
 pub const StreamKind = enum {
@@ -206,6 +207,18 @@ pub fn Session(comptime Transport: type) type {
             self.release(stream_id);
         }
 
+        /// Answers a peer's request with REQUEST_ERROR and closes our side of
+        /// its stream (§9.4), freeing its slot: a request we never answer
+        /// holds one for the life of the session.
+        pub fn refuseRequest(self: *Self, stream_id: u64, err: msg.RequestError) !void {
+            var buf: [512]u8 = undefined;
+            var fbs = io.fixedBufferStream(&buf);
+            try msg.writeRequestError(&fbs, err);
+            try self.transport.write(stream_id, buf[0..fbs.seek]);
+            self.transport.finish(stream_id);
+            self.release(stream_id);
+        }
+
         pub fn finishStream(self: *Self, stream_id: u64) void {
             self.transport.finish(stream_id);
         }
@@ -227,7 +240,12 @@ pub fn Session(comptime Transport: type) type {
             self.settle();
 
             if (data.len > 0) {
-                const s = self.claim(stream_id, .request) orelse return Error.TooManyStreams;
+                // Only a peer's stream can be new here: §15.5 cancels it, not the session.
+                const s = self.claim(stream_id, .request) orelse {
+                    self.transport.reset(stream_id, ResetCode.EXCESSIVE_LOAD);
+                    self.transport.stopSending(stream_id, ResetCode.EXCESSIVE_LOAD);
+                    return 0;
+                };
                 s.append(data);
 
                 // A full buffer with nothing parsable is not going to
@@ -340,7 +358,7 @@ const FakeTransport = struct {
     written_len: usize = 0,
     last_reset: ?struct { id: u64, code: u64 } = null,
     last_stop_sending: ?struct { id: u64, code: u64 } = null,
-    finished: [16]u64 = undefined,
+    finished: [64]u64 = undefined,
     finished_len: usize = 0,
 
     fn openUni(self: *FakeTransport) !u64 {
@@ -581,10 +599,52 @@ test "a stream that never yields a message is not buffered forever" {
     try testing.expectError(Error.StreamStalled, s.onStreamData(0, &junk, false, &events));
 }
 
-test "stream table refuses to overflow" {
+test "a peer stream past the table is cancelled, not the session" {
+    // §15.5: at a resource limit an endpoint cancels a stream. Failing the
+    // session lost every case against cdn.moq.dev once its /anon held ~30
+    // broadcasts, each announced on a request stream of its own.
     var t = FakeTransport{};
     var s = TestSession.init(&t);
-    for (0..MAX_STREAMS) |i| _ = s.claim(@intCast(i), .request).?;
+    for (0..MAX_STREAMS) |i| _ = s.claim(@intCast(i * 4 + 1), .request).?;
+
+    const late: u64 = MAX_STREAMS * 4 + 1;
     var events: [2]Event = undefined;
-    try testing.expectError(Error.TooManyStreams, s.onStreamData(999, "x", false, &events));
+    try testing.expectEqual(@as(usize, 0), try s.onStreamData(late, "x", false, &events));
+    try testing.expectEqual(late, t.last_reset.?.id);
+    try testing.expectEqual(ResetCode.EXCESSIVE_LOAD, t.last_reset.?.code);
+    try testing.expectEqual(late, t.last_stop_sending.?.id);
+    try testing.expectEqual(ResetCode.EXCESSIVE_LOAD, t.last_stop_sending.?.code);
+    try testing.expectEqual(@as(?StreamKind, null), s.kindOf(late));
+
+    // Our own requests still learn the table is full.
+    try testing.expectError(Error.TooManyStreams, s.sendRequest(""));
+}
+
+test "refusing a peer's requests answers each and frees its slot" {
+    // §4.1: a PUBLISH_NAMESPACE gets exactly one answer. Left unanswered,
+    // each of a relay's announcements held a slot for the whole session.
+    var t = FakeTransport{};
+    var s = TestSession.init(&t);
+
+    var buf: [256]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    try msg.writePublishNamespace(&fbs, .{ .track_namespace = &.{"b.hang"} }, .draft_22);
+    const announce = buf[0..fbs.seek];
+
+    var events: [4]Event = undefined;
+    for (0..MAX_STREAMS + 8) |i| {
+        const sid: u64 = i * 4 + 1;
+        const n = try s.onStreamData(sid, announce, false, &events);
+        try testing.expectEqual(@as(usize, 1), n);
+        try testing.expectEqual(codes.MSG_PUBLISH_NAMESPACE, events[0].other.type);
+        try s.refuseRequest(sid, .{ .error_code = codes.ERR_UNINTERESTED });
+        try testing.expectEqual(sid, t.finished[t.finished_len - 1]);
+    }
+    try testing.expect(t.last_reset == null);
+
+    const parsed = try msg.parseEnvelope(t.written[0..t.written_len]);
+    try testing.expectEqual(codes.MSG_REQUEST_ERROR, parsed.env.type);
+    try testing.expectEqual(codes.ERR_UNINTERESTED, (try msg.decodeRequestError(parsed.env.payload)).error_code);
+
+    _ = try s.sendRequest("");
 }

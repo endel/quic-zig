@@ -718,7 +718,11 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     self.note("PUBLISH_DONE status={d} streams={d}", .{ r.done.status_code, r.done.stream_count });
                 },
                 .goaway => self.note("GOAWAY", .{}),
-                .other => |o| self.note("message type=0x{x}", .{o.type}),
+                // moq-net relays announce every broadcast this way; no case wants them.
+                .other => |o| if (o.type == moq_codes.MSG_PUBLISH_NAMESPACE) {
+                    self.sess.refuseRequest(o.stream_id, .{ .error_code = moq_codes.ERR_UNINTERESTED }) catch |e|
+                        self.note("could not refuse PUBLISH_NAMESPACE on stream {d}: {t}", .{ o.stream_id, e });
+                } else self.note("message type=0x{x}", .{o.type}),
                 else => {},
             }
         }

@@ -148,6 +148,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   short.
 - A WebTransport client's session opens on any 2xx answer to its CONNECT
   (draft-ietf-webtrans-http3 §3.2). Only 200 did, and a 204 was a rejection.
+- MoQ: a peer that opens more streams than `moq.session.Session` tracks (32)
+  has the extra ones cancelled with EXCESSIVE_LOAD instead of failing the
+  session. The new `Session.refuseRequest` answers a peer's request with
+  REQUEST_ERROR and frees its slot; `moq-test-client` uses it on the
+  announcements a moq-net relay sends for every live broadcast.
 
 - `xev_backend.PortWatch` no longer reorders a tick's completions: it took
   the first packet off the port and posted it back, behind any that came
