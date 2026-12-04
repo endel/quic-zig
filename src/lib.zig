@@ -13,6 +13,7 @@ pub const mont = @import("quic/mont.zig");
 pub const ecdsa_p256 = @import("quic/ecdsa_p256.zig");
 pub const ca_bundle = @import("quic/ca_bundle.zig");
 pub const ecn_socket = @import("quic/ecn_socket.zig");
+pub const kernel_quic = @import("quic/kernel.zig");
 pub const transport_params = @import("quic/transport_params.zig");
 pub const stateless_reset = @import("quic/stateless_reset.zig");
 pub const h3 = @import("h3/connection.zig");

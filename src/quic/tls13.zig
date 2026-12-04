@@ -1328,6 +1328,8 @@ const HandshakeState = enum {
 };
 
 pub const Tls13Handshake = struct {
+    pub const max_encoded_transport_params = 256;
+
     state: HandshakeState,
     is_server: bool,
     transcript: TranscriptHash,
@@ -1358,8 +1360,15 @@ pub const Tls13Handshake = struct {
     app_keys_installed: bool = false,
 
     // Pre-encoded transport params (avoids dangling slice issues after struct move)
-    tp_encoded: [256]u8 = undefined,
+    tp_encoded: [max_encoded_transport_params]u8 = undefined,
     tp_encoded_len: usize = 0,
+    /// `tp_encoded` came from `setRawTransportParams`: never re-encoded.
+    tp_external: bool = false,
+    /// Where the peer's quic_transport_parameters are kept as sent, for a
+    /// transport that parses them itself (`quic/kernel.zig`). Caller-owned.
+    /// They still have to decode as ours do.
+    peer_tp_sink: ?[]u8 = null,
+    peer_tp_raw_len: usize = 0,
 
     // Peer flight being reassembled; see limits.tls_handshake_in.
     in_buf: [limits.tls_handshake_in]u8 = undefined,
@@ -1496,6 +1505,10 @@ pub const Tls13Handshake = struct {
         self.hrr_cipher_suite = .aes_128_gcm_sha256;
         self.hrr_cookie_len = 0;
 
+        self.tp_external = false;
+        self.peer_tp_sink = null;
+        self.peer_tp_raw_len = 0;
+
         // Pre-encode transport params to avoid dangling slices after struct move
         var tp_fbs = io.fixedBufferStream(&self.tp_encoded);
         local_tp.encode(&tp_fbs) catch {};
@@ -1574,6 +1587,10 @@ pub const Tls13Handshake = struct {
         self.hrr_cipher_suite = .aes_128_gcm_sha256;
         self.hrr_cookie_len = 0;
 
+        self.tp_external = false;
+        self.peer_tp_sink = null;
+        self.peer_tp_raw_len = 0;
+
         // Pre-encode transport params to avoid dangling slices after struct move
         var tp_fbs = io.fixedBufferStream(&self.tp_encoded);
         local_tp.encode(&tp_fbs) catch {};
@@ -1583,6 +1600,34 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&self.x25519_secret);
         self.x25519_public = X25519.recoverPublicKey(self.x25519_secret);
         self.negotiated_group = .x25519;
+    }
+
+    /// Send `encoded` as our quic_transport_parameters, verbatim, in place
+    /// of the ones given at init: for a transport that builds its own, such
+    /// as the Linux kernel's. Call before the first `step`.
+    pub fn setRawTransportParams(self: *Tls13Handshake, encoded: []const u8) error{TransportParameterError}!void {
+        if (encoded.len > self.tp_encoded.len) return error.TransportParameterError;
+        @memcpy(self.tp_encoded[0..encoded.len], encoded);
+        self.tp_encoded_len = encoded.len;
+        self.tp_external = true;
+    }
+
+    fn recordPeerTransportParams(self: *Tls13Handshake, tp_data: []const u8) error{TransportParameterError}!void {
+        self.peer_transport_params = transport_params.TransportParams.decode(tp_data) catch {
+            return error.TransportParameterError;
+        };
+        const sink = self.peer_tp_sink orelse return;
+        if (tp_data.len > sink.len) return error.TransportParameterError;
+        @memcpy(sink[0..tp_data.len], tp_data);
+        self.peer_tp_raw_len = tp_data.len;
+    }
+
+    /// The peer's quic_transport_parameters as sent, once parsed; needs
+    /// `peer_tp_sink`.
+    pub fn peerRawTransportParams(self: *const Tls13Handshake) ?[]const u8 {
+        const sink = self.peer_tp_sink orelse return null;
+        if (self.peer_tp_raw_len == 0) return null;
+        return sink[0..self.peer_tp_raw_len];
     }
 
     // Provide incoming crypto stream data to the handshake.
@@ -2359,9 +2404,7 @@ pub const Tls13Handshake = struct {
                 }
             } else if (etype == @backingInt(tls.ExtensionType.quic_transport_parameters)) {
                 const tp_data = ext_data[ext_pos..][0..elen];
-                self.peer_transport_params = transport_params.TransportParams.decode(tp_data) catch {
-                    return error.TransportParameterError;
-                };
+                try self.recordPeerTransportParams(tp_data);
             } else if (etype == @backingInt(tls.ExtensionType.application_layer_protocol_negotiation)) {
                 // Parse client's ALPN list and try to match with our configured ALPNs
                 if (elen >= 2) {
@@ -2466,7 +2509,9 @@ pub const Tls13Handshake = struct {
 
         // RFC 9368: Compatible Version Negotiation
         // If client sent version_information advertising v2 and we support v2, switch.
-        if (self.peer_transport_params) |peer_tp| {
+        // Not with external parameters: their owner negotiates the version.
+        const cvn_peer = if (self.tp_external) null else self.peer_transport_params;
+        if (cvn_peer) |peer_tp| {
             if (peer_tp.version_info_chosen != null and self.local_transport_params.version_info_chosen != null) {
                 // Check if client supports v2 and we do too
                 if (peer_tp.hasAvailableVersion(protocol.QUIC_V2) and
@@ -3130,9 +3175,7 @@ pub const Tls13Handshake = struct {
 
             if (etype == @backingInt(tls.ExtensionType.quic_transport_parameters)) {
                 const tp_data = ext_data[ext_pos..][0..elen];
-                self.peer_transport_params = transport_params.TransportParams.decode(tp_data) catch {
-                    return error.TransportParameterError;
-                };
+                try self.recordPeerTransportParams(tp_data);
             } else if (etype == @backingInt(tls.ExtensionType.early_data)) {
                 // Server accepted early data (0-RTT)
                 self.zero_rtt_accepted = true;

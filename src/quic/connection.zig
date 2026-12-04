@@ -1928,11 +1928,8 @@ pub const Connection = struct {
                 }
                 const peer_tp = self.peer_params orelse transport_params.TransportParams{};
 
-                // RFC 9002 §7.8: snapshot app_limited BEFORE processing ACKs,
-                // while bytes_in_flight still reflects the pre-ACK state.
-                // If checked after, bytes_in_flight is already decremented,
-                // making it appear app-limited even when the sender filled cwnd.
-                self.cc.app_limited = self.pkt_handler.bytes_in_flight < self.cc.sendWindow();
+                // Before the ACK takes its packets out of bytes_in_flight.
+                self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
 
                 defer self.ack_result.release(self.allocator);
                 try self.pkt_handler.onAckReceived(
@@ -2076,8 +2073,8 @@ pub const Connection = struct {
                 const space_idx = @backingInt(enc_level);
                 const peer_tp = self.peer_params orelse transport_params.TransportParams{};
 
-                // RFC 9002 §7.8: snapshot app_limited BEFORE processing ACKs
-                self.cc.app_limited = self.pkt_handler.bytes_in_flight < self.cc.sendWindow();
+                // Before the ACK takes its packets out of bytes_in_flight.
+                self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
 
                 defer self.ack_result.release(self.allocator);
                 try self.pkt_handler.onAckReceived(
