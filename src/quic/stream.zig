@@ -69,7 +69,10 @@ pub const FrameSorter = struct {
     /// handful of chunks rather than one per frame: adjacent chunks always
     /// sum past it, so a contiguous run of n bytes holds at most
     /// 2n / MAX_COALESCED + 1 chunks.
-    const MAX_COALESCED: usize = 64 * 1024;
+    ///
+    /// At the allocator's largest pooled size: past it every chunk is its own
+    /// mmap, faulted in and unmapped again within one read.
+    const MAX_COALESCED: usize = 32 * 1024;
 
     /// Chunk slots a drained sorter keeps; in-order delivery never needs more.
     const RETAINED_CHUNKS: usize = 64;
