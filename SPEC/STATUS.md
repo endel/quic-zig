@@ -593,6 +593,18 @@ Track at: https://datatracker.ietf.org/doc/draft-ietf-quic-multipath/
 
 ---
 
+## Linux in-kernel QUIC (`IPPROTO_QUIC`, draft-lxin-quic-socket-apis)
+
+**Status: Experimental groundwork.** The kernel runs the transport and leaves
+the TLS handshake to userspace. We have the socket ABI and a driver that runs
+our TLS 1.3 over a kernel socket; HTTP/3, WebTransport and MoQ do not run over
+one yet. Mainline has only half of the series (no socket calls), so this is
+checked against the out-of-tree module and the full series built as a kernel.
+There is a loopback benchmark against our own transport. See
+[LINUX_KERNEL_QUIC.md](LINUX_KERNEL_QUIC.md).
+
+---
+
 ## Platforms
 
 Every call into the OS goes through [`src/sys.zig`](../src/sys.zig); Windows
