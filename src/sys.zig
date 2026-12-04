@@ -271,6 +271,46 @@ pub fn connect(sock: socket_t, addr: *const sockaddr, len: socklen_t) bool {
     return c.connect(sock, addr, len) == 0 or posix.errno(@as(isize, -1)) == .INPROGRESS;
 }
 
+/// Dissolves a UDP socket's `connect`: it sends to and hears any address
+/// again, from the port it had. macOS reports EAFNOSUPPORT and does it all
+/// the same; Linux gives back a port it chose itself, so it is bound again.
+pub fn disconnect(sock: socket_t) void {
+    if (is_windows) return;
+    var was: sockaddr.storage = undefined;
+    var was_len: socklen_t = @sizeOf(sockaddr.storage);
+    const known = c.getsockname(sock, @ptrCast(&was), &was_len) == 0;
+
+    var unspec: sockaddr = std.mem.zeroes(sockaddr);
+    unspec.family = posix.AF.UNSPEC;
+    _ = c.connect(sock, &unspec, @sizeOf(sockaddr));
+    if (!known) return;
+
+    var now: sockaddr.storage = undefined;
+    var now_len: socklen_t = @sizeOf(sockaddr.storage);
+    if (c.getsockname(sock, @ptrCast(&now), &now_len) != 0) return;
+    switch (was.family) {
+        posix.AF.INET => {
+            const kept: *const sockaddr.in = @ptrCast(@alignCast(&now));
+            if (kept.port != 0) return;
+            const old: *const sockaddr.in = @ptrCast(@alignCast(&was));
+            var any: sockaddr.in = std.mem.zeroes(sockaddr.in);
+            any.family = posix.AF.INET;
+            any.port = old.port;
+            _ = c.bind(sock, @ptrCast(&any), @sizeOf(sockaddr.in));
+        },
+        posix.AF.INET6 => {
+            const kept: *const sockaddr.in6 = @ptrCast(@alignCast(&now));
+            if (kept.port != 0) return;
+            const old: *const sockaddr.in6 = @ptrCast(@alignCast(&was));
+            var any: sockaddr.in6 = std.mem.zeroes(sockaddr.in6);
+            any.family = posix.AF.INET6;
+            any.port = old.port;
+            _ = c.bind(sock, @ptrCast(&any), @sizeOf(sockaddr.in6));
+        },
+        else => {},
+    }
+}
+
 pub const ConnectState = enum { pending, connected, failed };
 
 /// How a `connect` is getting on. Never blocks. A failure is reported once,

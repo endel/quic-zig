@@ -248,6 +248,38 @@ fn parseControl(control: []align(@alignOf(CmsgHdr)) const u8) Control {
     return out;
 }
 
+/// Where a read takes one datagram (no `recvmmsg`), draining a socket ends
+/// with a read that finds it empty: a system call for every request of a
+/// peer that sends one datagram and waits for the answer. After a run of
+/// drains that found a single datagram, `skip` says to stop after the first
+/// and leave any other to the loop, which reports a socket for as long as it
+/// has more; every so often it asks for a full drain again, and a drain that
+/// finds a second datagram ends the run.
+pub const LoneReads = struct {
+    streak: u8 = 0,
+    skipped: u8 = 0,
+
+    const run = 16;
+    const recheck_every = 16;
+
+    pub const applies = RecvBatch.capacity == 1;
+
+    pub fn skip(self: *LoneReads) bool {
+        if (!applies or self.streak < run) return false;
+        if (self.skipped == recheck_every - 1) {
+            self.skipped = 0;
+            return false;
+        }
+        self.skipped += 1;
+        return true;
+    }
+
+    /// A drain that ran to the empty read took `n` datagrams.
+    pub fn drained(self: *LoneReads, n: usize) void {
+        if (n == 1) self.streak +|= 1 else if (n > 1) self.streak = 0;
+    }
+};
+
 /// Datagrams taken off a socket together: up to `capacity` per `recvmmsg` on
 /// Linux, one `recvmsg` elsewhere. A slot holds the largest datagram a peer
 /// may send, so the slots are allocated.
@@ -961,4 +993,70 @@ test "SendBatch: packets on a connected socket and on the shared one, interleave
         }
         try std.testing.expectEqual(want, got);
     }
+}
+
+test "LoneReads: single-datagram drains stop the empty read, a second datagram brings it back" {
+    if (!LoneReads.applies) return error.SkipZigTest;
+    var lone: LoneReads = .{};
+    for (0..LoneReads.run) |_| {
+        try std.testing.expect(!lone.skip());
+        lone.drained(1);
+    }
+    // In the run: all skipped but the periodic full drain.
+    var full: usize = 0;
+    for (0..4 * LoneReads.recheck_every) |_| {
+        if (!lone.skip()) {
+            full += 1;
+            lone.drained(1);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), full);
+    // A full drain that finds two ends it.
+    while (lone.skip()) {}
+    lone.drained(2);
+    try std.testing.expect(!lone.skip());
+}
+
+test "a connected UDP socket hears only its peer until sys.disconnect" {
+    if (comptime is_windows) return error.SkipZigTest;
+    const any = try net.Address.parseIp4("127.0.0.1", 0);
+    // The client's socket, its server, and where the server moves it to.
+    var fds: [3]posix.socket_t = undefined;
+    var addrs: [3]posix.sockaddr.storage = undefined;
+    for (&fds, &addrs) |*fd, *addr| {
+        fd.* = try sys.udpSocket(posix.AF.INET, .{});
+        try sys.bind(fd.*, &any.any, any.getOsSockLen());
+        var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(fd.*, @ptrCast(addr), &len));
+    }
+    defer for (fds) |fd| sys.close(fd);
+    const addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    const client = fds[0];
+    try std.testing.expect(sys.connect(client, @ptrCast(&addrs[1]), addr_len));
+
+    // Loopback keeps order, so the peer's datagram coming first says the
+    // other one was dropped.
+    var buf: [16]u8 = undefined;
+    _ = try sys.sendto(fds[2], "moved", 0, @ptrCast(&addrs[0]), addr_len);
+    _ = try sys.sendto(fds[1], "peer", 0, @ptrCast(&addrs[0]), addr_len);
+    try std.testing.expectEqual(@as(usize, 4), (try recvWhenReadable(client, &buf)).bytes_read);
+
+    sys.disconnect(client);
+    _ = try sys.sendto(fds[2], "moved", 0, @ptrCast(&addrs[0]), addr_len);
+    try std.testing.expectEqual(@as(usize, 5), (try recvWhenReadable(client, &buf)).bytes_read);
+    _ = try sys.sendto(fds[1], "peer", 0, @ptrCast(&addrs[0]), addr_len);
+    try std.testing.expectEqual(@as(usize, 4), (try recvWhenReadable(client, &buf)).bytes_read);
+    // And it sends by address again, from the port it had.
+    _ = try sys.sendto(client, "hi", 0, @ptrCast(&addrs[2]), addr_len);
+    const got = try recvWhenReadable(fds[2], &buf);
+    try std.testing.expectEqual(@as(usize, 2), got.bytes_read);
+    const from: *const posix.sockaddr.in = @ptrCast(@alignCast(&got.from_addr));
+    const was: *const posix.sockaddr.in = @ptrCast(@alignCast(&addrs[0]));
+    try std.testing.expectEqual(was.port, from.port);
+}
+
+fn recvWhenReadable(fd: posix.socket_t, buf: []u8) !RecvResult {
+    var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&pfd, 1, 2000) != 1) return error.Timeout;
+    return recvmsgEcn(fd, buf);
 }

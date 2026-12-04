@@ -96,6 +96,12 @@ const MAX_RECV_DATAGRAM: usize = (transport_params.TransportParams{}).max_udp_pa
 /// test, where the OS default receive buffer holds only a few hundred.
 const max_recv_per_pass: usize = if (builtin.is_test) 64 else 1024;
 
+/// Datagrams in a pass below which the socket is not looked at again once
+/// they are answered: the loop reports it for as long as it has more, and
+/// the read that finds it empty is a system call for every request. A busy
+/// socket is read again at once, which saves the trip through the loop.
+const reread_after: usize = 8;
+
 /// Where a read takes one datagram and the loop reports a socket for as
 /// long as it has more (kqueue), a connection's own socket is read again
 /// only after a datagram this long: a request or an ACK is seldom followed
@@ -1248,6 +1254,7 @@ pub fn Server(comptime Handler: type) type {
         local_addr: posix.sockaddr.storage,
         batch: ecn_socket.SendBatch,
         recv_batch: ecn_socket.RecvBatch,
+        lone_reads: ecn_socket.LoneReads = .{},
         out_buf: [1500]u8,
         /// How long datagrams waited in the kernel before the loop read them.
         /// Only filled when the socket was stamped (a qlog run); reported and
@@ -2086,9 +2093,7 @@ pub fn Server(comptime Handler: type) type {
                 self.tickAndSend();
                 self.endPass();
 
-                // If no new packets arrived during this cycle, we're done.
-                // On the first iteration we always process (triggered by poll event).
-                if (iterations > 0 and !received) break;
+                if (received < reread_after) break;
             }
             self.endCallback();
             self.timePass(began);
@@ -2122,27 +2127,36 @@ pub fn Server(comptime Handler: type) type {
             return .disarm; // one-shot; rescheduled via rescheduleTimer
         }
 
-        fn recvAllPackets(self: *Self) bool {
+        /// How many datagrams it took.
+        fn recvAllPackets(self: *Self) usize {
             self.recv_owed = false;
-            var received = self.drainSocket(self.sockfd, self.local_addr, &self.batch);
+            var received = self.drainSocket(self.sockfd, self.local_addr, &self.batch, &self.lone_reads);
             if (self.preferred) |*p| {
-                if (self.drainSocket(p.sockfd, p.local_addr, &p.batch)) received = true;
+                received += self.drainSocket(p.sockfd, p.local_addr, &p.batch, null);
             }
             return received;
         }
 
         /// `replies` takes the answers to datagrams that get one at once.
-        fn drainSocket(self: *Self, sockfd: posix.socket_t, local_addr: posix.sockaddr.storage, replies: *ecn_socket.SendBatch) bool {
+        fn drainSocket(self: *Self, sockfd: posix.socket_t, local_addr: posix.sockaddr.storage, replies: *ecn_socket.SendBatch, lone: ?*ecn_socket.LoneReads) usize {
             var n: usize = 0;
+            const one = if (lone) |l| l.skip() else false;
+            var emptied = false;
             while (n < max_recv_per_pass) {
-                const got = self.recv_batch.recv(sockfd, max_recv_per_pass - n) catch break;
+                const got = self.recv_batch.recv(sockfd, max_recv_per_pass - n) catch {
+                    emptied = true;
+                    break;
+                };
                 // One clock read a batch: each of its datagrams had arrived by then.
                 self.conn_mgr.recv_time = sys.nanoTimestamp();
                 for (self.recv_batch.results[0..got], 0..) |*recv_result, i| {
                     self.dispatchDatagram(self.recv_batch.datagram(i), recv_result, local_addr, replies);
                 }
                 n += got;
+                // A short batch emptied it.
+                if (one or (ecn_socket.RecvBatch.capacity > 1 and got < ecn_socket.RecvBatch.capacity)) break;
             }
+            if (emptied) if (lone) |l| l.drained(n);
             self.conn_mgr.recv_time = null;
             // The rest on the next pass, without waiting for another edge.
             if (n == max_recv_per_pass) {
@@ -2150,7 +2164,7 @@ pub fn Server(comptime Handler: type) type {
                 self.armWake();
             }
 
-            return n > 0;
+            return n;
         }
 
         /// A connection's own socket has datagrams. Its peer's, but for the
@@ -3882,9 +3896,13 @@ pub fn Client(comptime Handler: type) type {
 
         // I/O
         sockfd: posix.socket_t,
+        /// `sockfd` is connected to `remote_addr`, and marks what it sends `sock_ecn`.
+        connected: bool,
+        sock_ecn: u2 = 0,
         local_addr: posix.sockaddr.storage,
         batch: ecn_socket.SendBatch,
-        recv_buf: [MAX_RECV_DATAGRAM]u8,
+        recv_batch: ecn_socket.RecvBatch,
+        lone_reads: ecn_socket.LoneReads = .{},
 
         /// Shared by every H3Connection on this loop — one 16 KB buffer for
         /// the whole server rather than one per connection. Safe because a
@@ -4018,6 +4036,13 @@ pub fn Client(comptime Handler: type) type {
             errdefer sys.close(sockfd);
             ecn_socket.enableEcnRecv(sockfd) catch {};
             ecn_socket.setDontFragment(sockfd);
+            // One peer, so the kernel can keep the route and the address
+            // instead of working both out for every datagram.
+            const connected = builtin.os.tag != .windows and
+                sys.connect(sockfd, @ptrCast(&remote_addr), connection.sockaddrLen(&remote_addr));
+
+            var recv_batch = try ecn_socket.RecvBatch.init(alloc, MAX_RECV_DATAGRAM);
+            errdefer recv_batch.deinit(alloc);
 
             // Init libxev
             const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
@@ -4045,9 +4070,10 @@ pub fn Client(comptime Handler: type) type {
                 .cancel_completions = .{ .{}, .{}, .{} },
                 .shutdown = shutdown,
                 .sockfd = sockfd,
+                .connected = connected,
                 .local_addr = connection.sockaddrToStorage(&local_addr.any),
                 .batch = ecn_socket.SendBatch.init(sockfd),
-                .recv_buf = undefined,
+                .recv_batch = recv_batch,
                 .qpack_scratch = undefined,
                 .qpack_headers = undefined,
                 .conn = conn_ptr,
@@ -4088,6 +4114,7 @@ pub fn Client(comptime Handler: type) type {
                 self.shutdown.deinit();
             }
             sys.close(self.sockfd);
+            self.recv_batch.deinit(self.allocator);
             self.conn.deinit();
             self.allocator.destroy(self.conn);
         }
@@ -4100,7 +4127,7 @@ pub fn Client(comptime Handler: type) type {
         pub fn start(self: *Self) void {
             const loop = self.eventLoop();
             self.file.poll(loop, &self.poll_completion, .read, Self, self, onReadable);
-            self.timer.run(loop, &self.timer_completion, 1, Self, self, onTimer);
+            self.timer.run(loop, &self.timer_completion, 0, Self, self, onTimer); // the first pass sends the Initial
             if (self.shared_loop == null) self.shutdown.wakeup.wait(loop, &self.shutdown.completion, Self, self, onShutdownPosted);
             self.timer_armed = true;
             self.started = true;
@@ -4228,12 +4255,7 @@ pub fn Client(comptime Handler: type) type {
             while (send_count < 1000) : (send_count += 1) {
                 const bytes_written = conn.send(self.batch.reserve()) catch break;
                 if (bytes_written == 0) break;
-                self.batch.commit(
-                    bytes_written,
-                    @ptrCast(send_addr),
-                    connection.sockaddrLen(send_addr),
-                    conn.getEcnMark(),
-                );
+                self.commitPacket(bytes_written, send_addr);
             }
             self.batch.flush();
             self.rescheduleTimer();
@@ -4297,7 +4319,7 @@ pub fn Client(comptime Handler: type) type {
                 self.processConnection();
                 self.tickAndSend();
 
-                if (iterations > 0 and !received) break;
+                if (received < reread_after) break;
             }
             self.in_callback = false;
 
@@ -4324,36 +4346,40 @@ pub fn Client(comptime Handler: type) type {
             return .disarm;
         }
 
-        fn recvAllPackets(self: *Self) bool {
-            var received = false;
+        /// How many datagrams it took.
+        fn recvAllPackets(self: *Self) usize {
             var n: usize = 0;
-            while (n < max_recv_per_pass) : (n += 1) {
-                const recv_result = ecn_socket.recvmsgEcn(self.sockfd, &self.recv_buf) catch |err| {
-                    if (err == error.WouldBlock) break;
+            const one = self.lone_reads.skip();
+            var emptied = false;
+            while (n < max_recv_per_pass) {
+                const got = self.recv_batch.recv(self.sockfd, max_recv_per_pass - n) catch {
+                    emptied = true;
                     break;
                 };
-                received = true;
-                if (recv_result.truncated) {
-                    std.log.warn("datagram truncated at {d} bytes — raise MAX_RECV_DATAGRAM", .{recv_result.bytes_read});
+                for (self.recv_batch.results[0..got], 0..) |*recv_result, i| {
+                    if (recv_result.truncated) {
+                        std.log.warn("datagram truncated at {d} bytes — raise MAX_RECV_DATAGRAM", .{recv_result.bytes_read});
+                    }
+
+                    // remote_addr stays the configured server's: before the
+                    // handshake nothing received is authenticated, and after it
+                    // the connection's own path (migration, preferred_address)
+                    // is where we send.
+                    self.conn.handleDatagram(self.recv_batch.datagram(i), .{
+                        .to = self.local_addr,
+                        .from = recv_result.from_addr,
+                        .ecn = recv_result.ecn,
+                        .datagram_size = recv_result.bytes_read,
+                    });
                 }
-
-                // remote_addr stays the configured server's: before the
-                // handshake nothing received is authenticated, and after it
-                // the connection's own path (migration, preferred_address)
-                // is where we send.
-                self.conn.handleDatagram(self.recv_buf[0..recv_result.bytes_read], .{
-                    .to = self.local_addr,
-                    .from = recv_result.from_addr,
-                    .ecn = recv_result.ecn,
-                    .datagram_size = recv_result.bytes_read,
-                });
-
-                // Don't send here — tickAndSend will coalesce ACKs with
-                // stream data into a single QUIC packet, reducing round-trips.
+                n += got;
+                // A short batch emptied it.
+                if (one or (ecn_socket.RecvBatch.capacity > 1 and got < ecn_socket.RecvBatch.capacity)) break;
             }
+            if (emptied) self.lone_reads.drained(n);
             if (n == max_recv_per_pass) self.armWake();
-            // No flush — tickAndSend handles it
-            return received;
+            // No send here: tickAndSend coalesces the ACKs with stream data.
+            return n;
         }
 
         fn processConnection(self: *Self) void {
@@ -4702,14 +4728,31 @@ pub fn Client(comptime Handler: type) type {
                 if (send_count % packets_per_clock_read == 0 or self.batch.count == 0) now_ns = sys.nanoTimestamp();
                 const bytes_written = conn.sendAt(buf, now_ns) catch break;
                 if (bytes_written == 0) break;
-                self.batch.commit(
-                    bytes_written,
-                    @ptrCast(send_addr),
-                    connection.sockaddrLen(send_addr),
-                    conn.getEcnMark(),
-                );
+                self.commitPacket(bytes_written, send_addr);
             }
             self.batch.flush();
+        }
+
+        /// The packet just written into the batch's slot, on its way to `to`.
+        fn commitPacket(self: *Self, len: usize, to: *const posix.sockaddr.storage) void {
+            const ecn = self.conn.getEcnMark();
+            if (self.connected) {
+                if (connection.sockaddrEql(to, &self.remote_addr)) {
+                    if (self.sock_ecn != ecn) {
+                        // The mark is the socket's: what is queued leaves with the old one.
+                        self.batch.flushReserved(len);
+                        ecn_socket.setEcnMark(self.sockfd, ecn) catch {};
+                        self.sock_ecn = ecn;
+                    }
+                    return self.batch.commitOn(self.sockfd, len, ecn);
+                }
+                // The server moved us (preferred_address): its new address
+                // has to be heard too.
+                self.batch.flushReserved(len);
+                sys.disconnect(self.sockfd);
+                self.connected = false;
+            }
+            self.batch.commit(len, @ptrCast(to), connection.sockaddrLen(to), ecn);
         }
 
         fn rescheduleTimer(self: *Self) void {
@@ -8786,7 +8829,7 @@ test "e2e: a flood of datagrams can't keep a server reading" {
             return !f(srv);
         }
     };
-    try testing.expect(server.recvAllPackets());
+    try testing.expect(server.recvAllPackets() > 0);
     try testing.expect(Waiting.f(&server));
     // The rest is read on a pass of its own, with nothing new arriving.
     try testing.expect(server.wake_armed);
