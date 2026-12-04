@@ -4212,19 +4212,23 @@ pub const Connection = struct {
                 // ack-eliciting packet in the packet number space..."
                 // Always push a PING so the second probe (pto_probe_pending=2)
                 // has content even after the first probe consumed crypto data.
-                // For has_data=false, only push if there's stream data in flight
+                // For has_data=false, only push if stream data or control frames are in flight
                 // (to allow idle timeout when all data is delivered).
                 if (has_data) {
                     // PING for second probe (first probe has crypto/stream data)
                     self.pending_frames.push(.{ .ping = {} });
                     self.idle_pto_count = 0;
                 } else {
-                    var has_stream_in_flight = false;
+                    // Control frames count as much as stream data: a lost
+                    // MAX_STREAM_DATA with nothing behind it is only ever
+                    // declared lost by a probe's ACK, and the peer blocked on
+                    // it sends nothing that would prompt one.
+                    var has_frames_in_flight = false;
                     const app_tracker2 = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
                     var pkt_it2 = app_tracker2.sent_packets.iterator();
                     while (pkt_it2.next()) |pkt| {
-                        if (pkt.in_flight and pkt.getStreamFrames().len > 0) {
-                            has_stream_in_flight = true;
+                        if (pkt.in_flight and (pkt.getStreamFrames().len > 0 or pkt.control_frame_count > 0)) {
+                            has_frames_in_flight = true;
                             break;
                         }
                     }
@@ -4240,7 +4244,7 @@ pub const Connection = struct {
                         sp != .application
                     else
                         false;
-                    if (in_handshake_space or has_stream_in_flight) {
+                    if (in_handshake_space or has_frames_in_flight) {
                         self.pending_frames.push(.{ .ping = {} });
                     }
                     self.idle_pto_count += 1;
@@ -7670,6 +7674,36 @@ test "a handshake-space PTO with nothing to resend still probes" {
     const f = conn.pending_frames.pop();
     try std.testing.expect(f != null);
     try std.testing.expect(f.? == .ping);
+}
+
+test "an application PTO with only a control frame in flight still probes" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+
+    const now: i64 = @intCast(sys.nanoTimestamp());
+    conn.state = .connected;
+    conn.handshake_confirmed = true;
+    conn.last_packet_received_time = now;
+    conn.last_packet_sent_time = now;
+
+    // Credit a blocked peer is waiting for went out long ago and was lost.
+    // Nothing else is in flight, so only a probe's ACK can declare it lost.
+    var pkt: ack_handler.SentPacket = .{
+        .pn = conn.pkt_handler.nextPacketNumber(.application),
+        .time_sent = now - 10 * std.time.ns_per_s,
+        .size = 40,
+        .ack_eliciting = true,
+        .in_flight = true,
+        .enc_level = .application,
+    };
+    pkt.control_frames[0] = .{ .max_stream_data = 0 };
+    pkt.control_frame_count = 1;
+    try conn.pkt_handler.onPacketSent(pkt);
+
+    try conn.onTimeout();
+    var pinged = false;
+    while (conn.pending_frames.pop()) |f| pinged = pinged or f == .ping;
+    try std.testing.expect(pinged);
 }
 
 test "an ACK for a packet number never sent is a PROTOCOL_VIOLATION" {
