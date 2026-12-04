@@ -266,6 +266,14 @@ const LinkWriter = struct {
     }
 };
 
+const PendingDone = struct {
+    status: u64,
+    stream_count: u64,
+    by_ns: i128,
+    reason_buf: [64]u8 = undefined,
+    reason_len: usize = 0,
+};
+
 const Track = struct {
     namespace_buf: [256]u8 = undefined,
     namespace_len: usize = 0,
@@ -303,6 +311,12 @@ const Track = struct {
     /// The stream feeding `live`. A newer group's stream takes it over; the
     /// one it displaces goes uncached rather than mixed into the newer one.
     live_owner: ?struct { ci: usize, sid: u64 } = null,
+    /// The publisher's PUBLISH_DONE, while data streams it counts are still
+    /// on their way (`publicationDone`).
+    done: ?PendingDone = null,
+    /// This publication's data streams that have closed, FIN or reset: what
+    /// PUBLISH_DONE's Stream Count is compared with.
+    streams_closed: u64 = 0,
 
     fn ownsLive(self: *const Track, ci: usize, sid: u64) bool {
         const o = self.live_owner orelse return false;
@@ -353,6 +367,8 @@ const Track = struct {
         self.next_cache_idx = 0;
         self.live.deinit(alloc);
         self.live_owner = null;
+        self.done = null;
+        self.streams_closed = 0;
     }
 
     fn deinit(self: *Track, alloc: std.mem.Allocator) void {
@@ -909,8 +925,12 @@ const RelayHandler = struct {
             if (t.publisher_idx == ci) {
                 // §10.11: a subscription state is not destroyed until its
                 // publisher says so. The publisher is gone and cannot, so the
-                // relay says it on its behalf.
-                self.endPublication(t, moq_codes.DONE_TRACK_ENDED, "publisher gone");
+                // relay says it on its behalf, or what it had said already.
+                if (t.done != null) {
+                    self.endPending(t);
+                } else {
+                    self.endPublication(t, moq_codes.DONE_TRACK_ENDED, "publisher gone");
+                }
             }
             var si: usize = 0;
             while (si < t.sub_count) {
@@ -2133,6 +2153,12 @@ const RelayHandler = struct {
         const now = sys.nanoTimestamp();
         self.expireHeld(now);
         self.checkDeadlines(now);
+        for (self.tracks[0..self.track_count]) |*t| {
+            const p = t.done orelse continue;
+            if (!t.active or now < p.by_ns) continue;
+            std.debug.print("[relay] PUBLISH_DONE: {d} of {d} streams closed in time\n", .{ t.streams_closed, p.stream_count });
+            self.endPending(t);
+        }
         for (&self.pending) |*p| {
             if (!p.active or now < p.deadline_ns) continue;
             p.active = false;
@@ -2297,10 +2323,13 @@ const RelayHandler = struct {
             l.reset(out, code);
         }
         fs.out_count = 0;
-        if (self.fwdTrack(fs)) |t| if (t.ownsLive(ci, stream_id)) {
-            t.live.reset();
-            t.live_owner = null;
-        };
+        if (self.fwdTrack(fs)) |t| {
+            if (t.ownsLive(ci, stream_id)) {
+                t.live.reset();
+                t.live_owner = null;
+            }
+            self.streamClosed(t);
+        }
     }
 
     /// The track a data stream feeds, while it still carries the publication
@@ -2325,6 +2354,8 @@ const RelayHandler = struct {
             // Its PUBLISH, or the publisher's answer to our SUBSCRIBE: the
             // publication is over for everyone it served.
             if (t.pub_stream_id == stream_id and (t.publisher_idx == ci or t.upstream_idx == ci)) {
+                // After PUBLISH_DONE, closing its stream changes nothing.
+                if (t.done != null) continue;
                 if (t.upstream_pending) {
                     self.failWaitingSubs(t, moq_codes.ERR_INTERNAL_ERROR, "publisher gone");
                 } else {
@@ -2862,8 +2893,39 @@ const RelayHandler = struct {
         for (self.tracks[0..self.track_count]) |*t| {
             if (!t.active or t.publisher_idx != ci) continue;
             if (t.pub_stream_id != stream_id) continue;
-            self.endPublication(t, done.status_code, done.reason);
+            self.publicationDone(t, done);
         }
+    }
+
+    /// §9.9: the publication ends once the data streams PUBLISH_DONE counts
+    /// have closed. Some may still be on their way: PUBLISH_DONE can
+    /// overtake them, and the event loop reads request streams first. They
+    /// get as long as a stream waiting for its alias.
+    fn publicationDone(self: *RelayHandler, t: *Track, done: moq_msg.PublishDone) void {
+        if (t.streams_closed >= done.stream_count) return self.endPublication(t, done.status_code, done.reason);
+        var p: PendingDone = .{
+            .status = done.status_code,
+            .stream_count = done.stream_count,
+            .by_ns = sys.nanoTimestamp() + HELD_STREAM_MS * std.time.ns_per_ms,
+        };
+        p.reason_len = @min(done.reason.len, p.reason_buf.len);
+        @memcpy(p.reason_buf[0..p.reason_len], done.reason[0..p.reason_len]);
+        t.done = p;
+        std.debug.print("[relay] PUBLISH_DONE waits: {d} of {d} streams closed\n", .{ t.streams_closed, done.stream_count });
+    }
+
+    /// One of `t`'s data streams has closed, perhaps the last one its
+    /// PUBLISH_DONE was waiting for.
+    fn streamClosed(self: *RelayHandler, t: *Track) void {
+        t.streams_closed += 1;
+        if (t.done) |p| if (t.streams_closed >= p.stream_count) self.endPending(t);
+    }
+
+    /// Ends the publication as its PUBLISH_DONE said, whatever came of the
+    /// streams it counted.
+    fn endPending(self: *RelayHandler, t: *Track) void {
+        const p = t.done.?; // a copy: endPublication clears `t.done`
+        self.endPublication(t, p.status, p.reason_buf[0..p.reason_len]);
     }
 
     /// Sends PUBLISH_DONE to every subscriber of `t`, then forgets both them
@@ -3040,6 +3102,7 @@ const RelayHandler = struct {
                 }
                 t.live_owner = null;
             };
+            if (self.fwdTrack(fs)) |t| self.streamClosed(t);
         }
 
         // Compact the buffer: once we've forwarded bytes, we can drop them.
@@ -3312,6 +3375,83 @@ test "a publisher's reset reaches its subscribers" {
     try std.testing.expect(tr.conns[1].streams.getStream(4).?.send.fin_queued);
 }
 
+/// The PUBLISH_DONE client 1 got on its SUBSCRIBE stream, if any yet.
+fn sentPublishDone(tr: *TestRelay) !?moq_msg.PublishDone {
+    const st = tr.conns[1].streams.getStream(4) orelse return null;
+    if (st.send.write_buffer.items.len == 0) return null;
+    const parsed = try moq_msg.parseEnvelope(st.send.write_buffer.items);
+    try std.testing.expectEqual(moq_codes.MSG_PUBLISH_DONE, parsed.env.type);
+    return try moq_msg.decodePublishDone(parsed.env.payload);
+}
+
+test "a PUBLISH_DONE that overtakes its data waits for the streams it counts" {
+    // §9.9's Stream Count exists because PUBLISH_DONE can arrive before the
+    // data it counts, and the event loop reads request streams before data
+    // streams. Ending at once lost aiomoqt's only object one night in seven.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    var publisher = tr.session(0);
+
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "bye" });
+    tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], true);
+    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr));
+
+    try tr.openGroup(2);
+    tr.r.onStreamData(&publisher, 2, "", true);
+    const out = tr.conns[1].streams.send_streams.get(3) orelse return error.GroupDropped;
+    try std.testing.expect(std.mem.endsWith(u8, out.write_buffer.items, "object"));
+    try std.testing.expect(out.fin_queued);
+
+    const done = (try sentPublishDone(&tr)) orelse return error.NoPublishDone;
+    try std.testing.expectEqual(@as(u64, 1), done.stream_count);
+    try std.testing.expectEqualStrings("bye", done.reason);
+    try std.testing.expect(tr.conns[1].streams.getStream(4).?.send.fin_queued);
+}
+
+test "a PUBLISH_DONE whose streams never come ends when the wait does" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    var publisher = tr.session(0);
+
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 2, .reason = "" });
+    tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], false);
+    try tr.openGroup(2);
+    tr.r.onStreamData(&publisher, 2, "", true);
+    // Cancelling the PUBLISH it has already ended cuts nothing short.
+    tr.r.onStreamReset(&publisher, 0, 0, 0);
+    tr.r.onPollComplete(&publisher);
+    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr));
+
+    tr.r.tracks[0].done.?.by_ns -= HELD_STREAM_MS * std.time.ns_per_ms + 1;
+    tr.r.onPollComplete(&publisher);
+    const done = (try sentPublishDone(&tr)) orelse return error.NoPublishDone;
+    try std.testing.expectEqual(moq_codes.DONE_TRACK_ENDED, done.status_code);
+    try std.testing.expectEqual(@as(u64, 1), done.stream_count);
+}
+
+test "a publisher that leaves mid-wait ends its publication as it said" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    var publisher = tr.session(0);
+
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_SUBSCRIPTION_ENDED, .stream_count = 1, .reason = "over" });
+    tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], false);
+    tr.r.onConnectionClosed(&publisher);
+    const done = (try sentPublishDone(&tr)) orelse return error.NoPublishDone;
+    try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
+    try std.testing.expectEqualStrings("over", done.reason);
+    try std.testing.expectEqual(@as(u64, 0), done.stream_count);
+}
+
 test "an upstream subscription gives its stream slot back when it ends" {
     // Refused, done or finished, the relay's SUBSCRIBE to a namespace's
     // publisher kept its slot, and 64 of them used the publisher up.
@@ -3390,6 +3530,9 @@ test "a group outliving its track caches nothing into the track that took the sl
     var fbs = io_compat.fixedBufferStream(&buf);
     try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "" });
     r.onStreamData(&publisher, 0, buf[0..fbs.seek], false);
+    // The stream it counts isn't closed in time.
+    r.tracks[0].done.?.by_ns -= HELD_STREAM_MS * std.time.ns_per_ms + 1;
+    r.onPollComplete(&publisher);
     try std.testing.expectEqual(@as(?usize, 0), r.allocTrack("other", "track"));
 
     r.onStreamData(&publisher, 2, "late bytes", true);

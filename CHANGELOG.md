@@ -153,6 +153,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   session. The new `Session.refuseRequest` answers a peer's request with
   REQUEST_ERROR and frees its slot; `moq-test-client` uses it on the
   announcements a moq-net relay sends for every live broadcast.
+- The MoQ relay no longer loses a publication's last objects when its
+  PUBLISH_DONE arrives before them: it waits, up to 2 s, for the data
+  streams PUBLISH_DONE counts before ending the subscriptions. Subscribers
+  were told `streams=0` and missed the objects.
 
 - `xev_backend.PortWatch` no longer reorders a tick's completions: it took
   the first packet off the port and posted it back, behind any that came
