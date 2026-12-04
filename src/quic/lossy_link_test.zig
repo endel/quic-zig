@@ -318,20 +318,14 @@ test "lossy link: an upload survives periodic loss bursts in both directions" {
     try testing.expect(r.finished);
 }
 
-test "lossy link: with netcode's ACK settings, an upload over a 50 ms RTT takes no longer than today" {
-    // About 510 ms, as with the default settings.
-    const r = try runBulkWith(.{ .max_ack_delay = 60, .ack_bytes_threshold = 2000 }, 4 << 20, .none, .none, 25 * ms, 60 * std.time.ns_per_s);
-    try testing.expect(r.finished);
-    try testing.expect(r.elapsed_ns < 600 * ms);
-}
-
-test "lossy link: a paced upload's window doubles each round trip of slow start" {
-    // 4 MiB over a 50 ms RTT: about 510 ms. Counting the wait for the pacer
-    // as having nothing to send grew the window by one burst a round trip
-    // instead, and took 870-1060 ms.
-    const r = try runBulk(4 << 20, .none, .none, 25 * ms, 60 * std.time.ns_per_s);
-    try testing.expect(r.finished);
-    try testing.expect(r.elapsed_ns < 600 * ms);
+test "lossy link: a paced upload's window doubles each round trip of slow start, with netcode's ACK settings too" {
+    // 4 MiB over a 50 ms RTT: about 510 ms, and ~900 if waiting on the
+    // pacer counts as application-limited.
+    for ([_]connection.ConnectionConfig{ .{}, .{ .max_ack_delay = 60, .ack_bytes_threshold = 2000 } }) |config| {
+        const r = try runBulkWith(config, 4 << 20, .none, .none, 25 * ms, 60 * std.time.ns_per_s);
+        try testing.expect(r.finished);
+        try testing.expect(r.elapsed_ns < 600 * ms);
+    }
 }
 
 test "lossy link: with a byte threshold, a full-size upload still draws an ACK every two packets" {

@@ -235,6 +235,16 @@ pub const Cubic = struct {
         return self.congestion_window < self.ssthresh;
     }
 
+    /// RFC 9002 7.8: whether `bytes_in_flight` leaves the window underused,
+    /// so an ACK must not grow it. A sender waiting on its pacer is not
+    /// underusing it: the window counts as in use within three packets of
+    /// full, or past half in slow start (the rule Chromium and quic-go apply).
+    pub fn windowUnderused(self: *const Cubic, bytes_in_flight: u64) bool {
+        const window = self.congestion_window;
+        if (self.inSlowStart() and bytes_in_flight > window / 2) return false;
+        return window -| bytes_in_flight > 3 * self.max_datagram_size;
+    }
+
     pub fn inCongestionRecovery(self: *const Cubic, sent_time: i64) bool {
         if (self.congestion_recovery_start_time) |start| {
             return sent_time <= start;
@@ -627,6 +637,22 @@ test "Cubic: initial state" {
         INITIAL_WINDOW_PACKETS * DEFAULT_MAX_DATAGRAM_SIZE,
         cc.congestion_window,
     );
+}
+
+test "Cubic: a window counts as in use within three packets of full, or past half in slow start" {
+    var cc = Cubic.init();
+    const window = cc.congestion_window;
+    const mds = cc.max_datagram_size;
+
+    try testing.expect(cc.inSlowStart());
+    try testing.expect(cc.windowUnderused(window / 2));
+    try testing.expect(!cc.windowUnderused(window / 2 + 1));
+
+    cc.ssthresh = window; // congestion avoidance
+    try testing.expect(cc.windowUnderused(window / 2 + 1));
+    try testing.expect(cc.windowUnderused(window - 3 * mds - 1));
+    try testing.expect(!cc.windowUnderused(window - 3 * mds));
+    try testing.expect(!cc.windowUnderused(window + mds));
 }
 
 test "Cubic: slow start growth" {

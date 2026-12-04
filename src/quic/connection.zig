@@ -1193,17 +1193,6 @@ pub const Connection = struct {
         return conn;
     }
 
-    /// RFC 9002 7.8: whether the congestion window is underused, so an ACK
-    /// must not grow it. A sender waiting on its pacer is not: the window
-    /// counts as in use within a burst of full, or past half in slow start
-    /// (the rule Chromium and quic-go apply).
-    fn windowUnderused(self: *const Connection) bool {
-        const window = self.cc.sendWindow();
-        const in_flight = self.pkt_handler.bytes_in_flight;
-        if (self.cc.inSlowStart() and in_flight > window / 2) return false;
-        return window -| in_flight > 3 * self.cc.max_datagram_size;
-    }
-
     /// Holds 1-RTT ACKs to the max_ack_delay the transport parameters
     /// advertise, with `config`'s byte threshold.
     fn applyAckConfig(self: *Connection, config: ConnectionConfig) void {
@@ -1940,7 +1929,7 @@ pub const Connection = struct {
                 const peer_tp = self.peer_params orelse transport_params.TransportParams{};
 
                 // Before the ACK takes its packets out of bytes_in_flight.
-                self.cc.app_limited = self.windowUnderused();
+                self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
 
                 defer self.ack_result.release(self.allocator);
                 try self.pkt_handler.onAckReceived(
@@ -2085,7 +2074,7 @@ pub const Connection = struct {
                 const peer_tp = self.peer_params orelse transport_params.TransportParams{};
 
                 // Before the ACK takes its packets out of bytes_in_flight.
-                self.cc.app_limited = self.windowUnderused();
+                self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
 
                 defer self.ack_result.release(self.allocator);
                 try self.pkt_handler.onAckReceived(

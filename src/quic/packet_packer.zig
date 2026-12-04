@@ -214,8 +214,9 @@ pub const PacketPacker = struct {
         datagram_queue: ?*conn_mod.DatagramQueue,
         ack_only: bool,
     ) !usize {
-        // The path's size bounds the datagram, not each packet in it. The
-        // tag is what packSinglePacket holds back from its buffer.
+        // The path's size bounds the datagram, not each packet in it.
+        // packSinglePacket fills frames to its buffer less a tag, so this
+        // leaves each packet max_packet_size - offset.
         const dgram = out_buf[0..@min(out_buf.len, self.max_packet_size + AEAD_TAG_LEN)];
         var offset: usize = 0;
 
@@ -1224,33 +1225,23 @@ test "PacketPacker: coalesced Initial + Handshake" {
 }
 
 test "PacketPacker: a 1-RTT packet coalesced after a Handshake one keeps the datagram within the path's size" {
-    const scid = &[_]u8{0x01};
-    const dcid = &[_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
-    var packer = PacketPacker.init(testing.allocator, true, scid, dcid, 0x00000001);
-
-    var pkt_handler = ack_handler.PacketHandler.init(testing.allocator);
-    defer pkt_handler.deinit();
-    var crypto_mgr = crypto_stream.CryptoStreamManager.init(testing.allocator);
-    defer crypto_mgr.deinit();
-    var streams = stream_mod.StreamsMap.init(testing.allocator, true);
-    defer streams.deinit();
-    var pending_frames = frame_mod.PendingFrameQueue{};
+    var rig: AckRig = undefined;
+    try rig.init();
+    defer rig.deinit();
 
     // A Finished still to send, and more stream data than one packet holds.
-    try crypto_mgr.getStream(2).writeData("Handshake crypto");
-    streams.setMaxStreams(10, 10);
-    streams.setPeerInitialMaxStreamData(65536, 65536, 65536);
-    const s = try streams.openBidiStream();
+    try rig.crypto_mgr.getStream(2).writeData("Handshake crypto");
+    const s = try rig.streams.openBidiStream();
     try s.send.writeData(&@as([4000]u8, @splat(0x5a)));
 
     const keys = try testServerKeys();
     // The send path's slot is larger than the path's datagram.
     var out_buf: [1500]u8 = undefined;
-    const written = try packer.packCoalesced(&out_buf, &pkt_handler, &crypto_mgr, &streams, &pending_frames, null, null, &keys.seal, &keys.seal, 1000, null, false);
+    const written = try rig.packer.packCoalesced(&out_buf, &rig.pkt_handler, &rig.crypto_mgr, &rig.streams, &rig.pending_frames, null, null, &keys.seal, &keys.seal, 1000, null, false);
 
-    try testing.expectEqual(@as(u64, 1), pkt_handler.next_pn[1]);
-    try testing.expectEqual(@as(u64, 1), pkt_handler.next_pn[2]);
-    try testing.expect(written <= packer.max_packet_size);
+    try testing.expectEqual(@as(u64, 1), rig.pkt_handler.next_pn[1]);
+    try testing.expectEqual(@as(u64, 1), rig.pkt_handler.next_pn[2]);
+    try testing.expect(written <= rig.packer.max_packet_size);
 }
 
 test "PacketPacker: padding stays inside a buffer cut short by the amplification limit" {
