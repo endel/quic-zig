@@ -19,12 +19,19 @@
 //!
 //! A trimmed port of routez's `net/socket.zig`: no connect, sendfile or
 //! relay.
+//!
+//! On the shared ready queue (`initQueued`, `shared.zig`) there is no loop
+//! and nothing is ever in flight: the worker that has the connection calls
+//! `onReadReady` and `onWriteReady` when the queue reports them, and what a
+//! loop would arm asks for one of the two instead, once the callback that
+//! asked is done. Owners see the same events in the same order.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const xev_backend = @import("../xev_backend.zig");
 const xev = xev_backend.xev;
 const timers = @import("timers.zig");
+const queue = @import("queue.zig");
 const sys = @import("../sys.zig");
 
 /// With epoll every socket on a thread reads into one buffer, so an idle
@@ -78,6 +85,8 @@ pub fn Socket(comptime Owner: type) type {
         timers: *timers.Timers,
         alloc: std.mem.Allocator,
         owner: *Owner,
+        /// Set on the shared queue, where `loop` is none.
+        cell: ?*queue.Cell = null,
 
         read_c: xev.Completion = .{},
         write_c: xev.Completion = .{},
@@ -90,6 +99,8 @@ pub fn Socket(comptime Owner: type) type {
         writing: bool = false,
         /// Leaving this loop: nothing more is armed on it while open.
         parked: bool = false,
+        /// A write failed: the peer takes no more, whatever it still sends.
+        write_failed: bool = false,
         /// Writes only queue until `uncork`, which sends them in one go.
         corked: bool = false,
         /// `batch`: the owner's own hold, apart from its user's `cork`.
@@ -128,6 +139,14 @@ pub fn Socket(comptime Owner: type) type {
             setNoDelay(tcp.fd);
         }
 
+        /// On a shared queue, which `cell` names it to: the caller watches
+        /// the fd there, and reads nothing until the queue says to.
+        pub fn initQueued(self: *Self, owner: *Owner, cell: *queue.Cell, t: *timers.Timers, alloc: std.mem.Allocator, sock: std.posix.socket_t) void {
+            self.* = .{ .tcp = xev.TCP.initFd(sock), .loop = undefined, .timers = t, .alloc = alloc, .owner = owner, .cell = cell };
+            setNoSigpipe(sock);
+            setNoDelay(sock);
+        }
+
         pub fn fd(self: *const Self) std.posix.socket_t {
             return self.tcp.fd;
         }
@@ -139,6 +158,12 @@ pub fn Socket(comptime Owner: type) type {
         pub fn startReading(self: *Self) void {
             if (self.reading or self.read_paused or self.held()) return;
             if (self.state == .closing or self.state == .closed) return;
+            if (self.cell) |cell| {
+                // The queue told of the input once, perhaps while reading
+                // was held: look now.
+                _ = cell.pending.fetchOr(queue.want.read, .seq_cst);
+                return;
+            }
             self.reading = true;
             if (comptime polls_for_reads) {
                 self.tcp.poll(self.loop, &self.read_c, .read, Self, self, onReadable);
@@ -182,6 +207,23 @@ pub fn Socket(comptime Owner: type) type {
             };
             if (n == 0) return self.readEnded();
             return self.afterRead(buf[0..n]);
+        }
+
+        /// The queue's: input came, or the peer's end. `buf` is the
+        /// worker's, as an epoll thread's is.
+        pub fn onReadReady(self: *Self, buf: []u8) void {
+            if (self.state == .closing or self.state == .closed or self.readHeld()) return;
+            const n = sys.recvfrom(self.tcp.fd, buf, 0, null, null) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => 0,
+            };
+            if (n == 0) {
+                _ = self.readEnded();
+                return;
+            }
+            _ = self.afterRead(buf[0..n]);
+            // A full buffer may have left more, which no event will tell of.
+            if (n == buf.len) self.startReading();
         }
 
         /// EOF, or the read failed.
@@ -239,11 +281,21 @@ pub fn Socket(comptime Owner: type) type {
                 }
                 // An error (not EAGAIN) resurfaces on the queued write below.
             }
-            self.pending.appendSlice(self.alloc, data) catch {
-                self.abort();
-                return;
-            };
+            self.enqueue(data) catch return self.abort();
             self.kickWrite();
+        }
+
+        fn enqueue(self: *Self, data: []const u8) !void {
+            // The drained buffer's room, not a second one as large: the
+            // two trade places at each send, so both would grow to it.
+            if (!self.writing and self.pending.items.len == 0 and self.active_off >= self.active.items.len and
+                self.active.capacity > self.pending.capacity)
+            {
+                self.active.clearRetainingCapacity();
+                self.active_off = 0;
+                std.mem.swap(std.ArrayList(u8), &self.active, &self.pending);
+            }
+            try self.pending.appendSlice(self.alloc, data);
         }
 
         /// `write` for several pieces: one `sendmsg` when the kernel takes
@@ -262,10 +314,7 @@ pub fn Socket(comptime Owner: type) type {
                     sent -= part.len;
                     continue;
                 }
-                self.pending.appendSlice(self.alloc, part[sent..]) catch {
-                    self.abort();
-                    return;
-                };
+                self.enqueue(part[sent..]) catch return self.abort();
                 sent = 0;
                 queued = true;
             }
@@ -358,23 +407,42 @@ pub fn Socket(comptime Owner: type) type {
                 std.mem.swap(std.ArrayList(u8), &self.active, &self.pending);
             }
             self.writing = true;
+            if (self.cell) |cell| {
+                // Sent once this callback is done, as a completion would be.
+                _ = cell.pending.fetchOr(queue.want.write, .seq_cst);
+                return;
+            }
             self.tcp.write(self.loop, &self.write_c, .{ .slice = self.active.items[self.active_off..] }, Self, self, onWrite);
         }
 
         fn onWrite(ud: ?*Self, _: *xev.Loop, _: *xev.Completion, _: xev.TCP, _: xev.WriteBuffer, r: xev.WriteError!usize) xev.CallbackAction {
-            const self = ud.?;
+            ud.?.wrote(r);
+            return .disarm;
+        }
+
+        /// The queue's: a write is owed, or the socket takes output again.
+        pub fn onWriteReady(self: *Self) void {
+            if (!self.writing) return;
+            const rc = sys.send(self.tcp.fd, self.active.items[self.active_off..], send_flags);
+            if (rc >= 0) return self.wrote(@as(usize, @intCast(rc)));
+            if (std.posix.errno(rc) != .AGAIN) return self.wrote(error.Unexpected);
+            self.cell.?.queue.armWrite(self.tcp.fd, self.cell.?) catch self.wrote(error.Unexpected);
+        }
+
+        fn wrote(self: *Self, r: anyerror!usize) void {
             self.writing = false;
             if (self.state == .closing or self.state == .closed) {
                 if (comptime polls_for_reads) self.cancelRead();
                 self.maybeFinishClose();
-                return .disarm;
+                return;
             }
             const n = r catch {
+                self.write_failed = true;
                 self.dropOutput();
                 if (self.state == .open) Owner.onSocketEof(self.owner) else self.abort();
                 self.maybeFinishClose();
                 self.maybeParked();
-                return .disarm;
+                return;
             };
             self.active_off += n;
             self.drained += n;
@@ -385,7 +453,6 @@ pub fn Socket(comptime Owner: type) type {
             self.kickWrite();
             if (self.state == .open and self.buffered() < low_water) Owner.onSocketWritable(self.owner);
             self.maybeParked();
-            return .disarm;
         }
 
         /// Arm nothing more on this loop, and have `onSocketParked` run once
@@ -418,6 +485,14 @@ pub fn Socket(comptime Owner: type) type {
             self.kickWrite();
         }
 
+        /// `rebind` for a socket parked on a shared queue, which the caller
+        /// has stopped watching it.
+        pub fn toLoop(self: *Self, loop: *xev.Loop, t: *timers.Timers) !void {
+            if (!shared_read_buf and self.own_read_buf == null) self.own_read_buf = try self.alloc.create([read_buffer_size]u8);
+            self.cell = null;
+            self.rebind(loop, t);
+        }
+
         /// Send what is queued, then close gracefully.
         pub fn closeAfterFlush(self: *Self) void {
             if (self.state != .open) return;
@@ -441,6 +516,8 @@ pub fn Socket(comptime Owner: type) type {
                 else => {},
             }
             self.state = .closing;
+            // On a queue it only waits for room: nothing is the kernel's.
+            if (self.cell != null) self.writing = false;
             self.dropOutput();
             // Wakes any in-flight read or write so it completes promptly.
             sys.shutdown(self.tcp.fd, .both);
@@ -534,6 +611,16 @@ pub fn acceptNow(listen_fd: std.posix.socket_t) ?std.posix.socket_t {
     sys.setNonBlocking(fd);
     _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     return fd;
+}
+
+/// After `acceptNow` gave nothing: whether a connection was waiting that
+/// the process or the system had no descriptor for.
+pub fn acceptRefused() bool {
+    if (comptime builtin.target.os.tag == .windows) return false;
+    return switch (std.posix.errno(-1)) {
+        .MFILE, .NFILE, .NOBUFS, .NOMEM => true,
+        else => false,
+    };
 }
 
 pub fn setNoDelay(fd: std.posix.socket_t) void {

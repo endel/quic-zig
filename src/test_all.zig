@@ -2,6 +2,7 @@
 test {
     _ = @import("quic/connection.zig");
     _ = @import("mailbox.zig");
+    _ = @import("conn_socket.zig");
     _ = @import("quic/packet.zig");
     _ = @import("quic/protocol.zig");
     _ = @import("quic/frame.zig");

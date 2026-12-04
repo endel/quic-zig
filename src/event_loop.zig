@@ -26,6 +26,7 @@ const stream_mod = @import("quic/stream.zig");
 const tls13 = @import("quic/tls13.zig");
 const ja4 = @import("tls/ja4.zig");
 const ecn_socket = @import("quic/ecn_socket.zig");
+const conn_socket = @import("conn_socket.zig");
 const h3 = @import("h3/connection.zig");
 const http = @import("http/exchange.zig");
 const Mailbox = @import("mailbox.zig").Mailbox;
@@ -94,6 +95,13 @@ const MAX_RECV_DATAGRAM: usize = (transport_params.TransportParams{}).max_udp_pa
 /// that keeps the socket full can't hold off timers and sends. Small under
 /// test, where the OS default receive buffer holds only a few hundred.
 const max_recv_per_pass: usize = if (builtin.is_test) 64 else 1024;
+
+/// Where a read takes one datagram and the loop reports a socket for as
+/// long as it has more (kqueue), a connection's own socket is read again
+/// only after a datagram this long: a request or an ACK is seldom followed
+/// at once by another, and the read that finds the socket empty is a system
+/// call for every one of them, while an upload comes in full datagrams.
+const conn_reads_on: ?usize = if (ecn_socket.RecvBatch.capacity == 1 and xev.backend == .kqueue) 1000 else null;
 
 /// A nonblocking UDP socket bound to `addr`.
 fn bindUdp(addr: net.Address, options: sys.UdpSocketOptions) !posix.socket_t {
@@ -254,7 +262,8 @@ pub const Config = struct {
     alpn: ?[]const []const u8 = null,
 
     /// Live connections past which new ones are refused with
-    /// CONNECTION_REFUSED.
+    /// CONNECTION_REFUSED. With `connected_sockets`, each holds a file
+    /// descriptor too.
     max_connections: usize = connection_manager.ConnectionManager.DEFAULT_MAX_CONNECTIONS,
 
     /// Connections still in their handshake past which a new client must
@@ -290,6 +299,29 @@ pub const Config = struct {
     /// connection; it gets a stateless reset unless `quic_lb` and
     /// `foreign_datagram` steer it back to the owner.
     reuse_port: bool = false,
+
+    /// A UDP socket for each established connection, on the server's port
+    /// and connected to the connection's peer, beside the shared one. The
+    /// kernel gives such a socket its peer's datagrams ahead of any other on
+    /// the port, so with several servers there (`reuse_port`) they arrive
+    /// at the one that has the connection, with nothing passed between
+    /// threads: what macOS, which gives a port's datagrams to the socket
+    /// bound last, needs to serve a port from every core. Binds the shared
+    /// socket under SO_REUSEPORT. Null is off, and `Pool`'s to choose.
+    ///
+    /// One file descriptor a connection, so the process's limit
+    /// (`ulimit -n`) has to cover `max_connections` and whatever else the
+    /// process opens; a connection that can't have one stays on the shared
+    /// socket, and is tried again later. Everything received is routed by
+    /// connection id as before: a new socket is given other peers' datagrams
+    /// until it is connected, and a peer whose address changes is heard on
+    /// the shared socket until its new address is validated.
+    ///
+    /// Not for Linux before 6.13 with many connections: it looks through
+    /// every socket on the port for each datagram. And there, under
+    /// `reuse_port`, a group with connected sockets in it gives most new
+    /// peers to its first socket, so deal them (`deal_new`).
+    connected_sockets: ?bool = null,
 
     /// QUIC-LB CID encoding (draft-ietf-quic-load-balancers): every CID this
     /// server issues — the handshake SCID and each NEW_CONNECTION_ID —
@@ -1254,6 +1286,13 @@ pub fn Server(comptime Handler: type) type {
         new_hook: ?NewDatagramHook,
         deal_hook: ?NewDatagramHook,
 
+        /// `Config.connected_sockets`: the connections' own sockets, each
+        /// entry's in its `io`.
+        conn_sockets: ?conn_socket.Set,
+        /// A read of the shared sockets stopped at its limit: the next pass
+        /// reads them whatever woke it.
+        recv_owed: bool = false,
+
         /// WebTransport SETTINGS advertised to every peer, and what is done
         /// with a connection its sessions are over with, from Config.
         wt_settings: struct {
@@ -1371,6 +1410,17 @@ pub fn Server(comptime Handler: type) type {
             var shutdown: Shutdown = if (config.loop == null) try Shutdown.init() else undefined;
             errdefer if (config.loop == null) shutdown.deinit();
 
+            var conn_sockets: ?conn_socket.Set = if (config.connected_sockets orelse false)
+                // Its sink's context comes with `start`.
+                try .init(alloc, .{ .ctx = undefined, .func = onConnSocket }, .{
+                    .recv_buffer_size = config.recv_buffer_size,
+                    .send_buffer_size = config.send_buffer_size,
+                    .rx_timestamps = conn_config.qlog_dir != null,
+                })
+            else
+                null;
+            errdefer if (conn_sockets) |*cs| cs.deinit();
+
             const http1_server: ?http1.Server = if (config.http1) |h1cfg|
                 try http1.Server.init(alloc, h1cfg, .{
                     .address = config.address,
@@ -1430,6 +1480,7 @@ pub fn Server(comptime Handler: type) type {
                 .foreign_hook = config.foreign_datagram,
                 .new_hook = config.new_while_draining,
                 .deal_hook = config.deal_new,
+                .conn_sockets = conn_sockets,
                 .wt_settings = .{
                     .max_sessions = config.webtransport_max_sessions,
                     .legacy = config.wt_legacy_settings,
@@ -1459,6 +1510,7 @@ pub fn Server(comptime Handler: type) type {
                 self.own_loop.deinit();
                 self.shutdown.deinit();
             }
+            if (self.conn_sockets) |*cs| cs.deinit();
             sys.close(self.sockfd);
             if (self.preferred) |p| sys.close(p.sockfd);
             self.conn_mgr.deinit();
@@ -1491,6 +1543,10 @@ pub fn Server(comptime Handler: type) type {
             const loop = self.eventLoop();
             // Here, not at init: `self` has stopped moving by now.
             if (self.deal_hook != null) self.conn_mgr.deal_new = .{ .ctx = self, .func = offerDeal };
+            if (self.conn_sockets) |*cs| {
+                cs.sink.ctx = self;
+                cs.start(loop);
+            }
             // Register socket readability watch
             self.file.poll(loop, &self.poll_completion, .read, Self, self, onReadable);
             // Register preferred socket if present
@@ -1551,6 +1607,7 @@ pub fn Server(comptime Handler: type) type {
             if (self.preferred) |*p| if (p.poll_completion.state() != .dead) return false;
             for (&self.cancel_completions) |*c| if (c.state() != .dead) return false;
             if (self.http1_server) |*h1| if (!h1.isStopped()) return false;
+            if (self.conn_sockets) |*cs| if (!cs.idle()) return false;
             if (comptime takes_heads) if (self.mailbox.watching) return false;
             return true;
         }
@@ -1589,20 +1646,15 @@ pub fn Server(comptime Handler: type) type {
                 self.examined += 1;
                 const conn = entry.conn;
                 if (conn.isClosed()) continue;
-                const batch = self.batchForConn(conn);
+                const sock = self.liveSocket(entry);
+                const batch = self.batchFor(conn, sock);
                 var send_count: usize = 0;
                 conn.beginBurst();
                 defer conn.endBurst();
                 while (send_count < 1000) : (send_count += 1) {
                     const bytes_written = conn.send(batch.reserve()) catch break;
                     if (bytes_written == 0) break;
-                    const send_addr = conn.peerAddress();
-                    batch.commit(
-                        bytes_written,
-                        @ptrCast(send_addr),
-                        connection.sockaddrLen(send_addr),
-                        conn.getEcnMark(),
-                    );
+                    commitPacket(batch, sock, conn, bytes_written);
                 }
                 // What it sent armed timers rescheduleTimer reads from the cache.
                 self.conn_mgr.setDeadline(entry, entryDeadline(entry, sys.nanoTimestamp()));
@@ -1840,6 +1892,10 @@ pub fn Server(comptime Handler: type) type {
             }
             if (self.halted) return;
             self.halted = true;
+            if (self.conn_sockets) |*cs| {
+                for (self.conn_mgr.entries.items) |entry| entry.io = null;
+                cs.halt();
+            }
             const loop = self.eventLoop();
             if (running != &self.poll_completion) {
                 cancelCompletion(loop, &self.poll_completion, &self.cancel_completions[0]);
@@ -1895,7 +1951,8 @@ pub fn Server(comptime Handler: type) type {
             self.wake_armed = false;
             _ = r catch return .disarm;
             if (self.halted) return .disarm;
-            self.service();
+            // With a socket a connection, most wake-ups find the shared ones empty.
+            self.service(self.conn_sockets == null or self.recv_owed);
             return .disarm;
         }
 
@@ -1919,6 +1976,7 @@ pub fn Server(comptime Handler: type) type {
                     conn.state == .closing or conn.state == .draining) continue;
                 // Its requests' streams stay on this server: they end here.
                 self.dropStreams(entry.id);
+                self.dropSocket(entry); // on this loop: its next server opens its own
                 mgr.detach(entry, h.to);
                 if (comptime @hasDecl(Handler, "onHandover")) self.handler.onHandover(.{ .entry = entry, .moved = mgr.moved.? });
             }
@@ -1973,12 +2031,12 @@ pub fn Server(comptime Handler: type) type {
             return .{ .entry = entry };
         }
 
-        /// One pass over everything: read, dispatch, send, reap. Shared by
-        /// the timer and wakeup callbacks.
-        fn service(self: *Self) void {
+        /// One pass over everything: read (with `recv`), dispatch, send,
+        /// reap. Shared by the timer and wakeup callbacks.
+        fn service(self: *Self, recv: bool) void {
             const began = sys.nanoTimestamp();
             self.in_callback = true;
-            _ = self.recvAllPackets();
+            if (recv) _ = self.recvAllPackets();
             self.processConnections();
             self.runOnPass();
             self.tickAndSend();
@@ -2059,12 +2117,13 @@ pub fn Server(comptime Handler: type) type {
 
             // Drains the socket too: an edge-triggered poll may not re-fire
             // for data that arrived while we were processing.
-            self.service();
+            self.service(true);
 
             return .disarm; // one-shot; rescheduled via rescheduleTimer
         }
 
         fn recvAllPackets(self: *Self) bool {
+            self.recv_owed = false;
             var received = self.drainSocket(self.sockfd, self.local_addr, &self.batch);
             if (self.preferred) |*p| {
                 if (self.drainSocket(p.sockfd, p.local_addr, &p.batch)) received = true;
@@ -2086,9 +2145,112 @@ pub fn Server(comptime Handler: type) type {
             }
             self.conn_mgr.recv_time = null;
             // The rest on the next pass, without waiting for another edge.
-            if (n == max_recv_per_pass) self.armWake();
+            if (n == max_recv_per_pass) {
+                self.recv_owed = true;
+                self.armWake();
+            }
 
             return n > 0;
+        }
+
+        /// A connection's own socket has datagrams. Its peer's, but for the
+        /// ones that came before it was connected, so each is routed like
+        /// any other; one pass then serves every socket this turn of the
+        /// loop found readable.
+        fn onConnSocket(ctx: *anyopaque, sock: *conn_socket.Socket) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.halted) return;
+            var local = self.local_addr;
+            var replies = &self.batch;
+            if (self.preferred) |*p| if (sock.port == p.port) {
+                local = p.local_addr;
+                replies = &p.batch;
+            };
+            self.in_callback = true;
+            const fd = sock.fd;
+            var n: usize = 0;
+            while (n < max_recv_per_pass) {
+                // An error is a peer whose port closed: its connection times out.
+                const got = self.recv_batch.recv(fd, max_recv_per_pass - n) catch break;
+                self.conn_mgr.recv_time = sys.nanoTimestamp();
+                for (self.recv_batch.results[0..got], 0..) |*recv_result, i| {
+                    self.dispatchDatagram(self.recv_batch.datagram(i), recv_result, local, replies);
+                }
+                n += got;
+                // A short read emptied it.
+                if (got < ecn_socket.RecvBatch.capacity) break;
+                if (conn_reads_on) |len| if (self.recv_batch.results[0].bytes_read < len) break;
+            }
+            self.conn_mgr.recv_time = null;
+            self.conn_sockets.?.received += n;
+            self.in_callback = false;
+            self.armWake();
+        }
+
+        /// `entry`'s own socket, if it has one.
+        fn socketOf(self: *const Self, entry: *const ConnEntry) ?*conn_socket.Socket {
+            if (self.conn_sockets == null) return null;
+            return @ptrCast(@alignCast(entry.io));
+        }
+
+        /// `entry`'s own socket, if it is where the connection's packets go now.
+        fn liveSocket(self: *const Self, entry: *const ConnEntry) ?*conn_socket.Socket {
+            const sock = self.socketOf(entry) orelse return null;
+            const path = &entry.conn.paths[entry.conn.active_path_idx];
+            if (sock.port != connection.sockaddrPort(&path.local_addr)) return null;
+            return if (connection.sockaddrEql(&sock.peer, &path.peer_addr)) sock else null;
+        }
+
+        fn dropSocket(self: *Self, entry: *ConnEntry) void {
+            const sock = self.socketOf(entry) orelse return;
+            entry.io = null;
+            self.conn_sockets.?.release(sock);
+        }
+
+        /// `entry`'s own socket, opened once its handshake is done and
+        /// connected anew once its peer has moved and proven where to:
+        /// before either, the shared socket serves it.
+        fn socketFor(self: *Self, entry: *ConnEntry, now: i64) ?*conn_socket.Socket {
+            const set = &(self.conn_sockets orelse return null);
+            const conn = entry.conn;
+            const path = &conn.paths[conn.active_path_idx];
+            const local_port = connection.sockaddrPort(&path.local_addr);
+            if (self.socketOf(entry)) |sock| {
+                if (sock.port == local_port and connection.sockaddrEql(&sock.peer, &path.peer_addr)) return sock;
+                if (!path.is_validated) return null;
+                self.dropSocket(entry);
+            }
+            if (!conn.isEstablished() or !path.is_validated) return null;
+            var bound = &self.local_addr;
+            if (self.preferred) |*p| {
+                if (local_port == p.port) bound = &p.local_addr;
+            }
+            const sock = set.open(entry, bound, &path.peer_addr, now) orelse return null;
+            entry.io = sock;
+            return sock;
+        }
+
+        /// The batch `conn`'s packets are written into.
+        fn batchFor(self: *Self, conn: *connection.Connection, sock: ?*conn_socket.Socket) *ecn_socket.SendBatch {
+            // One batch for all connected sockets: flushing it empties a socket's queue.
+            return if (sock != null) &self.batch else self.batchForConn(conn);
+        }
+
+        /// The packet just written into `batch`'s slot: out on `sock`, the
+        /// connection's own and connected to where its packets go now, or
+        /// without one on the batch's.
+        fn commitPacket(batch: *ecn_socket.SendBatch, sock: ?*conn_socket.Socket, conn: *connection.Connection, len: usize) void {
+            const ecn = conn.getEcnMark();
+            if (sock) |s| {
+                if (s.ecn != ecn) {
+                    // The mark is the socket's: what is queued leaves with the old one.
+                    batch.flushReserved(len);
+                    s.setEcn(ecn);
+                }
+                return batch.commitOn(s.fd, len, ecn);
+            }
+            const to = conn.peerAddress();
+            batch.commit(len, @ptrCast(to), connection.sockaddrLen(to), ecn);
         }
 
         fn dispatchDatagram(self: *Self, bytes: []u8, recv_result: *const ecn_socket.RecvResult, local_addr: posix.sockaddr.storage, replies: *ecn_socket.SendBatch) void {
@@ -2981,6 +3143,7 @@ pub fn Server(comptime Handler: type) type {
                 if (entry.conn.isClosed()) {
                     var session = Session{ .entry = entry };
                     self.endConnection(&session);
+                    self.dropSocket(entry);
                     self.conn_mgr.removeConnection(entry);
                     continue;
                 }
@@ -2989,7 +3152,8 @@ pub fn Server(comptime Handler: type) type {
                 if (entry.drain_goaway_due != null) sendDrainGoaway(entry, pass_now_ns);
                 if (entry.h3_conn) |h| if (h.shutdown_state != .active) advanceDrain(entry, pass_now_ns);
                 if (self.wt_settings.close_after_sessions) if (entry.wt_conn) |wtc| wtc.closeIfUnused();
-                const batch = self.batchForConn(conn);
+                const sock = self.socketFor(entry, pass_now_ns);
+                const batch = self.batchFor(conn, sock);
                 const max_burst_packets = 1000;
                 var send_count: usize = 0;
                 conn.beginBurst();
@@ -3001,13 +3165,7 @@ pub fn Server(comptime Handler: type) type {
                     clock_uses += 1;
                     const bytes_written = conn.sendAt(buf, now_ns) catch break;
                     if (bytes_written == 0) break;
-                    const send_addr = conn.peerAddress();
-                    batch.commit(
-                        bytes_written,
-                        @ptrCast(send_addr),
-                        connection.sockaddrLen(send_addr),
-                        conn.getEcnMark(),
-                    );
+                    commitPacket(batch, sock, conn, bytes_written);
                 }
 
                 self.conn_mgr.setDeadline(entry, entryDeadline(entry, now_ns));
@@ -3125,7 +3283,7 @@ fn openUdpSocket(config: Config, port: u16) !struct { posix.socket_t, net.Addres
     errdefer sys.close(fd);
 
     // Asked for explicitly, so a failure is the caller's to see.
-    if (config.reuse_port) try sys.setReusePort(fd);
+    if (config.reuse_port or config.connected_sockets orelse false) try sys.setReusePort(fd);
     if (config.recv_buffer_size) |n| try setBufferSize(fd, .recv, n);
     if (config.send_buffer_size) |n| try setBufferSize(fd, .send, n);
 
@@ -9116,8 +9274,12 @@ const PoolE2e = struct {
     pool: *Pool(PoolHello),
     handlers: [4]PoolHello = @splat(.{}),
 
-    fn init(self: *PoolE2e, balance: Pool(PoolHello).Balance) !void {
-        self.* = .{ .pool = try .create(testing.allocator, .{ .port = 0, .tls_config = makeTestTlsConfig() }, .{ .workers = 4, .balance = balance }) };
+    fn init(self: *PoolE2e, balance: Pool(PoolHello).Balance, connected: ?bool) !void {
+        self.* = .{ .pool = try .create(testing.allocator, .{
+            .port = 0,
+            .tls_config = makeTestTlsConfig(),
+            .connected_sockets = connected,
+        }, .{ .workers = 4, .balance = balance }) };
         errdefer self.pool.destroy();
         var each: [4]*PoolHello = undefined;
         for (&each, &self.handlers) |*e, *h| e.* = h;
@@ -9136,6 +9298,19 @@ const PoolE2e = struct {
         for (&self.handlers) |*h| n += h.served.load(.monotonic);
         return n;
     }
+
+    /// What the servers' connected sockets counted, summed. Once the pool
+    /// has drained: the counts are their threads' until then.
+    fn sockets(self: *const PoolE2e) struct { opened: u64 = 0, received: u64 = 0, failed: u64 = 0 } {
+        var sum: @typeInfo(@TypeOf(sockets)).@"fn".return_type.? = .{};
+        for (0..self.pool.count()) |i| {
+            const set = &(self.pool.server(i).conn_sockets orelse continue);
+            sum.opened += set.opened;
+            sum.received += set.received;
+            sum.failed += set.failed;
+        }
+        return sum;
+    }
 };
 
 const PoolClients = struct {
@@ -9153,9 +9328,9 @@ const PoolClients = struct {
     }
 };
 
-fn poolSpreads(balance: Pool(PoolHello).Balance) !void {
+fn poolSpreads(balance: Pool(PoolHello).Balance, connected: ?bool) !void {
     var e: PoolE2e = undefined;
-    try e.init(balance);
+    try e.init(balance, connected);
     defer e.pool.destroy();
     try testing.expect(e.pool.port() != 0);
     for (0..4) |i| try testing.expectEqual(e.pool.port(), e.pool.server(i).port());
@@ -9192,6 +9367,17 @@ fn poolSpreads(balance: Pool(PoolHello).Balance) !void {
     // one would be a chance in four million.
     try testing.expect(e.busy() >= 2);
     try testing.expectEqual(@as(u64, 0), e.pool.dropped());
+
+    e.pool.drain(0);
+    const socks = e.sockets();
+    if (connected orelse (builtin.target.os.tag != .linux)) {
+        // A socket each, and the second requests came in on them.
+        try testing.expectEqual(@as(u64, 12), socks.opened);
+        try testing.expectEqual(@as(u64, 0), socks.failed);
+        try testing.expect(socks.received >= 12);
+    } else if (connected == false) {
+        try testing.expectEqual(@as(u64, 0), socks.opened);
+    }
 }
 
 test "pool: made and destroyed without a start, and refused what it must set up itself" {
@@ -9215,18 +9401,130 @@ test "pool: made and destroyed without a start, and refused what it must set up 
 
 test "pool: connections open on several servers, and each stays with the one that took it" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // no SO_REUSEPORT
-    try poolSpreads(.auto);
+    try poolSpreads(.auto, null);
 }
 
 test "pool: dealt by peer address, whichever socket the kernel gives a datagram to" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
-    try poolSpreads(.deal);
+    try poolSpreads(.deal, false);
+}
+
+test "pool: each connection on a socket of its own, connected to its peer" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    try poolSpreads(.auto, true);
+    try testing.expectError(error.ConnectedSocketsNeedDealing, Pool(PoolHello).create(testing.allocator, .{
+        .port = 0,
+        .tls_config = makeTestTlsConfig(),
+        .connected_sockets = true,
+    }, .{ .workers = 2, .balance = .kernel }));
+}
+
+test "pool: a connection's socket follows a peer whose address changes" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var e: PoolE2e = undefined;
+    try e.init(.auto, true);
+    defer e.pool.destroy();
+
+    const to = try net.Address.parseIp4("127.0.0.1", e.pool.port());
+    var relay: RebindingRelay = .{
+        .front = try RebindingRelay.udp(0),
+        .up = .{ try RebindingRelay.udp(0), try RebindingRelay.udp(0) },
+        .targets = .{ to, to },
+    };
+    defer for ([_]posix.socket_t{ relay.front, relay.up[0], relay.up[1] }) |fd| sys.close(fd);
+    const relay_thread = try std.Thread.spawn(.{}, RebindingRelay.run, .{&relay});
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var client_handler = CheckingClient{};
+    var client = try Client(CheckingClient).init(testing.allocator, &client_handler, .{
+        .port = (try boundAddress(relay.front)).getPort(),
+        .skip_cert_verify = true,
+        .loop = &loop,
+    });
+    client.start();
+    // The first on the shared socket, the second on the connection's own,
+    // the third from the new address, the last on a socket connected to it.
+    var result: anyerror!void = runUntil(&loop, &client_handler, CheckingClient.done, 10_000);
+    for (1..4) |request| {
+        result catch break;
+        if (request == 2) relay.rebound.store(true, .release);
+        // The new path is validated by then.
+        if (request == 3) for (0..50) |_| {
+            loop.run(.no_wait) catch {};
+            sys.sleepNs(std.time.ns_per_ms);
+        };
+        client_handler.finished = false;
+        client_handler.received = 0;
+        var cs = client.clientSession();
+        client_handler.stream_id = try cs.sendRequest(&get_request, null);
+        result = runUntil(&loop, &client_handler, CheckingClient.done, 10_000);
+    }
+
+    client.stop();
+    runUntil(&loop, &client, Client(CheckingClient).isStopped, 5000) catch {};
+    client.deinit();
+    relay.quit.store(true, .release);
+    relay_thread.join();
+
+    try result;
+    try testing.expectEqualStrings("hello", client_handler.body[0..client_handler.received]);
+    try testing.expectEqual(@as(usize, 1), e.busy());
+    try testing.expectEqual(@as(usize, 4), e.served());
+    e.pool.drain(0);
+    const socks = e.sockets();
+    try testing.expectEqual(@as(u64, 2), socks.opened);
+    try testing.expectEqual(@as(u64, 0), socks.failed);
+}
+
+fn hasSocket(s: *Server(UploadServer)) bool {
+    return s.conn_sockets.?.count == 1;
+}
+
+fn noConnection(s: *Server(UploadServer)) bool {
+    return s.conn_mgr.connectionCount() == 0;
+}
+
+test "connected sockets: a connection's datagrams come in on a socket of its own, which closes with it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const first = 1000;
+    const body = try testing.allocator.alloc(u8, first + 300_000);
+    defer testing.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = e2eBodyByte(i);
+
+    const post = requestTo("POST", "/upload");
+    var client_handler = CheckingClient{ .request = &post, .request_body = body[0..first] };
+    var server_handler = UploadServer{};
+    var e2e: E2e(UploadServer, CheckingClient) = undefined;
+    try e2e.initServer(29560, &server_handler, &client_handler, .{ .connected_sockets = true }, null);
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
+    try runUntil(&e2e.loop, &e2e.server, hasSocket, 5000);
+    const set = &e2e.server.conn_sockets.?;
+    const before = set.received;
+
+    // Long enough to come in many datagrams at a time.
+    client_handler.finished = false;
+    client_handler.received = 0;
+    var cs = e2e.client.clientSession();
+    client_handler.stream_id = try cs.sendRequest(&post, body[first..]);
+    try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
+    try testing.expect(server_handler.body_ok);
+    try testing.expectEqualStrings("301000", client_handler.body[0..client_handler.received]);
+    // All of it on the connection's socket: 200 full datagrams at least.
+    try testing.expect(set.received - before >= 200);
+    try testing.expectEqual(@as(u64, 1), set.opened);
+
+    e2e.client.stop();
+    try runUntil(&e2e.loop, &e2e.server, noConnection, 5000);
+    try testing.expectEqual(@as(usize, 0), set.count);
 }
 
 test "pool: a peer whose address changes still reaches the server that has its connection" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var e: PoolE2e = undefined;
-    try e.init(.auto);
+    try e.init(.auto, null);
     defer e.pool.destroy();
 
     // Both of the relay's upstream sockets send to the pool's port: after
@@ -9277,7 +9575,7 @@ test "pool: a peer whose address changes still reaches the server that has its c
 test "pool: drain ends an idle connection on whichever server has it, and stops them all" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var e: PoolE2e = undefined;
-    try e.init(.auto);
+    try e.init(.auto, null);
     defer e.pool.destroy();
 
     var loop = try xev.Loop.init(.{});

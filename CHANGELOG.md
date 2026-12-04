@@ -14,11 +14,29 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   Where the kernel doesn't spread a port's peers (macOS gives them all to
   one socket), new connections are dealt by peer address:
   `Config.deal_new` is the hook for a server set up by hand.
+- `Config.connected_sockets`: a UDP socket for each established connection,
+  connected to its peer, so the kernel delivers a connection's datagrams to
+  the server that has it. `Pool` turns it on where it deals new connections
+  (macOS), and a connection's datagrams then stop passing between threads
+  once its handshake is done. It costs a file descriptor a connection: raise
+  `ulimit -n` to cover `max_connections`.
 - `http1.Pool`: several HTTP/1.1 servers on one port, each on an event loop
   and thread of its own, with a drain that stops them all. On Linux each has
   a listener under `reuse_port`; elsewhere one listens and deals its
   connections to the rest in turn (`Server.share`), since macOS gives every
   connection of such a group to one listener.
+- `http1.Pool`'s `balance = .shared`: its threads share the connections,
+  each request going to whichever is free, so a slow handler holds up its
+  own request and not the others its loop would have had. A connection's
+  callbacks then come from different threads, one at a time
+  (`http1/shared.zig` says what that asks of a handler); WebSockets, and
+  handlers with `onHttpExchange` or `onRawOpen`, are served from loops
+  beside the queue (`Options.loops`). Linux and macOS; `auto` doesn't pick
+  it, and `Balance.preferred` is what suits each system. `Pool.count` is
+  the threads that call a handler, the queue's workers first
+  (`Pool.queued`). Workers the load doesn't need are parked
+  (`Options.follow_load`, `Pool.awake`), back within about 10 ms of being
+  needed.
 - `h3.authorityOf`: a request's `:authority` from a host and a port, the port
   left out when it is 443 and an IPv6 host in brackets. It replaces
   `moq.url.Locator.authority`, which did not bracket and is removed.
@@ -81,6 +99,15 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.
+- `Mailbox.deliver`: a post that runs on the posting thread where it can.
+  On HTTP/1.1's shared queue that is whenever the connection is idle, on
+  a worker's context that worker isn't using, so a thread that pushes to
+  its clients writes to them itself and wakes nobody.
+- `Mailbox.post` wakes its loop only when nothing else was waiting there,
+  not once a post: a thread posting many in a row made a system call each.
+- HTTP/1.1's shared queue serves work posted to many connections at once,
+  a broadcast's writes say, in bursts: one wake for the lot where each
+  cost a wake and a wait.
 - A WebSocket's answers to frames that arrive together leave in one send,
   not a syscall each: pipelined echo runs 6× faster or more. In
   `onWsMessage`, `uncork` now sends with the rest of that read's answers.
@@ -95,6 +122,14 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- HTTP/1.1: out of file descriptors, a server with a loop per thread no
+  longer spends every core retrying `accept`: it looks again in 50 ms.
+- HTTP/1.1: a streamed response whose client has gone now ends, with
+  `onHttpGone`, at the first write that fails. It stayed open, taking
+  writes, when the request had been read whole.
+- HTTP/1.1: `HttpRequest.respond` and `HttpExchange.respond` send a
+  response's head and body in one system call, where `respond` made two:
+  a quarter more requests per second on small answers.
 - A WebTransport client's CONNECT names its port in `:authority` unless it
   is 443, and brackets an IPv6 host. It sent the host alone, which a server
   matching `:authority` against its own address refused or echoed back

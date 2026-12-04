@@ -26,7 +26,9 @@
 //! Every core: `Pool` (`pool.zig`) runs several servers on one port, each on
 //! a loop and thread of its own. The kernel spreads connections over their
 //! listeners where it can (`reuse_port`, on Linux); elsewhere one server
-//! listens and deals what it accepts to the rest (`Server.share`).
+//! listens and deals what it accepts to the rest (`Server.share`). Or the
+//! threads share the connections themselves, each request going to
+//! whichever is free (`shared.zig`).
 
 const std = @import("std");
 const posix = std.posix;
@@ -65,6 +67,7 @@ pub const mimeType = conn_mod.mimeType;
 pub const Exchange = @import("../http/exchange.zig").Exchange;
 const Mailbox = @import("../mailbox.zig").Mailbox;
 pub const Pool = @import("pool.zig").Pool;
+pub const Shared = @import("shared.zig").Shared;
 
 pub const Config = struct {
     /// Directory GET and HEAD are served from. Null serves none: requests
@@ -304,6 +307,16 @@ fn checkHeads(comptime H: type) void {
     }
 }
 
+/// Connections a shared queue's workers pass this server, from their
+/// threads: a request that needs a loop, still unread (`Conn.arrive`).
+const Arrivals = struct {
+    /// Newest first, linked by `Conn.next`.
+    head: std.atomic.Value(?*Conn) = .init(null),
+    wake: xev.Async,
+    wake_c: xev.Completion = .{},
+    cancel_c: xev.Completion = .{},
+};
+
 /// Connections another server's listener accepted for this one, from that
 /// server's thread to this one's loop.
 const Inbox = struct {
@@ -334,6 +347,10 @@ const Inbox = struct {
     }
 };
 
+/// How long the listener is left alone after an `accept` the process had
+/// no descriptor for.
+const accept_pause_ms = 50;
+
 pub const Server = struct {
     alloc: std.mem.Allocator,
     config: Config,
@@ -342,6 +359,9 @@ pub const Server = struct {
     /// Set on a Unix socket: what `closeListenFd` removes.
     unix_addr: ?posix.sockaddr.un = null,
     poll_c: xev.Completion = .{},
+    /// The listener's watch is off until this fires: `accept` had no descriptor to give.
+    accept_pause: timers.Deadline = .{ .callback = onAcceptPause },
+    accept_paused: bool = false,
     poll_cancel_c: xev.Completion = .{},
 
     // Set by start(), once the server has its final address.
@@ -360,6 +380,11 @@ pub const Server = struct {
 
     /// Set without a listener: what a sharing server deals this one.
     inbox: ?Inbox = null,
+    /// Set by `takeArrivals`.
+    arrivals: ?Arrivals = null,
+    /// Set on a shared queue's worker: its view of the queue, with no
+    /// listener and no loop (`initWorker`).
+    shared: ?*Shared = null,
     /// The servers this one's listener deals to, itself among them (`share`).
     dealt: []const *Server = &.{},
     deal_next: usize = 0,
@@ -404,11 +429,90 @@ pub const Server = struct {
             .ticket_key = config.ticket_key orelse undefined,
         };
         if (config.ticket_key == null) sys.randomBytes(&self.ticket_key);
-        if (config.alt_svc) {
-            const v = std.fmt.bufPrint(&self.alt_svc_buf, "h3=\":{d}\"; ma=86400", .{opts.quic_port}) catch "";
-            self.alt_svc_len = @intCast(v.len);
-        }
+        self.setAltSvc(opts.quic_port);
         return self;
+    }
+
+    /// What one worker of `shared` serves the queue's connections through,
+    /// while it has one: the handler it calls, the work it defers, the
+    /// settings. Then `startWorker`, on any thread.
+    pub fn initWorker(alloc: std.mem.Allocator, config: Config, opts: ListenOptions, shared: *Shared) !Server {
+        if (config.tls and opts.certs == null) return error.Http1TlsNeedsCertificate;
+        var self: Server = .{
+            .alloc = alloc,
+            .config = config,
+            .listen_fd = closed_fd,
+            .listen_file = xev.File.initFd(closed_fd),
+            // Its connections each have their own (`mailboxOf`).
+            .mailbox = .initHooked(.{ .ctx = shared, .wake = Shared.noWake }),
+            .listening = false,
+            .certs = if (config.tls) opts.certs else null,
+            .ticket_key = config.ticket_key orelse return error.Http1SharedNeedsTicketKey,
+            .shared = shared,
+        };
+        self.setAltSvc(opts.quic_port);
+        return self;
+    }
+
+    pub fn startWorker(self: *Server, handlers: Handlers, queued: timers.Queued) void {
+        self.handlers = handlers;
+        self.next_id = &self.own_next_id;
+        self.timers = .initQueued(queued);
+        self.setTls();
+        self.started = true;
+    }
+
+    fn setAltSvc(self: *Server, quic_port: u16) void {
+        if (!self.config.alt_svc) return;
+        const v = std.fmt.bufPrint(&self.alt_svc_buf, "h3=\":{d}\"; ma=86400", .{quic_port}) catch "";
+        self.alt_svc_len = @intCast(v.len);
+    }
+
+    /// In place: `tls_conf` points into the server.
+    fn setTls(self: *Server) void {
+        const c = self.certs orelse return;
+        const entries = if (c.entries.len > 0) c.entries else blk: {
+            self.single_entry[0] = .{ .server_names = &.{}, .cert = c.single.?, .client_auth = c.client_auth };
+            break :blk self.single_entry[0..];
+        };
+        self.tls_conf = .{ .certs = entries, .alpn = &.{"http/1.1"}, .ticket_key = self.ticket_key };
+    }
+
+    /// Before `start`: this server takes what a shared queue's workers
+    /// pass it (`give`).
+    pub fn takeArrivals(self: *Server) !void {
+        std.debug.assert(!self.started and self.arrivals == null);
+        self.arrivals = .{ .wake = try xev.Async.init() };
+    }
+
+    /// Any thread: `c`, parked and off its queue, is this server's from
+    /// here. One that has stopped frees it when it is torn down.
+    pub fn give(self: *Server, c: *Conn) void {
+        const a = &self.arrivals.?;
+        var head = a.head.load(.monotonic);
+        while (true) {
+            c.next = head;
+            head = a.head.cmpxchgWeak(head, c, .release, .monotonic) orelse break;
+        }
+        a.wake.notify() catch {};
+    }
+
+    fn onArrivals(ud: ?*Server, _: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
+        const self = ud orelse return .disarm;
+        _ = r catch {};
+        if (self.stopping) return .disarm; // `deinit` frees what's left
+        var it = self.arrivals.?.head.swap(null, .acquire);
+        while (it) |c| {
+            it = c.next;
+            c.next = null;
+            // Not held to `max_connections`: it was admitted on the queue.
+            c.arrive(self) catch {
+                c.discard();
+                continue;
+            };
+            self.link(c);
+        }
+        return .rearm;
     }
 
     /// Starts accepting on `loop`. `id_counter` is where WebSocket ids come
@@ -420,15 +524,10 @@ pub const Server = struct {
         self.next_id = id_counter orelse &self.own_next_id;
         self.mailbox.loop = loop;
         self.timers = try timers.Timers.init(loop);
-        if (self.certs) |c| {
-            const entries = if (c.entries.len > 0) c.entries else blk: {
-                self.single_entry[0] = .{ .server_names = &.{}, .cert = c.single.?, .client_auth = c.client_auth };
-                break :blk self.single_entry[0..];
-            };
-            self.tls_conf = .{ .certs = entries, .alpn = &.{"http/1.1"}, .ticket_key = self.ticket_key };
-        }
+        self.setTls();
         if (self.listening) self.listen_file.poll(loop, &self.poll_c, .read, Server, self, onListenReadable);
         if (self.inbox) |*in| in.wake.wait(loop, &in.wake_c, Server, self, onInbox);
+        if (self.arrivals) |*a| a.wake.wait(loop, &a.wake_c, Server, self, onArrivals);
         self.started = true;
     }
 
@@ -469,6 +568,8 @@ pub const Server = struct {
     /// True once no HTTP request is in flight and no WebSocket or raw
     /// connection is open.
     pub fn isDrained(self: *const Server) bool {
+        // One given and not yet taken in brings a request with it.
+        if (self.arrivals) |*a| if (a.head.load(.acquire) != null) return false;
         var it = self.conns;
         while (it) |c| : (it = c.next) {
             if (!c.isIdle() or c.phase == .ws_open or c.phase == .ws_closing or c.phase == .raw) return false;
@@ -481,6 +582,12 @@ pub const Server = struct {
     fn closeListener(self: *Server) void {
         if (!self.listening) return;
         self.listening = false;
+        if (self.accept_paused) {
+            // No watch to take off.
+            self.accept_paused = false;
+            self.timers.clear(&self.accept_pause);
+            return self.closeListenFd();
+        }
         if (!self.started or !xev_backend.cancelCompletionThen(self.loop, &self.poll_c, &self.poll_cancel_c, self, onListenerCancelled)) self.closeListenFd();
     }
 
@@ -513,6 +620,7 @@ pub const Server = struct {
         // After a drain, its own cancel took the watch.
         if (self.listening) xev_backend.cancelCompletion(self.loop, &self.poll_c, &self.poll_cancel_c);
         if (self.inbox) |*in| xev_backend.cancelCompletion(self.loop, &in.wake_c, &in.cancel_c);
+        if (self.arrivals) |*a| xev_backend.cancelCompletion(self.loop, &a.wake_c, &a.cancel_c);
         var it = self.conns;
         while (it) |c| {
             it = c.next;
@@ -525,13 +633,16 @@ pub const Server = struct {
         if (!self.started) return true;
         return self.stopping and self.conn_count == 0 and self.timers.isIdle() and
             self.poll_c.state() == .dead and self.poll_cancel_c.state() == .dead and !self.mailbox.watching and
-            (if (self.inbox) |*in| in.wake_c.state() == .dead and in.cancel_c.state() == .dead else true);
+            (if (self.inbox) |*in| in.wake_c.state() == .dead and in.cancel_c.state() == .dead else true) and
+            (if (self.arrivals) |*a| a.wake_c.state() == .dead and a.cancel_c.state() == .dead else true);
     }
 
     /// Frees everything. On a loop that will run again, `isStopped` must be
     /// true first; on one that won't, whatever is left is closed here, and
     /// each open WebSocket's handler hears `onWsClose(1001)`.
     pub fn deinit(self: *Server) void {
+        // A worker's: its queue holds the connections and frees them.
+        if (self.shared != null) return;
         if (self.started) {
             // A WebSocket on its way out stays, and closes with the rest.
             self.stopping = true;
@@ -548,6 +659,14 @@ pub const Server = struct {
         if (self.inbox) |*in| {
             while (in.pop()) |fd| sys.close(fd);
             in.wake.deinit();
+        }
+        if (self.arrivals) |*a| {
+            var it = a.head.swap(null, .acquire);
+            while (it) |c| {
+                it = c.next;
+                c.discard();
+            }
+            a.wake.deinit();
         }
         if (self.dealt.len > 0) self.alloc.free(self.dealt);
     }
@@ -573,10 +692,7 @@ pub const Server = struct {
     /// The TCP port the listener is bound to; 0 on a Unix socket.
     pub fn port(self: *const Server) u16 {
         if (self.listen_fd == closed_fd or self.unix_addr != null) return 0;
-        var addr: net.Address = undefined;
-        var len: posix.socklen_t = @sizeOf(net.Address);
-        sys.getsockname(self.listen_fd, &addr.any, &len) catch return 0;
-        return addr.getPort();
+        return boundPort(self.listen_fd);
     }
 
     // ─── For connections ─────────────────────────────────────────────
@@ -593,13 +709,22 @@ pub const Server = struct {
         return xev.TCP.initFd(fd);
     }
 
+    /// Where an exchange's work on other threads posts back to: the
+    /// loop's, or on a shared queue the connection's own.
+    pub fn mailboxOf(self: *Server, c: *Conn) *Mailbox {
+        if (self.shared != null) return Shared.mailboxOf(c.sock.cell.?);
+        return &self.mailbox;
+    }
+
     pub fn nextId(self: *Server) u64 {
+        if (self.shared) |s| return s.next_id.fetchAdd(1, .monotonic);
         const id = self.next_id.*;
         self.next_id.* += 1;
         return id;
     }
 
     pub fn removeConn(self: *Server, c: *Conn) void {
+        if (self.shared) |s| return s.unlink(c);
         if (c.prev) |p| p.next = c.next else self.conns = c.next;
         if (c.next) |n| n.prev = c.prev;
         c.prev = null;
@@ -619,10 +744,24 @@ pub const Server = struct {
         // Several per wakeup, capped so a storm can't starve the loop.
         var n: usize = 0;
         while (n < 64) : (n += 1) {
-            const fd = socket.acceptNow(self.listen_fd) orelse break;
+            const fd = socket.acceptNow(self.listen_fd) orelse {
+                if (!socket.acceptRefused()) break;
+                // Out of descriptors: the backlog stays readable, and the
+                // watch would spin on it. Looked at again in a while.
+                self.accept_paused = true;
+                self.timers.set(&self.accept_pause, accept_pause_ms);
+                return .disarm;
+            };
             self.deal(fd);
         }
         return .rearm;
+    }
+
+    fn onAcceptPause(d: *timers.Deadline) void {
+        const self: *Server = @alignCast(@fieldParentPtr("accept_pause", d));
+        self.accept_paused = false;
+        if (self.stopping or !self.listening) return;
+        self.listen_file.poll(self.loop, &self.poll_c, .read, Server, self, onListenReadable);
     }
 
     /// To whose turn it is, or the next with room; to this server past them all.
@@ -650,7 +789,7 @@ pub const Server = struct {
             sys.close(fd);
             return;
         }
-        const c = Conn.create(self, fd) catch {
+        const c = Conn.create(self, fd, null) catch {
             sys.close(fd);
             return;
         };
@@ -665,7 +804,15 @@ pub const Server = struct {
     }
 };
 
-fn openListener(opts: ListenOptions, tcp_port: u16) !posix.socket_t {
+/// The port `fd` is bound to; 0 when it can't be told.
+pub fn boundPort(fd: posix.socket_t) u16 {
+    var addr: net.Address = undefined;
+    var len: posix.socklen_t = @sizeOf(net.Address);
+    sys.getsockname(fd, &addr.any, &len) catch return 0;
+    return addr.getPort();
+}
+
+pub fn openListener(opts: ListenOptions, tcp_port: u16) !posix.socket_t {
     const addr = if (opts.ipv6)
         try net.Address.parseIp6("::", tcp_port)
     else
@@ -681,7 +828,7 @@ fn openListener(opts: ListenOptions, tcp_port: u16) !posix.socket_t {
     return fd;
 }
 
-fn unixAddress(path: []const u8) !posix.sockaddr.un {
+pub fn unixAddress(path: []const u8) !posix.sockaddr.un {
     var addr: posix.sockaddr.un = .{ .path = @splat(0) };
     // Linux would bind an all-NUL path as an abstract socket, no file at all.
     if (path.len == 0) return error.FileNotFound;
@@ -691,7 +838,7 @@ fn unixAddress(path: []const u8) !posix.sockaddr.un {
     return addr;
 }
 
-fn openUnixListener(addr: *const posix.sockaddr.un) !posix.socket_t {
+pub fn openUnixListener(addr: *const posix.sockaddr.un) !posix.socket_t {
     if (comptime builtin.target.os.tag == .windows) return error.UnixSocketsUnsupported;
     const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
     errdefer sys.close(fd);
@@ -718,4 +865,5 @@ test {
     _ = parser;
     _ = websocket;
     _ = conn_mod;
+    _ = @import("queue.zig");
 }

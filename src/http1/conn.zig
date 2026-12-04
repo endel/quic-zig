@@ -6,6 +6,12 @@
 //! from its socket's deferred close, so a handler callback may do anything —
 //! close the WebSocket, stop the server — and the code that called it can
 //! still look at the connection afterwards.
+//!
+//! On a shared queue (`shared.zig`) there is no such thread: `server` is
+//! the worker's that has the connection now (`attach`), and may be
+//! another's at the next event. A request that needs one thread to itself,
+//! a WebSocket upgrade above all, takes its connection to a loop
+//! (`needsLoop`).
 
 const std = @import("std");
 const posix = std.posix;
@@ -15,6 +21,7 @@ const parser = @import("parser.zig");
 const websocket = @import("websocket.zig");
 const socket = @import("socket.zig");
 const timers = @import("timers.zig");
+const queue = @import("queue.zig");
 const Server = @import("server.zig").Server;
 const StreamHandlers = @import("server.zig").StreamHandlers;
 const http = @import("../http/exchange.zig");
@@ -58,7 +65,7 @@ const Phase = enum {
     /// Flushing, lingering or aborting; nothing more is read or written.
     closing,
     /// A WebSocket handed over (`WsConn.handOver`), waiting for its socket
-    /// to come off the loop.
+    /// to come off the loop; or a request leaving a shared queue for one.
     moving,
 };
 
@@ -193,10 +200,7 @@ pub const WsHandover = struct {
     /// Free a WebSocket no server will adopt, with no Close frame: the peer
     /// sees its TCP connection end.
     pub fn discard(self: WsHandover) void {
-        const c = self.conn;
-        c.sock.closeFd();
-        c.sock.freeBuffers();
-        c.free();
+        self.conn.discard();
     }
 };
 
@@ -316,8 +320,7 @@ pub const HttpRequest = struct {
             w.writeAll("\r\n") catch break :blk null;
             break :blk w.buffered();
         } orelse return c.respond(500, "Internal server error", .close, null);
-        c.output(head);
-        if (!c.head_only) c.output(body);
+        c.outputBoth(head, if (c.head_only) "" else body);
         c.responseDone();
     }
 };
@@ -566,7 +569,8 @@ pub const Conn = struct {
     prev: ?*Conn = null,
     next: ?*Conn = null,
 
-    pub fn create(server: *Server, fd: posix.socket_t) !*Conn {
+    /// `cell` names it to a shared queue, which then says when to read.
+    pub fn create(server: *Server, fd: posix.socket_t, cell: ?*queue.Cell) !*Conn {
         const gpa = server.alloc;
         const tls = if (server.tlsConfig()) |tc| blk: {
             const t = try gpa.create(tls_server.Conn);
@@ -586,10 +590,21 @@ pub const Conn = struct {
         sys.getpeername(fd, @ptrCast(&self.peer), &len) catch {
             self.peer = std.mem.zeroes(posix.sockaddr.storage);
         };
+        if (cell) |q| {
+            self.sock.initQueued(self, q, &server.timers, gpa, fd);
+            server.timers.set(&self.deadline, server.config.handshake_timeout_ms);
+            return self;
+        }
         try self.sock.init(self, server.loop, &server.timers, gpa, server.xevTcp(fd));
         server.timers.set(&self.deadline, server.config.handshake_timeout_ms);
         self.sock.startReading();
         return self;
+    }
+
+    /// On a shared queue: `server`'s worker has the connection from here.
+    pub fn attach(self: *Conn, server: *Server) void {
+        self.server = server;
+        self.sock.timers = &server.timers;
     }
 
     fn destroy(self: *Conn) void {
@@ -660,7 +675,9 @@ pub const Conn = struct {
             // Half-closed after its request: it still gets the answer, then
             // the connection ends.
             .exchange => self.keep_alive = false,
-            .stream => if (self.stream.body.done) {
+            // Unless it is a write that failed: an answer still being made
+            // has no one to go to, and its handler is told so.
+            .stream => if (self.stream.body.done and !self.sock.write_failed) {
                 self.keep_alive = false;
             } else self.finish(websocket.CloseCode.abnormal, .abort),
             // A failed write: the new server reads the end.
@@ -712,6 +729,10 @@ pub const Conn = struct {
     /// the handler's `onWsHandover`.
     pub fn onSocketParked(self: *Conn) void {
         if (self.phase != .moving or self.server.stopping) return;
+        if (self.server.shared) |s| {
+            self.server.timers.clear(&self.deadline);
+            return s.toLoop(self);
+        }
         self.server.removeConn(self);
         self.server.ws_count -= 1;
         const h = self.server.handlers;
@@ -762,6 +783,16 @@ pub const Conn = struct {
         } else {
             self.sock.write(bytes);
         }
+    }
+
+    /// A response's head and body in one send, uncopied where the kernel
+    /// takes both: a send each is the dearest thing a small answer does.
+    fn outputBoth(self: *Conn, head: []const u8, body: []const u8) void {
+        if (self.tls == null) return self.sock.writeVec(&.{ head, body });
+        self.sock.cork();
+        self.output(head);
+        self.output(body);
+        self.sock.uncork();
     }
 
     fn flushTls(self: *Conn) void {
@@ -908,6 +939,12 @@ pub const Conn = struct {
         self.head_only = std.mem.eql(u8, head.method, "HEAD");
 
         const h = self.server.handlers;
+        if (self.sock.cell != null and self.needsLoop(head)) {
+            // Parsed again there, the input untouched.
+            self.phase = .moving;
+            self.sock.park();
+            return null;
+        }
         if (websocket.isUpgrade(head) and h.upgrade != null) {
             self.handleUpgrade(head);
             return parsed.len;
@@ -948,6 +985,37 @@ pub const Conn = struct {
         return parsed.len;
     }
 
+    /// On a shared queue, whether this request's handler may use the
+    /// connection outside its callbacks, from the one thread it counts on:
+    /// a WebSocket, or a handler with `onHttpExchange` or `onRawOpen`, for
+    /// any request, so that none is offered twice.
+    fn needsLoop(self: *const Conn, head: *const parser.RequestHead) bool {
+        const h = self.server.handlers;
+        if (h.exchange != null or h.raw != null) return true;
+        // The loops' handlers answer an upgrade, whatever this worker's do.
+        return websocket.isUpgrade(head) and self.server.shared.?.hasLoops();
+    }
+
+    /// Where `Server.give` took it: off a shared queue and onto `server`'s
+    /// loop, on its thread, with the request that brought it still unread.
+    pub fn arrive(self: *Conn, server: *Server) !void {
+        try self.sock.toLoop(server.loop, &server.timers);
+        self.server = server;
+        if (self.tls) |t| if (server.tlsConfig()) |tc| {
+            t.config = tc;
+        };
+        self.phase = .head;
+        server.timers.set(&self.deadline, server.config.handshake_timeout_ms);
+        server.timers.defer_(&self.resume_cb);
+    }
+
+    /// Free one no server took, as `WsHandover.discard` does.
+    pub fn discard(self: *Conn) void {
+        self.sock.closeFd();
+        self.sock.freeBuffers();
+        self.free();
+    }
+
     fn offerable(head: *const parser.RequestHead) bool {
         return !head.chunked and !head.expect_continue and (head.content_length orelse 0) <= max_exchange_body;
     }
@@ -983,10 +1051,7 @@ pub const Conn = struct {
             w.writeAll("\r\n") catch break :blk null;
             break :blk w.buffered();
         } orelse return self.respond(500, "Response headers too long", .close, null);
-        self.sock.cork();
-        self.output(head);
-        if (!self.head_only) self.output(body);
-        self.sock.uncork();
+        self.outputBoth(head, if (self.head_only) "" else body);
         self.responseDone();
     }
 
@@ -1001,7 +1066,7 @@ pub const Conn = struct {
                 .headers = head.headers,
                 .content_length = if (head.chunked) null else head.content_length orelse 0,
                 .head_only = self.head_only,
-                .mailbox = &self.server.mailbox,
+                .mailbox = self.server.mailboxOf(self),
                 .impl = self,
                 .vtable = &stream_vtable,
             },
@@ -1356,7 +1421,8 @@ pub const Conn = struct {
     /// connection goes. The frame is written directly when the socket has
     /// room; nothing waits for it.
     pub fn shutdown(self: *Conn) void {
-        if ((self.phase == .ws_open or self.phase == .moving) and !self.ws.close_sent) {
+        // Moving off a queue, it is no WebSocket yet.
+        if ((self.phase == .ws_open or (self.phase == .moving and self.sock.cell == null)) and !self.ws.close_sent) {
             var p: [125]u8 = undefined;
             self.sendFrame(.close, websocket.closePayload(&p, websocket.CloseCode.going_away, ""));
             self.ws.close_sent = true;

@@ -186,6 +186,10 @@ pub const ConnEntry = struct {
     /// Where it sits in `mgr.timers`, while it has a `deadline` there.
     timer_slot: u32 = no_slot,
 
+    /// The owner's own, for this connection's I/O: a server's connected
+    /// socket for it (`Config.connected_sockets`).
+    io: ?*anyopaque = null,
+
     /// Asked to move to another server at the end of the pass; see
     /// `ConnectionManager.requestHandover`. Nothing more of it is polled.
     handing_over: bool = false,

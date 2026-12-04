@@ -7,6 +7,11 @@
 //! idle listener never wakes the loop.
 //!
 //! Ported from routez's `timers.zig`.
+//!
+//! A worker of the shared ready queue (`shared.zig`) has one with no loop
+//! (`initQueued`): what is deferred runs when that worker is done with the
+//! callback that deferred it, and a deadline is kept in the `Slot` of the
+//! connection being served, where the queue's sweep finds it.
 
 const std = @import("std");
 const sys = @import("../sys.zig");
@@ -28,6 +33,23 @@ pub const Deadline = struct {
     pub fn armed(self: *const Deadline) bool {
         return self.state == .armed;
     }
+};
+
+/// A connection's deadline while a shared queue serves it: read by the
+/// sweep from any thread, set and fired by the worker serving it.
+pub const Slot = struct {
+    /// 0: none.
+    at_ms: std.atomic.Value(i64) = .init(0),
+    deadline: ?*Deadline = null,
+};
+
+/// What a `Timers` without a loop is told.
+pub const Queued = struct {
+    ctx: *anyopaque,
+    /// A deadline was set: something must sweep.
+    armed: *const fn (ctx: *anyopaque) void,
+    /// The connection being served, by the worker serving it.
+    slot: ?*Slot = null,
 };
 
 /// Deferred work that must not run inside the caller's stack frame (freeing
@@ -54,6 +76,8 @@ pub const Timers = struct {
     deferred_head: ?*Deferred = null,
     deferred_tail: ?*Deferred = null,
     stopped: bool = false,
+    /// Set without a loop: see `initQueued`.
+    queued: ?Queued = null,
 
     pub const tick_ms = 500;
 
@@ -65,7 +89,14 @@ pub const Timers = struct {
         };
     }
 
+    /// For a worker of a shared queue, which runs `runDeferred` itself
+    /// after each callback, and fires deadlines with `fireSlot`.
+    pub fn initQueued(queued: Queued) Timers {
+        return .{ .loop = undefined, .tick_timer = undefined, .defer_timer = undefined, .queued = queued };
+    }
+
     pub fn deinit(self: *Timers) void {
+        if (self.queued != null) return;
         self.tick_timer.deinit();
         self.defer_timer.deinit();
     }
@@ -74,11 +105,13 @@ pub const Timers = struct {
     /// closing sockets needs it.
     pub fn stop(self: *Timers) void {
         self.stopped = true;
+        if (self.queued != null) return;
         if (self.ticking and !self.in_tick) xev_backend.cancelCompletion(self.loop, &self.tick_c, &self.tick_cancel_c);
     }
 
     /// Nothing of ours is left on the loop.
     pub fn isIdle(self: *const Timers) bool {
+        if (self.queued != null) return self.deferred_head == null;
         return self.tick_c.state() == .dead and self.defer_c.state() == .dead and
             self.tick_cancel_c.state() == .dead;
     }
@@ -86,6 +119,13 @@ pub const Timers = struct {
     /// Arm (or re-arm) `d` to fire `ms` from now.
     pub fn set(self: *Timers, d: *Deadline, ms: u32) void {
         d.at_ms = nowMs() + ms;
+        if (self.queued) |*q| {
+            d.state = .armed;
+            const slot = q.slot.?;
+            slot.deadline = d;
+            slot.at_ms.store(d.at_ms, .seq_cst);
+            return q.armed(q.ctx);
+        }
         if (d.state != .armed) {
             d.state = .armed;
             d.prev = null;
@@ -100,6 +140,14 @@ pub const Timers = struct {
     }
 
     pub fn clear(self: *Timers, d: *Deadline) void {
+        if (self.queued) |*q| {
+            d.state = .idle;
+            const slot = q.slot orelse return;
+            if (slot.deadline != d) return;
+            slot.at_ms.store(0, .seq_cst);
+            slot.deadline = null;
+            return;
+        }
         switch (d.state) {
             .idle => {},
             // Still on this tick's fire list; skip it there.
@@ -123,6 +171,7 @@ pub const Timers = struct {
         d.next = null;
         if (self.deferred_tail) |t| t.next = d else self.deferred_head = d;
         self.deferred_tail = d;
+        if (self.queued != null) return;
         if (!self.defer_armed) {
             self.defer_armed = true;
             self.defer_timer.run(self.loop, &self.defer_c, 0, Timers, self, onDefer);
@@ -141,6 +190,18 @@ pub const Timers = struct {
             cur.next = null;
             cur.callback(cur);
         }
+    }
+
+    /// Fire `slot`'s deadline if its time has come: by the worker serving
+    /// its connection, after the sweep found it due.
+    pub fn fireSlot(slot: *Slot, now_ms: i64) void {
+        const d = slot.deadline orelse return;
+        const at = slot.at_ms.load(.seq_cst);
+        if (at == 0 or at > now_ms) return;
+        slot.at_ms.store(0, .seq_cst);
+        slot.deadline = null;
+        d.state = .idle;
+        d.callback(d);
     }
 
     fn onDefer(ud: ?*Timers, _: *xev.Loop, _: *xev.Completion, r: xev.Timer.RunError!void) xev.CallbackAction {

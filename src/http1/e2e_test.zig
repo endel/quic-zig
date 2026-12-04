@@ -2245,3 +2245,622 @@ test "pool: a QUIC pool's HTTP/1.1 listeners, one per server where the kernel sp
     const taken = try quicPoolDealsTcp(.kernel);
     try testing.expectEqual(@as(u32, 8), taken[0] + taken[1] + taken[2] + taken[3]);
 }
+
+// ─── Shared queue ────────────────────────────────────────────────────
+
+const Mailbox = @import("../mailbox.zig").Mailbox;
+
+/// What the handlers of every thread count, together.
+const QueueStats = struct {
+    heads: [8]std.atomic.Value(u32) = @splat(.init(0)),
+    upgrades: [8]std.atomic.Value(u32) = @splat(.init(0)),
+    gone: std.atomic.Value(u32) = .init(0),
+    /// Posts that ran, their client there or not.
+    late: std.atomic.Value(u32) = .init(0),
+};
+
+/// Takes requests at their head and keeps nothing of one on its thread:
+/// the next callback may be another thread's handler.
+const QueueHandler = struct {
+    index: usize,
+    stats: *QueueStats,
+
+    const names = [_][]const u8{ "0", "1", "2", "3", "4", "5", "6", "7" };
+    const stream_total = 1 << 20;
+
+    const Req = struct {
+        stats: *QueueStats,
+        /// Null once its client has gone.
+        ex: ?*event_loop.Exchange,
+        mode: enum { echo, later, stream } = .echo,
+        delay_ms: u32 = 0,
+        body: std.ArrayList(u8) = .empty,
+        sent: usize = 0,
+        mailbox: *Mailbox = undefined,
+        post: Mailbox.Post = .{ .run = answerLate },
+        /// A post is on its way, and frees it.
+        owed: bool = false,
+
+        fn free(r: *Req) void {
+            r.body.deinit(testing.allocator);
+            testing.allocator.destroy(r);
+        }
+
+        /// On a thread of its own, as a blocking handler's work is.
+        fn work(r: *Req) void {
+            sys.sleepNs(@as(u64, r.delay_ms) * std.time.ns_per_ms);
+            r.mailbox.post(&r.post);
+        }
+
+        fn answerLate(p: *Mailbox.Post) void {
+            const r: *Req = @fieldParentPtr("post", p);
+            _ = r.stats.late.fetchAdd(1, .monotonic);
+            if (r.ex) |ex| ex.respond(200, &.{}, "late");
+            r.free();
+        }
+
+        fn pump(r: *Req) void {
+            const ex = r.ex.?;
+            var chunk: [16 * 1024]u8 = undefined;
+            while (r.sent < stream_total) {
+                if (ex.bufferedAmount() >= 256 * 1024) return;
+                const n = @min(chunk.len, stream_total - r.sent);
+                for (chunk[0..n], r.sent..) |*b, off| b.* = @truncate(off *% 31);
+                // Aborted by the failed write: no `onHttpGone` follows.
+                ex.write(chunk[0..n]) catch return r.free();
+                r.sent += n;
+            }
+            ex.finish();
+            r.free();
+        }
+    };
+
+    fn at(index: usize, stats: *QueueStats) QueueHandler {
+        return .{ .index = index, .stats = stats };
+    }
+
+    pub fn onHttpHead(self: *QueueHandler, ex: *event_loop.Exchange) void {
+        _ = self.stats.heads[self.index].fetchAdd(1, .monotonic);
+        if (std.mem.eql(u8, ex.target, "/pass")) return ex.pass();
+        if (std.mem.eql(u8, ex.target, "/who")) return ex.respond(200, &.{}, names[self.index]);
+        if (std.mem.eql(u8, ex.target, "/block")) {
+            // A handler that keeps its thread.
+            sys.sleepNs(80 * std.time.ns_per_ms);
+            return ex.respond(200, &.{}, names[self.index]);
+        }
+        const r = testing.allocator.create(Req) catch unreachable;
+        r.* = .{ .stats = self.stats, .ex = ex };
+        if (std.mem.eql(u8, ex.target, "/later")) {
+            r.mode = .later;
+            r.delay_ms = 2;
+        } else if (std.mem.eql(u8, ex.target, "/slow")) {
+            r.mode = .later;
+            r.delay_ms = 150;
+        } else if (std.mem.eql(u8, ex.target, "/stream")) r.mode = .stream;
+        ex.user_data = r;
+    }
+
+    pub fn onHttpBody(_: *QueueHandler, ex: *event_loop.Exchange, data: []const u8) void {
+        const r: *Req = @ptrCast(@alignCast(ex.user_data.?));
+        r.body.appendSlice(testing.allocator, data) catch unreachable;
+    }
+
+    pub fn onHttpEnd(_: *QueueHandler, ex: *event_loop.Exchange) void {
+        const r: *Req = @ptrCast(@alignCast(ex.user_data.?));
+        switch (r.mode) {
+            .echo => {
+                ex.respond(200, &.{}, r.body.items);
+                r.free();
+            },
+            .later => {
+                r.mailbox = ex.mailbox.?;
+                r.mailbox.expect();
+                r.owed = true;
+                const t = std.Thread.spawn(.{}, Req.work, .{r}) catch unreachable;
+                t.detach();
+            },
+            .stream => {
+                ex.sendHead(200, &.{}, stream_total) catch return r.free();
+                r.pump();
+            },
+        }
+    }
+
+    pub fn onHttpGone(self: *QueueHandler, ex: *event_loop.Exchange) void {
+        _ = self.stats.gone.fetchAdd(1, .monotonic);
+        const r: *Req = @ptrCast(@alignCast(ex.user_data orelse return));
+        r.ex = null;
+        if (!r.owed) r.free();
+    }
+
+    pub fn onHttpWritable(_: *QueueHandler, ex: *event_loop.Exchange) void {
+        const r: *Req = @ptrCast(@alignCast(ex.user_data orelse return));
+        if (r.mode == .stream) r.pump();
+    }
+};
+
+/// `QueueHandler`, and WebSockets that echo: those need a loop.
+const QueueWsHandler = struct {
+    inner: QueueHandler,
+
+    fn at(index: usize, stats: *QueueStats) QueueWsHandler {
+        return .{ .inner = .at(index, stats) };
+    }
+
+    pub fn onHttpHead(self: *QueueWsHandler, ex: *event_loop.Exchange) void {
+        self.inner.onHttpHead(ex);
+    }
+    pub fn onHttpBody(self: *QueueWsHandler, ex: *event_loop.Exchange, data: []const u8) void {
+        self.inner.onHttpBody(ex, data);
+    }
+    pub fn onHttpEnd(self: *QueueWsHandler, ex: *event_loop.Exchange) void {
+        self.inner.onHttpEnd(ex);
+    }
+    pub fn onHttpGone(self: *QueueWsHandler, ex: *event_loop.Exchange) void {
+        self.inner.onHttpGone(ex);
+    }
+    pub fn onWsUpgrade(self: *QueueWsHandler, req: *WsRequest, _: []const u8) void {
+        _ = self.inner.stats.upgrades[self.inner.index].fetchAdd(1, .monotonic);
+        _ = req.accept(.{}) catch return;
+    }
+    pub fn onWsMessage(_: *QueueWsHandler, ws: *WsConn, data: []const u8) void {
+        ws.sendText(data) catch {};
+    }
+};
+
+fn QueueHarness(comptime H: type) type {
+    return struct {
+        const Self = @This();
+
+        pool: *http1.Pool,
+        stats: QueueStats,
+        handlers: [8]H,
+
+        /// In place: the pool's threads call `handlers`.
+        fn init(self: *Self, config: http1.Config, listen: http1.ListenOptions, workers: u32, loops: u32) !void {
+            self.stats = .{};
+            self.pool = try .create(testing.allocator, config, listen, .{ .workers = workers, .balance = .shared, .loops = loops });
+            errdefer self.pool.destroy();
+            var bound: [8]http1.Handlers = undefined;
+            const n = self.pool.count();
+            for (self.handlers[0..n], bound[0..n], 0..) |*h, *b, i| {
+                h.* = .at(i, &self.stats);
+                b.* = http1.handlersFor(H, h);
+            }
+            try self.pool.start(bound[0..n]);
+        }
+
+        fn heads(self: *Self) u32 {
+            var n: u32 = 0;
+            for (&self.stats.heads) |*h| n += h.load(.monotonic);
+            return n;
+        }
+    };
+}
+
+const plain_queue: http1.Config = .{ .tls = false, .alt_svc = false };
+
+const Answer = struct { head: []const u8, body: []const u8 };
+
+/// The next whole answer on `c`, its body by Content-Length; good until
+/// `c` is polled again.
+fn nextAnswer(c: *TestClient) !Answer {
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (true) {
+        c.poll();
+        const rest = c.in.items[c.pos..];
+        if (std.mem.indexOf(u8, rest, "\r\n\r\n")) |end| {
+            const head = rest[0 .. end + 4];
+            const len = try contentLength(head);
+            if (rest.len >= head.len + len) {
+                c.pos += head.len + len;
+                return .{ .head = head, .body = rest[head.len..][0..len] };
+            }
+        }
+        if (c.eof) return error.EndOfStream;
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    }
+}
+
+fn contentLength(head: []const u8) !usize {
+    const name = "\r\nContent-Length: ";
+    const at = std.mem.indexOf(u8, head, name) orelse return 0;
+    const value = head[at + name.len ..];
+    return std.fmt.parseInt(usize, value[0..std.mem.indexOf(u8, value, "\r\n").?], 10);
+}
+
+fn sendPost(c: *TestClient, target: []const u8, body: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    try c.send(try std.fmt.bufPrint(&buf, "POST {s} HTTP/1.1\r\nHost: a\r\nContent-Length: {d}\r\n\r\n{s}", .{ target, body.len, body }));
+}
+
+fn awaitEof(c: *TestClient, within_ms: i64) !void {
+    const deadline = sys.nanoTimestamp() + within_ms * std.time.ns_per_ms;
+    while (!c.eof) {
+        c.poll();
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        sys.sleepNs(200 * std.time.ns_per_us);
+    }
+}
+
+fn awaitCount(v: *const std.atomic.Value(u32), n: u32) !void {
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (v.load(.monotonic) < n) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        sys.sleepNs(200 * std.time.ns_per_us);
+    }
+}
+
+test "shared: requests answered by whichever worker is free, kept alive and pipelined in order" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 4, 0);
+    defer h.pool.destroy();
+    try testing.expectEqual(@as(usize, 4), h.pool.count());
+    try testing.expectEqual(@as(usize, 4), h.pool.queued());
+
+    var clients: [8]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients, 0..) |*c, i| {
+        try c.connect(h.pool.port(), false);
+        try sendPost(c, "/echo", QueueHandler.names[i]);
+        const a = try nextAnswer(c);
+        try testing.expect(std.mem.startsWith(u8, a.head, "HTTP/1.1 200 OK\r\n"));
+        try testing.expectEqualStrings(QueueHandler.names[i], a.body);
+    }
+    for (&clients) |*c| {
+        try c.send("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\none" ++
+            "GET /who HTTP/1.1\r\nHost: a\r\n\r\n" ++
+            "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nthree");
+        try testing.expectEqualStrings("one", (try nextAnswer(c)).body);
+        try testing.expectEqual(@as(usize, 1), (try nextAnswer(c)).body.len);
+        try testing.expectEqualStrings("three", (try nextAnswer(c)).body);
+    }
+    try testing.expectEqual(@as(u32, 32), h.heads());
+
+    // What the handler passes is the server's to answer.
+    try clients[0].send("GET /pass HTTP/1.1\r\nHost: a\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, (try nextAnswer(&clients[0])).head, "HTTP/1.1 404 "));
+}
+
+test "shared: an answer posted from another thread; a stop waits for the post a closed connection is owed" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 3, 0);
+    var destroyed = false;
+    defer if (!destroyed) h.pool.destroy();
+
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.pool.port(), false);
+    for (0..4) |_| {
+        try c.send("GET /later HTTP/1.1\r\nHost: a\r\n\r\n");
+        try testing.expectEqualStrings("late", (try nextAnswer(&c)).body);
+    }
+
+    var cut: TestClient = .{};
+    defer cut.deinit();
+    try cut.connect(h.pool.port(), false);
+    try cut.send("GET /slow HTTP/1.1\r\nHost: a\r\n\r\n");
+    while (h.heads() < 5) sys.sleepNs(200 * std.time.ns_per_us);
+    try testing.expectEqual(@as(u32, 4), h.stats.late.load(.monotonic));
+    // Its connection closes at once, its handler told; the post comes later.
+    h.pool.destroy();
+    destroyed = true;
+    try testing.expectEqual(@as(u32, 1), h.stats.gone.load(.monotonic));
+    try testing.expectEqual(@as(u32, 5), h.stats.late.load(.monotonic));
+    cut.poll();
+    try testing.expect(cut.eof);
+    try testing.expectEqual(@as(usize, 0), cut.in.items.len);
+}
+
+test "shared: a long answer waits for a client that reads slowly" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connectWith(h.pool.port(), false, 8 * 1024);
+    try c.send("GET /stream HTTP/1.1\r\nHost: a\r\n\r\n");
+    // The server has filled what the socket takes, and waits.
+    sys.sleepNs(50 * std.time.ns_per_ms);
+    const a = try nextAnswer(&c);
+    try testing.expectEqual(@as(usize, QueueHandler.stream_total), a.body.len);
+    for (a.body, 0..) |b, off| if (b != @as(u8, @truncate(off *% 31))) return error.TestUnexpectedResult;
+    // And the connection is good for another.
+    try sendPost(&c, "/echo", "after");
+    try testing.expectEqualStrings("after", (try nextAnswer(&c)).body);
+}
+
+test "shared: a body of many reads is taken whole, its worker shared meanwhile" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 1, 0);
+    defer h.pool.destroy();
+
+    const body = try testing.allocator.alloc(u8, 3 << 20);
+    defer testing.allocator.free(body);
+    for (body, 0..) |*b, off| b.* = @truncate(off *% 7);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.pool.port(), false);
+    var head: [128]u8 = undefined;
+    try c.send(try std.fmt.bufPrint(&head, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+    try c.send(body[0 .. body.len / 2]);
+    // The one worker is not the upload's alone.
+    var other: TestClient = .{};
+    defer other.deinit();
+    try other.connect(h.pool.port(), false);
+    try sendPost(&other, "/echo", "meanwhile");
+    try testing.expectEqualStrings("meanwhile", (try nextAnswer(&other)).body);
+    try c.send(body[body.len / 2 ..]);
+    try testing.expectEqualSlices(u8, body, (try nextAnswer(&c)).body);
+}
+
+test "shared: idle workers are parked, and back for requests that keep the awake ones" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 4, 0);
+    defer h.pool.destroy();
+    try testing.expectEqual(@as(usize, 4), h.pool.awake());
+
+    var clients: [3]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| try c.connect(h.pool.port(), false);
+    // A request now and then keeps one worker, which answers them all.
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (h.pool.awake() > 1) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        try clients[0].send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+        _ = try nextAnswer(&clients[0]);
+        sys.sleepNs(std.time.ns_per_ms);
+    }
+    // One still on the queue leaves it with the next event it is given.
+    var in_a_row: u32 = 0;
+    while (in_a_row < 20) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        try clients[0].send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+        in_a_row = if ((try nextAnswer(&clients[0])).body[0] == '0') in_a_row + 1 else 0;
+    }
+
+    // Three that each hold a thread: no two wait for the same one.
+    for (&clients) |*c| try c.send("GET /block HTTP/1.1\r\nHost: a\r\n\r\n");
+    var who: [3]u8 = undefined;
+    for (&clients, &who) |*c, *w| w.* = (try nextAnswer(c)).body[0];
+    // By one parked and woken, or one that had not left the queue yet.
+    try testing.expect(who[0] != who[1] and who[1] != who[2] and who[0] != who[2]);
+}
+
+test "shared: a WebSocket upgrade takes its connection to a loop, the requests before it answered on the queue" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueWsHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 2, 2);
+    defer h.pool.destroy();
+    try testing.expectEqual(@as(usize, 4), h.pool.count());
+    try testing.expectEqual(@as(usize, 2), h.pool.queued());
+
+    var clients: [4]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.connect(h.pool.port(), false);
+        try sendPost(c, "/echo", "first");
+        try testing.expectEqualStrings("first", (try nextAnswer(c)).body);
+        try c.sendRequest("/chat", "13", null);
+        try testing.expect(std.mem.startsWith(u8, (try nextAnswer(c)).head, "HTTP/1.1 101"));
+        try c.sendFrame(.text, true, "over a loop");
+        const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+        const f = while (true) {
+            c.poll();
+            if (try c.takeFrame()) |f| break f;
+            if (c.eof) return error.EndOfStream;
+            if (sys.nanoTimestamp() > deadline) return error.Timeout;
+            sys.sleepNs(100 * std.time.ns_per_us);
+        };
+        try testing.expectEqualStrings("over a loop", f.payload);
+    }
+    // The queue's workers took the requests; the loops, in turn, the upgrades.
+    const s = &h.stats;
+    try testing.expectEqual(@as(u32, 4), s.heads[0].load(.monotonic) + s.heads[1].load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), s.upgrades[0].load(.monotonic) + s.upgrades[1].load(.monotonic));
+    try testing.expectEqual(@as(u32, 2), s.upgrades[2].load(.monotonic));
+    try testing.expectEqual(@as(u32, 2), s.upgrades[3].load(.monotonic));
+}
+
+test "shared: a handler that needs loops is refused without any" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueWsHandler) = undefined;
+    try testing.expectError(error.SharedQueueNeedsLoops, h.init(plain_queue, .{ .quic_port = 0 }, 2, 0));
+}
+
+test "shared: a connection that sends no request, and one idle after its answer, are closed in time" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    var config = plain_queue;
+    config.handshake_timeout_ms = 100;
+    config.keepalive_timeout_ms = 100;
+    try h.init(config, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+
+    var silent: TestClient = .{};
+    defer silent.deinit();
+    try silent.connect(h.pool.port(), false);
+    var idle: TestClient = .{};
+    defer idle.deinit();
+    try idle.connect(h.pool.port(), false);
+    try sendPost(&idle, "/echo", "x");
+    try testing.expectEqualStrings("x", (try nextAnswer(&idle)).body);
+    // Deadlines are swept twice a second.
+    try awaitEof(&silent, 3_000);
+    try awaitEof(&idle, 3_000);
+}
+
+test "shared: drain closes the port and idle connections, and waits for a request in flight" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueWsHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 3, 1);
+    defer h.pool.destroy();
+    const port = h.pool.port();
+
+    var clients: [4]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.connect(port, false);
+        try sendPost(c, "/echo", "x");
+        _ = try nextAnswer(c);
+    }
+    var busy: TestClient = .{};
+    defer busy.deinit();
+    try busy.connect(port, false);
+    try busy.send("GET /slow HTTP/1.1\r\nHost: a\r\n\r\n");
+    while (h.heads() < 5) sys.sleepNs(200 * std.time.ns_per_us);
+
+    h.pool.drain(5_000);
+    for (&clients) |*c| {
+        c.poll();
+        try testing.expect(c.eof);
+    }
+    const a = try nextAnswer(&busy);
+    try testing.expectEqualStrings("late", a.body);
+    busy.poll();
+    try testing.expect(busy.eof);
+    var late: TestClient = .{};
+    defer late.deinit();
+    try testing.expectError(error.ConnectionRefused, late.connect(port, false));
+}
+
+test "shared: over TLS, on the queue and through an upgrade" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var h: QueueHarness(QueueWsHandler) = undefined;
+    try h.init(.{ .alt_svc = false }, .{ .quic_port = 0, .certs = .{ .entries = certs.entries[0..1] } }, 2, 1);
+    defer h.pool.destroy();
+
+    var clients: [3]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.connect(h.pool.port(), true);
+        const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+        while (!c.tls.?.handshakeComplete()) {
+            c.poll();
+            if (c.eof) return error.EndOfStream;
+            if (sys.nanoTimestamp() > deadline) return error.Timeout;
+            sys.sleepNs(100 * std.time.ns_per_us);
+        }
+        try sendPost(c, "/echo", "sealed");
+        try testing.expectEqualStrings("sealed", (try nextAnswer(c)).body);
+        try c.send("GET /later HTTP/1.1\r\nHost: a\r\n\r\n");
+        try testing.expectEqualStrings("late", (try nextAnswer(c)).body);
+    }
+    const c = &clients[0];
+    try c.sendRequest("/chat", "13", null);
+    try testing.expect(std.mem.startsWith(u8, (try nextAnswer(c)).head, "HTTP/1.1 101"));
+    try c.sendFrame(.text, true, "still sealed");
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    const f = while (true) {
+        c.poll();
+        if (try c.takeFrame()) |f| break f;
+        if (c.eof) return error.EndOfStream;
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        sys.sleepNs(100 * std.time.ns_per_us);
+    };
+    try testing.expectEqualStrings("still sealed", f.payload);
+}
+
+/// One client's share of the hammering: answers checked against what it sent.
+fn hammer(port: u16, seed: usize, failed: *std.atomic.Value(u32)) void {
+    hammerOnce(port, seed) catch |err| {
+        std.debug.print("hammer {d}: {t}\n", .{ seed, err });
+        _ = failed.fetchAdd(1, .monotonic);
+    };
+}
+
+fn hammerOnce(port: u16, seed: usize) !void {
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(port, false);
+    var body: [32]u8 = undefined;
+    for (0..120) |i| {
+        // A new connection now and then: seats are reused.
+        if (i % 40 == 39) {
+            c.deinit();
+            try c.connect(port, false);
+        }
+        const mine = try std.fmt.bufPrint(&body, "{d}-{d}", .{ seed, i });
+        switch ((seed + i) % 4) {
+            0 => {
+                try c.send("GET /later HTTP/1.1\r\nHost: a\r\n\r\n");
+                try testing.expectEqualStrings("late", (try nextAnswer(&c)).body);
+            },
+            1 => {
+                try sendPost(&c, "/echo", mine);
+                try sendPost(&c, "/echo", "second");
+                try testing.expectEqualStrings(mine, (try nextAnswer(&c)).body);
+                try testing.expectEqualStrings("second", (try nextAnswer(&c)).body);
+            },
+            else => {
+                try sendPost(&c, "/echo", mine);
+                try testing.expectEqualStrings(mine, (try nextAnswer(&c)).body);
+            },
+        }
+    }
+}
+
+test "shared: many clients at once, each answered with its own" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 4, 0);
+    defer h.pool.destroy();
+
+    var failed: std.atomic.Value(u32) = .init(0);
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, hammer, .{ h.pool.port(), i, &failed });
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), failed.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), h.stats.gone.load(.monotonic));
+}
+
+test "http1: an accept with no descriptor left pauses the listener, which comes back" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init(29631, .{ .tls = false });
+    defer h.deinit();
+
+    // The client's socket is the last one the process may open.
+    var limit: std.c.rlimit = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.NOFILE, &limit));
+    const next = std.c.dup(0);
+    _ = std.c.close(next);
+    var low = limit;
+    low.cur = @intCast(next + 1);
+    try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &low));
+    var restored = false;
+    defer if (!restored) {
+        _ = std.c.setrlimit(.NOFILE, &limit);
+    };
+
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(29631, false);
+    try c.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    // Not a spin on a backlog it can't take: the watch is off.
+    try h.spinUntil(&h, struct {
+        fn paused(hh: *Harness) bool {
+            return hh.server.http1_server.?.accept_paused;
+        }
+    }.paused);
+
+    _ = std.c.setrlimit(.NOFILE, &limit);
+    restored = true;
+    // Whether the one that waited is still there is the kernel's choice
+    // (Linux keeps it, macOS has dropped it): the next is served.
+    var again: TestClient = .{};
+    defer again.deinit();
+    try again.connect(29631, false);
+    try again.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try h.head(&again), "HTTP/1.1 200"));
+    try testing.expect(!h.server.http1_server.?.accept_paused);
+}

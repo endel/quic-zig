@@ -2,6 +2,10 @@
 //! finished job, say. The loop watches it only while a post is owed, so an
 //! idle one costs nothing and keeps no loop running; one that is owed keeps
 //! its server from stopping until it has come.
+//!
+//! Where no loop runs it (`initHooked`: a connection on the HTTP/1.1
+//! shared queue has one to itself), a post calls the hook instead, and
+//! whoever that rouses calls `drain`.
 
 const std = @import("std");
 const xev = @import("xev_backend.zig").xev;
@@ -16,6 +20,18 @@ pub const Mailbox = struct {
     owed: std.atomic.Value(u32) = .init(0),
     /// What came, newest first.
     posted: std.atomic.Value(?*Post) = .init(null),
+    hook: ?Hook = null,
+    /// Threads inside `post` with a hook: it may run after the post has.
+    posting: std.atomic.Value(u32) = .init(0),
+
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        /// From the posting thread, after each post.
+        wake: *const fn (ctx: *anyopaque) void,
+        /// In `wake`'s place after a `deliver`: runs what was posted on
+        /// the posting thread if nothing else has the receiver.
+        serve: ?*const fn (ctx: *anyopaque) void = null,
+    };
 
     pub const Post = struct {
         run: *const fn (*Post) void,
@@ -26,9 +42,16 @@ pub const Mailbox = struct {
         return .{ .wake = try xev.Async.init() };
     }
 
+    /// Without a loop: `hook.wake` has `drain` called, on the thread that
+    /// `expect` and `forget` are called on.
+    pub fn initHooked(hook: Hook) Mailbox {
+        return .{ .wake = undefined, .hook = hook };
+    }
+
     /// On the loop's thread: a post will come, from any thread.
     pub fn expect(self: *Mailbox) void {
         _ = self.owed.fetchAdd(1, .monotonic);
+        if (self.hook != null) return;
         if (self.watching) return;
         const loop = self.loop orelse return; // not started: `deinit` runs it
         self.watching = true;
@@ -37,18 +60,45 @@ pub const Mailbox = struct {
 
     /// On the loop's thread: an `expect` whose post won't come after all.
     pub fn forget(self: *Mailbox) void {
+        if (self.hook != null) {
+            _ = self.owed.fetchSub(1, .monotonic);
+            return;
+        }
         // The last owed: wake the watch, so it sees nothing is and ends.
         if (self.owed.fetchSub(1, .monotonic) == 1 and self.watching) self.wake.notify() catch {};
     }
 
     /// Any thread: `p.run` runs on the loop's thread, soon.
     pub fn post(self: *Mailbox, p: *Post) void {
+        const h = self.hook orelse {
+            // Behind another, the wake that one made finds both.
+            if (self.push(p)) self.wake.notify() catch {};
+            return;
+        };
+        _ = self.posting.fetchAdd(1, .acquire);
+        defer _ = self.posting.fetchSub(1, .release);
+        _ = self.push(p);
+        h.wake(h.ctx);
+    }
+
+    /// `post`, for a caller that would as soon run `p` itself: where the
+    /// hook can (`Hook.serve`), `p.run` has run on this thread by the time
+    /// this returns, with no thread woken for it. A post otherwise.
+    pub fn deliver(self: *Mailbox, p: *Post) void {
+        const h = self.hook orelse return self.post(p);
+        _ = self.posting.fetchAdd(1, .acquire);
+        defer _ = self.posting.fetchSub(1, .release);
+        _ = self.push(p);
+        (h.serve orelse h.wake)(h.ctx);
+    }
+
+    /// True when it is the only one there.
+    fn push(self: *Mailbox, p: *Post) bool {
         var head = self.posted.load(.monotonic);
         while (true) {
             p.next = head;
-            head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse break;
+            head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse return p.next == null;
         }
-        self.wake.notify() catch {};
     }
 
     /// Once its loop has stopped: waits for what's owed, and runs it here.
@@ -56,11 +106,14 @@ pub const Mailbox = struct {
         while (self.owed.load(.acquire) > 0) {
             if (!self.drain()) sys.sleepNs(std.time.ns_per_ms);
         }
-        self.wake.deinit();
+        if (self.hook == null) return self.wake.deinit();
+        // A poster still in its hook reaches what the caller frees next.
+        while (self.posting.load(.acquire) != 0) sys.sleepNs(20 * std.time.ns_per_us);
     }
 
-    /// Runs what came, oldest first; false when nothing had.
-    fn drain(self: *Mailbox) bool {
+    /// Runs what came, oldest first; false when nothing had. The loop's
+    /// own business, or a hook's.
+    pub fn drain(self: *Mailbox) bool {
         var newest = self.posted.swap(null, .acquire) orelse return false;
         var oldest: ?*Post = null;
         while (true) {
