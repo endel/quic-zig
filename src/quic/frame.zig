@@ -887,6 +887,20 @@ pub const PendingControlFrame = union(enum) {
     }
 
     /// Convert to a Frame for writing on the wire.
+    /// This frame as an Initial or Handshake packet may carry it. An
+    /// application's close goes there as a transport APPLICATION_ERROR
+    /// (RFC 9000 §10.2.3): type 0x1d is 1-RTT only, and the application's
+    /// own code would travel under keys anyone on the path can derive.
+    pub fn beforeOneRtt(self: PendingControlFrame) PendingControlFrame {
+        return switch (self) {
+            .connection_close => |cc| if (cc.is_app)
+                .{ .connection_close = .{ .error_code = 0x0c, .frame_type = 0, .is_app = false } }
+            else
+                self,
+            else => self,
+        };
+    }
+
     pub fn toFrame(self: PendingControlFrame) Frame {
         return switch (self) {
             .ping => .{ .ping = {} },
@@ -1757,4 +1771,16 @@ test "RESET_STREAM_AT carries its Reliable Size, which can't pass the Final Size
 
     var past = [_]u8{ 0x24, 6, 2, 9, 10 };
     try std.testing.expectError(error.FrameEncodingError, Frame.parse(&past));
+}
+
+test "an application close is sent as APPLICATION_ERROR in Initial and Handshake packets" {
+    // RFC 9000 §10.2.3: 0x1d is not allowed there, and the application's
+    // code would be in the clear.
+    const close: PendingControlFrame = .{ .connection_close = .{ .error_code = 77, .frame_type = 0, .is_app = true } };
+    const early = close.beforeOneRtt().connection_close;
+    try std.testing.expect(!early.is_app);
+    try std.testing.expectEqual(@as(u64, 0x0c), early.error_code);
+
+    const transport: PendingControlFrame = .{ .connection_close = .{ .error_code = 0x0a, .frame_type = 6, .is_app = false } };
+    try std.testing.expectEqual(transport.connection_close, transport.beforeOneRtt().connection_close);
 }
