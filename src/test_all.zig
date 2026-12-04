@@ -22,6 +22,8 @@ test {
     _ = @import("quic/connection_manager.zig");
     _ = @import("quic/ecn.zig");
     _ = @import("quic/ecn_socket.zig");
+    _ = @import("quic/kernel.zig");
+    _ = @import("sys/linux_quic.zig");
     _ = @import("quic/quic_lb.zig");
     _ = @import("quic/lossy_link_test.zig");
     _ = @import("handover_test.zig");

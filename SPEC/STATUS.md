@@ -273,7 +273,7 @@
 | 7.5 | Probe Timeout | ✅ Done | PTO sends don't reduce window |
 | 7.6 | Persistent Congestion | ✅ Done | 3×PTO threshold, reset to 2×MSS |
 | 7.7 | Pacing | ✅ Done | Token bucket, 1.25× cwnd; burst of 10 packets or 2 ms at the pacing rate, whichever is more (quic-go's rule) |
-| 7.8 | Under-utilizing the Congestion Window | ✅ Done | app_limited flag suppresses cwnd growth in NewReno + CUBIC |
+| 7.8 | Under-utilizing the Congestion Window | ✅ Done | An ACK grows the window only while it is in use: within three packets of full, or past half in slow start (Chromium and quic-go's rule), so a sender waiting on its pacer still counts |
 | B | NewReno Pseudocode | ✅ Done | Matches appendix B |
 | - | CUBIC (RFC 8312) | ✅ Done | Default CC algorithm, fast convergence |
 
@@ -590,6 +590,18 @@ spaces, path scheduling, PATH_ABANDON/PATH_STATUS frames, and significant archit
 changes to the connection and congestion control layers.
 
 Track at: https://datatracker.ietf.org/doc/draft-ietf-quic-multipath/
+
+---
+
+## Linux in-kernel QUIC (`IPPROTO_QUIC`, draft-lxin-quic-socket-apis)
+
+**Status: Experimental groundwork.** The kernel runs the transport and leaves
+the TLS handshake to userspace. We have the socket ABI and a driver that runs
+our TLS 1.3 over a kernel socket; HTTP/3, WebTransport and MoQ do not run over
+one yet. Mainline has only half of the series (no socket calls), so this is
+checked against the out-of-tree module and the full series built as a kernel.
+There is a loopback benchmark against our own transport. See
+[LINUX_KERNEL_QUIC.md](LINUX_KERNEL_QUIC.md).
 
 ---
 

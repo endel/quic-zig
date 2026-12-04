@@ -143,6 +143,13 @@ pub fn build(b: *std.Build) void {
     run_tls_echo.addPassthruArgs();
     b.step("run-tls-echo-server", "Run the TLS 1.3 over TCP echo / HTTP server").dependOn(&run_tls_echo.step);
 
+    // Not installed by default: only a Linux kernel with QUIC can run it.
+    const exe_kernel_echo = App.add(b, "kernel-quic-echo", "apps/kernel_quic_echo.zig", target, optimize, need_libc, lib_mod);
+    b.step("kernel-quic-echo", "Build the Linux kernel QUIC loopback check").dependOn(&b.addInstallArtifact(exe_kernel_echo, .{}).step);
+
+    const exe_kernel_bench = App.add(b, "kernel-quic-bench", "apps/kernel_quic_bench.zig", target, optimize, need_libc, lib_mod);
+    b.step("kernel-quic-bench", "Build the kernel QUIC against our transport benchmark").dependOn(&b.addInstallArtifact(exe_kernel_bench, .{}).step);
+
     const exe_quic_client = App.add(b, "quic-client", "apps/quic_client.zig", target, optimize, need_libc, lib_mod);
     b.installArtifact(exe_quic_client);
     const run_quic_client = b.addRunArtifact(exe_quic_client);
