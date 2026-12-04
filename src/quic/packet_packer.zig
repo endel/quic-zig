@@ -214,6 +214,9 @@ pub const PacketPacker = struct {
         datagram_queue: ?*conn_mod.DatagramQueue,
         ack_only: bool,
     ) !usize {
+        // The path's size bounds the datagram, not each packet in it. The
+        // tag is what packSinglePacket holds back from its buffer.
+        const dgram = out_buf[0..@min(out_buf.len, self.max_packet_size + AEAD_TAG_LEN)];
         var offset: usize = 0;
 
         // Try packing Initial packet
@@ -226,7 +229,7 @@ pub const PacketPacker = struct {
         if (initial_seal != null) {
             const pad_target: usize = if (!self.is_server and handshake_seal == null) MIN_INITIAL_PACKET_SIZE else 0;
             const initial_len = try self.packSinglePacket(
-                out_buf[offset..],
+                dgram[offset..],
                 .initial,
                 pkt_handler,
                 crypto_mgr,
@@ -244,13 +247,13 @@ pub const PacketPacker = struct {
 
         // Try packing 0-RTT packet (Long Header, type 0x10)
         // If coalesced after a padded Initial, no extra padding needed (already >= 1200)
-        if (early_seal != null and offset < out_buf.len and !ack_only) {
+        if (early_seal != null and offset < dgram.len and !ack_only) {
             const pad_target: usize = if (initial_seal != null and offset > 0)
                 MIN_INITIAL_PACKET_SIZE -| offset
             else
                 0;
             const early_len = try self.packSinglePacket(
-                out_buf[offset..],
+                dgram[offset..],
                 .application,
                 pkt_handler,
                 crypto_mgr,
@@ -269,7 +272,7 @@ pub const PacketPacker = struct {
         // Try packing Handshake packet
         // Padding logic: the coalesced datagram (Initial+Handshake) must reach 1200 bytes.
         // Both client and server pad the Handshake portion to fill the remainder.
-        if (handshake_seal != null and offset < out_buf.len) {
+        if (handshake_seal != null and offset < dgram.len) {
             const hs_pad: usize = if (offset > 0)
                 MIN_INITIAL_PACKET_SIZE -| offset // Coalesced after Initial: pad remainder
             else if (!self.is_server and initial_seal == null)
@@ -277,7 +280,7 @@ pub const PacketPacker = struct {
             else
                 0;
             const hs_len = try self.packSinglePacket(
-                out_buf[offset..],
+                dgram[offset..],
                 .handshake,
                 pkt_handler,
                 crypto_mgr,
@@ -294,9 +297,9 @@ pub const PacketPacker = struct {
         }
 
         // Try packing 1-RTT packet
-        if (app_seal != null and offset < out_buf.len) {
+        if (app_seal != null and offset < dgram.len) {
             const app_len = try self.packSinglePacket(
-                out_buf[offset..],
+                dgram[offset..],
                 .application,
                 pkt_handler,
                 crypto_mgr,
@@ -1218,6 +1221,36 @@ test "PacketPacker: coalesced Initial + Handshake" {
     // Both Initial and Handshake packet numbers should have been used
     try testing.expectEqual(@as(u64, 1), pkt_handler.next_pn[0]); // Initial PN 0 used
     try testing.expectEqual(@as(u64, 1), pkt_handler.next_pn[1]); // Handshake PN 0 used
+}
+
+test "PacketPacker: a 1-RTT packet coalesced after a Handshake one keeps the datagram within the path's size" {
+    const scid = &[_]u8{0x01};
+    const dcid = &[_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    var packer = PacketPacker.init(testing.allocator, true, scid, dcid, 0x00000001);
+
+    var pkt_handler = ack_handler.PacketHandler.init(testing.allocator);
+    defer pkt_handler.deinit();
+    var crypto_mgr = crypto_stream.CryptoStreamManager.init(testing.allocator);
+    defer crypto_mgr.deinit();
+    var streams = stream_mod.StreamsMap.init(testing.allocator, true);
+    defer streams.deinit();
+    var pending_frames = frame_mod.PendingFrameQueue{};
+
+    // A Finished still to send, and more stream data than one packet holds.
+    try crypto_mgr.getStream(2).writeData("Handshake crypto");
+    streams.setMaxStreams(10, 10);
+    streams.setPeerInitialMaxStreamData(65536, 65536, 65536);
+    const s = try streams.openBidiStream();
+    try s.send.writeData(&@as([4000]u8, @splat(0x5a)));
+
+    const keys = try testServerKeys();
+    // The send path's slot is larger than the path's datagram.
+    var out_buf: [1500]u8 = undefined;
+    const written = try packer.packCoalesced(&out_buf, &pkt_handler, &crypto_mgr, &streams, &pending_frames, null, null, &keys.seal, &keys.seal, 1000, null, false);
+
+    try testing.expectEqual(@as(u64, 1), pkt_handler.next_pn[1]);
+    try testing.expectEqual(@as(u64, 1), pkt_handler.next_pn[2]);
+    try testing.expect(written <= packer.max_packet_size);
 }
 
 test "PacketPacker: padding stays inside a buffer cut short by the amplification limit" {
