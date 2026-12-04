@@ -697,7 +697,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     // A relay routes a subscription by asking the namespace's
                     // publisher for the track. announce-subscribe only
                     // completes if we answer.
-                    if (self.role != .publisher) return;
+                    if (self.role != .publisher) return self.refuse(r.stream_id, moq_codes.ERR_DOES_NOT_EXIST);
                     if (self.dp) |dp| return self.serveData(dp, r.stream_id, r.subscribe);
                     var buf: [128]u8 = undefined;
                     var fbs = io_compat.fixedBufferStream(&buf);
@@ -718,13 +718,24 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     self.note("PUBLISH_DONE status={d} streams={d}", .{ r.done.status_code, r.done.stream_count });
                 },
                 .goaway => self.note("GOAWAY", .{}),
-                // moq-net relays announce every broadcast this way; no case wants them.
+                // No case wants what a relay offers unasked: moq-net announces
+                // every live broadcast and asks for our namespaces.
+                .publish => |r| self.refuse(r.stream_id, moq_codes.ERR_UNINTERESTED),
                 .other => |o| if (o.type == moq_codes.MSG_PUBLISH_NAMESPACE) {
-                    self.sess.refuseRequest(o.stream_id, .{ .error_code = moq_codes.ERR_UNINTERESTED }) catch |e|
-                        self.note("could not refuse PUBLISH_NAMESPACE on stream {d}: {t}", .{ o.stream_id, e });
+                    self.refuse(o.stream_id, moq_codes.ERR_UNINTERESTED);
+                } else if (opensRequest(self.draft, o.type)) {
+                    self.refuse(o.stream_id, moq_codes.ERR_NOT_SUPPORTED);
                 } else self.note("message type=0x{x}", .{o.type}),
                 else => {},
             }
+        }
+
+        /// Every request a peer opens gets exactly one answer, or it holds
+        /// one of the session's stream slots until the session ends.
+        fn refuse(self: *Self, stream_id: u64, code: u64) void {
+            self.note("refused the request on stream {d}: code=0x{x}", .{ stream_id, code });
+            self.sess.refuseRequest(stream_id, .{ .error_code = code }) catch |e|
+                self.note("could not refuse the request on stream {d}: {t}", .{ stream_id, e });
         }
 
         fn sendRoleRequest(self: *Self) void {
@@ -1866,6 +1877,29 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     }
 
     return if (failures == 0) 0 else 1;
+}
+
+/// The messages that open a request on a new stream ("Request, First" in
+/// draft-22 §9's table) and that the session hands on undecoded.
+fn opensRequest(draft: moq_version.Draft, msg_type: u64) bool {
+    const rules = moq_version.Rules.of(draft);
+    return switch (msg_type) {
+        moq_codes.MSG_PUBLISH_NAMESPACE, moq_codes.MSG_FETCH, moq_codes.MSG_TRACK_STATUS => true,
+        moq_codes.MSG_SUBSCRIBE_TRACKS => rules.has_subscribe_tracks,
+        else => msg_type == rules.subscribe_namespace_code,
+    };
+}
+
+test "the requests a relay can open toward a client" {
+    // moq-net and stitcher send SUBSCRIBE_NAMESPACE to every client; left
+    // unanswered, each holds a session stream slot.
+    for ([_]moq_version.Draft{ .draft_18, .draft_22 }) |d| {
+        for ([_]u64{ 0x50, 0x51, 0x16, 0x0D, 0x06 }) |t| try std.testing.expect(opensRequest(d, t));
+        for ([_]u64{ 0x11, 0x02, 0x08, 0x0E, 0x0B, 0x10 }) |t| try std.testing.expect(!opensRequest(d, t));
+    }
+    try std.testing.expect(opensRequest(.draft_17, 0x11));
+    try std.testing.expect(!opensRequest(.draft_17, 0x50));
+    try std.testing.expect(!opensRequest(.draft_17, 0x51));
 }
 
 test "a refused announcement ends a case that needs it, and says why" {

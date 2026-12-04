@@ -109,7 +109,28 @@ Our data publisher starts once the subscriber has its SUBSCRIBE_OK, as
 aiomoqt's does, and sends PUBLISH_DONE once what it sent is acknowledged
 (its streams' FINs, or for datagrams everything in flight) rather than
 as soon as it is finished: imquic ends the subscription on PUBLISH_DONE and
-drops whatever is still in flight.
+drops whatever is still in flight. Our relay doesn't: it holds a publisher's
+PUBLISH_DONE until the data streams its Stream Count names have closed, up
+to 2 s (§9.9), since PUBLISH_DONE can overtake them.
+
+A relay opens requests toward the client too, and draft-22 wants exactly
+one answer to each (§4.1, §9). One left unanswered holds a slot in the
+session's 32-stream table for the session's life, so the client answers
+all of them:
+
+| Request | Answer |
+|---|---|
+| SUBSCRIBE, while publishing | served |
+| SUBSCRIBE, otherwise | `DOES_NOT_EXIST` |
+| PUBLISH_NAMESPACE, PUBLISH | `UNINTERESTED`: no case wants what a relay offers unasked |
+| SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS, FETCH, TRACK_STATUS | `NOT_SUPPORTED` |
+
+moq-net relays (moq-dev-rs, stitcher-moq) send every client a
+SUBSCRIBE_NAMESPACE (stitcher four) and a PUBLISH_NAMESPACE for every live
+broadcast under the path: about 30 at once on `cdn.moq.dev/anon` filled the
+table. moq-net logs a refused SUBSCRIBE_NAMESPACE and carries on without it.
+A stream past the table is cancelled with `EXCESSIVE_LOAD` (§15.5) rather
+than failing the session.
 
 The runner's own spec cites `RENDEZVOUS_TIMEOUT` as draft-18 §10.2.6, which
 reads as though draft-17 cannot run that case. It can: the parameter is

@@ -151,8 +151,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - MoQ: a peer that opens more streams than `moq.session.Session` tracks (32)
   has the extra ones cancelled with EXCESSIVE_LOAD instead of failing the
   session. The new `Session.refuseRequest` answers a peer's request with
-  REQUEST_ERROR and frees its slot; `moq-test-client` uses it on the
-  announcements a moq-net relay sends for every live broadcast.
+  REQUEST_ERROR and frees its slot; `moq-test-client` now answers every
+  request a relay opens toward it with it, such as the announcement a
+  moq-net relay sends for every live broadcast.
 - The MoQ relay no longer loses a publication's last objects when its
   PUBLISH_DONE arrives before them: it waits, up to 2 s, for the data
   streams PUBLISH_DONE counts before ending the subscriptions. Subscribers
