@@ -1281,7 +1281,7 @@ pub const H3Connection = struct {
         // Extended CONNECT (with :protocol): all pseudo-headers required
         if (is_connect and protocol_count == 0) return authority_count == 1;
 
-        if (scheme_count != 1) return false;
+        if (scheme_count != 1 or scheme_value.len == 0) return false;
         if (path_count != 1) return false;
 
         // RFC 9114 §4.3.1: for http/https, a non-empty :path, and a
@@ -1958,30 +1958,35 @@ test "validateRequestHeaders: empty path" {
     const hdrs = [_]qpack.Header{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "example.com" },
         .{ .name = ":path", .value = "" },
     };
     try testing.expect(!H3Connection.validateRequestHeaders(&hdrs));
 }
 
-test "validateRequestHeaders: an empty path is malformed for http and https alone" {
+test "validateRequestHeaders: an empty path is well-formed outside http and https" {
     // RFC 9114 §4.3.1. @moq/net 0.4 dials moqt://relay:4443 with exactly
     // this CONNECT; MoQT §6.2.1 has it send the https URI instead.
-    const moqt = [_]qpack.Header{
+    const hdrs = [_]qpack.Header{
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":protocol", .value = "webtransport" },
         .{ .name = ":scheme", .value = "moqt" },
         .{ .name = ":authority", .value = "relay:4443" },
         .{ .name = ":path", .value = "" },
     };
-    try testing.expect(H3Connection.validateRequestHeaders(&moqt));
+    try testing.expect(H3Connection.validateRequestHeaders(&hdrs));
+}
 
-    const http = [_]qpack.Header{
+test "validateRequestHeaders: empty scheme" {
+    // RFC 3986 §3.1: a scheme has at least one letter. Unchecked, it
+    // would escape the http and https rules.
+    const hdrs = [_]qpack.Header{
         .{ .name = ":method", .value = "GET" },
-        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":scheme", .value = "" },
         .{ .name = ":authority", .value = "example.com" },
-        .{ .name = ":path", .value = "" },
+        .{ .name = ":path", .value = "/" },
     };
-    try testing.expect(!H3Connection.validateRequestHeaders(&http));
+    try testing.expect(!H3Connection.validateRequestHeaders(&hdrs));
 }
 
 test "validateRequestHeaders: status in request" {

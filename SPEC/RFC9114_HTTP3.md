@@ -142,8 +142,9 @@ connection with `H3_MESSAGE_ERROR`; §8 allows a stream error to be treated
 as a connection error. Rules enforced:
 
 - Pseudo-headers must appear before regular fields.
-- Requests: exactly one `:method`. Non-CONNECT requests require `:scheme`
-  and `:path`; for http and https, `:path` must not be empty and an
+- Requests: exactly one `:method`. Non-CONNECT requests require a
+  non-empty `:scheme` (a scheme has at least one letter, RFC 3986 §3.1) and
+  a `:path`; for http and https, `:path` must not be empty and an
   `:authority` or `Host` must name the host.
 - Only http and https forbid an empty `:path`. Another scheme's URI can
   have no path, as `moqt://relay:4443` does, so such a request is

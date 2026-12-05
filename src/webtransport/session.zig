@@ -2184,14 +2184,10 @@ fn injectPeerControlStream(quic_conn: *quic_connection.Connection, h3: *h3_conn.
 
 // Build a QPACK-encoded Extended CONNECT request
 fn buildConnectRequest(buf: []u8, path: []const u8) usize {
-    return buildConnectRequestFor(buf, path, "webtransport");
+    return buildConnectRequestFor(buf, "https", path, "webtransport");
 }
 
-fn buildConnectRequestFor(buf: []u8, path: []const u8, token: []const u8) usize {
-    return buildConnectRequestWith(buf, "https", path, token);
-}
-
-fn buildConnectRequestWith(buf: []u8, scheme: []const u8, path: []const u8, token: []const u8) usize {
+fn buildConnectRequestFor(buf: []u8, scheme: []const u8, path: []const u8, token: []const u8) usize {
     const headers = [_]qpack.Header{
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":protocol", .value = token },
@@ -2799,7 +2795,7 @@ test "WT integration: a CONNECT with no path asks for the https URI's /" {
     defer wt.deinit();
 
     var req_buf: [512]u8 = undefined;
-    const req_len = buildConnectRequestWith(&req_buf, "moqt", "", "webtransport");
+    const req_len = buildConnectRequestFor(&req_buf, "moqt", "", "webtransport");
     const stream = try quic_conn.streams.getOrCreateStream(0);
     try stream.recv.handleStreamFrame(0, req_buf[0..req_len], false);
 
@@ -2819,7 +2815,7 @@ test "WT integration: webtransport-h3 opens a session too" {
     defer wt.deinit();
 
     var req_buf: [512]u8 = undefined;
-    const req_len = buildConnectRequestFor(&req_buf, "/moq", "webtransport-h3");
+    const req_len = buildConnectRequestFor(&req_buf, "https", "/moq", "webtransport-h3");
     const stream = try quic_conn.streams.getOrCreateStream(0);
     try stream.recv.handleStreamFrame(0, req_buf[0..req_len], false);
 

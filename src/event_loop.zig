@@ -5890,20 +5890,10 @@ test "e2e: over HTTP/3, a request for a scheme other than http or https is misdi
     // RFC 9110 §7.4: an origin serving http and https rejects any other
     // target with 421. With no path it is well-formed too (RFC 9114
     // §4.3.1), so a reset as malformed would be wrong.
-    const empty = [_]qpack.Header{
-        .{ .name = ":method", .value = "GET" },
-        .{ .name = ":scheme", .value = "moqt" },
-        .{ .name = ":authority", .value = "localhost" },
-        .{ .name = ":path", .value = "" },
-    };
-    const pathed = [_]qpack.Header{
-        .{ .name = ":method", .value = "GET" },
-        .{ .name = ":scheme", .value = "moqt" },
-        .{ .name = ":authority", .value = "localhost" },
-        .{ .name = ":path", .value = "/pass" },
-    };
-    for ([_][]const qpack.Header{ &empty, &pathed }, [_]u16{ 29694, 29695 }) |request, port| {
-        var client_handler = CheckingClient{ .request = request };
+    inline for (.{ "", "/pass" }, .{ 29694, 29695 }) |path, port| {
+        var request = requestTo("GET", path);
+        request[1].value = "moqt";
+        var client_handler = CheckingClient{ .request = &request };
         var server_handler = HeadServer(.h3){};
         var e2e: E2e(HeadServer(.h3), CheckingClient) = undefined;
         try e2e.init(port, &server_handler, &client_handler);
