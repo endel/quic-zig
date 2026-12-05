@@ -1283,10 +1283,11 @@ pub const H3Connection = struct {
 
         if (scheme_count != 1) return false;
         if (path_count != 1) return false;
-        if (path_empty) return false;
 
-        // RFC 9114 §4.3.1: for http/https, a non-empty :authority or Host
+        // RFC 9114 §4.3.1: for http/https, a non-empty :path, and a
+        // non-empty :authority or Host. Other schemes may have no path.
         if (std.mem.eql(u8, scheme_value, "http") or std.mem.eql(u8, scheme_value, "https")) {
+            if (path_empty) return false;
             const named = if (authority_count == 1) authority else host orelse "";
             if (named.len == 0) return false;
         }
@@ -1960,6 +1961,27 @@ test "validateRequestHeaders: empty path" {
         .{ .name = ":path", .value = "" },
     };
     try testing.expect(!H3Connection.validateRequestHeaders(&hdrs));
+}
+
+test "validateRequestHeaders: an empty path is malformed for http and https alone" {
+    // RFC 9114 §4.3.1. @moq/net 0.4 dials moqt://relay:4443 with exactly
+    // this CONNECT; MoQT §6.2.1 has it send the https URI instead.
+    const moqt = [_]qpack.Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "webtransport" },
+        .{ .name = ":scheme", .value = "moqt" },
+        .{ .name = ":authority", .value = "relay:4443" },
+        .{ .name = ":path", .value = "" },
+    };
+    try testing.expect(H3Connection.validateRequestHeaders(&moqt));
+
+    const http = [_]qpack.Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":authority", .value = "example.com" },
+        .{ .name = ":path", .value = "" },
+    };
+    try testing.expect(!H3Connection.validateRequestHeaders(&http));
 }
 
 test "validateRequestHeaders: status in request" {

@@ -165,6 +165,16 @@ the registration lists both as `roles.relay.docker.endpoints`:
 `moqt://relay:4443` and `https://relay:4443`, one run each. See
 [`moq-interop-results.md`](moq-interop-results.md).
 
+moq-dev-js (@moq/net through 0.4.8) dials the `moqt://` endpoint over
+WebTransport and copies the URL into the CONNECT as it is: `:scheme moqt`,
+an empty `:path`. Our relay accepts that and opens the session at `/`,
+which took moq-dev-js from 0/8 to 8/8 on that endpoint locally. MoQT
+draft-22 §6.2.1 has a client send the https URI instead; moq-dev's main
+branch does, unreleased. The other servers in the runner, cdn.moq.dev
+included, refuse this CONNECT. See
+[`DRAFT_IETF_WEBTRANS_HTTP3_13.md`](DRAFT_IETF_WEBTRANS_HTTP3_13.md), "The
+CONNECT's scheme and path".
+
 ## URL schemes
 
 `https://` is WebTransport and `moqt://` is native QUIC. draft-18 §3.1

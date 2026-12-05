@@ -137,21 +137,32 @@ Not done: our own sends are not checked against the peer's
 ## §4.3 HTTP Control Data — ✅ Done
 
 Pseudo-header validation lives in `validateRequestHeaders` and
-`validateResponseHeaders` (connection.zig:799). Violations close the
-connection with `H3_MESSAGE_ERROR`. Rules enforced:
+`validateResponseHeaders` (`src/h3/connection.zig`). Violations close the
+connection with `H3_MESSAGE_ERROR`; §8 allows a stream error to be treated
+as a connection error. Rules enforced:
 
 - Pseudo-headers must appear before regular fields.
-- Requests: exactly one `:method`. Non-CONNECT requests require
-  `:scheme`, `:path` (non-empty), and — for http/https — `:authority` or
-  `Host`.
+- Requests: exactly one `:method`. Non-CONNECT requests require `:scheme`
+  and `:path`; for http and https, `:path` must not be empty and an
+  `:authority` or `Host` must name the host.
+- Only http and https forbid an empty `:path`. Another scheme's URI can
+  have no path, as `moqt://relay:4443` does, so such a request is
+  well-formed (§4.3.1). @moq/net 0.4 sends exactly that CONNECT for a
+  `moqt://` URL.
 - Plain CONNECT: only `:method` + `:authority` required.
 - Extended CONNECT (RFC 9220, `:protocol` present): requires
-  `:method=CONNECT`, `:protocol`, `:scheme`, `:path`, `:authority`.
+  `:method=CONNECT`, `:protocol`, `:scheme`, `:path`, and for http and
+  https an `:authority`.
 - `:status` is rejected in requests.
 - Responses: exactly one `:status`, no other pseudo-headers.
 - Header names must be lowercase (rejects any ASCII `A`-`Z`).
 - `te` header: only value `"trailers"` is permitted.
 - Unknown pseudo-headers are rejected.
+
+A well-formed request for a scheme other than http or https never reaches
+an `onHttpHead` handler: the event loop answers 421 (Misdirected Request),
+since it serves no other scheme (RFC 9110 §7.4, §15.5.20). `onRequest`
+handlers get the headers as they came.
 
 ## §4.4 The CONNECT Method — ✅ Done
 

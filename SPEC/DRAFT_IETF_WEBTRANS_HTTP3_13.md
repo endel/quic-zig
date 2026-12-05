@@ -159,6 +159,26 @@ does; its WebTransport layer, events and handler still wait for the handshake.
 At 100 ms RTT that took session setup from about 310 ms to 210 ms, for our
 client and for webtransport-go's alike.
 
+## The CONNECT's scheme and path (§3.2)
+
+§3.2 puts the rules on the client: `:scheme` MUST be `https`, `:authority`
+and `:path` MUST be set. The server's side is only that it can check
+whether it serves `:authority` and `:path`, and SHOULD answer 404 if not.
+Nothing tells a server to refuse another scheme, and ours does not.
+
+The client that sends one is @moq/net 0.4 (moq-dev-js, through 0.4.8). Given
+`moqt://relay:4443` it sends the URL as it is: `:scheme moqt` and an empty
+`:path`. MoQT draft-22 §6.2.1 says to send `https://relay:4443` instead, and
+moq-dev's main branch does, unreleased. Its own servers want `https`, so
+cdn.moq.dev refuses that client as well.
+
+An empty `:path` is not malformed for a scheme other than http or https
+(RFC 9114 §4.3.1), so the session opens. The `connect_request` event
+reports the path as `/`: the session is an https resource, and an https
+URI with no path asks for `/`. A handler therefore always gets a non-empty
+origin-form path. `:scheme` stays in the header list for a handler that
+wants to refuse it.
+
 ## Keying material exporters (§4.7; §4.8 from draft-14)
 
 `exportKeyingMaterial(session_id, label, context, out)` on `Session` and

@@ -158,6 +158,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   PUBLISH_DONE arrives before them: it waits, up to 2 s, for the data
   streams PUBLISH_DONE counts before ending the subscriptions. Subscribers
   were told `streams=0` and missed the objects.
+- HTTP/3: an empty `:path` makes a request malformed only for http and https
+  (RFC 9114 §4.3.1). A WebTransport CONNECT without one opens its session at
+  `/`, so moq-dev-js clients dialling `moqt://host:port` reach the MoQ relay.
+  An `onHttpHead` server answers a request for any other scheme with 421.
 
 - `xev_backend.PortWatch` no longer reorders a tick's completions: it took
   the first packet off the port and posted it back, behind any that came

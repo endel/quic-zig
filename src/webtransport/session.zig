@@ -2001,7 +2001,10 @@ pub const WebTransportConnection = struct {
                         .session_id = req.stream_id,
                         .protocol = req.protocol,
                         .authority = req.authority,
-                        .path = req.path,
+                        // A session is an https resource (§3.2), and an https
+                        // URI with no path asks for "/" (RFC 9114 §4.3.1).
+                        // Only a non-https :scheme arrives here without one.
+                        .path = if (req.path.len == 0) "/" else req.path,
                         .headers = req.headers,
                     } };
                 }
@@ -2185,10 +2188,14 @@ fn buildConnectRequest(buf: []u8, path: []const u8) usize {
 }
 
 fn buildConnectRequestFor(buf: []u8, path: []const u8, token: []const u8) usize {
+    return buildConnectRequestWith(buf, "https", path, token);
+}
+
+fn buildConnectRequestWith(buf: []u8, scheme: []const u8, path: []const u8, token: []const u8) usize {
     const headers = [_]qpack.Header{
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":protocol", .value = token },
-        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":scheme", .value = scheme },
         .{ .name = ":path", .value = path },
         .{ .name = ":authority", .value = "example.com" },
     };
@@ -2775,6 +2782,29 @@ test "WT: the CONNECT's upgrade token follows the draft the server's SETTINGS of
         .{ .peer = .{ .enable_webtransport = true, .wt_enabled = true, .webtransport_max_sessions = 1, .wt_max_sessions_v13 = 1 }, .token = "webtransport" },
     };
     for (cases) |c| try testing.expectEqualStrings(c.token, upgradeToken(c.peer));
+}
+
+test "WT integration: a CONNECT with no path asks for the https URI's /" {
+    // @moq/net 0.4 dials moqt://relay:4443 as :scheme moqt, :path "": not
+    // malformed for that scheme (RFC 9114 §4.3.1), and MoQT §6.2.1 makes
+    // it https://relay:4443, whose path is "/".
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    var h3 = h3_conn.H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    h3.local_settings.enable_connect_protocol = true;
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3, true);
+    var wt = WebTransportConnection.init(testing.allocator, &h3, &quic_conn, true);
+    defer wt.deinit();
+
+    var req_buf: [512]u8 = undefined;
+    const req_len = buildConnectRequestWith(&req_buf, "moqt", "", "webtransport");
+    const stream = try quic_conn.streams.getOrCreateStream(0);
+    try stream.recv.handleStreamFrame(0, req_buf[0..req_len], false);
+
+    const ev = (try wt.poll()) orelse return error.NoEvent;
+    try testing.expectEqualStrings("/", ev.connect_request.path);
 }
 
 test "WT integration: webtransport-h3 opens a session too" {

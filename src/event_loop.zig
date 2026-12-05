@@ -2795,14 +2795,23 @@ pub fn Server(comptime Handler: type) type {
         /// valid only there.
         fn startStream(self: *Self, session: *Session, stream_id: u64, headers: []const qpack.Header) void {
             var method: []const u8 = "";
+            var scheme: []const u8 = "";
             var path: []const u8 = "";
             // Pseudo-headers come first: what follows them is the request's own.
             var first: usize = 0;
             for (headers, 0..) |h, i| {
                 if (h.name.len == 0 or h.name[0] != ':') break;
                 if (std.mem.eql(u8, h.name, ":method")) method = h.value;
+                if (std.mem.eql(u8, h.name, ":scheme")) scheme = h.value;
                 if (std.mem.eql(u8, h.name, ":path")) path = h.value;
                 first = i + 1;
+            }
+            // RFC 9110 §7.4: exchanges serve http and https; a target in any
+            // other scheme is misdirected, and may have no path to offer.
+            if (scheme.len > 0 and !std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "http")) {
+                session.sendResponse(stream_id, &.{.{ .name = ":status", .value = "421" }}, "") catch
+                    session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
+                return;
             }
             if (method.len == 0 or path.len == 0) return session.resetRequest(stream_id, @backingInt(h3.H3Error.message_error));
             const st = self.allocator.create(H3Stream) catch return session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
@@ -5874,6 +5883,35 @@ test "e2e: over HTTP/3, an answer from onHttpHead and a pass are 413 and 404" {
         try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
         try testing.expectEqualStrings(status, &client_handler.status);
         try testing.expectEqual(@as(u32, 1), server_handler.heads);
+    }
+}
+
+test "e2e: over HTTP/3, a request for a scheme other than http or https is misdirected" {
+    // RFC 9110 §7.4: an origin serving http and https rejects any other
+    // target with 421. With no path it is well-formed too (RFC 9114
+    // §4.3.1), so a reset as malformed would be wrong.
+    const empty = [_]qpack.Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "moqt" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "" },
+    };
+    const pathed = [_]qpack.Header{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "moqt" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "/pass" },
+    };
+    for ([_][]const qpack.Header{ &empty, &pathed }, [_]u16{ 29694, 29695 }) |request, port| {
+        var client_handler = CheckingClient{ .request = request };
+        var server_handler = HeadServer(.h3){};
+        var e2e: E2e(HeadServer(.h3), CheckingClient) = undefined;
+        try e2e.init(port, &server_handler, &client_handler);
+        defer e2e.deinit();
+
+        try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 5_000);
+        try testing.expectEqualStrings("421", &client_handler.status);
+        try testing.expectEqual(@as(u32, 0), server_handler.heads);
     }
 }
 
