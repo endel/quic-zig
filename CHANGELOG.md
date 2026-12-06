@@ -82,6 +82,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `ClientSession.resetQuicStream` and `stopSendingQuicStream` for native-QUIC
   clients.
 
+- Builds for iOS, tvOS, watchOS and visionOS: the UDP socket code treated them
+  as unsupported, though they take the same socket options as macOS.
+
 ### Changed
 
 - Clients connect their UDP socket to the server, which makes each send

@@ -13,14 +13,14 @@ const linux = if (is_linux) std.os.linux else void;
 const IPPROTO_IP: u32 = 0;
 
 const IP_TOS: u32 = switch (builtin.target.os.tag) {
-    .macos => 3,
+    .macos, .ios, .tvos, .watchos, .visionos => 3,
     .linux => 1,
     .windows => 3, // unused — ECN not supported on Windows
     else => @compileError("unsupported OS for ECN"),
 };
 
 const IP_RECVTOS: u32 = switch (builtin.target.os.tag) {
-    .macos => 27,
+    .macos, .ios, .tvos, .watchos, .visionos => 27,
     .linux => 13,
     .windows => 0, // unused — ECN not supported on Windows
     else => @compileError("unsupported OS for ECN"),
@@ -28,14 +28,14 @@ const IP_RECVTOS: u32 = switch (builtin.target.os.tag) {
 
 // IPv6 ECN constants
 const IPV6_TCLASS: u32 = switch (builtin.target.os.tag) {
-    .macos => 36,
+    .macos, .ios, .tvos, .watchos, .visionos => 36,
     .linux => 67,
     .windows => 0,
     else => @compileError("unsupported OS for ECN"),
 };
 
 const IPV6_RECVTCLASS: u32 = switch (builtin.target.os.tag) {
-    .macos => 35,
+    .macos, .ios, .tvos, .watchos, .visionos => 35,
     .linux => 66,
     .windows => 0,
     else => @compileError("unsupported OS for ECN"),
@@ -45,7 +45,7 @@ const IPV6_RECVTCLASS: u32 = switch (builtin.target.os.tag) {
 // On macOS, the kernel returns IP_RECVTOS as the cmsg_type.
 // On Linux, the kernel returns IP_TOS as the cmsg_type.
 const CMSG_TYPE_TOS: u32 = switch (builtin.target.os.tag) {
-    .macos => 27, // IP_RECVTOS
+    .macos, .ios, .tvos, .watchos, .visionos => 27, // IP_RECVTOS
     .linux => 1, // IP_TOS
     .windows => 0,
     else => @compileError("unsupported OS for ECN"),
@@ -55,7 +55,7 @@ const CMSG_TYPE_TOS: u32 = switch (builtin.target.os.tag) {
 // Not used on Windows.
 const CmsgHdr = extern struct {
     cmsg_len: switch (builtin.target.os.tag) {
-        .macos => u32,
+        .macos, .ios, .tvos, .watchos, .visionos => u32,
         .windows => u32,
         else => usize,
     },
@@ -118,7 +118,7 @@ pub fn setDontFragment(sockfd: posix.socket_t) void {
             .{ .level = IPPROTO_IP, .name = linux.IP.MTU_DISCOVER, .value = linux.IP.PMTUDISC_PROBE },
             .{ .level = posix.IPPROTO.IPV6, .name = linux.IPV6.MTU_DISCOVER, .value = linux.IPV6.PMTUDISC_PROBE },
         },
-        .macos => .{
+        .macos, .ios, .tvos, .watchos, .visionos => .{
             .{ .level = IPPROTO_IP, .name = posix.IP.DONTFRAG, .value = 1 },
             .{ .level = posix.IPPROTO.IPV6, .name = posix.IPV6.DONTFRAG, .value = 1 },
         },

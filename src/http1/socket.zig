@@ -635,7 +635,7 @@ pub fn tcpRtt(fd: std.posix.socket_t) ?u64 {
     // std declares neither struct: read the one field at its offset.
     const opt: u32, const at: usize, const unit_ns: u64 = switch (builtin.target.os.tag) {
         .linux => .{ std.posix.TCP.INFO, 68, std.time.ns_per_us },
-        .macos => .{ std.posix.TCP.CONNECTION_INFO, 44, std.time.ns_per_ms },
+        .macos, .ios, .tvos, .watchos, .visionos => .{ std.posix.TCP.CONNECTION_INFO, 44, std.time.ns_per_ms },
         else => return null,
     };
     var info: [128]u8 align(4) = undefined;
