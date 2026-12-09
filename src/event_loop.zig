@@ -1076,7 +1076,7 @@ pub fn Server(comptime Handler: type) type {
             "onRawClose",         "onRawDrain",         "onRawEnd",
             "onHttpExchange",     "onHttpExchangeGone", "onHttpHead",
             "onHttpBody",         "onHttpEnd",          "onHttpGone",
-            "onHttpWritable",
+            "onHttpWritable",     "onLoopTurn",
         };
 
         for (@typeInfo(Handler).@"struct".decl_names) |decl_name| {
@@ -1099,7 +1099,7 @@ pub fn Server(comptime Handler: type) type {
                         "onWsUpgrade, onWsMessage, onWsClose, onPass, onHandover, onWsHandover, " ++
                         "onHttpRequest, onRawOpen, onRawData, onRawClose, onRawDrain, onRawEnd, " ++
                         "onHttpExchange, onHttpExchangeGone, onHttpHead, onHttpBody, onHttpEnd, " ++
-                        "onHttpGone, onHttpWritable");
+                        "onHttpGone, onHttpWritable, onLoopTurn");
                 }
             }
         }
@@ -1245,6 +1245,10 @@ pub fn Server(comptime Handler: type) type {
         /// A stopped server on a shared loop: every completion is cancelled or
         /// on its way off the loop, and nothing may re-arm.
         halted: bool,
+        /// `turning` while `run` calls the handler's `onLoopTurn`: `stop()`
+        /// then ends by `ended`, and `run` stops the loop after one more
+        /// call, which can still wait on the loop.
+        turns: enum { none, turning, ended } = .none,
         cancel_completions: [4]xev.Completion,
         /// Unused on a shared loop, like `own_loop`.
         shutdown: Shutdown,
@@ -1574,13 +1578,21 @@ pub fn Server(comptime Handler: type) type {
             self.started = true;
         }
 
-        /// Blocking run: registers watchers and runs the event loop until
-        /// `stop()` completes. Only for a server that owns its loop; on a
-        /// shared one, run the loop yourself.
+        /// Blocking run: registers watchers, unless `start` has, and runs
+        /// the event loop until `stop()` completes, the handler's
+        /// `onLoopTurn` between its turns (`xev_backend.Turn`). Only for a
+        /// server that owns its loop; on a shared one, run the loop yourself.
         pub fn run(self: *Self) !void {
             std.debug.assert(self.shared_loop == null);
-            self.start();
-            try self.own_loop.run(.until_done);
+            if (!self.started) self.start();
+            const turn = xev_backend.Turn.of(Handler, self.handler) orelse return self.own_loop.run(.until_done);
+            self.turns = .turning;
+            turn.call();
+            while (self.turns != .ended) {
+                try self.own_loop.run(.once);
+                turn.call();
+            }
+            self.own_loop.stop();
         }
 
         /// Non-blocking tick: process all pending events and return immediately.
@@ -1894,7 +1906,7 @@ pub fn Server(comptime Handler: type) type {
         /// its own callback does not take.
         fn finishStop(self: *Self, running: ?*xev.Completion) void {
             if (self.shared_loop == null) {
-                self.own_loop.stop();
+                if (self.turns == .none) self.own_loop.stop() else self.turns = .ended;
                 return;
             }
             if (self.halted) return;
@@ -8007,6 +8019,54 @@ fn RunThread(comptime T: type) type {
 }
 
 const ServerThread = RunThread(Server(ShutdownOnPass));
+
+const TurnHandler = struct {
+    pub const protocol: Protocol = .h3;
+    loop: *xev.Loop = undefined,
+    stop_asked: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread.Id = 0,
+    turns: u32 = 0,
+    /// What the last call saw, and whether its wait on the loop ended.
+    loop_stopped: bool = false,
+    waited: bool = false,
+
+    pub fn onLoopTurn(self: *TurnHandler) void {
+        self.turns += 1;
+        self.thread = std.Thread.getCurrentId();
+        self.loop_stopped = self.loop.stopped();
+        self.waited = false;
+        if (!self.stop_asked.load(.acquire)) return;
+        // What a scheduler does to end its tasks: waits on the loop.
+        var c: xev.Completion = .{};
+        self.loop.timer(&c, 1, self, struct {
+            fn cb(ud: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result) xev.CallbackAction {
+                @as(*TurnHandler, @ptrCast(@alignCast(ud.?))).waited = true;
+                return .disarm;
+            }
+        }.cb);
+        const deadline = sys.nanoTimestamp() + 5 * std.time.ns_per_s;
+        while (!self.waited and sys.nanoTimestamp() < deadline) self.loop.run(.once) catch return;
+    }
+};
+
+test "run: onLoopTurn before the first turn and after each, the last on a loop that still runs" {
+    var h: TurnHandler = .{};
+    var server = try Server(TurnHandler).init(testing.allocator, &h, .{ .port = 0, .tls_config = makeTestTlsConfig() });
+    defer server.deinit();
+    h.loop = server.eventLoop();
+    var t: RunThread(Server(TurnHandler)) = .{ .target = &server };
+    try t.spawn();
+    sys.sleepNs(20 * std.time.ns_per_ms);
+    h.stop_asked.store(true, .release);
+    server.requestStop();
+    t.join(10_000);
+
+    try testing.expect(h.turns >= 2);
+    try testing.expect(h.thread != std.Thread.getCurrentId());
+    try testing.expect(!h.loop_stopped);
+    try testing.expect(h.waited);
+    try testing.expect(server.eventLoop().stopped());
+}
 
 test "e2e: requestStop() from a signal handler ends run() on an idle server" {
     if (builtin.os.tag == .windows) return error.SkipZigTest; // no POSIX signals

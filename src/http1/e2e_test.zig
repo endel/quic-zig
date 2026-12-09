@@ -2100,11 +2100,25 @@ test "http1: a streamed answer its client stops reading is cut off after stall_t
 const PoolHandler = struct {
     pub const protocol: event_loop.Protocol = .h3;
     index: usize,
+    turns: std.atomic.Value(u32) = .init(0),
+    turned_on: std.atomic.Value(std.Thread.Id) = .init(0),
+    answered_on: std.atomic.Value(std.Thread.Id) = .init(0),
+    /// A request seen by a turn: the turn was after its callback.
+    answered: bool = false,
+    turned_after: std.atomic.Value(bool) = .init(false),
 
     const names = [_][]const u8{ "0", "1", "2", "3" };
 
     pub fn onHttpRequest(self: *PoolHandler, req: *event_loop.HttpRequest, _: []const u8) void {
+        self.answered = true;
+        self.answered_on.store(std.Thread.getCurrentId(), .release);
         req.respond(200, "text/plain", names[self.index]);
+    }
+
+    pub fn onLoopTurn(self: *PoolHandler) void {
+        self.turned_on.store(std.Thread.getCurrentId(), .release);
+        if (self.answered) self.turned_after.store(true, .release);
+        _ = self.turns.fetchAdd(1, .release);
     }
 };
 
@@ -2162,6 +2176,36 @@ test "pool: one listener deals its connections to the servers in turn, and each 
     try testing.expectEqualSlices(u32, &.{ 2, 2, 2, 2 }, &taken);
     // Keep-alive: a connection's next request is the same server's.
     for (&clients, by) |*c, i| try testing.expectEqual(i, try PoolHarness.ask(c));
+}
+
+test "pool: onLoopTurn on each server's thread, before its first turn and after each" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var h: PoolHarness = undefined;
+    try h.init(.deal);
+    var destroyed = false;
+    defer if (!destroyed) h.pool.destroy();
+
+    var clients: [4]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.connect(h.pool.port(), false);
+        const hd = &h.handlers[try PoolHarness.ask(c)];
+        const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+        while (!hd.turned_after.load(.acquire)) {
+            if (sys.nanoTimestamp() > deadline) return error.Timeout;
+            sys.sleepNs(50 * std.time.ns_per_us);
+        }
+        try testing.expectEqual(hd.answered_on.load(.acquire), hd.turned_on.load(.acquire));
+    }
+    h.pool.destroy();
+    destroyed = true;
+    var threads: [4]std.Thread.Id = undefined;
+    for (&h.handlers, &threads, 0..) |*hd, *t, i| {
+        // The one before its first turn, and one after each of at least two.
+        try testing.expect(hd.turns.load(.acquire) >= 3);
+        t.* = hd.turned_on.load(.acquire);
+        for (threads[0..i]) |other| try testing.expect(other != t.*);
+    }
 }
 
 test "pool: listeners sharing the port the first was given, every connection answered" {

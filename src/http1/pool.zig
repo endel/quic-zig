@@ -94,10 +94,7 @@ pub const Pool = struct {
         thread: ?std.Thread = null,
 
         fn run(w: *Worker) void {
-            while (!w.server.isStopped()) w.loop.run(.once) catch |err| {
-                log.err("pool: {t}", .{err});
-                break;
-            };
+            w.server.run() catch |err| log.err("pool: {t}", .{err});
         }
 
         fn onWake(w_opt: ?*Worker, loop: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
@@ -209,8 +206,15 @@ pub const Pool = struct {
         return &self.workers[i].server;
     }
 
+    /// Server `i`'s loop, to put on it what must be there before its
+    /// thread starts. From `start` on it is that thread's.
+    pub fn eventLoop(self: *Pool, i: usize) *xev.Loop {
+        return &self.workers[i].loop;
+    }
+
     /// Starts every thread: `handlers[i]` is called on thread `i` only,
-    /// one per thread (`count`). With `shared`, a connection's callbacks
+    /// one per thread (`count`). A shared queue's workers have no loop,
+    /// and no `Handlers.turn`. With `shared`, a connection's callbacks
     /// come from whichever of the first `queued` has it, a different one
     /// each time (`shared.zig` says what that asks of a handler).
     pub fn start(self: *Pool, handlers: []const server_mod.Handlers) !void {

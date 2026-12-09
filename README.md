@@ -398,6 +398,7 @@ Handler callbacks (all optional):
 | `onSessionClosed(session, session_id, error_code, reason[, abrupt])` | Session closed: the code and reason of a close capsule (ours or the peer's), or 0 and `""` for a bare FIN on the CONNECT stream. `abrupt` is true when the peer reset or stopped that stream instead, or sent a malformed capsule — what makes a browser reject `closed` |
 | `onSessionDraining(session, session_id)` | Session draining |
 | `onPollComplete(session)` | Called each poll cycle |
+| `onLoopTurn()` | On the loop's thread, before its first turn and after each, outside every callback: where a scheduler of your own resumes its tasks. Only where the library runs the loop: a server's `run()`, the pools |
 
 Writes are never refused for want of the peer's credit: `sendStreamData`
 buffers. Check `sendCapacity(session_id)` or `streamSendCapacity(stream_id)`
