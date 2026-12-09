@@ -7,6 +7,12 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `onLoopTurn()`, an optional handler callback: on the loop's thread before
+  its first turn and after each, outside every callback, where a scheduler
+  of your own can resume tasks that wait on the loop. Called where the
+  library runs the loop: `Server.run()`, the pools, and `http1.Server.run()`,
+  new for an HTTP/1.1 server on a loop of its own. `http1.Pool.eventLoop(i)`
+  is each server's loop, to put such a scheduler on before `start`.
 - `event_loop.Pool`: several QUIC servers on one port, each on an event loop
   and thread of its own, with the HTTP/1.1 listener spread the same way and
   a drain that stops them all. Connections stay with the server that took

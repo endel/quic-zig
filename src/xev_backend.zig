@@ -43,6 +43,36 @@ pub fn cancelCompletionThen(loop: *xev.Loop, target: *xev.Completion, c: *xev.Co
     return true;
 }
 
+/// A handler's optional `onLoopTurn(self)`: called on its loop's thread
+/// before the loop's first turn and after each. Outside every callback, so
+/// it may run the loop itself, which a callback must not: where a scheduler
+/// resumes tasks that wait on the loop. The last call comes once the server
+/// has stopped, on a loop that still runs, for those tasks to end on.
+///
+/// Only where the library runs the loop: a server's `run`, and the pools.
+/// A client's handler has none.
+/// Whoever runs a loop of their own calls their handler between its turns
+/// themselves.
+pub const Turn = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) void,
+
+    /// Null for a handler with no `onLoopTurn`.
+    pub fn of(comptime H: type, handler: *H) ?Turn {
+        if (!@hasDecl(H, "onLoopTurn")) return null;
+        if (@TypeOf(H.onLoopTurn) != fn (*H) void) @compileError("onLoopTurn must be fn (self: *Handler) void");
+        return .{ .ctx = handler, .func = struct {
+            fn call(ctx: *anyopaque) void {
+                H.onLoopTurn(@ptrCast(@alignCast(ctx)));
+            }
+        }.call };
+    }
+
+    pub fn call(self: Turn) void {
+        self.func(self.ctx);
+    }
+};
+
 // Running a loop from a host's own (Node's libuv, in netcode-io): watch
 // `pollFd`, tick without waiting when it turns readable, and tick again
 // after `nextTimerMs`, or at once while `hasQueued`.

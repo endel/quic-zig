@@ -319,7 +319,7 @@ pub fn Pool(comptime Handler: type) type {
             thread: ?std.Thread = null,
 
             fn run(w: *Worker) void {
-                w.server.eventLoop().run(.until_done) catch |err| log.err("pool: {t}", .{err});
+                w.server.run() catch |err| log.err("pool: {t}", .{err});
             }
 
             fn onWake(w_opt: ?*Worker, loop: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {

@@ -169,6 +169,9 @@ pub const Handlers = struct {
     exchange: ?ExchangeHandlers = null,
     /// Null when the handler takes no request at its head.
     stream: ?StreamHandlers = null,
+    /// The handler's `onLoopTurn`, for whoever runs this server's loop:
+    /// `Server.run`, as a `Pool` does.
+    turn: ?xev_backend.Turn = null,
 };
 
 pub const StreamHandlers = struct {
@@ -197,7 +200,7 @@ pub const RawHandlers = struct {
 /// reason)`, `onWsHandover(self, handover)`, `onHttpRequest(self, req,
 /// target)`, and `onRawOpen(self, raw)` with `onRawData(self, raw, data)`,
 /// `onRawClose(self, raw)` and optionally `onRawDrain(self, raw)` and
-/// `onRawEnd(self, raw)`.
+/// `onRawEnd(self, raw)`, and `onLoopTurn(self)` (`xev_backend.Turn`).
 pub fn handlersFor(comptime H: type, handler: *H) Handlers {
     comptime checkHeads(H);
     const S = struct {
@@ -282,6 +285,7 @@ pub fn handlersFor(comptime H: type, handler: *H) Handlers {
             .gone = S.httpGone,
             .writable = if (@hasDecl(H, "onHttpWritable")) S.httpWritable else null,
         } else null,
+        .turn = .of(H, handler),
     };
 }
 
@@ -627,6 +631,18 @@ pub const Server = struct {
             c.shutdown();
         }
         self.timers.stop();
+    }
+
+    /// Runs its loop until `isStopped`, the handler's `onLoopTurn`
+    /// between the loop's turns (`xev_backend.Turn`): for a loop that is
+    /// this server's, started.
+    pub fn run(self: *Server) !void {
+        const turn = self.handlers.turn;
+        if (turn) |t| t.call();
+        while (!self.isStopped()) {
+            try self.loop.run(.once);
+            if (turn) |t| t.call();
+        }
     }
 
     pub fn isStopped(self: *const Server) bool {
