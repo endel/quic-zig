@@ -167,6 +167,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   PUBLISH_DONE arrives before them: it waits, up to 2 s, for the data
   streams PUBLISH_DONE counts before ending the subscriptions. Subscribers
   were told `streams=0` and missed the objects.
+- `moq-test-client`'s data cases judge a relay by the runner's data-plane
+  rules: a relay may report its own PUBLISH_DONE Stream Count or the unknown
+  one, which left the client waiting out the deadline, and may signal End of
+  Group in cases without markers if it doesn't cut a group short.
 - HTTP/3: an empty `:path` makes a request malformed only for http and https
   (RFC 9114 §4.3.1). A WebTransport CONNECT without one opens its session at
   `/`, so moq-dev-js clients dialling `moqt://host:port` reach the MoQ relay.

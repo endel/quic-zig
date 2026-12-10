@@ -182,6 +182,8 @@ const DP_PAYLOAD: [64]u8 = @splat('t');
 /// After PUBLISH_DONE, datagrams can still trail it, and with Forward
 /// State 0 an object arriving now still fails the case.
 const DP_GRACE_MS: i64 = 250;
+/// PUBLISH_DONE's "unknown" Stream Count.
+const UNKNOWN_STREAM_COUNT: u64 = (1 << 62) - 1;
 
 /// The 15 numbers after "moq-test-00".
 const Tuple = struct {
@@ -375,13 +377,34 @@ const DataPlane = struct {
     done_count: u64 = 0,
     done_at_ms: i64 = 0,
 
-    /// PUBLISH_DONE's count is exact unless it is the unknown sentinel.
+    /// The relay's Stream Count is its own, so it says how many streams
+    /// to wait for, not how many the publisher opened. With the unknown
+    /// count, the whole object set ends the wait, or else the deadline.
     fn drained(self: *const DataPlane) bool {
         if (!self.got_done) return false;
-        if (self.done_count >= (1 << 62) - 1) return false;
-        if (self.streams_finished < self.done_count) return false;
-        const grace = self.tuple.fp == 3 or self.forward_zero;
+        const unknown = self.done_count == UNKNOWN_STREAM_COUNT;
+        if (unknown) {
+            if (!self.haveAll()) return false;
+        } else if (self.streams_finished < self.done_count) return false;
+        const grace = unknown or self.tuple.fp == 3 or self.forward_zero;
         return !grace or nowMs() >= self.done_at_ms + DP_GRACE_MS;
+    }
+
+    /// Every data object and End of Group marker the tuple generates has
+    /// arrived; judgeData decides whether they arrived intact.
+    fn haveAll(self: *const DataPlane) bool {
+        if (self.forward_zero) return true;
+        const t = self.tuple;
+        var seen: [8][16]bool = @splat(@splat(false));
+        var n: u64 = 0;
+        for (self.objects[0..self.objects_len]) |o| {
+            const gi = t.groupIndex(o.group) orelse continue;
+            const oi = t.objectIndex(o.id) orelse continue;
+            if (gi >= seen.len or oi >= seen[0].len or seen[gi][oi]) continue;
+            seen[gi][oi] = true;
+            n += 1;
+        }
+        return n >= t.groups() * t.objects();
     }
 
     fn record(self: *DataPlane, o: ReceivedObject) void {
@@ -1647,8 +1670,9 @@ fn Runner(comptime proto: event_loop.Protocol) type {
         /// What the relay delivered against what the tuple generates: each
         /// object once, on its subgroup or as a datagram, with its size,
         /// payload, priority and extensions; End of Group where markers
-        /// are on; PUBLISH_DONE TRACK_ENDED with the exact Stream Count.
-        /// Forward State 0: nothing at all, and Stream Count 0.
+        /// are on; PUBLISH_DONE TRACK_ENDED. The relay's Stream Count is
+        /// its own (runner data-plane conventions).
+        /// Forward State 0: nothing at all, and Stream Count 0 or unknown.
         fn judgeData(legs: []Leg, result: *Result) void {
             const sub = &legs[1].peer;
             const dp = sub.dp.?;
@@ -1668,6 +1692,13 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             const want_keys = t.extKeys();
             for (dp.objects[0..dp.objects_len]) |o| {
                 const gi = t.groupIndex(o.group) orelse return result.setMsg("unexpected object ({d}, {d})", .{ o.group, o.id });
+                const last = t.object(t.objects() - 1);
+                // Without markers End of Group isn't the case's point, so a
+                // relay may signal it, as long as it doesn't cut the group short.
+                if (!t.markers and o.status == @backingInt(moq_track.ObjectStatus.end_of_group)) {
+                    if (o.id <= last) return result.setMsg("End of Group at ({d}, {d}), before the group's last object", .{ o.group, o.id });
+                    continue;
+                }
                 const oi = t.objectIndex(o.id) orelse return result.setMsg("unexpected object ({d}, {d})", .{ o.group, o.id });
                 if (gi >= seen.len or oi >= seen[0].len) return result.setMsg("object ({d}, {d}) outside the scenario", .{ o.group, o.id });
                 const want_sg = t.subgroupOf(o.id);
@@ -1675,7 +1706,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 if (want_sg != null and o.subgroup == null) return result.setMsg("object ({d}, {d}) as a datagram, expected subgroup {d}", .{ o.group, o.id, want_sg.? });
                 if (want_sg) |w| if (o.subgroup.? != w) return result.setMsg("object ({d}, {d}) on subgroup {d}, expected {d}", .{ o.group, o.id, o.subgroup.?, w });
                 if (o.priority != DP_PRIORITY) return result.setMsg("object ({d}, {d}) priority {d}", .{ o.group, o.id, o.priority });
-                if (o.dgram_eog) return result.setMsg("datagram ({d}, {d}) sets the End of Group type bit", .{ o.group, o.id });
+                if (o.dgram_eog and (t.markers or o.id != last)) return result.setMsg("datagram ({d}, {d}) sets the End of Group type bit", .{ o.group, o.id });
                 if (dp.sub_alias) |al| if (o.alias != al) return result.setMsg("object ({d}, {d}) on alias {d}, SUBSCRIBE_OK said {d}", .{ o.group, o.id, o.alias, al });
                 if (o.status == @backingInt(moq_track.ObjectStatus.end_of_group)) {
                     if (!t.isMarker(o.id)) return result.setMsg("unexpected End of Group at ({d}, {d})", .{ o.group, o.id });
@@ -1708,10 +1739,14 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             }
             if (!dp.got_done) return result.setMsg("{d} objects but no PUBLISH_DONE", .{data});
             if (dp.done_status != moq_codes.DONE_TRACK_ENDED) return result.setMsg("PUBLISH_DONE status {d}, expected TRACK_ENDED", .{dp.done_status});
-            const streams: u64 = if (dp.forward_zero) 0 else t.streams();
-            if (dp.done_count != streams) return result.setMsg("PUBLISH_DONE Stream Count {d}, expected {d}", .{ dp.done_count, streams });
+            const unknown = dp.done_count == UNKNOWN_STREAM_COUNT;
+            if (dp.forward_zero and !unknown and dp.done_count != 0) return result.setMsg("PUBLISH_DONE Stream Count {d}, but nothing was forwarded", .{dp.done_count});
             result.outcome = .pass;
-            result.setMsg("{d} objects, PUBLISH_DONE TRACK_ENDED, Stream Count {d}", .{ data, dp.done_count });
+            if (unknown) {
+                result.setMsg("{d} objects, PUBLISH_DONE TRACK_ENDED, Stream Count unknown", .{data});
+            } else {
+                result.setMsg("{d} objects, PUBLISH_DONE TRACK_ENDED, Stream Count {d}", .{ data, dp.done_count });
+            }
         }
     };
 }
@@ -1937,4 +1972,107 @@ test "a refused announcement ends a case that needs it, and says why" {
     try std.testing.expect(!R.complete(.publish_namespace_multi_publisher_retention, &rt));
     rt[1].peer.got_request_error = true;
     try std.testing.expect(R.complete(.publish_namespace_multi_publisher_retention, &rt));
+}
+
+/// A data case whose relay delivered the tuple's whole object set and ended
+/// it with TRACK_ENDED, as the runner's data-plane conventions describe it.
+fn testDelivered(case: TestCase, dp: *DataPlane, legs: *[2]Runner(.quic).Leg) void {
+    const sc = Scenario.of(case);
+    dp.* = .{ .full_ns = &.{}, .tuple = Tuple.parse(&sc.fields()), .forward_zero = sc.forward_zero };
+    dp.upstream_seen = true;
+    dp.upstream_ns_ok = true;
+    dp.got_done = true;
+    dp.done_status = moq_codes.DONE_TRACK_ENDED;
+    const t = dp.tuple;
+    if (!dp.forward_zero) for (0..@intCast(t.groups())) |gi| for (0..@intCast(t.objects())) |oi| {
+        const o = t.object(oi);
+        dp.record(.{
+            .alias = 0,
+            .group = t.group(gi),
+            .subgroup = t.subgroupOf(o),
+            .id = o,
+            .priority = DP_PRIORITY,
+            .status = if (t.isMarker(o)) @backingInt(moq_track.ObjectStatus.end_of_group) else 0,
+            .len = if (t.isMarker(o)) 0 else t.size(o),
+            .bytes_ok = true,
+            .ext_keys = if (t.isMarker(o)) .{ null, null } else t.extKeys(),
+        });
+    };
+    dp.streams_finished = if (dp.forward_zero) 0 else t.streams();
+    dp.done_count = dp.streams_finished;
+    legs.* = .{ .{}, .{} };
+    legs[0].peer.got_request_ok = true;
+    legs[1].peer.got_subscribe_ok = true;
+    legs[1].peer.dp = dp;
+}
+
+fn testVerdict(case: TestCase, legs: *[2]Runner(.quic).Leg) Result {
+    var r: Result = .{};
+    Runner(.quic).judge(case, legs, &r);
+    return r;
+}
+
+test "data cases: a relay may report its own Stream Count, or the unknown one" {
+    // Runner data-plane conventions: the relay may count its own streams
+    // after legal representation changes, or send the sentinel; the object
+    // set decides.
+    var dp: DataPlane = undefined;
+    var legs: [2]Runner(.quic).Leg = undefined;
+
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    dp.done_count = 1;
+    try std.testing.expect(dp.drained());
+    try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
+
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    dp.done_count = UNKNOWN_STREAM_COUNT;
+    dp.done_at_ms = nowMs() - DP_GRACE_MS;
+    try std.testing.expect(dp.drained());
+    try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
+
+    // Unknown count, set incomplete: keep draining until the deadline.
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    dp.done_count = UNKNOWN_STREAM_COUNT;
+    dp.done_at_ms = nowMs() - DP_GRACE_MS;
+    dp.objects_len -= 1;
+    try std.testing.expect(!dp.drained());
+    try std.testing.expectEqual(.fail, testVerdict(.data_subgroup_basic, &legs).outcome);
+
+    // Forward State 0: nothing forwarded, so 0 or unknown, never a count.
+    testDelivered(.data_forward_zero, &dp, &legs);
+    try std.testing.expectEqual(.pass, testVerdict(.data_forward_zero, &legs).outcome);
+    dp.done_count = UNKNOWN_STREAM_COUNT;
+    try std.testing.expectEqual(.pass, testVerdict(.data_forward_zero, &legs).outcome);
+    dp.done_count = 2;
+    try std.testing.expectEqual(.fail, testVerdict(.data_forward_zero, &legs).outcome);
+}
+
+test "data cases without markers ignore an End of Group that fits the data" {
+    var dp: DataPlane = undefined;
+    var legs: [2]Runner(.quic).Leg = undefined;
+    const eog = @backingInt(moq_track.ObjectStatus.end_of_group);
+
+    // A status object past the group's last object: allowed.
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    dp.record(.{ .alias = 0, .group = 1, .subgroup = 0, .id = 5, .priority = DP_PRIORITY, .status = eog, .len = 0, .bytes_ok = true });
+    try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
+
+    // One that ends the group before its last object contradicts the data.
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    dp.record(.{ .alias = 0, .group = 1, .subgroup = 0, .id = 3, .priority = DP_PRIORITY, .status = eog, .len = 0, .bytes_ok = true });
+    try std.testing.expectEqual(.fail, testVerdict(.data_subgroup_basic, &legs).outcome);
+
+    // The datagram End of Group type: on a group's last object it fits;
+    // on (0, 0) it ends group 0 four objects early (moq-net does this).
+    testDelivered(.data_datagram, &dp, &legs);
+    for (dp.objects[0..dp.objects_len]) |*o| o.dgram_eog = o.id == 4;
+    try std.testing.expectEqual(.pass, testVerdict(.data_datagram, &legs).outcome);
+    dp.objects[0].dgram_eog = true;
+    try std.testing.expectEqual(.fail, testVerdict(.data_datagram, &legs).outcome);
+
+    // Where markers are the case's point, the publisher's form is required.
+    testDelivered(.data_datagram_eog, &dp, &legs);
+    try std.testing.expectEqual(.pass, testVerdict(.data_datagram_eog, &legs).outcome);
+    for (dp.objects[0..dp.objects_len]) |*o| o.dgram_eog = o.id == 4;
+    try std.testing.expectEqual(.fail, testVerdict(.data_datagram_eog, &legs).outcome);
 }

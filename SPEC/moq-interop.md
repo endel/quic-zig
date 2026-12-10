@@ -95,11 +95,23 @@ Publisher Priority 128, so they are named `data-*` instead:
 | `data-datagram`, `data-datagram-eog` | datagrams, and End of Group as a status datagram |
 | `data-extensions` | an integer and a variable test extension on every object |
 | `data-increments` | groups 10, 17, 24 and objects 3, 5, 7 |
-| `data-forward-zero` | the subscriber asks for FORWARD=0: no objects, Stream Count 0 |
+| `data-forward-zero` | the subscriber asks for FORWARD=0: no objects, Stream Count 0 or unknown |
 
 Each checks every object once, on its subgroup or as a datagram, with its
 size, payload, priority and extensions, the End of Group markers, and
-PUBLISH_DONE TRACK_ENDED with the exact Stream Count.
+PUBLISH_DONE TRACK_ENDED. All nine follow the runner's data-plane rules:
+
+- **Stream Count:** the relay's own. It says how many streams to drain,
+  not how many the publisher opened. With the unknown count the client
+  waits for the whole object set, or the deadline.
+- **End of Group outside the marker cases:** a relay may signal it, as a
+  status object past the group's last object or as the datagram type on
+  the group's last datagram. One that ends a group early fails.
+- **Marker cases** (`-eog`): the publisher's status objects, at its
+  locations, and no End of Group datagram type.
+
+These cases are proposed to the runner as data-plane specs (branch
+`data-plane-moq-test-tuples` of the runner fork, not yet posted).
 
 Timeouts 2 s, except `announce-subscribe` (3 s),
 `subscribe-before-announce` (3.5 s), the two namespace cases (8 s) and
