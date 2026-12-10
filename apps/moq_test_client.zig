@@ -339,8 +339,8 @@ const ReceivedObject = struct {
     bytes_ok: bool,
     /// A datagram with the End of Group type bit, which MoQT Test never sets.
     dgram_eog: bool = false,
-    /// The first two property types it carried.
-    ext_keys: [2]?u64 = .{ null, null },
+    /// The first property types it carried.
+    ext_keys: [PROPERTY_KEYS]?u64 = @splat(null),
 };
 
 /// Shared by both legs of a data-plane case: the publisher's generator
@@ -417,9 +417,13 @@ const DataPlane = struct {
     }
 };
 
-/// The property types in a KV list, the first two.
-fn propertyKeys(props: []const u8) [2]?u64 {
-    var keys: [2]?u64 = .{ null, null };
+/// How many of an object's property types are kept: room for a relay's own
+/// beside the test's two.
+const PROPERTY_KEYS = 8;
+
+/// The property types in a KV list, the first PROPERTY_KEYS.
+fn propertyKeys(props: []const u8) [PROPERTY_KEYS]?u64 {
+    var keys: [PROPERTY_KEYS]?u64 = @splat(null);
     var it = moq_wire.KvIterator.init(props);
     var i: usize = 0;
     while (i < keys.len) : (i += 1) {
@@ -1721,7 +1725,9 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 data += 1;
                 if (o.len != t.size(o.id)) return result.setMsg("object ({d}, {d}) is {d} bytes, expected {d}", .{ o.group, o.id, o.len, t.size(o.id) });
                 if (!o.bytes_ok) return result.setMsg("object ({d}, {d}) payload corrupt", .{ o.group, o.id });
-                if (!std.meta.eql(o.ext_keys, want_keys)) return result.setMsg("object ({d}, {d}) extensions {?d}/{?d}, expected {?d}/{?d}", .{ o.group, o.id, o.ext_keys[0], o.ext_keys[1], want_keys[0], want_keys[1] });
+                // A relay may add properties in transit (draft-22 §7.1, §11.2).
+                for (want_keys) |want| if (want) |k| if (std.mem.indexOfScalar(?u64, &o.ext_keys, k) == null)
+                    return result.setMsg("object ({d}, {d}) lacks property {d}", .{ o.group, o.id, k });
             }
             if (!dp.forward_zero) {
                 var missing: usize = 0;
@@ -1995,7 +2001,7 @@ fn testDelivered(case: TestCase, dp: *DataPlane, legs: *[2]Runner(.quic).Leg) vo
             .status = if (t.isMarker(o)) @backingInt(moq_track.ObjectStatus.end_of_group) else 0,
             .len = if (t.isMarker(o)) 0 else t.size(o),
             .bytes_ok = true,
-            .ext_keys = if (t.isMarker(o)) .{ null, null } else t.extKeys(),
+            .ext_keys = if (t.isMarker(o)) @splat(null) else t.extKeys() ++ @as([PROPERTY_KEYS - 2]?u64, @splat(null)),
         });
     };
     dp.streams_finished = if (dp.forward_zero) 0 else t.streams();
@@ -2075,4 +2081,30 @@ test "data cases without markers ignore an End of Group that fits the data" {
     try std.testing.expectEqual(.pass, testVerdict(.data_datagram_eog, &legs).outcome);
     for (dp.objects[0..dp.objects_len]) |*o| o.dgram_eog = o.id == 4;
     try std.testing.expectEqual(.fail, testVerdict(.data_datagram_eog, &legs).outcome);
+}
+
+test "data cases ignore properties a relay adds, not ones it drops" {
+    // moq-net adds TIMESTAMP (0x10) to every object. Draft-22 lets
+    // properties be added in transit (§7.1, §11.2); the publisher's own
+    // must still arrive.
+    var dp: DataPlane = undefined;
+    var legs: [2]Runner(.quic).Leg = undefined;
+
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    for (dp.objects[0..dp.objects_len]) |*o| o.ext_keys = .{ 0x10, null } ++ @as([PROPERTY_KEYS - 2]?u64, @splat(null));
+    try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
+
+    testDelivered(.data_extensions, &dp, &legs);
+    for (dp.objects[0..dp.objects_len]) |*o| if (o.status == 0) {
+        o.ext_keys = @splat(null);
+        o.ext_keys[0..3].* = .{ 0x10, 2, 5 };
+    };
+    try std.testing.expectEqual(.pass, testVerdict(.data_extensions, &legs).outcome);
+
+    // moq-net also drops the test's own two.
+    for (dp.objects[0..dp.objects_len]) |*o| if (o.status == 0) {
+        o.ext_keys = @splat(null);
+        o.ext_keys[0] = 0x10;
+    };
+    try std.testing.expectEqual(.fail, testVerdict(.data_extensions, &legs).outcome);
 }

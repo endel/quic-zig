@@ -109,6 +109,14 @@ PUBLISH_DONE TRACK_ENDED. All nine follow the runner's data-plane rules:
   the group's last datagram. One that ends a group early fails.
 - **Marker cases** (`-eog`): the publisher's status objects, at its
   locations, and no End of Group datagram type.
+- **Properties:** the tuple's own must arrive; one a relay adds is ignored.
+  Draft-22 contradicts itself here: §8.4 forbids a relay to add a property
+  it supports unless that property's rules allow it, while §7.1 and §11.2
+  let properties be added in transit. moq-net adds TIMESTAMP (0x10) to
+  every object; decided 10 Dec 2026 to let it. It gains moq-net relays
+  nothing yet: they also deliver a group the publisher never sent, set the
+  datagram End of Group type on (0, 0), drop `data-extensions`' two
+  properties and refuse FORWARD=0.
 
 These cases are proposed to the runner as data-plane specs (branch
 `data-plane-moq-test-tuples` of the runner fork, not yet posted).
@@ -271,25 +279,6 @@ runner's `current_target`; a pair runs only on a shared draft, so without
 draft-22 the relays and clients that speak nothing else (moq-go, moqtail,
 moqt-nr-draft-22, red5-moq-relay, moqxr) never met ours. moq-go passes every
 case both ways at draft-22 (12 Nov 2026).
-
-## Open decisions
-
-- **Properties a relay adds (deferred, 23 Nov 2026).** moq-dev-rs and
-  stitcher, both moq-net at draft-22, add a TIMESTAMP property (0x10, from
-  LOC) to every object. The data cases compare each object's first two
-  property types exactly (`propertyKeys` in `apps/moq_test_client.zig`), so
-  those relays fail every basic data case, up to 15 points.
-
-  Draft-22 contradicts itself: §8.4 forbids a relay to add a property it
-  supports unless that property's rules allow it, while §7.1 and §11.2 say
-  properties may be added as objects cross the network. The runner's
-  data-plane README judges which objects arrive, not their properties.
-
-  The option: ignore properties we didn't send in the basic cases, and still
-  fail one that was dropped or changed. moq-dev-rs also drops our properties
-  2 and 5 in `data-extensions`, which is theirs whatever we decide. Relaxing
-  would likely not flip many cells: those relays then fail on End of Group
-  on every datagram, renumbered groups, and refusing FORWARD=0.
 
 ## Known blockers
 
