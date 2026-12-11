@@ -8,7 +8,6 @@ const io_compat = @import("io_compat.zig");
 
 const xev_backend = @import("xev_backend.zig");
 const xev = xev_backend.xev;
-const halted_poll_action = xev_backend.halted_poll_action;
 const forgetPollResult = xev_backend.forgetPollResult;
 const cancelCompletion = xev_backend.cancelCompletion;
 
@@ -2086,9 +2085,9 @@ pub fn Server(comptime Handler: type) type {
         ) xev.CallbackAction {
             forgetPollResult(c);
             const self = self_opt orelse return .disarm;
-            // Before the result: a cancelled watch gets its error on some
-            // backends, and rearming it would put the watch back.
-            if (self.halted) return halted_poll_action;
+            // Before the result: a cancelled watch gets its error, and
+            // rearming it would put the watch back.
+            if (self.halted) return .disarm;
             _ = r catch return .rearm;
             const began = sys.nanoTimestamp();
             self.in_callback = true;
@@ -4327,9 +4326,9 @@ pub fn Client(comptime Handler: type) type {
         ) xev.CallbackAction {
             forgetPollResult(c);
             const self = self_opt orelse return .disarm;
-            // Before the result: a cancelled watch gets its error on some
-            // backends, and rearming it would put the watch back.
-            if (self.halted) return halted_poll_action;
+            // Before the result: a cancelled watch gets its error, and
+            // rearming it would put the watch back.
+            if (self.halted) return .disarm;
             _ = r catch return .rearm;
             self.in_callback = true;
 

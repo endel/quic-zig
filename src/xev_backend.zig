@@ -10,12 +10,6 @@ const xev_mod = @import("xev");
 // io_uring init fails in some containers used by the interop runner.
 pub const xev = if (builtin.target.os.tag == .linux) xev_mod.Epoll else xev_mod;
 
-/// What a socket watch returns once its server has halted, with a cancel for
-/// it queued. Epoll's cancel removes the fd unconditionally and panics if it
-/// is already gone, so the watch must stay for it. Kqueue's cancel is a no-op
-/// for a watch whose event already fired, so that watch must leave by itself.
-pub const halted_poll_action: xev.CallbackAction = if (xev.backend == .epoll) .rearm else .disarm;
-
 /// Kqueue's cancel skips a watch whose result is set, taking it to be queued
 /// for its callback. Only the callback clears it, so a watch registered on an
 /// already-readable socket would otherwise outlive the cancel in `stop()`.
@@ -33,7 +27,7 @@ pub fn cancelCompletion(loop: *xev.Loop, target: *xev.Completion, c: *xev.Comple
 /// one was queued.
 ///
 /// A cancelled completion isn't always called back: one added this tick is
-/// dropped before it reaches the kernel, and epoll drops an active one too.
+/// dropped before it reaches the kernel.
 /// Whatever tracks `target` with a flag its callback clears must look at
 /// `target.state()` from `callback` as well.
 pub fn cancelCompletionThen(loop: *xev.Loop, target: *xev.Completion, c: *xev.Completion, userdata: ?*anyopaque, callback: xev.Callback) bool {

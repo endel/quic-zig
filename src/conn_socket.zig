@@ -46,8 +46,6 @@ pub const Socket = struct {
     /// The ECN mark its packets leave with, a socket option.
     ecn: u2 = 0,
     state: enum { open, closing, done } = .open,
-    /// A cancel is queued for `poll_c`.
-    cancelling: bool = false,
     /// `poll_c`'s callback is running.
     reading: bool = false,
     poll_c: xev.Completion = .{},
@@ -193,7 +191,7 @@ pub const Set = struct {
         self.count -= 1;
         // From its own callback, which then leaves the loop by returning.
         if (s.reading) return;
-        s.cancelling = xev_backend.cancelCompletionThen(self.loop, &s.poll_c, &s.cancel_c, s, onCancelled);
+        _ = xev_backend.cancelCompletionThen(self.loop, &s.poll_c, &s.cancel_c, s, onCancelled);
         self.settle(s);
     }
 
@@ -239,8 +237,6 @@ pub const Set = struct {
             self.settle(s);
             return .disarm;
         }
-        // With its cancel on the way, as a server's own watch leaves.
-        if (s.cancelling and xev_backend.halted_poll_action == .rearm) return .rearm;
         self.settle(s);
         return .disarm;
     }

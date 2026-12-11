@@ -753,9 +753,9 @@ pub const Server = struct {
     fn onListenReadable(ud: ?*Server, _: *xev.Loop, c: *xev.Completion, _: xev.File, r: xev.PollError!xev.PollEvent) xev.CallbackAction {
         xev_backend.forgetPollResult(c);
         const self = ud orelse return .disarm;
-        // Before the result: kqueue hands a cancelled watch its error, and
-        // rearming it would put the listener back.
-        if (self.stopping or !self.listening) return xev_backend.halted_poll_action;
+        // Before the result: a cancelled watch gets its error, and rearming
+        // it would put the listener back.
+        if (self.stopping or !self.listening) return .disarm;
         _ = r catch return .rearm;
         // Several per wakeup, capped so a storm can't starve the loop.
         var n: usize = 0;

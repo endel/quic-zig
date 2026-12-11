@@ -2,11 +2,11 @@
     .name = .quic,
     .version = "0.6.0",
     .dependencies = .{
-        // endel/libxev tag quic-zig-2026-10-30: upstream plus the PRs in its
+        // endel/libxev tag quic-zig-2026-12-11: upstream plus the PRs in its
         // fork/patches. See "libxev" in CLAUDE.md before changing this.
         .libxev = .{
-            .url = "https://github.com/endel/libxev/archive/403f43cd68f670f65a4297c434ab339478930cd5.tar.gz",
-            .hash = "libxev-0.0.0-86vtcwYSFQCUiuN9GSOY7ycm1bhDlMeB_QagIRURAq8_",
+            .url = "https://github.com/endel/libxev/archive/6d0a2ca5cb25e7151d441eaf38913c9358833723.tar.gz",
+            .hash = "libxev-0.0.0-86vtcwg9FQAIPTYq_16H5RCRS6JDNtD62Sz3thUmqm3L",
         },
     },
     .fingerprint = 0xc079525234abfc4c,

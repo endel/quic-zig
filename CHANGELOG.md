@@ -135,6 +135,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   16 KiB read posted per socket. An idle connection holds 2.6 KB instead of
   18.6, a message larger than 16 KiB arrives in one read rather than one
   per 16 KiB, and `http1.sharedReadBuffer()` returns that buffer there too.
+- On Linux, cancelling a libxev operation now calls its callback with
+  `error.Canceled`, as on macOS, and closes the descriptor epoll held for
+  it. A callback that answered `.rearm` to stay registered for a queued
+  cancel must answer `.disarm`; `xev_backend.halted_poll_action`, which said
+  which, is gone.
 
 ### Fixed
 
