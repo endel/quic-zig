@@ -948,6 +948,11 @@ pub const H3Connection = struct {
             if (self.excluded_streams.contains(stream_id)) continue;
             if (recv_stream.released) continue;
 
+            // Part of its type's varint: the rest is on the way.
+            var pre: [8]u8 = undefined;
+            const n = recv_stream.peek(&pre);
+            if (n > 0 and n < @as(usize, 1) << @intCast(pre[0] >> 6) and !recv_stream.allReceived()) continue;
+
             // Try to read type byte (read() transfers ownership of heap-allocated data)
             const data = recv_stream.read() orelse {
                 // FIN with nothing to identify it by — no layer will claim it.
@@ -964,12 +969,7 @@ pub const H3Connection = struct {
     }
 
     /// Claim a peer uni stream by its type byte, and take whatever followed it.
-    ///
-    /// Public because the WebTransport layer polls the same receive streams
-    /// looking for its own stream type, and `read()` transfers ownership: the
-    /// first read of the peer's control stream usually carries the SETTINGS
-    /// with it, and whoever gets there first has to hand them over.
-    pub fn adoptUniStream(self: *H3Connection, stream_id: u64, data: []const u8) !void {
+    fn adoptUniStream(self: *H3Connection, stream_id: u64, data: []const u8) !void {
         var fbs = io.fixedBufferStream(data);
         const stream_type = h3_frame.readUniStreamType(&fbs) catch |err| {
             std.log.debug("H3 uni stream type parse error on stream {d}: {}", .{ stream_id, err });

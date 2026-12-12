@@ -402,23 +402,41 @@ pub const FrameSorter = struct {
             self.chunks.clearAndFree(self.allocator);
         }
         const skip: usize = @intCast(self.read_pos - first.offset);
-        const readable = first.data[skip..];
-        // The caller frees what we return, so it must be a whole allocation;
-        // a chunk grown with room to spare is shrunk in place where it can be.
-        const whole = skip == 0 and first.head() == 0 and
-            (first.allocation().len == first.data.len or self.allocator.resize(first.allocation(), first.data.len));
-        const owned = if (whole)
-            first.data
-        else blk: {
-            const copy = self.allocator.dupe(u8, readable) catch {
-                self.allocator.free(first.allocation());
-                return null;
-            };
-            self.allocator.free(first.allocation());
-            break :blk copy;
-        };
+        var readable = first.data[skip..];
         self.read_pos += readable.len;
-        return owned;
+        // The caller frees what we return, so it must be a whole allocation:
+        // the bytes are moved to its front, and it is shrunk in place where
+        // it can be.
+        const mem = first.allocation();
+        // Half or less of it can't be shrunk in place: a size class down.
+        if (readable.len > mem.len / 2) {
+            if (mem.ptr != readable.ptr) std.mem.copyForwards(u8, mem[0..readable.len], readable);
+            if (mem.len == readable.len or self.allocator.resize(mem, readable.len)) return mem[0..readable.len];
+            readable = mem[0..readable.len];
+        }
+        defer self.allocator.free(mem);
+        return self.allocator.dupe(u8, readable) catch null;
+    }
+
+    /// Drops the next `n` bytes, which `peek` found at the read position.
+    pub fn consume(self: *FrameSorter, n: usize) void {
+        var left = n;
+        while (left > 0) {
+            const first = &self.chunks.items[0];
+            const skip: usize = @intCast(self.read_pos - first.offset);
+            const take = @min(left, first.data.len - skip);
+            left -= take;
+            self.read_pos += take;
+            if (skip + take < first.data.len) {
+                first.buf = first.allocation();
+                first.data = first.data[skip + take ..];
+                first.offset = self.read_pos;
+                return;
+            }
+            if (self.chunks.items.len > 1 and first.end() != self.chunks.items[1].offset) self.breaks -= 1;
+            self.allocator.free(first.allocation());
+            _ = self.chunks.orderedRemove(0);
+        }
     }
 
     /// Check if all data has been received (FIN reached and all data consumed).
@@ -582,6 +600,22 @@ pub const ReceiveStream = struct {
         return self.sorter.peek(out);
     }
 
+    /// Reads past the next `n` bytes, which `peek` returned, without
+    /// handing them to anyone.
+    pub fn consume(self: *ReceiveStream, n: usize) void {
+        if (n == 0 or self.reset_err != null) return;
+        self.sorter.consume(n);
+        self.advance(n);
+    }
+
+    /// `n` more bytes left the stream for whoever reads it.
+    fn advance(self: *ReceiveStream, n: usize) void {
+        self.bytes_read += n;
+        self.creditDue();
+        // §5: what arrived past the Reliable Size may go up too.
+        if (self.reset_at) |p| if (self.bytes_read >= p.reliable) self.resetNow(p.err);
+    }
+
     /// Read contiguous data from the stream.
     /// Returns the data slice or null if no data is available.
     pub fn read(self: *ReceiveStream) ?[]const u8 {
@@ -589,10 +623,7 @@ pub const ReceiveStream = struct {
 
         const data = self.sorter.pop();
         if (data) |d| {
-            self.bytes_read += d.len;
-            self.creditDue();
-            // §5: what arrived past the Reliable Size may go up too.
-            if (self.reset_at) |p| if (self.bytes_read >= p.reliable) self.resetNow(p.err);
+            self.advance(d.len);
         } else if (self.sorter.isComplete()) {
             self.finished = true;
         }
@@ -876,7 +907,7 @@ pub const SendStream = struct {
     /// stream is reset: RFC 9000 §3.1 lets nothing follow RESET_STREAM.
     pub fn writeData(self: *SendStream, data: []const u8) !void {
         if (self.resetRequested()) return;
-        try self.reserve(data.len);
+        try self.room(data.len, false);
         self.write_buffer.appendSliceAssumeCapacity(data);
         self.write_offset += data.len;
         if (self.ledger) |l| {
@@ -887,9 +918,15 @@ pub const SendStream = struct {
         if (self.send_offset >= self.send_window) self.framesDue();
     }
 
-    /// Room for `extra` more bytes, so the writes that fill it don't each
-    /// grow the buffer.
+    /// Room for exactly `extra` more bytes: for a stream whose whole
+    /// length is known as it opens.
     pub fn reserve(self: *SendStream, extra: usize) !void {
+        return self.room(extra, true);
+    }
+
+    /// `exact` grows to the size asked and no further; a stream written
+    /// as it goes grows ahead of its writes instead.
+    fn room(self: *SendStream, extra: usize, exact: bool) !void {
         // Reuse the acked prefix before growing, so streaming that fits the
         // current capacity never reallocates.
         if (self.write_buffer.items.len + extra > self.write_buffer.capacity) {
@@ -905,17 +942,13 @@ pub const SendStream = struct {
                 self.write_buffer = .{ .items = mem[0..items.len], .capacity = mem.len, .pointer_stability = .{} };
             };
         }
+        if (exact) return self.write_buffer.ensureTotalCapacityPrecise(self.allocator, new_total);
         // Once the stream has buffered more than a few small writes, jump
         // capacity to 4 KiB in one shot. Avoids the 8→16→32→… realloc cascade
         // for streaming workloads (measured 2-5× faster on multi-write patterns)
         // while leaving small one-shot writes on the default growth path.
-        if (self.write_buffer.capacity < 4096 and new_total > 256) {
-            try self.write_buffer.ensureTotalCapacity(
-                self.allocator,
-                @max(new_total, @as(usize, 4096)),
-            );
-        }
-        try self.write_buffer.ensureTotalCapacity(self.allocator, new_total);
+        const jump = self.write_buffer.capacity < 4096 and new_total > 256;
+        try self.write_buffer.ensureTotalCapacity(self.allocator, if (jump) @max(new_total, 4096) else new_total);
     }
 
     /// Drop the acknowledged prefix once it is worth the memmove. Without this
@@ -2236,6 +2269,31 @@ test "FrameSorter: in-order data" {
 
     try testing.expect(sorter.pop() == null);
     try testing.expect(sorter.isComplete());
+}
+
+test "FrameSorter: consume drops bytes at the read position, within a chunk and across them" {
+    var sorter = FrameSorter.init(testing.allocator);
+    defer sorter.deinit();
+
+    try sorter.push(0, "hello", false);
+    try sorter.push(5, " world", false);
+    try sorter.push(20, "later", false);
+    sorter.consume(3);
+    try testing.expect(sorter.isConsistent());
+    try testing.expectEqual(@as(u64, 3), sorter.read_pos);
+
+    var seen: [16]u8 = undefined;
+    try testing.expectEqualStrings("lo world", seen[0..sorter.peek(&seen)]);
+    sorter.consume(4);
+    try testing.expect(sorter.isConsistent());
+    const rest = sorter.pop().?;
+    defer testing.allocator.free(rest);
+    try testing.expectEqualStrings("orld", rest);
+
+    // Up to the gap: the chunk past it stays, and its break with it.
+    sorter.consume(@intCast(11 - sorter.read_pos));
+    try testing.expect(sorter.isConsistent());
+    try testing.expectEqual(null, sorter.pop());
 }
 
 test "FrameSorter: out-of-order data" {

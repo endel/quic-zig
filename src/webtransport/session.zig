@@ -233,8 +233,8 @@ pub const WebTransportConnection = struct {
     // per new stream — same pattern as quic-go's nextStreamToAccept.
     next_peer_bidi_to_examine: u64 = 0,
 
-    // Buffered data for WT streams (data after type prefix, or data read before poll)
-    stream_bufs: std.AutoHashMap(u64, std.ArrayList(u8)),
+    // A session's capsule bytes not yet parsed, by its CONNECT stream.
+    capsule_bufs: std.AutoHashMap(u64, std.ArrayList(u8)),
 
     // Streams that have already delivered their FIN event (prevents repeated fin events)
     fin_delivered: std.AutoHashMap(u64, void),
@@ -271,7 +271,7 @@ pub const WebTransportConnection = struct {
             .is_server = is_server,
             .wt_bidi_streams = std.AutoHashMap(u64, u64).init(allocator),
             .wt_uni_streams = std.AutoHashMap(u64, u64).init(allocator),
-            .stream_bufs = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
+            .capsule_bufs = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
             .fin_delivered = std.AutoHashMap(u64, void).init(allocator),
             .reset_delivered = std.AutoHashMap(u64, ResetDelivery).init(allocator),
             // Peer-initiated bidi stream IDs: server examines 0, 4, 8...
@@ -284,11 +284,11 @@ pub const WebTransportConnection = struct {
     pub fn deinit(self: *WebTransportConnection) void {
         for (&self.sessions) |*s| self.allocator.free(s.close_reason);
         // Free all buffered stream data
-        var buf_it = self.stream_bufs.iterator();
+        var buf_it = self.capsule_bufs.iterator();
         while (buf_it.next()) |entry| {
             entry.value_ptr.deinit(self.allocator);
         }
-        self.stream_bufs.deinit();
+        self.capsule_bufs.deinit();
         self.held_streams.deinit(self.allocator);
         self.fin_delivered.deinit();
         self.reset_delivered.deinit();
@@ -492,13 +492,8 @@ pub const WebTransportConnection = struct {
         // interleaving is the correct scheduling (also the quicperf path).
         stream.send.incremental = true;
 
-        // Write WT bidi stream type prefix
         var prefix_buf: [16]u8 = undefined;
-        var fbs = io.fixedBufferStream(&prefix_buf);
-        const w = &fbs;
-        try packet.writeVarInt(w, WT_BIDI_STREAM_TYPE);
-        try packet.writeVarInt(w, session_id);
-        try stream.send.writeData(fbs.buffered());
+        try stream.send.writeData(prefix_buf[0..buildWtBidiPrefix(&prefix_buf, session_id)]);
 
         try self.wt_bidi_streams.put(stream_id, session_id);
         // The peer's side of it is WT data, never a response for H3 to parse.
@@ -510,27 +505,7 @@ pub const WebTransportConnection = struct {
     /// Open a WT unidirectional stream: write type prefix 0x54 + session_id varint.
     /// Fails as `openBidiStream` does.
     pub fn openUniStream(self: *WebTransportConnection, session_id: u64, send_order: ?i64) !u64 {
-        const live = try self.liveSession(session_id);
-        const session = if (self.flowControlEnabled()) live else null;
-        if (session) |sess| try spendStreamCredit(&sess.fc.uni);
-        const send_stream = try self.quic.openUniStream();
-        const stream_id = send_stream.stream_id;
-        send_stream.send_order = send_order;
-        // WT streams have no defined inter-stream ordering; round-robin
-        // interleaving is the correct scheduling (also the quicperf path).
-        send_stream.incremental = true;
-
-        // Write WT uni stream type prefix
-        var prefix_buf: [16]u8 = undefined;
-        var fbs = io.fixedBufferStream(&prefix_buf);
-        const w = &fbs;
-        try packet.writeVarInt(w, WT_UNI_STREAM_TYPE);
-        try packet.writeVarInt(w, session_id);
-        try send_stream.writeData(fbs.buffered());
-
-        try self.wt_uni_streams.put(stream_id, session_id);
-        if (session) |sess| sess.fc.uni.open();
-        return stream_id;
+        return (try self.openUni(session_id, send_order, 0)).stream_id;
     }
 
     /// A whole message on a unidirectional stream of its own: opened,
@@ -540,36 +515,36 @@ pub const WebTransportConnection = struct {
     pub fn sendUniMessage(self: *WebTransportConnection, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
         const live = try self.liveSession(session_id);
         const session = if (self.flowControlEnabled()) live else null;
-        if (session) |sess| {
-            if (!sess.fc.canSend(data.len)) {
-                sess.fc.recordSendBlocked();
-                return error.WtDataLimitReached;
-            }
-            try spendStreamCredit(&sess.fc.uni);
-        }
+        if (session) |sess| if (!sess.fc.canSend(data.len)) {
+            sess.fc.recordSendBlocked();
+            return error.WtDataLimitReached;
+        };
+        const send_stream = try self.openUni(session_id, send_order, data.len);
+        try send_stream.writeData(data);
+        send_stream.close();
+        if (session) |sess| sess.fc.recordSent(data.len);
+        return send_stream.stream_id;
+    }
+
+    /// `openUniStream`, its buffer sized for `extra` bytes after the prefix.
+    fn openUni(self: *WebTransportConnection, session_id: u64, send_order: ?i64, extra: usize) !*stream_mod.SendStream {
+        const live = try self.liveSession(session_id);
+        const session = if (self.flowControlEnabled()) live else null;
+        if (session) |sess| try spendStreamCredit(&sess.fc.uni);
         const send_stream = try self.quic.openUniStream();
-        const stream_id = send_stream.stream_id;
         send_stream.send_order = send_order;
+        // WT streams have no defined inter-stream ordering; round-robin
+        // interleaving is the correct scheduling (also the quicperf path).
         send_stream.incremental = true;
 
         var prefix_buf: [16]u8 = undefined;
-        var fbs = io.fixedBufferStream(&prefix_buf);
-        try packet.writeVarInt(&fbs, WT_UNI_STREAM_TYPE);
-        try packet.writeVarInt(&fbs, session_id);
-        // One buffer for both, sized once. Failing here leaves a stream
-        // with nothing written, so it's finished empty for the peer to drop.
-        errdefer send_stream.close();
-        try send_stream.reserve(fbs.buffered().len + data.len);
-        try send_stream.writeData(fbs.buffered());
-        try send_stream.writeData(data);
-        send_stream.close();
+        const prefix = prefix_buf[0..buildWtUniPrefix(&prefix_buf, session_id)];
+        if (extra > 0) try send_stream.reserve(prefix.len + extra);
+        try send_stream.writeData(prefix);
 
-        try self.wt_uni_streams.put(stream_id, session_id);
-        if (session) |sess| {
-            sess.fc.uni.open();
-            sess.fc.recordSent(data.len);
-        }
-        return stream_id;
+        try self.wt_uni_streams.put(send_stream.stream_id, session_id);
+        if (session) |sess| sess.fc.uni.open();
+        return send_stream;
     }
 
     /// Dynamically update the sendOrder on a stream. Higher values transmitted first.
@@ -1054,7 +1029,7 @@ pub const WebTransportConnection = struct {
 
     /// Mark a session as fully closed and release its slot.
     fn finalizeSession(self: *WebTransportConnection, session: *Session) void {
-        if (self.stream_bufs.fetchRemove(session.session_id)) |kv| {
+        if (self.capsule_bufs.fetchRemove(session.session_id)) |kv| {
             var buf = kv.value;
             buf.deinit(self.allocator);
         }
@@ -1091,7 +1066,7 @@ pub const WebTransportConnection = struct {
                     abortRecv(&st.recv);
                     self.gone_streams.put(self.allocator, sid, {}) catch {};
                 }
-                self.dropStreamState(sid);
+                _ = self.reset_delivered.remove(sid);
             }
         }
         while (true) {
@@ -1116,7 +1091,7 @@ pub const WebTransportConnection = struct {
                     abortRecv(recv_stream);
                     self.quic.streams.releaseRecvStream(sid);
                 }
-                self.dropStreamState(sid);
+                _ = self.reset_delivered.remove(sid);
             }
         }
     }
@@ -1136,14 +1111,6 @@ pub const WebTransportConnection = struct {
         rs.stopSending(WEBTRANSPORT_SESSION_GONE);
     }
 
-    fn dropStreamState(self: *WebTransportConnection, sid: u64) void {
-        if (self.stream_bufs.fetchRemove(sid)) |kv| {
-            var buf = kv.value;
-            buf.deinit(self.allocator);
-        }
-        _ = self.reset_delivered.remove(sid);
-    }
-
     /// Drain the QUIC-layer disposal queue and clean up corresponding WT bookkeeping.
     /// O(k) where k = number of streams just disposed (typically 0-2 per cycle).
     pub fn drainDisposalQueue(self: *WebTransportConnection) void {
@@ -1157,7 +1124,7 @@ pub const WebTransportConnection = struct {
             _ = self.paused_streams.remove(id);
             _ = self.held_streams.remove(id);
             _ = self.gone_streams.remove(id);
-            if (self.stream_bufs.fetchRemove(id)) |kv| {
+            if (self.capsule_bufs.fetchRemove(id)) |kv| {
                 var buf = kv.value;
                 buf.deinit(self.allocator);
             }
@@ -1288,7 +1255,7 @@ pub const WebTransportConnection = struct {
             return self.abortSession(session, @backingInt(h3_conn.H3Error.request_cancelled));
         }
         // RFC 9297 §3.3: a FIN that cuts a capsule short is a malformed message.
-        const left = if (self.stream_bufs.getPtr(session.session_id)) |b| b.items.len else 0;
+        const left = if (self.capsule_bufs.getPtr(session.session_id)) |b| b.items.len else 0;
         if (left > 0 or session.capsule_skip > 0) {
             return self.abortSession(session, @backingInt(h3_conn.H3Error.message_error));
         }
@@ -1304,7 +1271,7 @@ pub const WebTransportConnection = struct {
     /// CONNECT stream ends, or once it carries a byte past the capsule, which
     /// §6 answers with H3_MESSAGE_ERROR.
     fn awaitPeerFin(self: *WebTransportConnection, session: *Session, stream: *stream_mod.Stream) void {
-        const left = if (self.stream_bufs.getPtr(session.session_id)) |b| b.items.len else 0;
+        const left = if (self.capsule_bufs.getPtr(session.session_id)) |b| b.items.len else 0;
         if (left > 0) return self.refuseAfterClose(session);
         if (stream.recv.finished or stream.recv.reset_err != null or stream.send.peer_stop_sending != null) {
             self.finalizeSession(session);
@@ -1330,11 +1297,10 @@ pub const WebTransportConnection = struct {
         try buf.insertSlice(self.allocator, 0, kv.value.items);
     }
 
-    /// The buffer holding a stream's not-yet-parsed bytes, created on first
-    /// use. A session's CONNECT stream is keyed here like any other, and freed
-    /// by the same disposal path.
+    /// The buffer holding a CONNECT stream's not-yet-parsed capsule bytes,
+    /// created on first use.
     fn streamBuf(self: *WebTransportConnection, stream_id: u64) !*std.ArrayList(u8) {
-        const gop = try self.stream_bufs.getOrPut(stream_id);
+        const gop = try self.capsule_bufs.getOrPut(stream_id);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         return gop.value_ptr;
     }
@@ -1348,7 +1314,7 @@ pub const WebTransportConnection = struct {
     /// just dropping the frame header.
     fn consumeCapsules(self: *WebTransportConnection, session: *Session) ?WtEvent {
         while (true) {
-            const buf = self.stream_bufs.getPtr(session.session_id) orelse return null;
+            const buf = self.capsule_bufs.getPtr(session.session_id) orelse return null;
 
             // Finish discarding a capsule we decided not to hold on to.
             if (session.capsule_skip > 0) {
@@ -1389,7 +1355,7 @@ pub const WebTransportConnection = struct {
             // An abrupt close releases the session and its buffer with it, so
             // the pointer is re-read rather than reused.
             const event = self.handleCapsule(session, result.frame);
-            if (self.stream_bufs.getPtr(sid)) |live| {
+            if (self.capsule_bufs.getPtr(sid)) |live| {
                 h3_frame.consumeFromBuf(live, @min(result.consumed, live.items.len));
             }
             const ev = event orelse continue;
@@ -1397,7 +1363,7 @@ pub const WebTransportConnection = struct {
             // stream with H3_MESSAGE_ERROR, whichever read it comes in. The
             // close itself stands.
             if (session.occupied and session.state == .awaiting_fin) {
-                const left = if (self.stream_bufs.getPtr(sid)) |b| b.items.len else 0;
+                const left = if (self.capsule_bufs.getPtr(sid)) |b| b.items.len else 0;
                 if (left > 0) self.refuseAfterClose(session);
             }
             return ev;
@@ -1426,7 +1392,7 @@ pub const WebTransportConnection = struct {
     /// abruptly. One we are closing ignores the rest of the stream and keeps
     /// waiting for the peer's FIN: a reset now could overtake our own close.
     fn malformedCapsule(self: *WebTransportConnection, session: *Session) ?WtEvent {
-        if (self.stream_bufs.getPtr(session.session_id)) |buf| buf.clearRetainingCapacity();
+        if (self.capsule_bufs.getPtr(session.session_id)) |buf| buf.clearRetainingCapacity();
         if (session.state != .active) {
             session.capsule_skip = std.math.maxInt(u64);
             return null;
@@ -1566,71 +1532,55 @@ pub const WebTransportConnection = struct {
             // Handed to H3 and abandoned as a type neither layer takes.
             if (recv_stream.released) continue;
 
-            // Try to read data (read() transfers ownership)
-            const data = recv_stream.read() orelse {
-                // FIN with nothing to identify it by — no layer will claim it.
-                if (recv_stream.finished) self.quic.streams.releaseRecvStream(stream_id);
-                continue;
-            };
-            var kept = false;
-            defer if (!kept) self.allocator.free(data);
-            if (data.len == 0) continue;
-
-            var fbs = io.fixedBufferStream(data);
-            const reader = &fbs;
-            // Unparsable, it goes to H3 to be abandoned: the bytes are gone.
-            const stream_type = packet.readVarInt(reader) catch {
-                try self.h3.adoptUniStream(stream_id, data);
-                continue;
-            };
-
-            if (stream_type == WT_UNI_STREAM_TYPE) {
-                const session_id = packet.readVarInt(reader) catch {
-                    self.h3.abandonUniStream(stream_id);
+            const session_id, const prefix_len = switch (peekPreamble(recv_stream, WT_UNI_STREAM_TYPE)) {
+                .other => continue, // H3's own, or nobody's
+                // Short of its type, it's H3's to wait on or give up. Ours
+                // and short of its session, it's kept from H3, which would
+                // take the type for one it doesn't know.
+                .short => |ours| {
+                    if (!ours) continue;
+                    if (recv_stream.allReceived()) self.h3.abandonUniStream(stream_id) else try self.h3.excluded_streams.put(stream_id, {});
                     continue;
-                };
+                },
+                .wt => |p| .{ p.session_id, p.len },
+            };
 
-                // Validate session ID: must be a client-initiated bidi stream (divisible by 4)
-                if (session_id % 4 != 0) {
-                    // Invalid session ID — close connection with H3_ID_ERROR
-                    self.h3.closeWithError(.id_error, "invalid WT session ID");
-                    return null;
-                }
-
-                // Registered whatever its session's state: admitStream decides
-                // whether the application hears of it yet.
-                try self.wt_uni_streams.put(stream_id, session_id);
-                // A paused stream keeps its data in QUIC, where H3 would
-                // otherwise take it for a new stream's type.
-                try self.h3.excluded_streams.put(stream_id, {});
-                if (self.getSession(session_id)) |session| session.fc.uni.peerOpened();
-
-                // Buffer remaining data after the type prefix
-                if (fbs.seek < data.len) {
-                    const buf = try self.streamBuf(stream_id);
-                    if (buf.capacity == 0) {
-                        // The read's own memory, moved down over the prefix.
-                        const mem: []u8 = @constCast(data);
-                        std.mem.copyForwards(u8, mem, mem[fbs.seek..]);
-                        buf.* = .fromOwnedSlice(mem);
-                        buf.items.len = data.len - fbs.seek;
-                        kept = true;
-                    } else buf.appendSlice(self.allocator, data[fbs.seek..]) catch {};
-                }
-
-                if (try self.admitStream(stream_id, session_id)) |ev| return ev;
-                continue;
+            // Validate session ID: must be a client-initiated bidi stream (divisible by 4)
+            if (session_id % 4 != 0) {
+                // Invalid session ID — close connection with H3_ID_ERROR
+                self.h3.closeWithError(.id_error, "invalid WT session ID");
+                return null;
             }
-            // Not a WT stream. The read took the bytes H3 identifies it by —
-            // the peer's control stream carries its SETTINGS in that first read
-            // — so hand them over rather than drop them.
-            try self.h3.adoptUniStream(stream_id, data);
+
+            // Registered whatever its session's state: admitStream decides
+            // whether the application hears of it yet.
+            try self.wt_uni_streams.put(stream_id, session_id);
+            // A paused stream keeps its data in QUIC, where H3 would
+            // otherwise take it for a new stream's type.
+            try self.h3.excluded_streams.put(stream_id, {});
+            if (self.getSession(session_id)) |session| session.fc.uni.peerOpened();
+            recv_stream.consume(prefix_len);
+
+            if (try self.admitStream(stream_id, session_id)) |ev| return ev;
         }
         return null;
     }
 
-    /// Identify incoming WT bidirectional streams by reading type prefix.
     const Classified = union(enum) { waiting, done, closed, wt: WtEvent };
+
+    /// What a peer's stream opens with, read without taking it: a WT
+    /// stream of `want`'s kind and its session, another type, or too little
+    /// yet to tell — `short`, true once the type itself read as `want`.
+    const Preamble = union(enum) { short: bool, other, wt: struct { session_id: u64, len: usize } };
+
+    fn peekPreamble(recv: *const stream_mod.ReceiveStream, want: u64) Preamble {
+        var pre: [16]u8 = undefined; // two varints at most
+        var fbs = io.fixedBufferStream(pre[0..recv.peek(&pre)]);
+        const stream_type = packet.readVarInt(&fbs) catch return .{ .short = false };
+        if (stream_type != want) return .other;
+        const session_id = packet.readVarInt(&fbs) catch return .{ .short = true };
+        return .{ .wt = .{ .session_id = session_id, .len = fbs.seek } };
+    }
 
     /// Classify the peer's bidi streams, which H3 leaves alone until this has
     /// (`H3Connection.defer_peer_bidi`): a WT stream is registered, anything
@@ -1659,16 +1609,11 @@ pub const WebTransportConnection = struct {
             self.getSession(stream_id) != null) return .done;
         const stream = self.quic.streams.getStream(stream_id) orelse return .done; // reclaimed
 
-        // Type and session ID: two varints, 16 bytes at most.
-        var pre: [16]u8 = undefined;
-        const n = stream.recv.peek(&pre);
-        var fbs = io.fixedBufferStream(pre[0..n]);
-        const ended = stream.recv.reset_err != null or stream.recv.allReceived();
-        const stream_type = packet.readVarInt(&fbs) catch
-            return if (ended) self.handToH3(stream_id) else .waiting;
-        if (stream_type != WT_BIDI_STREAM_TYPE) return self.handToH3(stream_id);
-        const session_id = packet.readVarInt(&fbs) catch
-            return if (ended) self.handToH3(stream_id) else .waiting;
+        const session_id, const prefix_len = switch (peekPreamble(&stream.recv, WT_BIDI_STREAM_TYPE)) {
+            .other => return self.handToH3(stream_id),
+            .short => return if (stream.recv.reset_err != null or stream.recv.allReceived()) self.handToH3(stream_id) else .waiting,
+            .wt => |p| .{ p.session_id, p.len },
+        };
 
         // Validate session ID: must be a client-initiated bidi stream (divisible by 4)
         if (session_id % 4 != 0) {
@@ -1682,20 +1627,7 @@ pub const WebTransportConnection = struct {
         try self.h3.excluded_streams.put(stream_id, {});
         if (self.getSession(session_id)) |session| session.fc.bidi.peerOpened();
 
-        // Take the preamble; what follows it in the same reads is buffered
-        // for pollWtStreamData, after .bidi_stream lets the application
-        // register the stream.
-        var left = fbs.seek;
-        while (left > 0) {
-            const data = stream.recv.read() orelse break;
-            defer self.allocator.free(data);
-            const take = @min(left, data.len);
-            left -= take;
-            if (take < data.len) {
-                const buf = try self.streamBuf(stream_id);
-                try buf.appendSlice(self.allocator, data[take..]);
-            }
-        }
+        stream.recv.consume(prefix_len);
         return if (try self.admitStream(stream_id, session_id)) |ev| .{ .wt = ev } else .done;
     }
 
@@ -1759,7 +1691,7 @@ pub const WebTransportConnection = struct {
             }
         }
         _ = self.held_streams.remove(stream_id);
-        self.dropStreamState(stream_id);
+        _ = self.reset_delivered.remove(stream_id);
     }
 
     /// Surface held streams whose session is now established; refuse those
@@ -1821,26 +1753,6 @@ pub const WebTransportConnection = struct {
             const stream_id = entry.key_ptr.*;
             if (self.paused_streams.contains(stream_id) or self.held_streams.contains(stream_id)) continue;
 
-            // First check WT buffer for data left over from prefix parsing
-            if (self.stream_bufs.getPtr(stream_id)) |buf| {
-                if (buf.items.len > 0) {
-                    const data_slice = buf.toOwnedSlice(self.allocator) catch {
-                        std.log.err("WT bidi stream data alloc failed (OOM)", .{});
-                        continue;
-                    };
-                    const fin = if (self.quic.streams.getStream(stream_id)) |stream|
-                        stream.recv.finished or stream.recv.sorter.isComplete()
-                    else
-                        false;
-                    if (fin) self.fin_delivered.put(stream_id, {}) catch {};
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = data_slice,
-                        .fin = fin,
-                    } };
-                }
-            }
-
             if (self.quic.streams.getStream(stream_id)) |stream| {
                 if (stream.recv.read()) |data| {
                     const fin = stream.recv.finished or stream.recv.sorter.isComplete();
@@ -1865,30 +1777,8 @@ pub const WebTransportConnection = struct {
         var uni_it = self.wt_uni_streams.iterator();
         while (uni_it.next()) |entry| {
             const stream_id = entry.key_ptr.*;
+            if (stream_mod.isLocal(stream_id, self.is_server)) continue; // nothing to read
             if (self.paused_streams.contains(stream_id) or self.held_streams.contains(stream_id)) continue;
-
-            // First check WT buffer
-            if (self.stream_bufs.getPtr(stream_id)) |buf| {
-                if (buf.items.len > 0) {
-                    const data_slice = buf.toOwnedSlice(self.allocator) catch {
-                        std.log.err("WT uni stream data alloc failed (OOM)", .{});
-                        continue;
-                    };
-                    const fin = if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream|
-                        recv_stream.finished or recv_stream.sorter.isComplete()
-                    else
-                        false;
-                    if (fin) {
-                        self.fin_delivered.put(stream_id, {}) catch {};
-                        self.quic.streams.releaseRecvStream(stream_id);
-                    }
-                    return .{ .stream_data = .{
-                        .stream_id = stream_id,
-                        .data = data_slice,
-                        .fin = fin,
-                    } };
-                }
-            }
 
             if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream| {
                 if (recv_stream.read()) |data| {
@@ -2506,7 +2396,7 @@ test "WT integration: openUniStream writes type prefix" {
     try testing.expect(setup.wt.wt_uni_streams.contains(stream_id));
 }
 
-test "WT integration: sendUniMessage writes prefix, data and FIN to one buffer" {
+test "WT integration: sendUniMessage writes prefix, data and FIN to a buffer of their size" {
     var setup: WtTestSetup = undefined;
     const session_id = try setup.initServer();
     defer setup.deinit();
@@ -2515,13 +2405,27 @@ test "WT integration: sendUniMessage writes prefix, data and FIN to one buffer" 
     const stream_id = try setup.wt.sendUniMessage(session_id, -1, &data);
     const send_stream = setup.quic_conn.streams.send_streams.get(stream_id).?;
 
-    var fbs = io.fixedBufferStream(send_stream.write_buffer.items);
-    try testing.expectEqual(WT_UNI_STREAM_TYPE, try packet.readVarInt(&fbs));
-    try testing.expectEqual(session_id, try packet.readVarInt(&fbs));
-    try testing.expectEqualSlices(u8, &data, send_stream.write_buffer.items[fbs.seek..]);
+    var prefix: [16]u8 = undefined;
+    const n = buildWtUniPrefix(&prefix, session_id);
+    try testing.expectEqualSlices(u8, prefix[0..n], send_stream.write_buffer.items[0..n]);
+    try testing.expectEqualSlices(u8, &data, send_stream.write_buffer.items[n..]);
+    try testing.expectEqual(n + data.len, send_stream.write_buffer.capacity);
     try testing.expect(send_stream.fin_queued);
     try testing.expectEqual(@as(?i64, -1), send_stream.send_order);
     try testing.expect(setup.wt.wt_uni_streams.contains(stream_id));
+}
+
+test "WT flow control: sendUniMessage past the data credit opens no stream" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServerWith(.{ .streams = 8, .data = 4096, .peer_data = 4 });
+    defer setup.deinit();
+
+    _ = try setup.wt.poll(); // drain the grant this session starts with
+    const opened = setup.quic_conn.streams.send_streams.count();
+    try testing.expectError(error.WtDataLimitReached, setup.wt.sendUniMessage(session_id, null, "abcde"));
+    try testing.expectEqual(opened, setup.quic_conn.streams.send_streams.count());
+    _ = try setup.wt.sendUniMessage(session_id, null, "abcd");
+    try testing.expectError(error.WtDataLimitReached, setup.wt.sendUniMessage(session_id, null, "e"));
 }
 
 test "WT integration: sendStreamData writes to bidi stream" {
@@ -4334,6 +4238,27 @@ test "WT: invalid session ID triggers H3_ID_ERROR on uni stream" {
     try testing.expect(setup.quic_conn.local_err != null);
     try testing.expect(setup.quic_conn.local_err.?.is_app);
     try testing.expectEqual(@backingInt(h3_conn.H3Error.id_error), setup.quic_conn.local_err.?.code);
+}
+
+test "WT: a uni stream's prefix split over two reads waits for the rest, and its data follows whole" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+
+    var buf: [32]u8 = undefined;
+    const prefix_len = buildWtUniPrefix(&buf, session_id);
+    @memcpy(buf[prefix_len..][0..3], "abc");
+    const rs = try setup.quic_conn.streams.getOrCreateRecvStream(14);
+    try rs.handleStreamFrame(0, buf[0..1], false);
+    try testing.expectEqual(null, try setup.wt.poll());
+    try testing.expect(rs.stop_sending_err == null);
+
+    try rs.handleStreamFrame(1, buf[1 .. prefix_len + 3], true);
+    try testing.expectEqual(@as(u64, 14), (try setup.wt.poll()).?.uni_stream.stream_id);
+    const data = (try setup.wt.poll()).?.stream_data;
+    defer testing.allocator.free(data.data);
+    try testing.expectEqualStrings("abc", data.data);
+    try testing.expect(data.fin);
 }
 
 test "WT: a uni stream whose type does not parse is abandoned, not read again for one" {

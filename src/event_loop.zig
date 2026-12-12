@@ -656,8 +656,7 @@ pub const Session = struct {
         return error.NoWtConnection;
     }
 
-    /// A whole message on a unidirectional stream of its own, finished as
-    /// it's written. See `WebTransportConnection.sendUniMessage`.
+    /// See `WebTransportConnection.sendUniMessage`.
     pub fn sendUniMessage(self: *Session, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
         defer self.entry.wake();
         errdefer self.entry.mark(true); // a poll writes the blocked frame a refusal owes
@@ -3705,8 +3704,7 @@ pub const ClientSession = struct {
         return error.NoWtConnection;
     }
 
-    /// A whole message on a unidirectional stream of its own, finished as
-    /// it's written. See `WebTransportConnection.sendUniMessage`.
+    /// See `WebTransportConnection.sendUniMessage`.
     pub fn sendUniMessage(self: *ClientSession, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
         defer self.wake();
         const wtc = self.wt_conn orelse return error.NoWtConnection;
