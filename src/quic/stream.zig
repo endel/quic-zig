@@ -876,13 +876,27 @@ pub const SendStream = struct {
     /// stream is reset: RFC 9000 §3.1 lets nothing follow RESET_STREAM.
     pub fn writeData(self: *SendStream, data: []const u8) !void {
         if (self.resetRequested()) return;
+        try self.reserve(data.len);
+        self.write_buffer.appendSliceAssumeCapacity(data);
+        self.write_offset += data.len;
+        if (self.ledger) |l| {
+            l.committed += data.len;
+            l.send_due = true;
+        }
+        // Written past the window: STREAM_DATA_BLOCKED.
+        if (self.send_offset >= self.send_window) self.framesDue();
+    }
+
+    /// Room for `extra` more bytes, so the writes that fill it don't each
+    /// grow the buffer.
+    pub fn reserve(self: *SendStream, extra: usize) !void {
         // Reuse the acked prefix before growing, so streaming that fits the
         // current capacity never reallocates.
-        if (self.write_buffer.items.len + data.len > self.write_buffer.capacity) {
+        if (self.write_buffer.items.len + extra > self.write_buffer.capacity) {
             const prefix = self.ackedPrefix();
             if (prefix > 0 and prefix >= self.write_buffer.items.len - prefix) self.dropPrefix(prefix);
         }
-        const new_total = self.write_buffer.items.len + data.len;
+        const new_total = self.write_buffer.items.len + extra;
         if (new_total > self.write_buffer.capacity and new_total >= SendLedger.SPARE_MIN) {
             if (self.ledger) |l| if (l.takeSpare(new_total)) |mem| {
                 const items = self.write_buffer.items;
@@ -901,14 +915,7 @@ pub const SendStream = struct {
                 @max(new_total, @as(usize, 4096)),
             );
         }
-        try self.write_buffer.appendSlice(self.allocator, data);
-        self.write_offset += data.len;
-        if (self.ledger) |l| {
-            l.committed += data.len;
-            l.send_due = true;
-        }
-        // Written past the window: STREAM_DATA_BLOCKED.
-        if (self.send_offset >= self.send_window) self.framesDue();
+        try self.write_buffer.ensureTotalCapacity(self.allocator, new_total);
     }
 
     /// Drop the acknowledged prefix once it is worth the memmove. Without this

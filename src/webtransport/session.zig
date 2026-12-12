@@ -533,6 +533,45 @@ pub const WebTransportConnection = struct {
         return stream_id;
     }
 
+    /// A whole message on a unidirectional stream of its own: opened,
+    /// written and finished at once. Fails as `openUniStream` does, and
+    /// with `error.WtDataLimitReached` before anything is opened when the
+    /// session's credit doesn't cover `data`.
+    pub fn sendUniMessage(self: *WebTransportConnection, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
+        const live = try self.liveSession(session_id);
+        const session = if (self.flowControlEnabled()) live else null;
+        if (session) |sess| {
+            if (!sess.fc.canSend(data.len)) {
+                sess.fc.recordSendBlocked();
+                return error.WtDataLimitReached;
+            }
+            try spendStreamCredit(&sess.fc.uni);
+        }
+        const send_stream = try self.quic.openUniStream();
+        const stream_id = send_stream.stream_id;
+        send_stream.send_order = send_order;
+        send_stream.incremental = true;
+
+        var prefix_buf: [16]u8 = undefined;
+        var fbs = io.fixedBufferStream(&prefix_buf);
+        try packet.writeVarInt(&fbs, WT_UNI_STREAM_TYPE);
+        try packet.writeVarInt(&fbs, session_id);
+        // One buffer for both, sized once. Failing here leaves a stream
+        // with nothing written, so it's finished empty for the peer to drop.
+        errdefer send_stream.close();
+        try send_stream.reserve(fbs.buffered().len + data.len);
+        try send_stream.writeData(fbs.buffered());
+        try send_stream.writeData(data);
+        send_stream.close();
+
+        try self.wt_uni_streams.put(stream_id, session_id);
+        if (session) |sess| {
+            sess.fc.uni.open();
+            sess.fc.recordSent(data.len);
+        }
+        return stream_id;
+    }
+
     /// Dynamically update the sendOrder on a stream. Higher values transmitted first.
     pub fn setSendOrder(self: *WebTransportConnection, stream_id: u64, send_order: ?i64) void {
         if (self.quic.streams.getStream(stream_id)) |stream| {
@@ -1533,7 +1572,8 @@ pub const WebTransportConnection = struct {
                 if (recv_stream.finished) self.quic.streams.releaseRecvStream(stream_id);
                 continue;
             };
-            defer self.allocator.free(data);
+            var kept = false;
+            defer if (!kept) self.allocator.free(data);
             if (data.len == 0) continue;
 
             var fbs = io.fixedBufferStream(data);
@@ -1568,7 +1608,14 @@ pub const WebTransportConnection = struct {
                 // Buffer remaining data after the type prefix
                 if (fbs.seek < data.len) {
                     const buf = try self.streamBuf(stream_id);
-                    buf.appendSlice(self.allocator, data[fbs.seek..]) catch {};
+                    if (buf.capacity == 0) {
+                        // The read's own memory, moved down over the prefix.
+                        const mem: []u8 = @constCast(data);
+                        std.mem.copyForwards(u8, mem, mem[fbs.seek..]);
+                        buf.* = .fromOwnedSlice(mem);
+                        buf.items.len = data.len - fbs.seek;
+                        kept = true;
+                    } else buf.appendSlice(self.allocator, data[fbs.seek..]) catch {};
                 }
 
                 if (try self.admitStream(stream_id, session_id)) |ev| return ev;
@@ -1777,11 +1824,10 @@ pub const WebTransportConnection = struct {
             // First check WT buffer for data left over from prefix parsing
             if (self.stream_bufs.getPtr(stream_id)) |buf| {
                 if (buf.items.len > 0) {
-                    const data_slice = self.allocator.dupe(u8, buf.items) catch {
+                    const data_slice = buf.toOwnedSlice(self.allocator) catch {
                         std.log.err("WT bidi stream data alloc failed (OOM)", .{});
                         continue;
                     };
-                    buf.items.len = 0;
                     const fin = if (self.quic.streams.getStream(stream_id)) |stream|
                         stream.recv.finished or stream.recv.sorter.isComplete()
                     else
@@ -1824,11 +1870,10 @@ pub const WebTransportConnection = struct {
             // First check WT buffer
             if (self.stream_bufs.getPtr(stream_id)) |buf| {
                 if (buf.items.len > 0) {
-                    const data_slice = self.allocator.dupe(u8, buf.items) catch {
+                    const data_slice = buf.toOwnedSlice(self.allocator) catch {
                         std.log.err("WT uni stream data alloc failed (OOM)", .{});
                         continue;
                     };
-                    buf.items.len = 0;
                     const fin = if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream|
                         recv_stream.finished or recv_stream.sorter.isComplete()
                     else
@@ -2458,6 +2503,24 @@ test "WT integration: openUniStream writes type prefix" {
     const sid = packet.readVarInt(reader) catch unreachable;
     try testing.expectEqual(session_id, sid);
 
+    try testing.expect(setup.wt.wt_uni_streams.contains(stream_id));
+}
+
+test "WT integration: sendUniMessage writes prefix, data and FIN to one buffer" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+
+    const data: [8000]u8 = @splat('m');
+    const stream_id = try setup.wt.sendUniMessage(session_id, -1, &data);
+    const send_stream = setup.quic_conn.streams.send_streams.get(stream_id).?;
+
+    var fbs = io.fixedBufferStream(send_stream.write_buffer.items);
+    try testing.expectEqual(WT_UNI_STREAM_TYPE, try packet.readVarInt(&fbs));
+    try testing.expectEqual(session_id, try packet.readVarInt(&fbs));
+    try testing.expectEqualSlices(u8, &data, send_stream.write_buffer.items[fbs.seek..]);
+    try testing.expect(send_stream.fin_queued);
+    try testing.expectEqual(@as(?i64, -1), send_stream.send_order);
     try testing.expect(setup.wt.wt_uni_streams.contains(stream_id));
 }
 

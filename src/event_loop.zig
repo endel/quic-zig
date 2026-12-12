@@ -656,6 +656,15 @@ pub const Session = struct {
         return error.NoWtConnection;
     }
 
+    /// A whole message on a unidirectional stream of its own, finished as
+    /// it's written. See `WebTransportConnection.sendUniMessage`.
+    pub fn sendUniMessage(self: *Session, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
+        defer self.entry.wake();
+        errdefer self.entry.mark(true); // a poll writes the blocked frame a refusal owes
+        const wtc = self.entry.wt_conn orelse return error.NoWtConnection;
+        return wtc.sendUniMessage(session_id, send_order, data);
+    }
+
     pub fn setSendOrder(self: *Session, stream_id: u64, send_order: ?i64) void {
         defer self.entry.wake();
         if (self.entry.wt_conn) |wtc| {
@@ -3694,6 +3703,20 @@ pub const ClientSession = struct {
             return try wtc.openUniStream(session_id, send_order);
         }
         return error.NoWtConnection;
+    }
+
+    /// A whole message on a unidirectional stream of its own, finished as
+    /// it's written. See `WebTransportConnection.sendUniMessage`.
+    pub fn sendUniMessage(self: *ClientSession, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
+        defer self.wake();
+        const wtc = self.wt_conn orelse return error.NoWtConnection;
+        return wtc.sendUniMessage(session_id, send_order, data);
+    }
+
+    /// Bytes written to the stream and not yet sent — held back by flow or
+    /// congestion control. Null for a stream we cannot send on.
+    pub fn streamBufferedBytes(self: *const ClientSession, stream_id: u64) ?u64 {
+        return self.conn.streamBufferedBytes(stream_id);
     }
 
     pub fn setSendOrder(self: *ClientSession, stream_id: u64, send_order: ?i64) void {
