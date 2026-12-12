@@ -347,6 +347,31 @@ pub fn build(b: *std.Build) void {
     run_bench_quic.addArtifactArg(bench_quic);
     b.step("bench-quic", "Benchmark a connection's CPU cost per round of traffic, in process").dependOn(&run_bench_quic.step);
 
+    // One message per WebTransport uni stream, both ends on one loop. Always
+    // ReleaseFast, as bench-quic is.
+    const bench_wt_messages = b.addExecutable(.{
+        .name = "bench-wt-messages",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench_wt_messages.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quic", .module = b.createModule(.{
+                .root_source_file = b.path("src/lib.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .link_libc = true,
+                .imports = &.{.{ .name = "xev", .module = b.dependency("libxev", .{
+                    .target = target,
+                    .optimize = .ReleaseFast,
+                }).module("xev") }},
+            }) }},
+        }),
+    });
+    const run_bench_wt_messages = b.addRunArtifact(bench_wt_messages);
+    run_bench_wt_messages.addPassthruArgs();
+    b.step("bench-wt-messages", "Benchmark one message per WebTransport uni stream, in process").dependOn(&run_bench_wt_messages.step);
+
     // Codec microbench — pure CPU (parse/serialize loops), no sockets.
     // Used to track perf of the fixedBufferStream shim vs. std.Io native.
     const exe_bench_codec = App.add(b, "bench-codec", "apps/bench_codec.zig", target, optimize, need_libc, lib_mod);
