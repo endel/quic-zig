@@ -1695,6 +1695,14 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             var data: usize = 0;
             const want_keys = t.extKeys();
             for (dp.objects[0..dp.objects_len]) |o| {
+                // End of Track: nothing exists from its Location on (draft-22
+                // §11.1.1), so a relay may put one anywhere past the last object.
+                if (o.status == @backingInt(moq_track.ObjectStatus.end_of_track)) {
+                    const at: moq_track.Location = .{ .group = o.group, .object = o.id };
+                    if (at.order(.{ .group = t.last_group, .object = t.last_object }) != .gt)
+                        return result.setMsg("End of Track at ({d}, {d}), before the track's last object", .{ o.group, o.id });
+                    continue;
+                }
                 const gi = t.groupIndex(o.group) orelse return result.setMsg("unexpected object ({d}, {d})", .{ o.group, o.id });
                 const last = t.object(t.objects() - 1);
                 // Without markers End of Group isn't the case's point, so a
@@ -2081,6 +2089,32 @@ test "data cases without markers ignore an End of Group that fits the data" {
     try std.testing.expectEqual(.pass, testVerdict(.data_datagram_eog, &legs).outcome);
     for (dp.objects[0..dp.objects_len]) |*o| o.dgram_eog = o.id == 4;
     try std.testing.expectEqual(.fail, testVerdict(.data_datagram_eog, &legs).outcome);
+}
+
+test "data cases accept End of Track past the last object" {
+    // moq-dev's relay ends a finished track with one at the next group.
+    var dp: DataPlane = undefined;
+    var legs: [2]Runner(.quic).Leg = undefined;
+    const eot = @backingInt(moq_track.ObjectStatus.end_of_track);
+
+    for ([_]TestCase{ .data_subgroup_basic, .data_subgroup_per_group_eog }) |case| {
+        const t = Tuple.parse(&Scenario.of(case).fields());
+        // On the final object it denies data that arrived.
+        for ([_]struct { group: u64, id: u64, want: Outcome }{
+            .{ .group = t.last_group + 1, .id = 0, .want = .pass },
+            .{ .group = t.last_group, .id = t.last_object + 1, .want = .pass },
+            .{ .group = t.last_group, .id = t.last_object, .want = .fail },
+        }) |at| {
+            testDelivered(case, &dp, &legs);
+            dp.record(.{ .alias = 0, .group = at.group, .subgroup = 0, .id = at.id, .priority = DP_PRIORITY, .status = eot, .len = 0, .bytes_ok = true });
+            try std.testing.expectEqual(at.want, testVerdict(case, &legs).outcome);
+        }
+    }
+
+    // A payload object out there is still extra data.
+    testDelivered(.data_subgroup_basic, &dp, &legs);
+    dp.record(.{ .alias = 0, .group = dp.tuple.last_group + 1, .subgroup = 0, .id = 0, .priority = DP_PRIORITY, .status = 0, .len = 4, .bytes_ok = true });
+    try std.testing.expectEqual(.fail, testVerdict(.data_subgroup_basic, &legs).outcome);
 }
 
 test "data cases ignore properties a relay adds, not ones it drops" {

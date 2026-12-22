@@ -107,16 +107,20 @@ PUBLISH_DONE TRACK_ENDED. All nine follow the runner's data-plane rules:
 - **End of Group outside the marker cases:** a relay may signal it, as a
   status object past the group's last object or as the datagram type on
   the group's last datagram. One that ends a group early fails.
+- **End of Track:** a relay may end the track with one anywhere past the
+  last object (draft-22 §11.1.1); it is not counted. moq-net sends it at
+  the next group's object 0. At or before the last object it fails.
 - **Marker cases** (`-eog`): the publisher's status objects, at its
   locations, and no End of Group datagram type.
 - **Properties:** the tuple's own must arrive; one a relay adds is ignored.
   Draft-22 contradicts itself here: §8.4 forbids a relay to add a property
   it supports unless that property's rules allow it, while §7.1 and §11.2
   let properties be added in transit. moq-net adds TIMESTAMP (0x10) to
-  every object; decided 10 Dec 2026 to let it. It gains moq-net relays
-  nothing yet: they also deliver a group the publisher never sent, set the
-  datagram End of Group type on (0, 0), drop `data-extensions`' two
-  properties and refuse FORWARD=0.
+  every object; decided 10 Dec 2026 to let it. Against `cdn.moq.dev` on
+  22 Dec 2026 that leaves five of the nine failing: a group's second and
+  later subgroups never arrive (`data-subgroup-per-object`,
+  `data-two-subgroups-eog`), the datagram End of Group type is set on
+  (0, 0), and FORWARD=0 gets no PUBLISH_DONE.
 
 These cases are proposed to the runner as data-plane specs (branch
 `data-plane-moq-test-tuples` of the runner fork, not yet posted).
