@@ -159,6 +159,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   the network stack splits (`UDP_SEND_MSG_SIZE`, Windows 10 2004 on), as GSO
   does on Linux. HTTP/3 answers of a few packets take 10% less CPU over
   loopback.
+- `tls_server` and `tls_client` open a record where it arrived, into the
+  buffer it's read from, and seal it where it's sent from: two copies fewer
+  of what's received, and no 33 KB of buffers for each connection. On
+  Windows an HTTPS upload takes 11% less CPU, and 8% more connections
+  open a second.
 
 ### Fixed
 
