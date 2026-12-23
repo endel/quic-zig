@@ -95,7 +95,7 @@ pub const Config = struct {
     /// ALPN is ignored.
     alpn: []const []const u8 = &.{},
     /// Server preference order.
-    cipher_suites: []const CipherSuite = &.{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256, .aes_256_gcm_sha384 },
+    cipher_suites: []const CipherSuite = &common.default_cipher_suites,
     /// Server preference order. A group the client already sent a key share
     /// for wins over a preferred one that would cost a HelloRetryRequest.
     groups: []const Group = &.{ .x25519, .secp256r1 },
@@ -1441,12 +1441,13 @@ test "std.crypto.tls.Client completes a handshake for every suite and group" {
     }
 }
 
-test "the default preference is AES-128-GCM over X25519" {
+test "the default preference is AES-128-GCM, or ChaCha20 without AES instructions, over X25519" {
     var certs: TestCerts = undefined;
     try certs.load();
     const config: Config = .{ .certs = &certs.entries };
     const cs, const g = try expectStdClientRoundTrip(&config, std.math.maxInt(usize));
-    try testing.expectEqual(CipherSuite.aes_128_gcm_sha256, cs);
+    const want: CipherSuite = if (crypto.core.aes.has_hardware_support) .aes_128_gcm_sha256 else .chacha20_poly1305_sha256;
+    try testing.expectEqual(want, cs);
     try testing.expectEqual(Group.x25519, g);
 }
 

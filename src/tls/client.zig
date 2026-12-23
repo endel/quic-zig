@@ -85,7 +85,7 @@ pub const Config = struct {
     /// encrypted, but to whoever answered.
     skip_cert_verify: bool = false,
     /// Offered in this order.
-    cipher_suites: []const CipherSuite = &.{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256, .aes_256_gcm_sha384 },
+    cipher_suites: []const CipherSuite = &common.default_cipher_suites,
     /// The first gets a key share in the ClientHello; the server may ask for
     /// another through HelloRetryRequest.
     groups: []const Group = &.{ .x25519, .secp256r1 },

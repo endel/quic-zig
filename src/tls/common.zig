@@ -24,6 +24,13 @@ pub const CipherSuite = enum(u16) {
     chacha20_poly1305_sha256 = 0x1303,
 };
 
+/// In order of preference. Built without AES instructions, AES is bitsliced
+/// and costs several times what ChaCha20 does.
+pub const default_cipher_suites: [3]CipherSuite = if (crypto.core.aes.has_hardware_support)
+    .{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256, .aes_256_gcm_sha384 }
+else
+    .{ .chacha20_poly1305_sha256, .aes_128_gcm_sha256, .aes_256_gcm_sha384 };
+
 pub const Group = enum(u16) {
     secp256r1 = 0x0017,
     x25519 = 0x001d,
