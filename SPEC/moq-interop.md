@@ -102,8 +102,9 @@ size, payload, priority and extensions, the End of Group markers, and
 PUBLISH_DONE TRACK_ENDED. All nine follow the runner's data-plane rules:
 
 - **Stream Count:** the relay's own. It says how many streams to drain,
-  not how many the publisher opened. With the unknown count the client
-  waits for the whole object set, or the deadline.
+  not how many the publisher opened. With the unknown count (2^62 - 1, or
+  2^64 - 1 from draft-22) the client waits for the whole object set, or
+  the deadline.
 - **End of Group outside the marker cases:** a relay may signal it, as a
   status object past the group's last object or as the datagram type on
   the group's last datagram. One that ends a group early fails.
@@ -144,8 +145,8 @@ all of them:
 
 | Request | Answer |
 |---|---|
-| SUBSCRIBE, while publishing | served |
-| SUBSCRIBE, otherwise | `DOES_NOT_EXIST` |
+| SUBSCRIBE for the track it publishes | served |
+| any other SUBSCRIBE, `.session` tracks included (§6.5) | `DOES_NOT_EXIST` |
 | PUBLISH_NAMESPACE, PUBLISH | `UNINTERESTED`: no case wants what a relay offers unasked |
 | SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS, FETCH, TRACK_STATUS | `NOT_SUPPORTED` |
 

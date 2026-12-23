@@ -18,6 +18,7 @@
 const std = @import("std");
 const posix = std.posix;
 const quic = @import("quic");
+const relay_test = @import("relay_test.zig");
 const io_compat = quic.io_compat;
 const sys = quic.sys;
 const event_loop = quic.event_loop;
@@ -182,7 +183,8 @@ const DP_PAYLOAD: [64]u8 = @splat('t');
 /// After PUBLISH_DONE, datagrams can still trail it, and with Forward
 /// State 0 an object arriving now still fails the case.
 const DP_GRACE_MS: i64 = 250;
-/// PUBLISH_DONE's "unknown" Stream Count.
+/// PUBLISH_DONE's "unknown" Stream Count: 2^62 - 1 on drafts 17 and 18,
+/// 2^64 - 1 on draft-22. No real count reaches either.
 const UNKNOWN_STREAM_COUNT: u64 = (1 << 62) - 1;
 
 /// The 15 numbers after "moq-test-00".
@@ -382,12 +384,16 @@ const DataPlane = struct {
     /// count, the whole object set ends the wait, or else the deadline.
     fn drained(self: *const DataPlane) bool {
         if (!self.got_done) return false;
-        const unknown = self.done_count == UNKNOWN_STREAM_COUNT;
+        const unknown = self.countUnknown();
         if (unknown) {
             if (!self.haveAll()) return false;
         } else if (self.streams_finished < self.done_count) return false;
         const grace = unknown or self.tuple.fp == 3 or self.forward_zero;
         return !grace or nowMs() >= self.done_at_ms + DP_GRACE_MS;
+    }
+
+    fn countUnknown(self: *const DataPlane) bool {
+        return self.done_count >= UNKNOWN_STREAM_COUNT;
     }
 
     /// Every data object and End of Group marker the tuple generates has
@@ -724,8 +730,15 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     // A relay routes a subscription by asking the namespace's
                     // publisher for the track. announce-subscribe only
                     // completes if we answer.
-                    if (self.role != .publisher) return self.refuse(r.stream_id, moq_codes.ERR_DOES_NOT_EXIST);
+                    const ns = r.subscribe.track_namespace;
+                    const ours = self.publish_ns;
+                    // aiomoqt's relay also asks for .session/analytics, which §6.5 has us refuse.
+                    if (self.role != .publisher or ns.len < ours.len or !nsEql(ns[0..ours.len], ours))
+                        return self.refuse(r.stream_id, moq_codes.ERR_DOES_NOT_EXIST);
                     if (self.dp) |dp| return self.serveData(dp, r.stream_id, r.subscribe);
+                    // One alias, so one track.
+                    if (ns.len != ours.len or !std.mem.eql(u8, r.subscribe.track_name, TEST_TRACK))
+                        return self.refuse(r.stream_id, moq_codes.ERR_DOES_NOT_EXIST);
                     var buf: [128]u8 = undefined;
                     var fbs = io_compat.fixedBufferStream(&buf);
                     moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 1 }) catch return;
@@ -832,15 +845,11 @@ fn Peer(comptime proto: event_loop.Protocol) type {
         /// The relay's SUBSCRIBE for the tuple under our prefix: accept it
         /// and start generating.
         fn serveData(self: *Self, dp: *DataPlane, sid: u64, sub: moq_msg.Subscribe) void {
-            var buf: [256]u8 = undefined;
-            var fbs = io_compat.fixedBufferStream(&buf);
             dp.upstream_seen = true;
             const ok = dp.gen_stream == null and std.mem.eql(u8, sub.track_name, DP_TRACK) and nsEql(sub.track_namespace, dp.full_ns);
-            if (!ok) {
-                moq_msg.writeRequestError(&fbs, .{ .error_code = moq_codes.ERR_DOES_NOT_EXIST, .reason = "not this run's tuple" }) catch return;
-                self.write(sid, buf[0..fbs.seek]) catch {};
-                return;
-            }
+            if (!ok) return self.refuse(sid, moq_codes.ERR_DOES_NOT_EXIST);
+            var buf: [256]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
             moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = DP_ALIAS }) catch return;
             self.write(sid, buf[0..fbs.seek]) catch return;
             dp.upstream_ns_ok = true;
@@ -1753,7 +1762,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
             }
             if (!dp.got_done) return result.setMsg("{d} objects but no PUBLISH_DONE", .{data});
             if (dp.done_status != moq_codes.DONE_TRACK_ENDED) return result.setMsg("PUBLISH_DONE status {d}, expected TRACK_ENDED", .{dp.done_status});
-            const unknown = dp.done_count == UNKNOWN_STREAM_COUNT;
+            const unknown = dp.countUnknown();
             if (dp.forward_zero and !unknown and dp.done_count != 0) return result.setMsg("PUBLISH_DONE Stream Count {d}, but nothing was forwarded", .{dp.done_count});
             result.outcome = .pass;
             if (unknown) {
@@ -1951,6 +1960,32 @@ test "the requests a relay can open toward a client" {
     try std.testing.expect(!opensRequest(.draft_17, 0x51));
 }
 
+test "a publisher refuses a SUBSCRIBE for any track but its own" {
+    // aiomoqt's relay asks for .session/analytics before routing anything.
+    // Served, it took the alias the case's own track then reused, which
+    // closes the session with DUPLICATE_TRACK_ALIAS.
+    const conn = try relay_test.conn();
+    defer relay_test.free(conn);
+    var cs: event_loop.ClientSession = .{ .conn = conn };
+    var peer: Peer(.quic) = .{ .role = .publisher };
+    peer.sess = moq_session.Session(*Peer(.quic)).init(&peer);
+
+    for ([_]struct { sid: u64, ns: []const []const u8, track: []const u8, answer: u64 }{
+        .{ .sid = 0, .ns = &.{".session"}, .track = "analytics", .answer = moq_codes.MSG_REQUEST_ERROR },
+        .{ .sid = 4, .ns = &TEST_NAMESPACE, .track = "other", .answer = moq_codes.MSG_REQUEST_ERROR },
+        .{ .sid = 8, .ns = &TEST_NAMESPACE, .track = TEST_TRACK, .answer = moq_codes.MSG_SUBSCRIBE_OK },
+    }) |a| {
+        const stream = try conn.streams.getOrCreateStream(a.sid);
+        var buf: [256]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeSubscribe(&fbs, .{ .track_namespace = a.ns, .track_name = a.track }, peer.draft);
+        peer.onStreamData(&cs, a.sid, buf[0..fbs.seek], false);
+        const sent = try moq_msg.parseEnvelope(stream.send.write_buffer.items);
+        try std.testing.expectEqual(a.answer, sent.env.type);
+        try std.testing.expectEqual(a.answer == moq_codes.MSG_SUBSCRIBE_OK, peer.served_subscribe);
+    }
+}
+
 test "a refused announcement ends a case that needs it, and says why" {
     // A relay that refused PUBLISH_NAMESPACE left each routing and data case
     // to wait out its deadline, up to 20 s apiece: against oracle-relay the
@@ -2038,19 +2073,18 @@ test "data cases: a relay may report its own Stream Count, or the unknown one" {
     try std.testing.expect(dp.drained());
     try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
 
-    testDelivered(.data_subgroup_basic, &dp, &legs);
-    dp.done_count = UNKNOWN_STREAM_COUNT;
-    dp.done_at_ms = nowMs() - DP_GRACE_MS;
-    try std.testing.expect(dp.drained());
-    try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
+    for ([_]u64{ UNKNOWN_STREAM_COUNT, std.math.maxInt(u64) }) |unknown| {
+        testDelivered(.data_subgroup_basic, &dp, &legs);
+        dp.done_count = unknown;
+        dp.done_at_ms = nowMs() - DP_GRACE_MS;
+        try std.testing.expect(dp.drained());
+        try std.testing.expectEqual(.pass, testVerdict(.data_subgroup_basic, &legs).outcome);
 
-    // Unknown count, set incomplete: keep draining until the deadline.
-    testDelivered(.data_subgroup_basic, &dp, &legs);
-    dp.done_count = UNKNOWN_STREAM_COUNT;
-    dp.done_at_ms = nowMs() - DP_GRACE_MS;
-    dp.objects_len -= 1;
-    try std.testing.expect(!dp.drained());
-    try std.testing.expectEqual(.fail, testVerdict(.data_subgroup_basic, &legs).outcome);
+        // Set incomplete: keep draining until the deadline.
+        dp.objects_len -= 1;
+        try std.testing.expect(!dp.drained());
+        try std.testing.expectEqual(.fail, testVerdict(.data_subgroup_basic, &legs).outcome);
+    }
 
     // Forward State 0: nothing forwarded, so 0 or unknown, never a count.
     testDelivered(.data_forward_zero, &dp, &legs);

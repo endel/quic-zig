@@ -1,4 +1,4 @@
-//! Test fixtures shared by the relays' tests.
+//! Test fixtures shared by the MoQ apps' tests.
 
 const std = @import("std");
 const quic = @import("quic");

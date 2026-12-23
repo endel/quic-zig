@@ -180,6 +180,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq-relay`'s PUBLISH_DONE counts the stream a draft-22 fill arrives on, so
   a subscriber that waits for exactly that many streams, as moq-mbt does,
   sees its subscription end.
+- `moq-test-client` refuses a relay's SUBSCRIBE for any track but the one it
+  publishes, such as the `.session/analytics` aiomoqt's relay asks for.
 - HTTP/3: an empty `:path` makes a request malformed only for http and https
   (RFC 9114 §4.3.1). A WebTransport CONNECT without one opens its session at
   `/`, so moq-dev-js clients dialling `moqt://host:port` reach the MoQ relay.
