@@ -140,6 +140,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   it. A callback that answered `.rearm` to stay registered for a queued
   cancel must answer `.disarm`; `xev_backend.halted_poll_action`, which said
   which, is gone.
+- Static (musl) builds for Linux send a batch of datagrams in one system
+  call, as glibc builds do. musl's `sendmmsg` makes one for each.
 
 ### Fixed
 

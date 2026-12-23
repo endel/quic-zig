@@ -576,14 +576,11 @@ pub const SendBatch = struct {
         // Partial sends are normal: keep going from where it stopped.
         var sent: usize = 0;
         while (sent < n) {
-            const rc = std.c.sendmmsg(self.fds[from], msgs[sent..].ptr, @intCast(n - sent), 0);
-            if (rc > 0) {
-                sent += @intCast(rc);
-                continue;
-            }
+            const err = sendmmsg(self.fds[from], msgs[sent..n], &sent);
+            if (err == .SUCCESS) continue;
             // A kernel or socket without UDP_SEGMENT will keep saying so, so
             // stop asking. Either way, what is left goes out a packet at a time.
-            switch (posix.errno(rc)) {
+            switch (err) {
                 .NOPROTOOPT, .OPNOTSUPP => self.gso = false,
                 // Kernels without 6.14's fix also say EINVAL for a segment
                 // over the interface MTU, as a PMTU probe leading a stretch
@@ -637,12 +634,19 @@ pub const SendBatch = struct {
         // Partial sends are normal: keep going from where it stopped.
         var sent: usize = 0;
         while (sent < n) {
-            const rc = std.c.sendmmsg(self.fds[from], msgs[sent..].ptr, @intCast(n - sent), 0);
-            if (rc <= 0) return self.sendEach(from + sent, to);
-            sent += @intCast(rc);
+            if (sendmmsg(self.fds[from], msgs[sent..n], &sent) != .SUCCESS) return self.sendEach(from + sent, to);
         }
     }
 };
+
+/// Adds to `sent` how many of `msgs` left. The system call itself: musl's
+/// `sendmmsg` is a loop of `sendmsg` on 64-bit, so a call for every packet.
+fn sendmmsg(fd: posix.socket_t, msgs: []linux.mmsghdr, sent: *usize) linux.E {
+    const rc = linux.sendmmsg(fd, msgs.ptr, @intCast(msgs.len), 0);
+    const err = linux.errno(rc);
+    if (err == .SUCCESS) sent.* += rc;
+    return err;
+}
 
 /// Bytes a control message of `len` payload occupies, header included.
 fn cmsgLen(len: usize) usize {
