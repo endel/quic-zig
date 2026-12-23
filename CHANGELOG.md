@@ -148,6 +148,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A client looks over its connection only when something needs it; each
   datagram a proxy flushed ran a second full pass. Relaying WebTransport
   takes 16% less CPU with this and the change above.
+- A peer that takes ACK_FREQUENCY is asked to hold its ACKs as long as we
+  hold ours (`ConnectionConfig.max_ack_delay`), if that is longer than its
+  own delay. A client that sends once per server tick then acknowledges on
+  the packet it sends anyway. Nothing changes at the default of 25 ms.
 
 ### Fixed
 

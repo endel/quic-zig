@@ -517,7 +517,8 @@ test "ACK-only packets: with a byte threshold, small datagrams wait for the alar
 
 test "transport parameters: each end advertises its max_ack_delay, min_ack_delay never above it" {
     var p: Pair = undefined;
-    try p.initWith(.{ .max_ack_delay = 60 }, .{ .max_ack_delay = 0 });
+    // Without the server's ACK_FREQUENCY, which would replace the client's own.
+    try p.initWith(.{ .max_ack_delay = 60, .request_ack_frequency = false }, .{ .max_ack_delay = 0 });
     defer p.deinit();
     const sconn = p.mgr.entries.items[0].conn;
     const ms_ns: i64 = std.time.ns_per_ms;

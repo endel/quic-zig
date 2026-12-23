@@ -1204,17 +1204,22 @@ pub const Connection = struct {
     }
 
     /// Asks the peer to acknowledge less often (draft-ietf-quic-ack-frequency
-    /// 4). Its own max_ack_delay stays: a longer one would add to our PTO
-    /// (7), and with it to recovering a lost last packet.
+    /// 4), and to hold an ACK for as long as we hold ours: `max_ack_delay` is
+    /// set to outlast the wait for the next packet it can ride on, and a peer
+    /// that sends at our pace waits as long for its own.
     fn requestAckFrequency(self: *Connection) void {
         const peer = self.peer_params orelse return;
         if (peer.min_ack_delay == null) return;
+        const delay_ms = @max(peer.max_ack_delay, self.local_params.max_ack_delay);
+        // Our PTO allows for it from now on (7): never less than what is in force.
+        const rtt = &self.pkt_handler.rtt_stats;
+        rtt.max_ack_delay = @max(rtt.max_ack_delay, @as(i64, @intCast(delay_ms)) * std.time.ns_per_ms);
         self.pushReliable(.{
             .ack_frequency = .{
                 .sequence_number = self.ack_freq_send_seq,
                 .ack_eliciting_threshold = ACK_FREQUENCY_THRESHOLD,
                 // Never under its min_ack_delay, which may not exceed it.
-                .request_max_ack_delay = peer.max_ack_delay * std.time.us_per_ms,
+                .request_max_ack_delay = delay_ms * std.time.us_per_ms,
                 .reordering_threshold = 1,
             },
         });
@@ -6909,7 +6914,8 @@ test "ACK_FREQUENCY: ours to accept once we advertise min_ack_delay, whatever th
     try std.testing.expectError(error.ProtocolViolation, unadvertised.processFrame(&af, .application, 0));
 }
 
-test "ACK_FREQUENCY: a peer with a min_ack_delay is asked for fewer ACKs, keeping its max_ack_delay" {
+test "ACK_FREQUENCY: a peer with a min_ack_delay is asked for fewer ACKs, held as long as ours" {
+    const ms = std.time.ns_per_ms;
     var conn = testConnection(std.testing.allocator);
     defer conn.deinit();
     conn.requestAckFrequency();
@@ -6919,14 +6925,20 @@ test "ACK_FREQUENCY: a peer with a min_ack_delay is asked for fewer ACKs, keepin
     try std.testing.expectEqual(@as(u64, 0), conn.ack_freq_send_seq);
 
     conn.peer_params.?.min_ack_delay = 1000;
-    const pto = conn.pkt_handler.rtt_stats.max_ack_delay;
+    conn.pkt_handler.rtt_stats.max_ack_delay = 40 * ms;
     conn.requestAckFrequency();
     const af = conn.pending_frames.pop().?.ack_frequency;
     try std.testing.expectEqual(@as(u64, 0), af.sequence_number);
     try std.testing.expectEqual(ACK_FREQUENCY_THRESHOLD, af.ack_eliciting_threshold);
     try std.testing.expectEqual(@as(u64, 40_000), af.request_max_ack_delay);
     try std.testing.expectEqual(@as(u64, 1), af.reordering_threshold);
-    try std.testing.expectEqual(pto, conn.pkt_handler.rtt_stats.max_ack_delay);
+    try std.testing.expectEqual(40 * ms, conn.pkt_handler.rtt_stats.max_ack_delay);
+
+    // Ours is longer: the peer is asked for it, and the PTO allows for it.
+    conn.local_params.max_ack_delay = 43;
+    conn.requestAckFrequency();
+    try std.testing.expectEqual(@as(u64, 43_000), conn.pending_frames.pop().?.ack_frequency.request_max_ack_delay);
+    try std.testing.expectEqual(43 * ms, conn.pkt_handler.rtt_stats.max_ack_delay);
 }
 
 test "ACK_FREQUENCY: a lost one is asked again, with the next sequence number" {
