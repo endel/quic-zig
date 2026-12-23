@@ -111,7 +111,7 @@ pub fn enableRxTimestamps(sockfd: posix.socket_t) void {
 /// Linux gets IP_PMTUDISC_PROBE: it ignores the path MTU the kernel learns
 /// from ICMP, which is the connection's PMTUD to find, and spares the kernel
 /// picking an IP ID for every packet. macOS refuses IP_DONTFRAG on a
-/// dual-stack socket, so there IPv4 peers go without. Windows: no-op.
+/// dual-stack socket, so there IPv4 peers go without.
 pub fn setDontFragment(sockfd: posix.socket_t) void {
     const opts: [2]struct { level: i32, name: u32, value: c_int } = switch (builtin.target.os.tag) {
         .linux => .{
@@ -121,6 +121,10 @@ pub fn setDontFragment(sockfd: posix.socket_t) void {
         .macos, .ios, .tvos, .watchos, .visionos => .{
             .{ .level = IPPROTO_IP, .name = posix.IP.DONTFRAG, .value = 1 },
             .{ .level = posix.IPPROTO.IPV6, .name = posix.IPV6.DONTFRAG, .value = 1 },
+        },
+        .windows => .{
+            .{ .level = IPPROTO_IP, .name = sys.IP_DONTFRAGMENT, .value = 1 },
+            .{ .level = sys.IPPROTO_IPV6, .name = sys.IPV6_DONTFRAG, .value = 1 },
         },
         else => return,
     };

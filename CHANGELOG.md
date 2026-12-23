@@ -162,6 +162,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- On Windows, QUIC's packets go with the don't-fragment bit. Without it path
+  MTU discovery took a probe that had arrived in fragments for one that fit.
 - A download no longer stalls for good when the one packet carrying its flow
   control credit (MAX_STREAM_DATA or MAX_DATA) is lost with nothing else in
   flight.

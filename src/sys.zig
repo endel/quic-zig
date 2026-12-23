@@ -48,7 +48,7 @@ pub const socklen_t = posix.socklen_t;
 pub const timespec = posix.timespec;
 
 // Not on every target's `std.posix` — Winsock's `IPPROTO` has no IPv6 entry.
-const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: u32 = if (builtin.target.os.tag == .linux) 26 else 27;
 
 // --- errors ---
@@ -374,6 +374,10 @@ pub fn bind(sock: socket_t, addr: *const sockaddr, len: socklen_t) BindError!voi
         else => |err| return unexpected(err),
     }
 }
+
+/// Windows' names for the don't-fragment bit, which std doesn't have.
+pub const IP_DONTFRAGMENT = 14;
+pub const IPV6_DONTFRAG = 14;
 
 /// Windows only: elsewhere a stretch leaves in `ecn_socket`'s `sendmmsg`.
 pub const sendSegments = windows.sendSegments;
