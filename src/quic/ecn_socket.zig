@@ -292,6 +292,13 @@ pub const RecvBatch = struct {
     results: [capacity]RecvResult = undefined,
     addrs: [capacity]posix.sockaddr.storage = undefined,
     controls: [capacity][CMSG_BUF_SIZE]u8 align(@alignOf(CmsgHdr)) = undefined,
+    /// What `recvmmsg` is given, kept from call to call: only the headers it
+    /// filled need setting again. They point into the batch, which may have
+    /// moved since they were built for `built_at`.
+    headers: Headers = undefined,
+    built_at: ?*const RecvBatch = null,
+
+    const Headers = if (is_linux) struct { iovs: [capacity]posix.iovec, msgs: [capacity]linux.mmsghdr } else void;
 
     pub fn init(gpa: std.mem.Allocator, slot_len: usize) !RecvBatch {
         return .{ .slots = try gpa.alloc(u8, capacity * slot_len), .slot_len = slot_len };
@@ -313,26 +320,9 @@ pub const RecvBatch = struct {
             self.results[0] = try recvmsgEcn(sockfd, self.slots[0..self.slot_len]);
             return 1;
         }
-        // Rebuilt each call: the batch may have moved since the last.
-        const n = @min(max, capacity);
-        var iovs: [capacity]posix.iovec = undefined;
-        var msgs: [capacity]linux.mmsghdr = undefined;
-        for (0..n) |i| {
-            iovs[i] = .{ .base = self.slots[i * self.slot_len ..].ptr, .len = self.slot_len };
-            msgs[i] = .{
-                .hdr = .{
-                    .name = @ptrCast(&self.addrs[i]),
-                    .namelen = @sizeOf(posix.sockaddr.storage),
-                    .iov = @ptrCast(&iovs[i]),
-                    .iovlen = 1,
-                    .control = &self.controls[i],
-                    .controllen = CMSG_BUF_SIZE,
-                    .flags = 0,
-                },
-                .len = 0,
-            };
-        }
-        const rc = linux.recvmmsg(sockfd, &msgs, @intCast(n), 0, null);
+        if (self.built_at != self) self.buildHeaders();
+        const msgs = &self.headers.msgs;
+        const rc = linux.recvmmsg(sockfd, msgs, @intCast(@min(max, capacity)), 0, null);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             .AGAIN => return error.WouldBlock,
@@ -349,8 +339,29 @@ pub const RecvBatch = struct {
                 .truncated = m.hdr.flags & linux.MSG.TRUNC != 0,
                 .kernel_ns = control.kernel_ns,
             };
+            m.hdr.namelen = @sizeOf(posix.sockaddr.storage);
+            m.hdr.controllen = CMSG_BUF_SIZE;
         }
         return rc;
+    }
+
+    fn buildHeaders(self: *RecvBatch) void {
+        for (&self.headers.iovs, &self.headers.msgs, 0..) |*iov, *msg, i| {
+            iov.* = .{ .base = self.slots[i * self.slot_len ..].ptr, .len = self.slot_len };
+            msg.* = .{
+                .hdr = .{
+                    .name = @ptrCast(&self.addrs[i]),
+                    .namelen = @sizeOf(posix.sockaddr.storage),
+                    .iov = @ptrCast(iov),
+                    .iovlen = 1,
+                    .control = &self.controls[i],
+                    .controllen = CMSG_BUF_SIZE,
+                    .flags = 0,
+                },
+                .len = 0,
+            };
+        }
+        self.built_at = self;
     }
 };
 
