@@ -90,6 +90,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 - Builds for iOS, tvOS, watchOS and visionOS: the UDP socket code treated them
   as unsupported, though they take the same socket options as macOS.
+- `event_loop.ClientSocket`: one UDP socket for many clients of one server,
+  as a proxy has towards its backend (`ClientConfig.socket`). routez relays
+  256 WebTransport clients with 16% less CPU on one, and half the memory.
 
 ### Changed
 

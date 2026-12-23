@@ -3476,6 +3476,11 @@ pub const ClientConfig = struct {
     /// `conn.isClosed()`. Deinitialising every client before the loop and not
     /// running it again does just as well.
     loop: ?*xev.Loop = null,
+
+    /// Send and receive on this socket, with the other clients it was given
+    /// to, instead of one of our own. It is connected: `address` and `port`
+    /// must be its peer's, and `loop` the loop it is on.
+    socket: ?*ClientSocket = null,
 };
 
 /// ClientSession wraps a single client-side connection and provides the same
@@ -3540,6 +3545,239 @@ pub const OwnedTlsMaterial = struct {
         alloc.free(self.alpn);
     }
 };
+
+/// One UDP socket for many clients of one server on one loop, as a proxy has
+/// towards its backend. What arrives for them is read together and what they
+/// send in one turn of the loop leaves together, where a socket each costs a
+/// wakeup, a read and a write a packet, and its own buffers. The server tells
+/// the connections apart by connection ID, and so does this.
+pub const ClientSocket = struct {
+    gpa: std.mem.Allocator,
+    loop: *xev.Loop,
+    sockfd: posix.socket_t,
+    file: xev.File,
+    timer: xev.Timer,
+    local_addr: posix.sockaddr.storage,
+    sock_ecn: u2 = 0,
+    batch: ecn_socket.SendBatch,
+    recv_batch: ecn_socket.RecvBatch,
+    members: std.ArrayList(*Member) = .empty,
+    /// The connection IDs the server has used so far, and whose they are.
+    routes: std.HashMapUnmanaged(connection_manager.CidKey, *Member, connection_manager.CidKeyContext, 80) = .empty,
+    routes_ctx: connection_manager.CidKeyContext,
+    /// Members with a packet in this read. Null once one has left.
+    touched: std.ArrayList(?*Member) = .empty,
+    reading: bool = false,
+    closing: bool = false,
+    flush_armed: bool = false,
+    poll_completion: xev.Completion = .{},
+    flush_completion: xev.Completion = .{},
+    cancel_completions: [2]xev.Completion = .{ .{}, .{} },
+
+    /// A client's place on the socket.
+    pub const Member = struct {
+        ctx: *anyopaque = undefined,
+        conn: *connection.Connection = undefined,
+        /// Dispatches what its connection has received, and queues what it sends.
+        pass: *const fn (ctx: *anyopaque) void = undefined,
+        joined: bool = false,
+        touched: bool = false,
+    };
+
+    /// SO_RCVBUF / SO_SNDBUF, as in `Config`. What a server sends every
+    /// client at once lands in this one buffer, so size it like a server's.
+    pub const Buffers = struct {
+        recv_size: ?u32 = null,
+        send_size: ?u32 = null,
+    };
+
+    /// On the heap: its completions, and its clients, point to it.
+    /// The rest as in `ClientConfig`.
+    pub fn create(gpa: std.mem.Allocator, loop: *xev.Loop, address: []const u8, port: u16, ipv6: bool, buffers: Buffers) !*ClientSocket {
+        const remote: net.Address = if (ipv6) try .parseIp6(address, port) else try .parseIp4(address, port);
+        const local: net.Address = if (ipv6) try .parseIp6("::", 0) else try .parseIp4("0.0.0.0", 0);
+        const fd = try bindUdp(local, .{});
+        errdefer sys.close(fd);
+        if (buffers.recv_size) |n| try setBufferSize(fd, .recv, n);
+        if (buffers.send_size) |n| try setBufferSize(fd, .send, n);
+        ecn_socket.enableEcnRecv(fd) catch {};
+        ecn_socket.setDontFragment(fd);
+        const remote_addr = connection.sockaddrToStorage(&remote.any);
+        if (!sys.connect(fd, @ptrCast(&remote_addr), connection.sockaddrLen(&remote_addr))) return error.ConnectFailed;
+        var recv_batch = try ecn_socket.RecvBatch.init(gpa, MAX_RECV_DATAGRAM);
+        errdefer recv_batch.deinit(gpa);
+        var seed: [8]u8 = undefined;
+        sys.randomBytes(&seed);
+        const timer = try xev.Timer.init();
+        const self = try gpa.create(ClientSocket);
+        self.* = .{
+            .gpa = gpa,
+            .loop = loop,
+            .sockfd = fd,
+            .file = xev.File.initFd(fd),
+            .timer = timer,
+            .local_addr = connection.sockaddrToStorage(&local.any),
+            .batch = .init(fd),
+            .recv_batch = recv_batch,
+            .routes_ctx = .{ .seed = std.mem.readInt(u64, &seed, .little) },
+        };
+        self.file.poll(loop, &self.poll_completion, .read, ClientSocket, self, onReadable);
+        return self;
+    }
+
+    /// Off the loop, once every client has stopped; `destroy` after `isClosed`.
+    pub fn close(self: *ClientSocket) void {
+        std.debug.assert(self.members.items.len == 0);
+        if (self.closing) return;
+        self.closing = true;
+        cancelCompletion(self.loop, &self.poll_completion, &self.cancel_completions[0]);
+        cancelCompletion(self.loop, &self.flush_completion, &self.cancel_completions[1]);
+    }
+
+    pub fn isClosed(self: *ClientSocket) bool {
+        if (!self.closing) return false;
+        for ([_]*xev.Completion{ &self.poll_completion, &self.flush_completion, &self.cancel_completions[0], &self.cancel_completions[1] }) |c| {
+            if (c.state() != .dead) return false;
+        }
+        return true;
+    }
+
+    pub fn destroy(self: *ClientSocket) void {
+        sys.close(self.sockfd);
+        self.timer.deinit();
+        self.recv_batch.deinit(self.gpa);
+        self.members.deinit(self.gpa);
+        self.routes.deinit(self.gpa);
+        self.touched.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    fn join(self: *ClientSocket, m: *Member) !void {
+        try self.members.append(self.gpa, m);
+        m.joined = true;
+    }
+
+    fn leave(self: *ClientSocket, m: *Member) void {
+        if (!m.joined) return;
+        m.joined = false;
+        for (self.members.items, 0..) |other, i| if (other == m) {
+            _ = self.members.swapRemove(i);
+            break;
+        };
+        for (self.touched.items) |*t| {
+            if (t.* == m) t.* = null;
+        }
+        // By value: an ID it has retired since is no longer in its pool.
+        var it = self.routes.iterator();
+        while (it.next()) |r| {
+            if (r.value_ptr.* == m) self.routes.removeByPtr(r.key_ptr);
+        }
+    }
+
+    /// Whose datagram it is, by the connection ID it was sent to.
+    fn memberFor(self: *ClientSocket, bytes: []const u8) ?*Member {
+        if (bytes.len < 7) return null; // nothing QUIC sends is shorter
+        const long = bytes[0] & 0x80 != 0;
+        const at: usize = if (long) 6 else 1;
+        const len: usize = if (long) bytes[5] else client_cid_len;
+        if (len > 20 or bytes.len < at + len) return null;
+        const cid = bytes[at..][0..len];
+        const key: connection_manager.CidKey = .fromSlice(cid);
+        if (self.routes.getContext(key, self.routes_ctx)) |m| return m;
+        for (self.members.items) |m| for (&m.conn.local_cid_pool.entries) |*e| {
+            if (!e.occupied or !std.mem.eql(u8, e.getCid(), cid)) continue;
+            self.routes.putContext(self.gpa, key, m, self.routes_ctx) catch {};
+            return m;
+        };
+        return null;
+    }
+
+    /// Whose connection a stateless reset ends. It names no connection ID:
+    /// only its last bytes, a token the server gave one client, say.
+    fn resetFor(self: *ClientSocket, bytes: []const u8) ?*Member {
+        if (bytes[0] & 0x80 != 0) return null;
+        for (self.members.items) |m| if (m.conn.matchesStatelessReset(bytes)) return m;
+        return null;
+    }
+
+    fn onReadable(
+        self_opt: ?*ClientSocket,
+        _: *xev.Loop,
+        c: *xev.Completion,
+        _: xev.File,
+        r: xev.PollError!xev.PollEvent,
+    ) xev.CallbackAction {
+        forgetPollResult(c);
+        const self = self_opt orelse return .disarm;
+        if (self.closing) return .disarm;
+        _ = r catch return .rearm;
+        self.reading = true;
+        var turns: usize = 0;
+        while (turns < 4) : (turns += 1) {
+            const n = self.readAll();
+            // By index: a pass may stop another member.
+            var i: usize = 0;
+            while (i < self.touched.items.len) : (i += 1) {
+                const m = self.touched.items[i] orelse continue;
+                m.touched = false;
+                m.pass(m.ctx);
+            }
+            self.touched.clearRetainingCapacity();
+            self.batch.flush();
+            if (n < reread_after) break;
+        }
+        self.reading = false;
+        return .rearm;
+    }
+
+    fn readAll(self: *ClientSocket) usize {
+        var n: usize = 0;
+        while (n < max_recv_per_pass) {
+            const got = self.recv_batch.recv(self.sockfd, max_recv_per_pass - n) catch break;
+            for (self.recv_batch.results[0..got], 0..) |*res, i| {
+                const bytes = self.recv_batch.datagram(i);
+                const m = self.memberFor(bytes) orelse self.resetFor(bytes) orelse continue;
+                m.conn.handleDatagram(bytes, .{ .to = self.local_addr, .from = res.from_addr, .ecn = res.ecn, .datagram_size = res.bytes_read });
+                if (m.touched) continue;
+                self.touched.append(self.gpa, m) catch continue;
+                m.touched = true;
+            }
+            n += got;
+            if (ecn_socket.RecvBatch.capacity > 1 and got < ecn_socket.RecvBatch.capacity) break;
+        }
+        return n;
+    }
+
+    /// The packet just written into the batch's slot, marked `ecn`.
+    fn commit(self: *ClientSocket, len: usize, ecn: u2) void {
+        if (self.sock_ecn != ecn) {
+            // The mark is the socket's: what is queued leaves with the old one.
+            self.batch.flushReserved(len);
+            ecn_socket.setEcnMark(self.sockfd, ecn) catch {};
+            self.sock_ecn = ecn;
+        }
+        self.batch.commitOn(self.sockfd, len, ecn);
+    }
+
+    /// What is queued leaves at the end of the read it answers, or on the
+    /// loop's next turn, with whatever else this one queues.
+    fn flushSoon(self: *ClientSocket) void {
+        if (self.reading or self.flush_armed or self.closing or self.batch.count == 0) return;
+        self.flush_armed = true;
+        self.timer.run(self.loop, &self.flush_completion, 0, ClientSocket, self, onFlush);
+    }
+
+    fn onFlush(self_opt: ?*ClientSocket, _: *xev.Loop, _: *xev.Completion, r: xev.Timer.RunError!void) xev.CallbackAction {
+        const self = self_opt orelse return .disarm;
+        self.flush_armed = false;
+        _ = r catch return .disarm;
+        self.batch.flush();
+        return .disarm;
+    }
+};
+
+/// The connection IDs a client gives itself.
+const client_cid_len = 8;
 
 pub const ClientSession = struct {
     conn: *connection.Connection,
@@ -3960,9 +4198,13 @@ pub fn Client(comptime Handler: type) type {
         connected: bool,
         sock_ecn: u2 = 0,
         local_addr: posix.sockaddr.storage,
-        batch: ecn_socket.SendBatch,
-        recv_batch: ecn_socket.RecvBatch,
+        /// `socket`'s, on a shared one.
+        batch: *ecn_socket.SendBatch,
+        recv_batch: ?ecn_socket.RecvBatch,
         lone_reads: ecn_socket.LoneReads = .{},
+        /// `ClientConfig.socket`, and our place on it.
+        socket: ?*ClientSocket,
+        member: ClientSocket.Member = .{},
 
         /// Shared by every H3Connection on this loop — one 16 KB buffer for
         /// the whole server rather than one per connection. Safe because a
@@ -4092,17 +4334,23 @@ pub fn Client(comptime Handler: type) type {
                 try net.Address.parseIp6("::", 0)
             else
                 try net.Address.parseIp4("0.0.0.0", 0);
-            const sockfd = try bindUdp(local_addr, .{});
-            errdefer sys.close(sockfd);
-            ecn_socket.enableEcnRecv(sockfd) catch {};
-            ecn_socket.setDontFragment(sockfd);
+            const own = config.socket == null;
+            const sockfd = if (config.socket) |shared| shared.sockfd else try bindUdp(local_addr, .{});
+            errdefer if (own) sys.close(sockfd);
+            if (own) {
+                ecn_socket.enableEcnRecv(sockfd) catch {};
+                ecn_socket.setDontFragment(sockfd);
+            }
             // One peer, so the kernel can keep the route and the address
             // instead of working both out for every datagram.
-            const connected = builtin.os.tag != .windows and
-                sys.connect(sockfd, @ptrCast(&remote_addr), connection.sockaddrLen(&remote_addr));
+            const connected = !own or (builtin.os.tag != .windows and
+                sys.connect(sockfd, @ptrCast(&remote_addr), connection.sockaddrLen(&remote_addr)));
 
-            var recv_batch = try ecn_socket.RecvBatch.init(alloc, MAX_RECV_DATAGRAM);
-            errdefer recv_batch.deinit(alloc);
+            var recv_batch: ?ecn_socket.RecvBatch = if (own) try .init(alloc, MAX_RECV_DATAGRAM) else null;
+            errdefer if (recv_batch) |*b| b.deinit(alloc);
+            const batch = if (config.socket) |shared| &shared.batch else try alloc.create(ecn_socket.SendBatch);
+            errdefer if (own) alloc.destroy(batch);
+            if (own) batch.* = .init(sockfd);
 
             // Init libxev
             const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
@@ -4132,8 +4380,9 @@ pub fn Client(comptime Handler: type) type {
                 .sockfd = sockfd,
                 .connected = connected,
                 .local_addr = connection.sockaddrToStorage(&local_addr.any),
-                .batch = ecn_socket.SendBatch.init(sockfd),
+                .batch = batch,
                 .recv_batch = recv_batch,
+                .socket = config.socket,
                 .qpack_scratch = undefined,
                 .qpack_headers = undefined,
                 .conn = conn_ptr,
@@ -4173,8 +4422,13 @@ pub fn Client(comptime Handler: type) type {
                 self.own_loop.deinit();
                 self.shutdown.deinit();
             }
-            sys.close(self.sockfd);
-            self.recv_batch.deinit(self.allocator);
+            if (self.socket) |shared| {
+                shared.leave(&self.member);
+            } else {
+                sys.close(self.sockfd);
+                self.allocator.destroy(self.batch);
+            }
+            if (self.recv_batch) |*b| b.deinit(self.allocator);
             self.conn.deinit();
             self.allocator.destroy(self.conn);
         }
@@ -4186,7 +4440,11 @@ pub fn Client(comptime Handler: type) type {
 
         pub fn start(self: *Self) void {
             const loop = self.eventLoop();
-            self.file.poll(loop, &self.poll_completion, .read, Self, self, onReadable);
+            if (self.socket) |shared| {
+                self.member = .{ .ctx = self, .conn = self.conn, .pass = onSharedPass };
+                // Out of memory: it hears nothing, and times out.
+                shared.join(&self.member) catch {};
+            } else self.file.poll(loop, &self.poll_completion, .read, Self, self, onReadable);
             self.timer.run(loop, &self.timer_completion, 0, Self, self, onTimer); // the first pass sends the Initial
             if (self.shared_loop == null) self.shutdown.wakeup.wait(loop, &self.shutdown.completion, Self, self, onShutdownPosted);
             self.timer_armed = true;
@@ -4242,11 +4500,25 @@ pub fn Client(comptime Handler: type) type {
             if (self.halted) return;
             self.halted = true;
             const loop = self.eventLoop();
+            if (self.socket) |shared| shared.leave(&self.member);
             if (running != &self.poll_completion) {
                 cancelCompletion(loop, &self.poll_completion, &self.cancel_completions[0]);
             }
             cancelCompletion(loop, &self.timer_completion, &self.cancel_completions[1]);
             cancelCompletion(loop, &self.wake_completion, &self.cancel_completions[2]);
+        }
+
+        /// The shared socket has given our connection what came for it.
+        fn onSharedPass(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.halted) return;
+            self.in_callback = true;
+            self.wants_pass = false;
+            self.processConnection();
+            self.tickAndSend();
+            self.in_callback = false;
+            if (self.conn.isClosed()) return self.finishStop(null);
+            self.rescheduleTimer();
         }
 
         fn scheduleWake(self: *Self) void {
@@ -4326,7 +4598,7 @@ pub fn Client(comptime Handler: type) type {
                 if (bytes_written == 0) break;
                 self.commitPacket(bytes_written, send_addr);
             }
-            self.batch.flush();
+            self.flushBatch();
             self.rescheduleTimer();
         }
 
@@ -4417,15 +4689,16 @@ pub fn Client(comptime Handler: type) type {
 
         /// How many datagrams it took.
         fn recvAllPackets(self: *Self) usize {
+            const recv_batch = if (self.recv_batch) |*b| b else return 0; // the shared socket reads
             var n: usize = 0;
             const one = self.lone_reads.skip();
             var emptied = false;
             while (n < max_recv_per_pass) {
-                const got = self.recv_batch.recv(self.sockfd, max_recv_per_pass - n) catch {
+                const got = recv_batch.recv(self.sockfd, max_recv_per_pass - n) catch {
                     emptied = true;
                     break;
                 };
-                for (self.recv_batch.results[0..got], 0..) |*recv_result, i| {
+                for (recv_batch.results[0..got], 0..) |*recv_result, i| {
                     if (recv_result.truncated) {
                         std.log.warn("datagram truncated at {d} bytes — raise MAX_RECV_DATAGRAM", .{recv_result.bytes_read});
                     }
@@ -4434,7 +4707,7 @@ pub fn Client(comptime Handler: type) type {
                     // handshake nothing received is authenticated, and after it
                     // the connection's own path (migration, preferred_address)
                     // is where we send.
-                    self.conn.handleDatagram(self.recv_batch.datagram(i), .{
+                    self.conn.handleDatagram(recv_batch.datagram(i), .{
                         .to = self.local_addr,
                         .from = recv_result.from_addr,
                         .ecn = recv_result.ecn,
@@ -4818,12 +5091,17 @@ pub fn Client(comptime Handler: type) type {
                 if (bytes_written == 0) break;
                 self.commitPacket(bytes_written, send_addr);
             }
-            self.batch.flush();
+            self.flushBatch();
+        }
+
+        fn flushBatch(self: *Self) void {
+            if (self.socket) |shared| shared.flushSoon() else self.batch.flush();
         }
 
         /// The packet just written into the batch's slot, on its way to `to`.
         fn commitPacket(self: *Self, len: usize, to: *const posix.sockaddr.storage) void {
             const ecn = self.conn.getEcnMark();
+            if (self.socket) |shared| return shared.commit(len, ecn);
             if (self.connected) {
                 if (connection.sockaddrEql(to, &self.remote_addr)) {
                     if (self.sock_ecn != ecn) {
@@ -6357,6 +6635,156 @@ test "e2e: one client on a shared loop stops and goes while the others carry on"
         }
     };
     try runUntil(&loop, &Everything{ .server = &server, .clients = live }, Everything.stopped, 5000);
+}
+
+/// Echoes every WebTransport datagram to the client that sent it.
+const WtEchoServer = struct {
+    pub const protocol: Protocol = .webtransport;
+
+    pub fn onConnectRequest(_: *@This(), session: *Session, session_id: u64, _: []const u8) void {
+        session.acceptSession(session_id) catch unreachable;
+    }
+    pub fn onDatagram(_: *@This(), session: *Session, session_id: u64, data: []const u8) void {
+        session.sendDatagram(session_id, data) catch {};
+    }
+    pub fn onStreamData(_: *@This(), _: *Session, _: u64, _: []const u8, _: bool) void {}
+};
+
+/// Counts the echoes of its own datagrams, and anybody else's.
+const WtEchoClient = struct {
+    pub const protocol: Protocol = .webtransport;
+    tag: u8,
+    session_id: ?u64 = null,
+    mine: u32 = 0,
+    others: u32 = 0,
+
+    pub fn onSessionReady(self: *@This(), _: *ClientSession, session_id: u64) void {
+        self.session_id = session_id;
+    }
+    pub fn onDatagram(self: *@This(), _: *ClientSession, _: u64, data: []const u8) void {
+        if (data.len == 1 and data[0] == self.tag) self.mine += 1 else self.others += 1;
+    }
+    pub fn onStreamData(_: *@This(), _: *ClientSession, _: u64, _: []const u8, _: bool) void {}
+};
+
+/// Three clients of the server on `port`, on one socket and one loop. The
+/// server owns its own, so a test may have it die without a goodbye.
+const OnOneSocket = struct {
+    const C = Client(WtEchoClient);
+    const S = Server(WtEchoServer);
+
+    loop: xev.Loop = undefined,
+    server_handler: WtEchoServer = .{},
+    server: S = undefined,
+    socket: *ClientSocket = undefined,
+    handlers: [3]WtEchoClient = .{ .{ .tag = 'a' }, .{ .tag = 'b' }, .{ .tag = 'c' } },
+    clients: [3]C = undefined,
+    /// How many of `clients`, from the end, are still there.
+    live: usize = 3,
+
+    /// In place: everything on the loop points into it.
+    fn init(self: *OnOneSocket, port: u16) !void {
+        self.* = .{};
+        self.loop = try .init(.{});
+        self.server = try self.serve(port);
+        self.server.start();
+        self.socket = try .create(testing.allocator, &self.loop, "127.0.0.1", port, false, .{ .recv_size = 150_000 });
+        for (&self.clients, &self.handlers) |*c, *h| {
+            c.* = try .init(testing.allocator, h, .{ .port = port, .skip_cert_verify = true, .loop = &self.loop, .socket = self.socket });
+            c.start();
+        }
+        try self.runUntil(ready, 10_000);
+    }
+
+    fn serve(self: *OnOneSocket, port: u16) !S {
+        return .init(testing.allocator, &self.server_handler, .{
+            .port = port,
+            .tls_config = makeTestTlsConfig(),
+            .static_reset_key = @splat(0x5e),
+        });
+    }
+
+    fn deinit(self: *OnOneSocket) void {
+        for (self.clients[3 - self.live ..]) |*c| c.stop();
+        self.runUntil(clientsStopped, 5000) catch {};
+        for (self.clients[3 - self.live ..]) |*c| c.deinit();
+        self.server.stop();
+        self.socket.close();
+        self.runUntil(serverStopped, 5000) catch {};
+        self.server.deinit();
+        self.socket.destroy();
+        self.loop.deinit();
+    }
+
+    fn runUntil(self: *OnOneSocket, comptime done: fn (*OnOneSocket) bool, timeout_ms: i64) !void {
+        return runUntil2(&self.loop, self.server.eventLoop(), self, done, timeout_ms);
+    }
+
+    fn sendEach(self: *OnOneSocket) !void {
+        for (self.clients[3 - self.live ..], self.handlers[3 - self.live ..]) |*c, *h| {
+            var cs = c.clientSession();
+            try cs.sendDatagram(h.session_id.?, &.{h.tag});
+        }
+    }
+
+    fn ready(self: *OnOneSocket) bool {
+        for (&self.handlers) |*h| if (h.session_id == null) return false;
+        return true;
+    }
+    fn answered(self: *OnOneSocket) bool {
+        for (self.handlers[3 - self.live ..]) |*h| if (h.mine == 0) return false;
+        return true;
+    }
+    fn firstStopped(self: *OnOneSocket) bool {
+        return self.clients[0].isStopped();
+    }
+    fn clientsStopped(self: *OnOneSocket) bool {
+        for (self.clients[3 - self.live ..]) |*c| if (!c.isStopped()) return false;
+        return true;
+    }
+    fn serverStopped(self: *OnOneSocket) bool {
+        return self.server.isStopped() and self.socket.isClosed();
+    }
+    fn allReset(self: *OnOneSocket) bool {
+        for (&self.clients) |*c| if (!c.conn.received_stateless_reset) return false;
+        return true;
+    }
+};
+
+test "e2e: clients on one ClientSocket hear their own answers, and one leaving leaves the rest" {
+    var o: OnOneSocket = undefined;
+    try o.init(29571);
+    defer o.deinit();
+    try testing.expect(try getRcvBuf(o.socket.sockfd) >= 150_000);
+
+    try o.sendEach();
+    try o.runUntil(OnOneSocket.answered, 3000);
+
+    o.clients[0].stop();
+    try o.runUntil(OnOneSocket.firstStopped, 5000);
+    o.clients[0].deinit();
+    o.live = 2;
+    try testing.expectEqual(@as(usize, 2), o.socket.members.items.len);
+
+    for (o.handlers[1..]) |*h| h.mine = 0;
+    try o.sendEach();
+    try o.runUntil(OnOneSocket.answered, 3000);
+    for (&o.handlers) |*h| try testing.expectEqual(@as(u32, 0), h.others);
+}
+
+test "e2e: a restarted server's stateless resets each reach their client on a shared ClientSocket" {
+    var o: OnOneSocket = undefined;
+    try o.init(29572);
+    defer o.deinit();
+
+    // Gone without a word, as a killed process is; its successor knows none
+    // of the connections.
+    o.server.deinit();
+    o.server = try o.serve(29572);
+    o.server.start();
+
+    try o.sendEach();
+    try o.runUntil(OnOneSocket.allReset, 3000);
 }
 
 const DRIP_CHUNK: usize = 1000;

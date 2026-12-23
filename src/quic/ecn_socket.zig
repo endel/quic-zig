@@ -672,8 +672,10 @@ fn cmsgSpace(len: usize) usize {
 /// delivered more reliably than sendto on macOS loopback. Winsock has no
 /// sendmsg, and without control data sendto is all WSASendMsg would add up to.
 fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.sockaddr.storage, addr_len: posix.socklen_t) void {
+    // None on a connected socket. Winsock refuses one of no length.
+    const name: ?*const posix.sockaddr = if (addr_len == 0) null else @ptrCast(addr);
     if (comptime is_windows) {
-        _ = sys.sendto(sockfd, data, 0, @ptrCast(addr), addr_len) catch {};
+        _ = sys.sendto(sockfd, data, 0, name, addr_len) catch {};
         return;
     }
     var iov = [1]posix.iovec_const{.{
@@ -681,7 +683,7 @@ fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.soc
         .len = data.len,
     }};
     const msg = std.c.msghdr_const{
-        .name = if (addr_len == 0) null else @ptrCast(addr),
+        .name = name,
         .namelen = addr_len,
         .iov = &iov,
         .iovlen = 1,
@@ -952,6 +954,34 @@ test "SendBatch: a refused segment larger than every path carries leaves GSO on"
             tag += 1;
         }
     }
+}
+
+test "SendBatch: a connected socket's packet leaves without an address" {
+    var to = try net.Address.parseIp4("127.0.0.1", 0);
+    const rx = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(rx);
+    try sys.bind(rx, &to.any, to.getOsSockLen());
+    var len = to.getOsSockLen();
+    try sys.getsockname(rx, &to.any, &len);
+    const tx = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(tx);
+    try std.testing.expect(sys.connect(tx, &to.any, len));
+
+    var batch = SendBatch.init(tx);
+    batch.reserve()[0] = 'x';
+    batch.commitOn(tx, 1, 0);
+    batch.flush();
+    var buf: [16]u8 = undefined;
+    const got = for (0..1000) |_| {
+        break recvmsgEcn(rx, &buf) catch |err| switch (err) {
+            error.WouldBlock => {
+                sys.sleepNs(std.time.ns_per_ms);
+                continue;
+            },
+            else => return err,
+        };
+    } else return error.Timeout;
+    try std.testing.expectEqual(@as(usize, 1), got.bytes_read);
 }
 
 test "SendBatch: packets on a connected socket and on the shared one, interleaved, arrive in order" {
