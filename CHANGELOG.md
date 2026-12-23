@@ -142,6 +142,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   which, is gone.
 - Static (musl) builds for Linux send a batch of datagrams in one system
   call, as glibc builds do. musl's `sendmmsg` makes one for each.
+- A client looks over its connection only when something needs it; each
+  datagram a proxy flushed ran a second full pass. Relaying WebTransport
+  takes 16% less CPU with this and the change above.
 
 ### Fixed
 

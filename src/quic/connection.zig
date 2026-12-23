@@ -865,9 +865,10 @@ pub const Connection = struct {
 
     /// A frame arrived that the layers above may act on: anything but the
     /// transport's own ACK, PADDING, PING, CID and path bookkeeping, or a
-    /// DATAGRAM already handed to `datagram_recv_callback`. The server loop
-    /// polls a connection's protocol layers only on this or the
-    /// application's say-so (`ConnEntry.needs_poll`), and clears it then.
+    /// DATAGRAM, which is handed to `datagram_recv_callback` or waits for
+    /// `peekDatagram`. The loops poll a connection's protocol layers only on
+    /// this, a datagram or the application's say-so (`ConnEntry.needs_poll`),
+    /// and clear it then.
     app_frames: bool = false,
 
     // draft-ietf-quic-ack-frequency
@@ -1909,9 +1910,7 @@ pub const Connection = struct {
         switch (frame.*) { // see app_frames
             .padding, .ping, .ack, .ack_ecn, .new_connection_id, .retire_connection_id => {},
             .path_challenge, .path_response, .ack_frequency, .immediate_ack => {},
-            .datagram, .datagram_with_length => if (self.datagram_recv_callback == null) {
-                self.app_frames = true; // queued for a poll to read
-            },
+            .datagram, .datagram_with_length => {}, // handed over, or `peekDatagram` tells
             else => self.app_frames = true,
         }
         switch (frame.*) {

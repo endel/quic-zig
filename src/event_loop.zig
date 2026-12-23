@@ -2394,7 +2394,7 @@ pub fn Server(comptime Handler: type) type {
         /// Whether a visit has to poll `entry`'s protocol layers. A write alone
         /// does not: it only needs sending.
         fn wantsPoll(entry: *const ConnEntry) bool {
-            if (entry.needs_poll or entry.conn.app_frames) return true;
+            if (entry.needs_poll or entry.conn.app_frames or entry.conn.peekDatagram() != null) return true;
             // Through the handshake, its last pass included, and once closing.
             if (!entry.h3_initialized or !entry.conn.isEstablished()) return true;
             // These can come true with no frame: our own sends drain a backlog,
@@ -3560,8 +3560,15 @@ pub const ClientSession = struct {
     /// already received that became deliverable. Takes `wake_ctx`.
     repoll_fn: ?*const fn (ctx: *anyopaque) void = null,
 
+    /// Raised for what a poll has to act on, on whichever pass comes next.
+    needs_poll: ?*bool = null,
+
     fn wake(self: *ClientSession) void {
         if (self.wake_fn) |f| f(self.wake_ctx orelse return);
+    }
+
+    fn markForPoll(self: *ClientSession) void {
+        if (self.needs_poll) |flag| flag.* = true;
     }
 
     fn repoll(self: *ClientSession) void {
@@ -3668,6 +3675,7 @@ pub const ClientSession = struct {
 
     pub fn sendStreamData(self: *ClientSession, stream_id: u64, data: []const u8) !void {
         defer self.wake();
+        errdefer self.markForPoll(); // a poll writes the WT_DATA_BLOCKED a refusal owes
         if (self.wt_conn) |wtc| {
             try wtc.sendStreamData(stream_id, data);
         } else return error.NoWtConnection;
@@ -3691,6 +3699,7 @@ pub const ClientSession = struct {
     }
 
     pub fn openBidiStream(self: *ClientSession, session_id: u64, send_order: ?i64) !u64 {
+        errdefer self.markForPoll(); // a poll writes the WT_STREAMS_BLOCKED a refusal owes
         if (self.wt_conn) |wtc| {
             return try wtc.openBidiStream(session_id, send_order);
         }
@@ -3698,6 +3707,7 @@ pub const ClientSession = struct {
     }
 
     pub fn openUniStream(self: *ClientSession, session_id: u64, send_order: ?i64) !u64 {
+        errdefer self.markForPoll(); // a poll writes the WT_STREAMS_BLOCKED a refusal owes
         if (self.wt_conn) |wtc| {
             return try wtc.openUniStream(session_id, send_order);
         }
@@ -3707,6 +3717,7 @@ pub const ClientSession = struct {
     /// See `WebTransportConnection.sendUniMessage`.
     pub fn sendUniMessage(self: *ClientSession, session_id: u64, send_order: ?i64, data: []const u8) !u64 {
         defer self.wake();
+        errdefer self.markForPoll(); // a poll writes the blocked frame a refusal owes
         const wtc = self.wt_conn orelse return error.NoWtConnection;
         return wtc.sendUniMessage(session_id, send_order, data);
     }
@@ -3724,14 +3735,14 @@ pub const ClientSession = struct {
     }
 
     pub fn closeSession(self: *ClientSession, session_id: u64) void {
-        defer self.wake();
+        defer self.repoll(); // with the peer's FIN already in, the close is reported now
         if (self.wt_conn) |wtc| {
             wtc.closeSession(session_id);
         }
     }
 
     pub fn closeSessionWithError(self: *ClientSession, session_id: u64, error_code: u32, reason: []const u8) !void {
-        defer self.wake();
+        defer self.repoll(); // with the peer's FIN already in, the close is reported now
         if (self.wt_conn) |wtc| {
             try wtc.closeSessionWithError(session_id, error_code, reason);
         }
@@ -3802,6 +3813,7 @@ pub const ClientSession = struct {
     /// One `onWritable` once `min_bytes` fit; see
     /// `WebTransportConnection.notifyWritable`.
     pub fn notifyWritable(self: *ClientSession, session_id: u64, stream_id: ?u64, min_bytes: u64) !void {
+        defer self.repoll(); // an already-met wait fires on a poll pass
         const wtc = self.wt_conn orelse return error.NoWtConnection;
         try wtc.notifyWritable(session_id, stream_id, min_bytes);
     }
@@ -3927,6 +3939,13 @@ pub fn Client(comptime Handler: type) type {
         /// scheme as the server's.
         wake_completion: xev.Completion,
         wake_armed: bool,
+        /// What an armed wake is for: something written that nothing has sent
+        /// since, or a whole pass. With neither, nor a poll to make, `flush`
+        /// got there first.
+        unsent: bool = false,
+        wants_pass: bool = false,
+        /// See the server's `wantsPoll`.
+        needs_poll: bool = true,
         in_callback: bool,
         /// Stopped on a shared loop: our completions are cancelled or leaving,
         /// and nothing may re-arm.
@@ -4232,10 +4251,16 @@ pub fn Client(comptime Handler: type) type {
 
         fn scheduleWake(self: *Self) void {
             if (self.in_callback) return;
-            self.armWake();
+            self.unsent = true;
+            self.armWakeTimer();
         }
 
         fn armWake(self: *Self) void {
+            self.wants_pass = true;
+            self.armWakeTimer();
+        }
+
+        fn armWakeTimer(self: *Self) void {
             if (self.halted or self.wake_armed or !self.started) return;
             self.timer.run(self.eventLoop(), &self.wake_completion, 0, Self, self, onWake);
             self.wake_armed = true;
@@ -4249,6 +4274,7 @@ pub fn Client(comptime Handler: type) type {
         // Unlike a write, nothing in the current pass would pick this up.
         fn repollFromSession(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            self.needs_poll = true;
             self.armWake();
         }
 
@@ -4262,13 +4288,14 @@ pub fn Client(comptime Handler: type) type {
             self.wake_armed = false;
             _ = r catch return .disarm;
             if (self.halted) return .disarm;
-            self.service();
+            if (self.unsent or self.wants_pass or self.needs_poll or self.conn.isClosed()) self.service();
             return .disarm;
         }
 
         /// One pass: read, dispatch, send. Shared by the timer and wakeup.
         fn service(self: *Self) void {
             self.in_callback = true;
+            self.wants_pass = false;
             _ = self.recvAllPackets();
             self.processConnection();
             self.tickAndSend();
@@ -4286,6 +4313,7 @@ pub fn Client(comptime Handler: type) type {
         pub fn flush(self: *Self) void {
             const conn = self.conn;
             if (conn.isClosed()) return;
+            self.unsent = false;
             const send_addr: *const posix.sockaddr.storage = if (conn.isEstablished())
                 conn.peerAddress()
             else
@@ -4513,6 +4541,13 @@ pub fn Client(comptime Handler: type) type {
             }
         }
 
+        /// The server's `wantsPoll`, for our one connection.
+        fn wantsPoll(self: *const Self, wtc: *const wt.WebTransportConnection) bool {
+            if (self.needs_poll or self.conn.app_frames) return true;
+            if (self.session_id == null or !self.conn.isEstablished()) return true;
+            return wtc.writable_waits.items.len > 0 or wtc.held_streams.count() > 0 or wtc.h3.writable_waits.items.len > 0;
+        }
+
         fn pollWtEvents(self: *Self) void {
             if (self.wt_conn == null) return;
             const wtc = self.wt_conn.?;
@@ -4521,6 +4556,17 @@ pub fn Client(comptime Handler: type) type {
             if (@hasDecl(Handler, "onPollComplete")) {
                 self.handler.onPollComplete(&session);
             }
+
+            if (!self.wantsPoll(wtc)) {
+                // Datagrams are all that most passes bring.
+                while (self.conn.peekDatagram() != null) {
+                    const event = wtc.pollDatagrams() orelse continue;
+                    if (@hasDecl(Handler, "onDatagram")) self.handler.onDatagram(&session, event.datagram.session_id, event.datagram.data);
+                }
+                if (!self.wantsPoll(wtc)) return;
+            }
+            self.needs_poll = false;
+            self.conn.app_frames = false;
 
             while (true) {
                 const event = wtc.poll() catch break;
@@ -4739,6 +4785,7 @@ pub fn Client(comptime Handler: type) type {
 
         fn tickAndSend(self: *Self) void {
             const conn = self.conn;
+            self.unsent = false;
             _ = conn.fireTimers() catch |err| blk: {
                 std.log.warn("client onTimeout error: {}", .{err});
                 break :blk 0;
@@ -4852,6 +4899,7 @@ pub fn Client(comptime Handler: type) type {
                 .stopping = &self.stopping,
                 .wake_fn = wakeFromSession,
                 .repoll_fn = repollFromSession,
+                .needs_poll = &self.needs_poll,
                 .wake_ctx = self,
             };
         }
