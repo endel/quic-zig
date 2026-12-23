@@ -83,6 +83,24 @@ const WSABUF = extern struct {
     buf: [*]const u8,
 };
 
+const WSAMSG = extern struct {
+    name: ?*const sockaddr,
+    namelen: i32,
+    buffers: [*]const WSABUF,
+    count: u32,
+    control: WSABUF,
+    flags: u32,
+};
+
+/// `UDP_SEND_MSG_SIZE`, the size to split a send into, as its one control
+/// message: WSACMSGHDR, then the value.
+const SegmentSize = extern struct {
+    len: usize = @offsetOf(SegmentSize, "size") + @sizeOf(u32),
+    level: i32 = posix.IPPROTO.UDP,
+    type: i32 = 2,
+    size: u32 align(8),
+};
+
 const fd_set = extern struct {
     fd_count: u32,
     fd_array: [64]socket_t,
@@ -130,6 +148,14 @@ const ws2 = struct {
         count: u32,
         sent: *u32,
         flags: u32,
+        overlapped: ?*anyopaque,
+        completion_routine: ?*anyopaque,
+    ) callconv(.winapi) i32;
+    extern "ws2_32" fn WSASendMsg(
+        s: socket_t,
+        msg: *const WSAMSG,
+        flags: u32,
+        sent: *u32,
         overlapped: ?*anyopaque,
         completion_routine: ?*anyopaque,
     ) callconv(.winapi) i32;
@@ -316,6 +342,27 @@ pub fn sendto(
         .WSAENOTSOCK => error.FileDescriptorNotASocket,
         .WSAEAFNOSUPPORT => error.AddressFamilyNotSupported,
         else => |err| unexpected(err),
+    };
+}
+
+/// `bytes` as datagrams of `size` bytes, the last one maybe shorter, in one
+/// call: the network stack splits them (USO, since Windows 10 2004).
+pub fn sendSegments(s: socket_t, bytes: []const u8, size: u32, dest_addr: ?*const sockaddr, addrlen: socklen_t) error{ Refused, SendFailed }!void {
+    const buffers = [1]WSABUF{.{ .len = @intCast(bytes.len), .buf = bytes.ptr }};
+    const segment: SegmentSize = .{ .size = size };
+    const msg: WSAMSG = .{
+        .name = dest_addr,
+        .namelen = @intCast(addrlen),
+        .buffers = &buffers,
+        .count = buffers.len,
+        .control = .{ .len = @sizeOf(SegmentSize), .buf = std.mem.asBytes(&segment) },
+        .flags = 0,
+    };
+    var sent: u32 = undefined;
+    if (ws2.WSASendMsg(s, &msg, 0, &sent, null, null) == 0) return;
+    return switch (ws2.WSAGetLastError()) {
+        .WSAEINVAL, .WSAENOPROTOOPT, .WSAEOPNOTSUPP => error.Refused,
+        else => error.SendFailed,
     };
 }
 

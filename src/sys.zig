@@ -375,6 +375,9 @@ pub fn bind(sock: socket_t, addr: *const sockaddr, len: socklen_t) BindError!voi
     }
 }
 
+/// Windows only: elsewhere a stretch leaves in `ecn_socket`'s `sendmmsg`.
+pub const sendSegments = windows.sendSegments;
+
 pub fn sendto(
     sock: socket_t,
     buf: []const u8,

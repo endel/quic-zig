@@ -155,6 +155,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - TLS over TCP prefers ChaCha20 in a build without AES instructions, as QUIC
   does. Such a build, one without `-Dcpu`, chose AES-128 in software; a game
   server's WebSockets now take 22% less CPU there.
+- On Windows, consecutive packets to one peer leave in one system call that
+  the network stack splits (`UDP_SEND_MSG_SIZE`, Windows 10 2004 on), as GSO
+  does on Linux. HTTP/3 answers of a few packets take 10% less CPU over
+  loopback.
 
 ### Fixed
 
