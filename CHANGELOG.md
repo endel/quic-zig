@@ -164,6 +164,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   of what's received, and no 33 KB of buffers for each connection. On
   Windows an HTTPS upload takes 11% less CPU, and 8% more connections
   open a second.
+- An HTTP/3 body reaches the handler where QUIC put it together, not
+  through two more buffers: an upload takes 4% less CPU. `onData` gets up
+  to 32 KB at a time from a plain HTTP/3 server, where it got 8.
+  `H3Connection.takeBody` is `recvBody` without the copy.
 
 ### Fixed
 

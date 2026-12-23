@@ -2993,18 +2993,9 @@ pub fn Server(comptime Handler: type) type {
                     // We never offer Extended CONNECT, so this is a peer's own idea.
                     .connect_request => |req| self.dispatchRequest(&session, req.stream_id, req.headers),
                     .data => |d| {
-                        if (comptime takes_heads or @hasDecl(Handler, "onData")) {
-                            var body_buf: [8192]u8 = undefined;
-                            while (true) {
-                                const n = h3c.recvBody(&body_buf);
-                                if (n == 0) break;
-                                self.dispatchRequestData(&session, d.stream_id, body_buf[0..n]);
-                            }
-                        } else {
-                            // Drain body even if handler doesn't consume it
-                            var sink: [4096]u8 = undefined;
-                            while (h3c.recvBody(&sink) > 0) {}
-                        }
+                        // Taken even if the handler has no use for it: poll stalls on it.
+                        const data = h3c.takeBody(d.len);
+                        if (comptime takes_heads or @hasDecl(Handler, "onData")) self.dispatchRequestData(&session, d.stream_id, data);
                     },
                     .finished => |sid| self.dispatchRequestEnd(&session, sid),
                     .request_cancelled => |rc| self.dispatchRequestCancelled(&session, rc.stream_id, rc.error_code),
@@ -4980,9 +4971,7 @@ pub fn Client(comptime Handler: type) type {
                         if (@hasDecl(Handler, "onData")) {
                             self.handler.onData(&session, d.stream_id, d.len);
                         } else {
-                            // Drain body even if handler doesn't consume it
-                            var sink: [4096]u8 = undefined;
-                            while (h3c.recvBody(&sink) > 0) {}
+                            _ = h3c.takeBody(d.len); // poll stalls on it
                         }
                     },
                     .finished => |stream_id| {
@@ -6970,7 +6959,7 @@ const PausingServer = struct {
             for (st.recv.sorter.chunks.items) |c| total += c.data.len;
         }
         if (s.entry.h3_conn) |h| {
-            if (h.stream_bufs.get(self.stream_id)) |b| total += b.items.len;
+            if (h.stream_bufs.get(self.stream_id)) |b| total += b.unread().len;
         }
         return total;
     }
