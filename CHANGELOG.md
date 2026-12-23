@@ -177,6 +177,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   one, which left the client waiting out the deadline, may signal End of
   Group in cases without markers if it doesn't cut a group short, and may add
   properties of its own.
+- `moq-relay`'s PUBLISH_DONE counts the stream a draft-22 fill arrives on, so
+  a subscriber that waits for exactly that many streams, as moq-mbt does,
+  sees its subscription end.
 - HTTP/3: an empty `:path` makes a request malformed only for http and https
   (RFC 9114 §4.3.1). A WebTransport CONNECT without one opens its session at
   `/`, so moq-dev-js clients dialling `moqt://host:port` reach the MoQ relay.

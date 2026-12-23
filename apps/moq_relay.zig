@@ -1434,7 +1434,7 @@ const RelayHandler = struct {
         const descending = (f.group_order orelse .ascending) == .descending;
         // §10.12.3 (draft-18): what the cache doesn't hold, the relay asks
         // upstream for rather than guess at.
-        if (!t.holdsFrom(start) and self.forwardFetch(t, ci, stream_id, f.request_id, start, end, descending, false)) return;
+        if (!t.holdsFrom(start) and self.forwardFetch(t, ci, stream_id, f.request_id, start, end, descending, null)) return;
 
         var l = self.link(ci) orelse return;
         if (l.s.sendBufferedBytes() > MAX_SUB_BACKLOG) return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "subscriber backlog");
@@ -1442,7 +1442,7 @@ const RelayHandler = struct {
         var fbs = io_compat.fixedBufferStream(&buf);
         moq_msg.writeFetchOk(&fbs, .{ .end = end }, draft) catch return;
         l.send(stream_id, buf[0..fbs.seek]) catch return;
-        const n = self.serveFetch(&l, draft, t, f.request_id, start, end, descending);
+        const n = if (openFetchStream(&l, f.request_id)) |out| self.serveFetch(&l, out, draft, t, start, end, descending) else 0;
         std.debug.print("[relay] FETCH client={d} {d}/{d}..{d}/{d}: {d} objects\n", .{ ci, start.group, start.object, end.group, end.object, n });
         self.finishAnswered(ci, stream_id);
     }
@@ -1457,15 +1457,22 @@ const RelayHandler = struct {
         return null;
     }
 
-    /// One FETCH stream from the held groups; returns the objects sent. In
+    /// A FETCH stream to a requester, its header written under their Request ID.
+    fn openFetchStream(l: *Link, request_id: u64) ?u64 {
+        const out = l.openUni() catch return null;
+        var hdr: [16]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&hdr);
+        moq_obj.writeFetchStreamHeader(&fbs, request_id) catch {};
+        l.send(out, hdr[0..fbs.seek]) catch {};
+        return out;
+    }
+
+    /// The held groups' objects on FETCH stream `out`; returns how many. In
     /// ascending order a FIN'd gap reads as objects that don't exist (§3.2),
     /// so whatever the cache can't vouch for is said to be unknown instead.
-    fn serveFetch(_: *RelayHandler, l: *Link, draft: moq_version.Draft, t: *const Track, request_id: u64, start: Location, end: Location, descending: bool) usize {
-        const out = l.openUni() catch return 0;
+    fn serveFetch(_: *RelayHandler, l: *Link, out: u64, draft: moq_version.Draft, t: *const Track, start: Location, end: Location, descending: bool) usize {
         var head: [1024]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&head);
-        moq_obj.writeFetchStreamHeader(&fbs, request_id) catch return 0;
-        l.send(out, head[0..fbs.seek]) catch return 0;
 
         var held: [N_CACHED_GROUPS + 1]*const CachedGroup = undefined;
         const groups = t.heldGroups(&held);
@@ -1604,9 +1611,10 @@ const RelayHandler = struct {
     }
 
     /// Passes a FETCH the relay can't answer from its cache to the track's
-    /// publisher, as an absolute range it can't misread. A `fill` answers
-    /// the subscription on `stream_id` instead of a FETCH request there.
-    fn forwardFetch(self: *RelayHandler, t: *const Track, ci: usize, stream_id: u64, request_id: u64, start: Location, end: Location, descending: bool, fill: bool) bool {
+    /// publisher, as an absolute range it can't misread. A `fill` is the
+    /// stream, already open, that answers the subscription on `stream_id`;
+    /// without one there is a FETCH request there.
+    fn forwardFetch(self: *RelayHandler, t: *const Track, ci: usize, stream_id: u64, request_id: u64, start: Location, end: Location, descending: bool, fill: ?u64) bool {
         const owner = t.publisher_idx orelse return false;
         if (owner == ci) return false;
         const slot = for (&self.fetch_fwds) |*f| {
@@ -1648,7 +1656,8 @@ const RelayHandler = struct {
             .down_ci = ci,
             .down_sid = stream_id,
             .down_request_id = request_id,
-            .fill = fill,
+            .out = fill,
+            .fill = fill != null,
             .up_cursor = moq_obj.FetchCursor.init(self.clients[owner].draft, descending),
             .down_cursor = moq_obj.FetchCursor.init(self.clients[ci].draft, descending),
         };
@@ -1713,7 +1722,10 @@ const RelayHandler = struct {
             const f = for (&self.fetch_fwds) |*f| {
                 if (f.active and f.up_ci == ci and f.up_request_id == rid and f.up_data == null) break f;
             } else return self.refuseFetchStream(ci, stream_id);
-            _ = self.openFetchOut(f) orelse return self.refuseFetchStream(ci, stream_id);
+            if (f.out == null) {
+                var dl = self.link(f.down_ci) orelse return self.refuseFetchStream(ci, stream_id);
+                f.out = openFetchStream(&dl, f.down_request_id) orelse return self.refuseFetchStream(ci, stream_id);
+            }
             f.up_data = stream_id;
             buf.consume(fbs.seek);
             break :blk f;
@@ -1749,26 +1761,13 @@ const RelayHandler = struct {
         self.clients[ci].setRole(stream_id, .answered);
     }
 
-    /// Our FETCH stream to the requester, its header written under the
-    /// requester's Request ID.
-    fn openFetchOut(self: *RelayHandler, f: *FetchFwd) ?u64 {
-        var dl = self.link(f.down_ci) orelse return null;
-        const out = dl.openUni() catch return null;
-        var hdr: [16]u8 = undefined;
-        var hfbs = io_compat.fixedBufferStream(&hdr);
-        moq_obj.writeFetchStreamHeader(&hfbs, f.down_request_id) catch {};
-        dl.send(out, hdr[0..hfbs.seek]) catch {};
-        f.out = out;
-        return out;
-    }
-
     /// The publisher is gone, or ended our FETCH without an answer: the
     /// requester hears so, on whichever stream still can. A fill has only
-    /// its stream, opened to be reset if need be (§3.4.1).
+    /// its data stream (§3.4.1).
     fn fetchFailed(self: *RelayHandler, f: *FetchFwd) void {
         f.active = false;
         if (!f.answered and !f.fill) return self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_INTERNAL_ERROR, "publisher gave no answer");
-        const out = f.out orelse (if (f.fill) self.openFetchOut(f) else null) orelse return;
+        const out = f.out orelse return;
         var l = self.link(f.down_ci) orelse return;
         l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
     }
@@ -2536,9 +2535,13 @@ const RelayHandler = struct {
         const range = fill.range orelse if (sub.filter) |f| f.toLocation() else moq_msg.LocationFilter{};
         const r = range.resolve(sub.joined_at) orelse return;
         const descending = (fill.group_order orelse .ascending) == .descending;
-        if (!t.holdsFrom(r.start) and self.forwardFetch(t, sub.client_idx, sub.stream_id, sub.request_id, r.start, r.end, descending, true)) return;
+        // Opened before the publisher answers: PUBLISH_DONE counts it (§9.9)
+        // and may not wait for that.
         var l = self.link(sub.client_idx) orelse return;
-        const n = self.serveFetch(&l, self.clients[sub.client_idx].draft, t, sub.request_id, r.start, r.end, descending);
+        const out = openFetchStream(&l, sub.request_id) orelse return;
+        sub.streams += 1;
+        if (!t.holdsFrom(r.start) and self.forwardFetch(t, sub.client_idx, sub.stream_id, sub.request_id, r.start, r.end, descending, out)) return;
+        const n = self.serveFetch(&l, out, self.clients[sub.client_idx].draft, t, r.start, r.end, descending);
         std.debug.print("[relay] fill client={d} {d}/{d}..{d}/{d}: {d} objects\n", .{ sub.client_idx, r.start.group, r.start.object, r.end.group, r.end.object, n });
     }
 
@@ -3375,13 +3378,16 @@ test "a publisher's reset reaches its subscribers" {
     try std.testing.expect(tr.conns[1].streams.getStream(4).?.send.fin_queued);
 }
 
-/// The PUBLISH_DONE client 1 got on its SUBSCRIBE stream, if any yet.
-fn sentPublishDone(tr: *TestRelay) !?moq_msg.PublishDone {
-    const st = tr.conns[1].streams.getStream(4) orelse return null;
-    if (st.send.write_buffer.items.len == 0) return null;
-    const parsed = try moq_msg.parseEnvelope(st.send.write_buffer.items);
-    try std.testing.expectEqual(moq_codes.MSG_PUBLISH_DONE, parsed.env.type);
-    return try moq_msg.decodePublishDone(parsed.env.payload);
+/// The PUBLISH_DONE client 1 got on its SUBSCRIBE stream `sid`, if any yet.
+fn sentPublishDone(tr: *TestRelay, sid: u64) !?moq_msg.PublishDone {
+    const st = tr.conns[1].streams.getStream(sid) orelse return null;
+    var data: []const u8 = st.send.write_buffer.items;
+    while (data.len > 0) {
+        const p = try moq_msg.parseEnvelope(data);
+        if (p.env.type == moq_codes.MSG_PUBLISH_DONE) return try moq_msg.decodePublishDone(p.env.payload);
+        data = data[p.consumed..];
+    }
+    return null;
 }
 
 test "a PUBLISH_DONE that overtakes its data waits for the streams it counts" {
@@ -3397,7 +3403,7 @@ test "a PUBLISH_DONE that overtakes its data waits for the streams it counts" {
     var fbs = io_compat.fixedBufferStream(&buf);
     try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "bye" });
     tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], true);
-    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr));
+    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 4));
 
     try tr.openGroup(2);
     tr.r.onStreamData(&publisher, 2, "", true);
@@ -3405,7 +3411,7 @@ test "a PUBLISH_DONE that overtakes its data waits for the streams it counts" {
     try std.testing.expect(std.mem.endsWith(u8, out.write_buffer.items, "object"));
     try std.testing.expect(out.fin_queued);
 
-    const done = (try sentPublishDone(&tr)) orelse return error.NoPublishDone;
+    const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
     try std.testing.expectEqual(@as(u64, 1), done.stream_count);
     try std.testing.expectEqualStrings("bye", done.reason);
     try std.testing.expect(tr.conns[1].streams.getStream(4).?.send.fin_queued);
@@ -3426,11 +3432,11 @@ test "a PUBLISH_DONE whose streams never come ends when the wait does" {
     // Cancelling the PUBLISH it has already ended cuts nothing short.
     tr.r.onStreamReset(&publisher, 0, 0, 0);
     tr.r.onPollComplete(&publisher);
-    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr));
+    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 4));
 
     tr.r.tracks[0].done.?.by_ns -= HELD_STREAM_MS * std.time.ns_per_ms + 1;
     tr.r.onPollComplete(&publisher);
-    const done = (try sentPublishDone(&tr)) orelse return error.NoPublishDone;
+    const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
     try std.testing.expectEqual(moq_codes.DONE_TRACK_ENDED, done.status_code);
     try std.testing.expectEqual(@as(u64, 1), done.stream_count);
 }
@@ -3446,7 +3452,7 @@ test "a publisher that leaves mid-wait ends its publication as it said" {
     try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_SUBSCRIPTION_ENDED, .stream_count = 1, .reason = "over" });
     tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], false);
     tr.r.onConnectionClosed(&publisher);
-    const done = (try sentPublishDone(&tr)) orelse return error.NoPublishDone;
+    const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
     try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
     try std.testing.expectEqualStrings("over", done.reason);
     try std.testing.expectEqual(@as(u64, 0), done.stream_count);
@@ -4237,6 +4243,35 @@ test "a draft-22 SUBSCRIBE with FILL_PARAMETERS gets a fill stream" {
     try std.testing.expectEqual(before, tr.conns[1].streams.send_streams.count());
 }
 
+test "PUBLISH_DONE's Stream Count covers the fill stream" {
+    // Draft-22 §9.9: fill fetch streams count. moq-mbt drains exactly the
+    // count, and one short left its join waiting out its deadline.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    _ = namedTrack(&tr);
+    try publishGroup(&tr, 2, 3, &.{ "a", "b" }, true);
+    try sendRequest(&tr, 1, 12, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .request_id = 12,
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .filter = .{ .type = .latest_object },
+        .fill = .{ .range = .{ .type = moq_msg.LocationFilter.RELATIVE_START, .start_group = 1 } },
+    });
+    try publishGroup(&tr, 6, 4, &.{"c"}, true);
+
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 2, .reason = "" });
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], true);
+
+    const done = (try sentPublishDone(&tr, 12)) orelse return error.NoPublishDone;
+    try std.testing.expectEqual(@as(usize, 2), tr.conns[1].streams.send_streams.count());
+    try std.testing.expectEqual(@as(u64, 2), done.stream_count);
+}
+
 /// Client 1 subscribes with a fill to `ns`/`name`, published by client 0,
 /// and the publisher answers having already produced `largest`.
 fn coldFill(tr: *TestRelay, name: []const u8, largest: Location) !*Track {
@@ -4271,11 +4306,13 @@ test "a fill the relay can't serve from its cache is fetched from the publisher"
     var tr: TestRelay = undefined;
     try tr.init();
     defer tr.deinit();
-    _ = try coldFill(&tr, "catalog", .{ .group = 0, .object = 0 });
+    const t = try coldFill(&tr, "catalog", .{ .group = 0, .object = 0 });
 
     const f = tr.r.fetch_fwds[0];
     try std.testing.expect(f.active and f.up_ci == 0);
-    try std.testing.expect(tr.conns[1].streams.send_streams.get(3) == null);
+    // Open and counted already: a PUBLISH_DONE may go out before the answer.
+    try std.testing.expect(tr.conns[1].streams.send_streams.get(3) != null);
+    try std.testing.expectEqual(@as(u64, 1), t.subs[0].streams);
     const fp = try moq_msg.parseEnvelope(tr.conns[0].streams.getStream(f.up_sid).?.send.write_buffer.items);
     var ns_buf: moq_msg.NamespaceBuf = undefined;
     const sent = try moq_msg.decodeFetch(fp.env.payload, &ns_buf, .draft_22);

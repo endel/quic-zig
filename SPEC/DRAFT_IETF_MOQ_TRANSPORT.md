@@ -348,7 +348,8 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   the publisher whole, not split between cache and upstream. So does a fill
   (§7.6): its answer goes down the fill stream under the SUBSCRIBE's Request
   ID, the publisher's FETCH_OK stays upstream, and a refusal resets the fill
-  stream after its header (§3.4.1).
+  stream after its header (§3.4.1). PUBLISH_DONE's Stream Count includes it
+  (§9.9).
 - TRACK_STATUS for a track the relay has no state for is passed to its
   namespace's publisher; LARGEST_OBJECT is the larger of what the publisher
   reported and what the relay has received, as §9.20.17 asks.
