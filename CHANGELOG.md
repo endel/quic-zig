@@ -167,6 +167,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- On Windows, UDP sockets queue 1 MiB of what arrives unless
+  `Config.recv_buffer_size` says otherwise. Windows' own 64 KB overflowed
+  with a few clients sending at once: 16 HTTP/3 uploads go 67% faster with
+  40% less CPU each, and their p99 falls from 164 ms to 64. Of 50 clients
+  connecting at once some took a second, and all are in within 50 ms.
 - On Windows, QUIC's packets go with the don't-fragment bit. Without it path
   MTU discovery took a probe that had arrived in fragments for one that fit.
 - A download no longer stalls for good when the one packet carrying its flow

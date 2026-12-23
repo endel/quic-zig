@@ -1145,6 +1145,28 @@ test "udpSocket round-trips a datagram over loopback" {
     try std.testing.expectEqualStrings("ping", buf[0..n]);
 }
 
+test "a UDP socket on Windows queues more than the 64 KB it would by default" {
+    if (!is_windows) return error.SkipZigTest;
+    const rx = try udpSocket(posix.AF.INET, .{});
+    defer close(rx);
+    const tx = try udpSocket(posix.AF.INET, .{});
+    defer close(tx);
+    var addr: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: socklen_t = @sizeOf(posix.sockaddr.in);
+    try bind(rx, @ptrCast(&addr), len);
+    try getsockname(rx, @ptrCast(&addr), &len);
+
+    const packet: [1200]u8 = @splat(7);
+    const count = 512; // 600 KB
+    for (0..count) |_| _ = try sendto(tx, &packet, 0, @ptrCast(&addr), len);
+    var buf: [1500]u8 = undefined;
+    var got: usize = 0;
+    while (recvfrom(rx, &buf, 0, null, null)) |n| : (got += 1) {
+        try std.testing.expectEqual(packet.len, n);
+    } else |err| try std.testing.expectEqual(error.WouldBlock, err);
+    try std.testing.expectEqual(count, got);
+}
+
 test "a nonblocking connect gets through to a listener, and recvfrom tells nothing yet from the end" {
     const net = @import("sockaddr.zig");
     const listener = try socket(posix.AF.INET, posix.SOCK.STREAM, 0); // blocking, so accept waits

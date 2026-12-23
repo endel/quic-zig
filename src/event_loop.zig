@@ -396,7 +396,8 @@ pub const Config = struct {
 
     /// SO_RCVBUF / SO_SNDBUF for the UDP socket(s). Null keeps the OS default,
     /// which is small for a busy server (~200 KB on Linux); several MB avoids
-    /// drops under bursts. The kernel may clamp it (`net.core.rmem_max`).
+    /// drops under bursts. The kernel may clamp it (`net.core.rmem_max`). On
+    /// Windows, whose default is 64 KB, null receives into 1 MiB.
     recv_buffer_size: ?u32 = null,
     send_buffer_size: ?u32 = null,
 

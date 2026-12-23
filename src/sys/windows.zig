@@ -200,12 +200,18 @@ pub fn socket(domain: u32, sock_type: u32, protocol: u32) sys.SocketError!socket
     };
 }
 
+/// Windows queues 64 KB for a UDP socket, 45 full-size packets, and drops
+/// what comes past them: a few peers sending at once. This is a limit, not
+/// memory set aside.
+pub const udp_recv_buffer: c_int = 1 << 20;
+
 /// See `sys.udpSocket`.
 pub fn udpSocket(family: u32) sys.SocketError!socket_t {
     const s = try socket(family, posix.SOCK.DGRAM, 0);
     errdefer close(s);
     var nonblocking: u32 = 1;
     if (ws2.ioctlsocket(s, FIONBIO, &nonblocking) != 0) return unexpected(ws2.WSAGetLastError());
+    setsockopt(s, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(udp_recv_buffer)) catch {};
     // Best effort: a socket that keeps the default still works, it just sees
     // the spurious resets.
     for ([_]u32{ SIO_UDP_CONNRESET, SIO_UDP_NETRESET }) |code| {
