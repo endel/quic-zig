@@ -182,6 +182,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - Datagrams can be as large as the path's packets carry, and
   `maxDatagramPayloadSize` says so: both stopped at 1200 bytes.
   `DatagramQueue.MAX_DATAGRAM_SIZE` and `popSkipExpired` are gone.
+- `onDatagram` is called as the packet is read on native QUIC and on
+  WebTransport clients too, as WebTransport servers do: before the pass's
+  `onPollComplete`, not after it.
 
 ### Fixed
 
@@ -278,6 +281,13 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   without a sign.
 - Datagrams arrive from a peer that takes none itself: a client that only
   sends them had every one dropped.
+- A burst of more than 32 datagrams no longer loses the rest on native QUIC
+  or on a WebTransport client.
+- A WebTransport datagram that comes before its session is accepted waits for
+  it, as streams do. A client lost the first one of a server that sends as it
+  accepts.
+- Datagrams that reach a WebTransport server while it hands a connection over
+  go along with it, as native QUIC's do.
 - `Connection.recvDatagram` drops a datagram longer than its buffer and goes
   on to the next. It never got past one.
 - A native-QUIC client hears `onStreamReset`, and `onStopSending` for a bidi

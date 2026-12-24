@@ -351,13 +351,14 @@ sessions are over.
 
 ## Caveats worth knowing
 
-**Streams wait for their session (§4.5).** A stream naming a session that is
-still connecting, or whose CONNECT has not been read yet, is kept from the
-application with its data unread, and surfaced once the session is accepted.
-At most 16 wait at once; past that a stream is reset with
+**Streams and datagrams wait for their session (§4.5).** A stream naming a
+session that is still connecting, or whose CONNECT has not been read yet, is
+kept from the application with its data unread, and surfaced once the session
+is accepted. At most 16 wait at once; past that a stream is reset with
 `WT_BUFFERED_STREAM_REJECTED`. One naming a session that is gone, or a request
-stream that never was one, is reset with `WT_SESSION_GONE`. Datagrams for a
-session not yet active are dropped rather than buffered.
+stream that never was one, is reset with `WT_SESSION_GONE`. Datagrams wait in
+the connection's receive queue, 32 by default; past that they are dropped, and
+counted in `datagrams_dropped_incoming`.
 
 **A server refuses a session with a status, never a capsule (§3.3).**
 `rejectSession(id, status)` answers the CONNECT with a 3xx–5xx and its FIN;

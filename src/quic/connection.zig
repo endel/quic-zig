@@ -521,6 +521,21 @@ pub const DatagramQueue = struct {
         return self.peekData();
     }
 
+    /// `peekData` of the oldest entry `waits` is false for, moved ahead of
+    /// those it passes over.
+    pub fn peekPast(self: *DatagramQueue, ctx: anytype, comptime waits: fn (@TypeOf(ctx), []const u8) bool) ?[]const u8 {
+        var at = self.head;
+        while (at < self.bytes.items.len) {
+            const end = at + header_len + std.mem.readInt(u16, self.bytes.items[at..][0..2], .little);
+            if (!waits(ctx, self.bytes.items[at + header_len .. end])) {
+                if (at != self.head) std.mem.rotate(u8, self.bytes.items[self.head..end], at - self.head);
+                return self.peekData();
+            }
+            at = end;
+        }
+        return null;
+    }
+
     /// Advance past the head entry (after peekData was used).
     pub fn consume(self: *DatagramQueue) void {
         if (self.count == 0) return;

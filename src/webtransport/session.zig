@@ -1481,28 +1481,31 @@ pub const WebTransportConnection = struct {
         }
     }
 
-    /// Check for incoming QUIC DATAGRAM frames and demux by quarter_stream_id.
+    /// The next QUIC DATAGRAM for an open session. One whose session is still
+    /// to be accepted stays queued, and holds up no other.
     pub fn pollDatagrams(self: *WebTransportConnection) ?WtEvent {
-        // Read in place: the bytes stay put until the next datagram arrives,
-        // which is after the caller is done with this one.
-        const dgram = self.quic.peekDatagram() orelse return null;
-        self.quic.consumeDatagram();
-        if (dgram.len == 0) return null;
-
-        // Parse quarter_stream_id
-        var fbs = io.fixedBufferStream(dgram);
-        const reader = &fbs;
-        const quarter_id = packet.readVarInt(reader) catch return null;
-        const session_id = quarter_id * 4;
-
-        if (self.sessionActive(session_id)) {
-            return .{ .datagram = .{
-                .session_id = session_id,
-                .data = dgram[fbs.seek..],
-            } };
+        if (self.quic.peekDatagram() == null) return null; // drops those past their age
+        while (self.quic.datagram_recv_queue.peekPast(self, datagramWaits)) |dgram| {
+            // Read in place: the bytes stay put until the next datagram arrives,
+            // which is after the caller is done with this one.
+            self.quic.consumeDatagram();
+            const d = self.routeDatagram(dgram);
+            if (d.to == .active) return .{ .datagram = .{ .session_id = d.session_id, .data = d.data } };
         }
-
         return null;
+    }
+
+    /// The session a QUIC datagram names, whether that may have it yet, and
+    /// its payload there (RFC 9297 §2.1).
+    pub fn routeDatagram(self: *WebTransportConnection, dgram: []const u8) struct { to: Association, session_id: u64, data: []const u8 } {
+        var reader: std.Io.Reader = .fixed(dgram);
+        const quarter_id = packet.readVarInt(&reader) catch return .{ .to = .gone, .session_id = 0, .data = "" };
+        const session_id = quarter_id * 4;
+        return .{ .to = self.association(session_id), .session_id = session_id, .data = dgram[reader.seek..] };
+    }
+
+    fn datagramWaits(self: *WebTransportConnection, dgram: []const u8) bool {
+        return self.routeDatagram(dgram).to == .pending;
     }
 
     /// Identify incoming WT unidirectional streams by reading type prefix.
@@ -1622,7 +1625,7 @@ pub const WebTransportConnection = struct {
 
     const Association = enum { active, pending, gone };
 
-    /// Whether streams naming `session_id` may reach the application yet.
+    /// Whether what names `session_id` may reach the application yet.
     fn association(self: *WebTransportConnection, session_id: u64) Association {
         if (self.getSession(session_id)) |s| return switch (s.state) {
             .active => .active,
@@ -4287,6 +4290,45 @@ test "WT: streams for a session not yet accepted are held, then surfaced on acce
     const data = try pollFor(&setup.wt, .stream_data);
     defer testing.allocator.free(data.stream_data.data);
     try testing.expectEqualStrings("hi", data.stream_data.data);
+}
+
+test "WT: a datagram for a session not yet accepted waits for it, and holds up no other" {
+    var setup: WtTestSetup = undefined;
+    _ = try setup.initServer();
+    defer setup.deinit();
+
+    var buf: [512]u8 = undefined;
+    const len = buildConnectRequest(&buf, "/wt");
+    for ([_]u64{ 4, 8 }) |id| {
+        try (try setup.quic_conn.streams.getOrCreateStream(id)).recv.handleStreamFrame(0, buf[0..len], false);
+        try testing.expect((try setup.wt.poll()).? == .connect_request);
+    }
+    try setup.wt.acceptSession(4);
+
+    // The first byte is the session id over 4. 12's CONNECT is yet to come.
+    for ([_][]const u8{ "\x02a", "\x03x", "\x01one", "\x02b", "\x01two" }) |d| setup.quic_conn.keepDatagram(d);
+    const expectNext = struct {
+        fn f(wt: *WebTransportConnection, session_id: u64, data: []const u8) !void {
+            const ev = (try wt.poll()) orelse return error.NoEvent;
+            try testing.expectEqual(session_id, ev.datagram.session_id);
+            try testing.expectEqualStrings(data, ev.datagram.data);
+        }
+    }.f;
+    try expectNext(&setup.wt, 4, "one");
+    try expectNext(&setup.wt, 4, "two");
+    try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
+
+    try setup.wt.acceptSession(8);
+    try expectNext(&setup.wt, 8, "a");
+    try expectNext(&setup.wt, 8, "b");
+    try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
+
+    try (try setup.quic_conn.streams.getOrCreateStream(12)).recv.handleStreamFrame(0, buf[0..len], false);
+    try testing.expect((try setup.wt.poll()).? == .connect_request);
+    try testing.expect(!setup.quic_conn.datagram_recv_queue.isEmpty());
+    try setup.wt.rejectSession(12, 403);
+    try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
+    try testing.expect(setup.quic_conn.datagram_recv_queue.isEmpty());
 }
 
 test "WT: a stream naming no session is refused, and held ones are bounded" {

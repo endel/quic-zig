@@ -420,7 +420,7 @@ cross-impl byte-exact UTF-8 header check.
 |---|---------|--------|-------|
 | 3 | Transport Parameter | ✅ Done | max_datagram_frame_size |
 | 4 | Datagram Frame Types | ✅ Done | 0x30 (no length) + 0x31 (with length) |
-| 5 | Behavior and Usage | ✅ Done | Sent and taken by what each side advertised for itself. `DatagramQueue` holds 32. `sendDatagram` refuses what no packet of the path holds (`maxDatagramPayloadSize`); queued ones expire after max(1.25 × min RTT, 20 ms) unless the application sets an age. Packed after STREAM frames, or before them with `datagrams_before_streams` |
+| 5 | Behavior and Usage | ✅ Done | Sent and taken by what each side advertised for itself. Received ones go to `onDatagram` as their packet is read; `DatagramQueue` holds 32 for whoever polls, and for what comes before the handshake is done or its WebTransport session accepted. `sendDatagram` refuses what no packet of the path holds (`maxDatagramPayloadSize`); queued ones expire after max(1.25 × min RTT, 20 ms) unless the application sets an age. Packed after STREAM frames, or before them with `datagrams_before_streams` |
 
 ### Summary — RFC 9221: ✅ Complete
 
@@ -440,7 +440,7 @@ cross-impl byte-exact UTF-8 header check.
 | — | CLOSE_WEBTRANSPORT_SESSION (0x2843) | ✅ Done | Capsule send/receive, error code + reason (up to 1024 bytes) |
 | — | DRAIN_WEBTRANSPORT_SESSION (0x78ae) | ✅ Done | Graceful shutdown capsule, session_draining event |
 | — | WEBTRANSPORT_SESSION_GONE (0x170d7b68) | ✅ Done | Streams reset with this code on session close |
-| — | WEBTRANSPORT_BUFFERED_STREAM_REJECTED (0x3994bd84) | ❌ Missing | Constant declared, never sent. A stream naming an unknown session is registered and surfaced instead — see the test at `src/webtransport/session.zig` |
+| — | WEBTRANSPORT_BUFFERED_STREAM_REJECTED (0x3994bd84) | ✅ Done | Resets a stream past the 16 that may wait for their session. Datagrams past 32 are dropped |
 | — | Stream error code remapping | ✅ Done | appErrorCodeToH3() maps 32-bit codes to H3 range, resetStream() API |
 | — | H3_ID_ERROR validation | ✅ Done | Invalid session IDs (not client-initiated bidi) close connection |
 | — | H3_MESSAGE_ERROR post-close | ✅ Done | Bytes after a received WT_CLOSE_SESSION, a truncated or malformed capsule, or a close reason past 1024 bytes or not UTF-8, reset the CONNECT stream. Unknown capsule types are dropped |
@@ -457,13 +457,13 @@ cross-impl byte-exact UTF-8 header check.
 | — | RESET_STREAM_AT reliable reset | ✅ Done | A reset of a data stream we opened covers its header (draft-16 §4.4), a session's end included; see Reliable Stream Reset below. xquic refused our server without the transport parameter |
 | — | Keying material exporters (§4.8) | ✅ Done | `exportKeyingMaterial` on `Session` and `ClientSession`: RFC 8446 §7.5's exporter, labelled `EXPORTER-WebTransport`, over the session id and the application's label and context. `Connection.exportKeyingMaterial` is the plain TLS exporter. Matches Go's `crypto/tls` (our client, context serialized by hand) and pywebtransport (our server); Firefox's has not been compared — `SPEC/DRAFT_IETF_WEBTRANS_HTTP3_13.md` |
 
-### Summary — WebTransport: 24 done, 1 partial, 1 missing
+### Summary — WebTransport: 25 done, 1 partial
 
 | Status | Count |
 |--------|-------|
-| ✅ Done | 23 |
+| ✅ Done | 25 |
 | ⚠️ Partial | 1 |
-| ❌ Missing | 1 |
+| ❌ Missing | 0 |
 
 Conformance against three browsers and our own client:
 `SPEC/webtransport_conformance.md`. What of draft-13 is implemented, and the
@@ -665,7 +665,7 @@ lives in [`src/sys/windows.zig`](../src/sys/windows.zig).
 | RFC 9221 (QUIC DG) | 3 | 0 | 0 | 100% |
 | RFC 9368 (Version Neg) | 3 | 0 | 0 | 100% |
 | RFC 9369 (QUIC v2) | 7 | 0 | 0 | 100% |
-| WebTransport | 24 | 1 | 1 | 92% |
+| WebTransport | 25 | 1 | 0 | 96% |
 | RFC 6455 (WebSocket, server) | 6 | 0 | 2 | 75% |
 | ACK Frequency | 7 | 0 | 0 | 100% |
 | Reliable Stream Reset | 4 | 0 | 0 | 100% |

@@ -749,3 +749,165 @@ test "handover: one discarded on the way takes its CIDs out of MovedCids, so the
     try f.runUntil(resetReceived, &f, 5_000);
     try testing.expect(sys.nanoTimestamp() - t0 < 2 * std.time.ns_per_s);
 }
+
+/// Counts datagrams. "move" hands the connection to the second server.
+fn CountingServer(comptime proto: event_loop.Protocol) type {
+    return struct {
+        const Self = @This();
+        pub const protocol = proto;
+        datagrams: u32 = 0,
+        handover: ?Handover = null,
+
+        pub fn onConnectRequest(_: *Self, session: *Session, session_id: u64, _: []const u8) void {
+            session.acceptSession(session_id) catch unreachable;
+        }
+
+        pub fn onDatagram(self: *Self, session: *Session, _: u64, data: []const u8) void {
+            if (std.mem.eql(u8, data, "move")) return session.handOver(&.{2}) catch unreachable;
+            self.datagrams += 1;
+        }
+
+        pub fn onHandover(self: *Self, h: Handover) void {
+            self.handover = h;
+        }
+    };
+}
+
+fn ReadyClient(comptime proto: event_loop.Protocol) type {
+    return struct {
+        pub const protocol = proto;
+        /// The WebTransport session's id, 0 on raw QUIC.
+        ready: ?u64 = null,
+
+        pub fn onConnected(self: *@This(), _: *ClientSession) void {
+            if (proto == .quic) self.ready = 0;
+        }
+
+        pub fn onSessionReady(self: *@This(), _: *ClientSession, session_id: u64) void {
+            self.ready = session_id;
+        }
+    };
+}
+
+/// Two servers and a client of the first, on this thread.
+fn PairFixture(comptime proto: event_loop.Protocol) type {
+    return struct {
+        const Self = @This();
+        const Handler = CountingServer(proto);
+
+        loop: xev.Loop,
+        moved: MovedCids,
+        handlers: [2]Handler = .{ .{}, .{} },
+        servers: [2]Server(Handler),
+        client_handler: ReadyClient(proto) = .{},
+        client: Client(ReadyClient(proto)),
+        /// The second server's packets that came to the first's socket.
+        steered: std.ArrayList(ForeignDatagram) = .empty,
+
+        fn init(self: *Self, port: u16) !void {
+            self.* = .{ .loop = try .init(.{}), .moved = .init(gpa), .servers = undefined, .client = undefined };
+            const tls = testTlsConfig();
+            for (&self.servers, &self.handlers, 0..) |*s, *h, i| {
+                s.* = try Server(Handler).init(gpa, h, .{
+                    .port = port + @as(u16, @intCast(i)),
+                    .tls_config = tls,
+                    .quic_lb = lbConfig(@intCast(i + 1)),
+                    .foreign_datagram = .{ .ctx = self, .func = onForeign },
+                    .moved_cids = &self.moved,
+                    .static_reset_key = @splat(0x42),
+                    .retry_token_key = @splat(0x43),
+                    .id_base = (i + 1) << 48,
+                    .loop = &self.loop,
+                });
+                s.start();
+            }
+            self.client = try Client(ReadyClient(proto)).init(gpa, &self.client_handler, .{ .port = port, .skip_cert_verify = true, .loop = &self.loop });
+            self.client.start();
+        }
+
+        fn deinit(self: *Self) void {
+            self.client.stop();
+            for (&self.servers) |*s| s.stop();
+            self.runUntil(stopped, 5000) catch @panic("did not stop");
+            self.client.deinit();
+            for (&self.servers) |*s| s.deinit();
+            for (self.steered.items) |dg| gpa.free(dg.bytes);
+            self.steered.deinit(gpa);
+            self.moved.deinit();
+            self.loop.deinit();
+        }
+
+        fn stopped(self: *Self) bool {
+            return self.client.isStopped() and self.servers[0].isStopped() and self.servers[1].isStopped();
+        }
+        fn ready(self: *Self) bool {
+            return self.client_handler.ready != null;
+        }
+        fn first(self: *Self) bool {
+            return self.handlers[0].datagrams == 1;
+        }
+        fn handed(self: *Self) bool {
+            return self.handlers[0].handover != null;
+        }
+        fn rest(self: *Self) bool {
+            return self.handlers[1].datagrams == 20;
+        }
+        fn burst(self: *Self) bool {
+            return self.handlers[1].datagrams == 120;
+        }
+
+        fn onForeign(ctx: ?*anyopaque, dg: *const ForeignDatagram) void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            var copy = dg.*;
+            copy.bytes = gpa.dupe(u8, dg.bytes) catch unreachable;
+            self.steered.append(gpa, copy) catch unreachable;
+        }
+
+        fn runUntil(self: *Self, comptime done: fn (*Self) bool, timeout_ms: i64) !void {
+            const deadline = sys.nanoTimestamp() + timeout_ms * std.time.ns_per_ms;
+            while (!done(self)) {
+                if (sys.nanoTimestamp() > deadline) return error.Timeout;
+                try self.loop.run(.no_wait);
+                for (self.steered.items) |dg| {
+                    self.servers[1].injectDatagram(@constCast(dg.bytes), dg.peer, dg.local, dg.ecn); // our own copy
+                    gpa.free(dg.bytes);
+                }
+                self.steered.clearRetainingCapacity();
+                sys.sleepNs(50 * std.time.ns_per_us);
+            }
+        }
+    };
+}
+
+fn datagramsGoAlong(comptime proto: event_loop.Protocol, port: u16) !void {
+    const F = PairFixture(proto);
+    var f: F = undefined;
+    try f.init(port);
+    defer f.deinit();
+    try f.runUntil(F.ready, 10_000);
+    const id = f.client_handler.ready.?;
+    var cs = f.client.clientSession();
+    try cs.sendDatagram(id, "first");
+    try f.runUntil(F.first, 3000);
+
+    // In one packet, so the 20 arrive once the first server has let go.
+    cs.conn.setOutgoingDatagramHighWaterMark(100);
+    try cs.sendDatagram(id, "move");
+    for (0..20) |_| try cs.sendDatagram(id, "tick");
+    try f.runUntil(F.handed, 3000);
+    _ = try f.servers[1].adopt(f.handlers[0].handover.?);
+    try f.runUntil(F.rest, 3000);
+
+    // More than the receive queue holds.
+    for (0..100) |_| try cs.sendDatagram(id, "tick");
+    try f.runUntil(F.burst, 3000);
+    try testing.expectEqual(@as(u32, 1), f.handlers[0].datagrams);
+}
+
+test "handover: a raw-QUIC connection's datagrams go along with it, then to the new server's handler" {
+    try datagramsGoAlong(.quic, 29710);
+}
+
+test "handover: a WebTransport session's datagrams go along with it, then to the new server's handler" {
+    try datagramsGoAlong(.webtransport, 29712);
+}

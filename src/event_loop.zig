@@ -2051,14 +2051,9 @@ pub fn Server(comptime Handler: type) type {
                 h3c.qpack_scratch = &self.qpack_scratch;
                 h3c.headers_buf = &self.qpack_headers;
             };
-            if (entry.wt_conn != null and @hasDecl(Handler, "onDatagram")) {
-                conn.datagram_recv_callback = datagramRecvCallback;
-                conn.datagram_recv_ctx = @ptrCast(entry);
-                entry.datagram_handler_ctx = @ptrCast(self.handler);
-            } else {
-                conn.datagram_recv_callback = null;
-                entry.datagram_handler_ctx = null;
-            }
+            conn.datagram_recv_callback = null;
+            entry.datagram_handler_ctx = null;
+            if (entry.h3_initialized) self.takeDatagrams(entry);
             if (self.stopping) conn.close(0, "server shutdown");
             self.armWake();
             return .{ .entry = entry };
@@ -2465,26 +2460,46 @@ pub fn Server(comptime Handler: type) type {
             }
         }
 
-        /// Zero-copy datagram callback: fires during QUIC packet processing,
-        /// before the data is copied to any ring buffer. `data` is a slice into
-        /// the decrypted packet and is only valid for the duration of this call.
-        fn datagramRecvCallback(data: []const u8, ctx: ?*anyopaque) void {
+        /// Hand `entry`'s datagrams to the handler as their packets are read:
+        /// one pass reads more of them than the receive queue holds.
+        fn takeDatagrams(self: *Self, entry: *ConnEntry) void {
+            if (!@hasDecl(Handler, "onDatagram")) return;
+            entry.conn.datagram_recv_callback = switch (Handler.protocol) {
+                .webtransport => if (entry.raw_quic) quicDatagramCallback else wtDatagramCallback,
+                .quic => quicDatagramCallback,
+                .h3, .h0 => return,
+            };
+            entry.conn.datagram_recv_ctx = @ptrCast(entry);
+            entry.datagram_handler_ctx = @ptrCast(self.handler);
+        }
+
+        /// Fires during QUIC packet processing: `data` is a slice into the
+        /// decrypted packet, valid for the duration of this call only.
+        fn wtDatagramCallback(data: []const u8, ctx: ?*anyopaque) void {
             const entry: *ConnEntry = @ptrCast(@alignCast(ctx orelse return));
-            if (entry.handing_over) return;
+            // Goes along with the connection, to its next server.
+            if (entry.handing_over) return entry.conn.keepDatagram(data);
             const wtc = entry.wt_conn orelse return;
+            const d = wtc.routeDatagram(data);
+            switch (d.to) {
+                .active => {},
+                // For the poll, once the session is accepted.
+                .pending => return entry.conn.keepDatagram(data),
+                .gone => return,
+            }
 
-            // Parse WT quarter_stream_id prefix inline
-            var reader: std.Io.Reader = .fixed(data);
-            const quarter_id = packet.readVarInt(&reader) catch return;
-            const session_id = quarter_id * 4;
-
-            if (!wtc.sessionActive(session_id)) return;
-            const payload = data[reader.seek..];
-
-            // Deliver directly to handler — bypasses ring buffer + poll chain entirely.
             const handler_ptr: *Handler = @ptrCast(@alignCast(entry.datagram_handler_ctx orelse return));
             var session = Session{ .entry = entry };
-            handler_ptr.onDatagram(&session, session_id, payload);
+            handler_ptr.onDatagram(&session, d.session_id, d.data);
+        }
+
+        /// The same for raw QUIC, which has no session id to report: 0 stands in.
+        fn quicDatagramCallback(data: []const u8, ctx: ?*anyopaque) void {
+            const entry: *ConnEntry = @ptrCast(@alignCast(ctx orelse return));
+            if (entry.handing_over) return entry.conn.keepDatagram(data);
+            const handler_ptr: *Handler = @ptrCast(@alignCast(entry.datagram_handler_ctx orelse return));
+            var session = Session{ .entry = entry };
+            handler_ptr.onDatagram(&session, 0, data);
         }
 
         fn initProtocol(self: *Self, entry: *ConnEntry) void {
@@ -2494,6 +2509,7 @@ pub fn Server(comptime Handler: type) type {
             entry.repoll_fn = repollFromEntry;
             entry.wake_ctx = self;
             entry.h3_initialized = true;
+            self.takeDatagrams(entry);
 
             if (serves_raw_quic and entry.raw_quic and @hasDecl(Handler, "onQuicConnected")) {
                 var session = Session{ .entry = entry };
@@ -2561,15 +2577,6 @@ pub fn Server(comptime Handler: type) type {
                     wtc.* = wt.WebTransportConnection.init(self.allocator, h3c, entry.conn, true);
                     wtc.grants = self.wt_settings.credits;
                     entry.wt_conn = wtc;
-
-                    // Install zero-copy datagram callback on the QUIC connection.
-                    // Datagrams will be delivered directly during packet processing,
-                    // bypassing the recv ring buffer entirely.
-                    if (@hasDecl(Handler, "onDatagram")) {
-                        entry.conn.datagram_recv_callback = datagramRecvCallback;
-                        entry.conn.datagram_recv_ctx = @ptrCast(entry);
-                        entry.datagram_handler_ctx = @ptrCast(self.handler);
-                    }
                 },
                 .h3 => try self.buildH3(entry),
                 .h0 => {
@@ -3050,9 +3057,7 @@ pub fn Server(comptime Handler: type) type {
                 self.handler.onPollComplete(&session);
             }
 
-            // Raw QUIC has no session id to report, so 0 stands in.
-            // WebTransport installs a zero-copy callback instead and does
-            // not reach here.
+            // Those that came before `takeDatagrams`, or during a handover.
             if (@hasDecl(Handler, "onDatagram")) {
                 while (!entry.handing_over) {
                     const dg = conn.peekDatagram() orelse break;
@@ -4812,6 +4817,33 @@ pub fn Client(comptime Handler: type) type {
                 },
                 .quic, .h0 => {},
             }
+            if (@hasDecl(Handler, "onDatagram")) switch (Handler.protocol) {
+                .webtransport, .quic => {
+                    self.conn.datagram_recv_callback = datagramCallback;
+                    self.conn.datagram_recv_ctx = self;
+                },
+                .h3, .h0 => {},
+            };
+        }
+
+        /// Hands a datagram to the handler as its packet is read: one pass
+        /// reads more of them than the receive queue holds.
+        fn datagramCallback(data: []const u8, ctx: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx orelse return));
+            // A shared socket reads ahead of our pass, which sends what this writes.
+            const in_pass = self.in_callback;
+            self.in_callback = true;
+            defer self.in_callback = in_pass;
+
+            var session = self.makeSession();
+            if (Handler.protocol == .quic) return self.handler.onDatagram(&session, 0, data);
+            const d = (self.wt_conn orelse return).routeDatagram(data);
+            switch (d.to) {
+                .active => self.handler.onDatagram(&session, d.session_id, d.data),
+                // For the poll, which may be about to read the response.
+                .pending => self.conn.keepDatagram(data),
+                .gone => {},
+            }
         }
 
         /// The server's `wantsPoll`, for our one connection.
@@ -4832,8 +4864,7 @@ pub fn Client(comptime Handler: type) type {
 
             if (!self.wantsPoll(wtc)) {
                 // Datagrams are all that most passes bring.
-                while (self.conn.peekDatagram() != null) {
-                    const event = wtc.pollDatagrams() orelse continue;
+                while (wtc.pollDatagrams()) |event| {
                     if (@hasDecl(Handler, "onDatagram")) self.handler.onDatagram(&session, event.datagram.session_id, event.datagram.data);
                 }
                 if (!self.wantsPoll(wtc)) return;
@@ -5020,7 +5051,7 @@ pub fn Client(comptime Handler: type) type {
                 self.handler.onPollComplete(&session);
             }
 
-            // Raw QUIC has no session id to report, so 0 stands in.
+            // Those that came before the handshake was done.
             if (@hasDecl(Handler, "onDatagram")) {
                 while (conn.peekDatagram()) |dg| {
                     self.handler.onDatagram(&session, 0, dg);
@@ -6666,12 +6697,17 @@ const WtEchoClient = struct {
     session_id: ?u64 = null,
     mine: u32 = 0,
     others: u32 = 0,
+    /// Echoes to send back to the server.
+    returns: u32 = 0,
 
     pub fn onSessionReady(self: *@This(), _: *ClientSession, session_id: u64) void {
         self.session_id = session_id;
     }
-    pub fn onDatagram(self: *@This(), _: *ClientSession, _: u64, data: []const u8) void {
+    pub fn onDatagram(self: *@This(), session: *ClientSession, session_id: u64, data: []const u8) void {
         if (data.len == 1 and data[0] == self.tag) self.mine += 1 else self.others += 1;
+        if (self.returns == 0) return;
+        self.returns -= 1;
+        session.sendDatagram(session_id, data) catch {};
     }
     pub fn onStreamData(_: *@This(), _: *ClientSession, _: u64, _: []const u8, _: bool) void {}
 };
@@ -6744,6 +6780,10 @@ const OnOneSocket = struct {
         for (self.handlers[3 - self.live ..]) |*h| if (h.mine == 0) return false;
         return true;
     }
+    fn rallied(self: *OnOneSocket) bool {
+        for (&self.handlers) |*h| if (h.mine < 6) return false;
+        return true;
+    }
     fn firstStopped(self: *OnOneSocket) bool {
         return self.clients[0].isStopped();
     }
@@ -6778,6 +6818,16 @@ test "e2e: clients on one ClientSocket hear their own answers, and one leaving l
     for (o.handlers[1..]) |*h| h.mine = 0;
     try o.sendEach();
     try o.runUntil(OnOneSocket.answered, 3000);
+    for (&o.handlers) |*h| try testing.expectEqual(@as(u32, 0), h.others);
+}
+
+test "e2e: what a client on a ClientSocket sends from onDatagram leaves" {
+    var o: OnOneSocket = undefined;
+    try o.init(29573);
+    defer o.deinit();
+    for (&o.handlers) |*h| h.returns = 5;
+    try o.sendEach();
+    try o.runUntil(OnOneSocket.rallied, 3000);
     for (&o.handlers) |*h| try testing.expectEqual(@as(u32, 0), h.others);
 }
 
@@ -9023,7 +9073,6 @@ test "e2e: raw-QUIC datagrams and stream data reach a handler with nothing else 
     try runFor(&e2e.loop, 100);
     var cs = e2e.client.clientSession();
 
-    // No zero-copy callback here: the datagram waits in the queue for a poll.
     try cs.sendDatagram(0, "d");
     try runUntilCount(&e2e.loop, &h.datagrams, 1, 3000);
 
@@ -9154,6 +9203,214 @@ test "e2e: a raw-QUIC client frees the uni streams its server resets" {
     };
     try runUntil(&e2e.loop, conn, Opened.three, 3000);
     try runUntil(&e2e.loop, conn, Opened.none, 1000);
+}
+
+const QuicDatagramsSeen = struct {
+    pub const protocol: Protocol = .quic;
+    connected: bool = false,
+    datagrams: u32 = 0,
+
+    pub fn onConnected(self: *@This(), _: *ClientSession) void {
+        self.connected = true;
+    }
+    pub fn onDatagram(self: *@This(), _: *ClientSession, _: u64, _: []const u8) void {
+        self.datagrams += 1;
+    }
+
+    fn ready(self: *@This()) bool {
+        return self.connected;
+    }
+};
+
+/// More datagrams than a receive queue holds, and small enough to share a packet.
+const datagram_burst = 100;
+
+fn sendDatagramBurst(session: anytype, conn: *connection.Connection, session_id: u64) !void {
+    conn.setOutgoingDatagramHighWaterMark(datagram_burst);
+    for (0..datagram_burst) |_| try session.sendDatagram(session_id, "tick");
+}
+
+test "e2e: a raw-QUIC handler gets every datagram of a burst, on either end" {
+    var client_handler = QuicDatagramsSeen{};
+    var h = QuicKeeper{};
+    var e2e: E2e(QuicKeeper, QuicDatagramsSeen) = undefined;
+    try e2e.init(29697, &h, &client_handler);
+    defer e2e.deinit();
+    try runUntil(&e2e.loop, &client_handler, QuicDatagramsSeen.ready, 10_000);
+
+    // What comes before the server's handshake is done waits in the queue.
+    var cs = e2e.client.clientSession();
+    try cs.sendDatagram(0, "first");
+    try runUntilCount(&e2e.loop, &h.datagrams, 1, 3000);
+
+    try sendDatagramBurst(&cs, cs.conn, 0);
+    try runFor(&e2e.loop, 200);
+    try testing.expectEqual(@as(u32, 1 + datagram_burst), h.datagrams);
+
+    try sendDatagramBurst(&h.session.?, h.session.?.entry.conn, 0);
+    try runFor(&e2e.loop, 200);
+    try testing.expectEqual(@as(u32, datagram_burst), client_handler.datagrams);
+}
+
+/// Stops its client from the first datagram it gets.
+fn StopOnDatagram(comptime proto: Protocol) type {
+    return struct {
+        pub const protocol = proto;
+        // Untyped: a handler can't name the Client made for it.
+        client: *anyopaque = undefined,
+        stopClient: *const fn (*anyopaque) void = undefined,
+        ready: bool = false,
+        datagrams: u32 = 0,
+
+        pub fn onConnected(self: *@This(), _: *ClientSession) void {
+            if (proto == .quic) self.ready = true;
+        }
+        pub fn onSessionReady(self: *@This(), _: *ClientSession, _: u64) void {
+            self.ready = true;
+        }
+        pub fn onDatagram(self: *@This(), _: *ClientSession, _: u64, _: []const u8) void {
+            self.datagrams += 1;
+            if (self.datagrams == 1) self.stopClient(self.client);
+        }
+
+        fn isReady(self: *@This()) bool {
+            return self.ready;
+        }
+    };
+}
+
+test "e2e: a client can stop from onDatagram, with more behind it in the packet" {
+    inline for (.{ QuicKeeper, WtKeeper }, .{ 29701, 29702 }) |ServerHandler, port| {
+        const Stopper = StopOnDatagram(ServerHandler.protocol);
+        var client_handler = Stopper{};
+        var h = ServerHandler{};
+        var e2e: E2e(ServerHandler, Stopper) = undefined;
+        try e2e.init(port, &h, &client_handler);
+        defer e2e.deinit();
+        client_handler.client = &e2e.client;
+        client_handler.stopClient = struct {
+            fn stop(c: *anyopaque) void {
+                @as(*Client(Stopper), @ptrCast(@alignCast(c))).stop();
+            }
+        }.stop;
+        try runUntil(&e2e.loop, &client_handler, Stopper.isReady, 10_000);
+
+        if (ServerHandler == QuicKeeper) {
+            var cs = e2e.client.clientSession();
+            try cs.sendDatagram(0, "first");
+            try runUntilCount(&e2e.loop, &h.datagrams, 1, 3000);
+        }
+        try sendDatagramBurst(&h.session.?, h.session.?.entry.conn, 0);
+        try runUntil(&e2e.loop, &e2e.client, Client(Stopper).isStopped, 5000);
+        try testing.expect(client_handler.datagrams > 0);
+    }
+}
+
+/// Accepts a session and keeps it, for a test to drive from outside a callback.
+const WtKeeper = struct {
+    pub const protocol: Protocol = .webtransport;
+    session: ?Session = null,
+
+    pub fn onConnectRequest(self: *@This(), session: *Session, session_id: u64, _: []const u8) void {
+        session.acceptSession(session_id) catch unreachable;
+        self.session = session.*;
+    }
+    pub fn onConnectionClosed(self: *@This(), _: *Session) void {
+        self.session = null;
+    }
+};
+
+const WtDatagramsSeen = struct {
+    pub const protocol: Protocol = .webtransport;
+    session_id: ?u64 = null,
+    datagrams: u32 = 0,
+
+    pub fn onSessionReady(self: *@This(), _: *ClientSession, session_id: u64) void {
+        self.session_id = session_id;
+    }
+    pub fn onDatagram(self: *@This(), _: *ClientSession, session_id: u64, data: []const u8) void {
+        if (session_id == self.session_id and std.mem.eql(u8, data, "tick")) self.datagrams += 1;
+    }
+
+    fn ready(self: *@This()) bool {
+        return self.session_id != null;
+    }
+};
+
+test "e2e: a WebTransport client gets every datagram of a burst" {
+    var client_handler = WtDatagramsSeen{};
+    var h = WtKeeper{};
+    var e2e: E2e(WtKeeper, WtDatagramsSeen) = undefined;
+    try e2e.init(29698, &h, &client_handler);
+    defer e2e.deinit();
+    try runUntil(&e2e.loop, &client_handler, WtDatagramsSeen.ready, 10_000);
+
+    try sendDatagramBurst(&h.session.?, h.session.?.entry.conn, client_handler.session_id.?);
+    try runFor(&e2e.loop, 200);
+    try testing.expectEqual(@as(u32, datagram_burst), client_handler.datagrams);
+}
+
+/// Greets each session as it accepts it.
+const WtGreeter = struct {
+    pub const protocol: Protocol = .webtransport;
+
+    pub fn onConnectRequest(_: *@This(), session: *Session, session_id: u64, _: []const u8) void {
+        session.acceptSession(session_id) catch unreachable;
+        for (0..3) |_| session.sendDatagram(session_id, "tick") catch unreachable;
+    }
+};
+
+test "e2e: datagrams that come with the response opening their session are delivered, all of them" {
+    var client_handler = WtDatagramsSeen{};
+    var h = WtGreeter{};
+    var e2e: E2e(WtGreeter, WtDatagramsSeen) = undefined;
+    try e2e.init(29704, &h, &client_handler);
+    defer e2e.deinit();
+    try runUntil(&e2e.loop, &client_handler, WtDatagramsSeen.ready, 10_000);
+    try runFor(&e2e.loop, 200);
+    try testing.expectEqual(@as(u32, 3), client_handler.datagrams);
+}
+
+/// Leaves a CONNECT unanswered, for the test to accept.
+const WtDecider = struct {
+    pub const protocol: Protocol = .webtransport;
+    session: ?Session = null,
+    session_id: u64 = 0,
+    datagrams: u32 = 0,
+
+    pub fn onConnectRequest(self: *@This(), session: *Session, session_id: u64, _: []const u8) void {
+        self.session = session.*;
+        self.session_id = session_id;
+    }
+    pub fn onDatagram(self: *@This(), _: *Session, _: u64, _: []const u8) void {
+        self.datagrams += 1;
+    }
+
+    fn asked(self: *@This()) bool {
+        return self.session != null;
+    }
+};
+
+test "e2e: datagrams a client sends ahead of the response wait for the server to accept" {
+    var client_handler = WtDatagramsSeen{};
+    var h = WtDecider{};
+    var e2e: E2e(WtDecider, WtDatagramsSeen) = undefined;
+    try e2e.init(29705, &h, &client_handler);
+    defer e2e.deinit();
+    try runUntil(&e2e.loop, &h, WtDecider.asked, 10_000);
+
+    var cs = e2e.client.clientSession();
+    for (0..3) |_| try cs.sendDatagram(h.session_id, "early");
+    try runFor(&e2e.loop, 200);
+    try testing.expectEqual(@as(u32, 0), h.datagrams);
+    // Nor does one that waits bring passes of its own.
+    const polls = e2e.server.polls;
+    try runFor(&e2e.loop, 200);
+    try testing.expect(e2e.server.polls - polls < 10);
+
+    try h.session.?.acceptSession(h.session_id);
+    try runFor(&e2e.loop, 200);
+    try testing.expectEqual(@as(u32, 3), h.datagrams);
 }
 
 /// `runUntil` over two loops at once.
