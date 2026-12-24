@@ -885,6 +885,12 @@ pub const Session = struct {
         }
     }
 
+    /// STOP_SENDING on a native QUIC stream's receiving half.
+    pub fn stopSendingQuicStream(self: *Session, stream_id: u64, error_code: u64) void {
+        defer self.entry.wake();
+        if (self.entry.conn.streams.getRecvStream(stream_id)) |rs| rs.stopSending(error_code);
+    }
+
     /// A QUIC DATAGRAM with no WebTransport session prefix.
     pub fn sendQuicDatagram(self: *Session, data: []const u8) !void {
         defer self.entry.wake();
@@ -3793,7 +3799,9 @@ pub const ClientSession = struct {
     /// Raised for what a poll has to act on, on whichever pass comes next.
     needs_poll: ?*bool = null,
 
-    fn wake(self: *ClientSession) void {
+    /// Tell the loop there is data to send, for what was queued on `conn`
+    /// itself: the methods here do it for theirs.
+    pub fn wake(self: *ClientSession) void {
         if (self.wake_fn) |f| f(self.wake_ctx orelse return);
     }
 
@@ -5042,7 +5050,17 @@ pub fn Client(comptime Handler: type) type {
                     self.finished_streams.put(self.allocator, stream_id, {}) catch {};
                     self.dispatchStreamData(&session, stream_id, &[_]u8{}, true);
                 }
-                if (rs.finished and !stream_mod.isBidi(stream_id)) conn.streams.releaseRecvStream(stream_id);
+                // Raw QUIC has no session: 0 stands in, as for datagrams.
+                if (rs.reset_err) |code| if (!self.finished_streams.contains(stream_id)) {
+                    self.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    if (@hasDecl(Handler, "onStreamReset")) self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
+                };
+                // A peer's uni stream has no send side left to wait on.
+                if ((rs.finished or rs.reset_err != null) and !stream_mod.isBidi(stream_id)) conn.streams.releaseRecvStream(stream_id);
+                if (conn.streams.getStream(stream_id)) |st| if (st.send.peer_stop_sending) |code| if (!st.send.stop_sending_reported) {
+                    st.send.stop_sending_reported = true;
+                    if (@hasDecl(Handler, "onStopSending")) self.handler.onStopSending(&session, 0, stream_id, @truncate(code));
+                };
             }
         }
 
@@ -9036,6 +9054,106 @@ test "e2e: a raw-QUIC peer's STOP_SENDING reaches the handler, once" {
     try testing.expectEqual(@as(u32, 9), h.stop_code);
     try runFor(&e2e.loop, 100);
     try testing.expectEqual(@as(u32, 1), h.stops);
+}
+
+/// Keeps its one session, for a test to drive from outside a callback.
+const QuicKeeper = struct {
+    pub const protocol: Protocol = .quic;
+    session: ?Session = null,
+    data: usize = 0,
+    datagrams: u32 = 0,
+
+    pub fn onDatagram(self: *@This(), session: *Session, _: u64, _: []const u8) void {
+        self.session = session.*;
+        self.datagrams += 1;
+    }
+    pub fn onStreamData(self: *@This(), session: *Session, _: u64, data: []const u8, _: bool) void {
+        self.session = session.*;
+        self.data += data.len;
+    }
+    pub fn onConnectionClosed(self: *@This(), _: *Session) void {
+        self.session = null;
+    }
+};
+
+const QuicAbortSeen = struct {
+    pub const protocol: Protocol = .quic;
+    connected: bool = false,
+    resets: u32 = 0,
+    reset_code: u32 = 0,
+    stops: u32 = 0,
+    stop_code: u32 = 0,
+
+    pub fn onConnected(self: *@This(), _: *ClientSession) void {
+        self.connected = true;
+    }
+    pub fn onStreamData(_: *@This(), _: *ClientSession, _: u64, _: []const u8, _: bool) void {}
+    pub fn onStreamReset(self: *@This(), _: *ClientSession, _: u64, _: u64, code: u32) void {
+        self.resets += 1;
+        self.reset_code = code;
+    }
+    pub fn onStopSending(self: *@This(), _: *ClientSession, _: u64, _: u64, code: u32) void {
+        self.stops += 1;
+        self.stop_code = code;
+    }
+
+    fn ready(self: *@This()) bool {
+        return self.connected;
+    }
+};
+
+test "e2e: a raw-QUIC server's reset and STOP_SENDING reach the client's handler, once" {
+    var client_handler = QuicAbortSeen{};
+    var h = QuicKeeper{};
+    var e2e: E2e(QuicKeeper, QuicAbortSeen) = undefined;
+    try e2e.init(29699, &h, &client_handler);
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &client_handler, QuicAbortSeen.ready, 10_000);
+    var cs = e2e.client.clientSession();
+    const id = try cs.openStream();
+    try cs.writeStream(id, "req");
+    try runUntilCount(&e2e.loop, &h.data, 3, 3000);
+
+    h.session.?.stopSendingQuicStream(id, 9);
+    try runUntilCount(&e2e.loop, &client_handler.stops, 1, 3000);
+    try testing.expectEqual(@as(u32, 9), client_handler.stop_code);
+    h.session.?.resetQuicStream(id, 7);
+    try runUntilCount(&e2e.loop, &client_handler.resets, 1, 3000);
+    try testing.expectEqual(@as(u32, 7), client_handler.reset_code);
+
+    try runFor(&e2e.loop, 100);
+    try testing.expectEqual(@as(u32, 1), client_handler.stops);
+    try testing.expectEqual(@as(u32, 1), client_handler.resets);
+}
+
+test "e2e: a raw-QUIC client frees the uni streams its server resets" {
+    var client_handler = QuicAbortSeen{};
+    var h = QuicKeeper{};
+    var e2e: E2e(QuicKeeper, QuicAbortSeen) = undefined;
+    try e2e.init(29700, &h, &client_handler);
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &client_handler, QuicAbortSeen.ready, 10_000);
+    var cs = e2e.client.clientSession();
+    try cs.writeStream(try cs.openStream(), "req");
+    try runUntilCount(&e2e.loop, &h.data, 3, 3000);
+
+    const conn = e2e.client.conn;
+    for (0..3) |_| {
+        const id = try h.session.?.openQuicUniStream();
+        h.session.?.resetQuicStream(id, 5);
+    }
+    const Opened = struct {
+        fn three(c: *connection.Connection) bool {
+            return c.streams.next_peer_uni_to_open >= 3 + 4 * 3;
+        }
+        fn none(c: *connection.Connection) bool {
+            return c.streams.recv_streams.count() == 0;
+        }
+    };
+    try runUntil(&e2e.loop, conn, Opened.three, 3000);
+    try runUntil(&e2e.loop, conn, Opened.none, 1000);
 }
 
 /// `runUntil` over two loops at once.

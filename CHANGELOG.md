@@ -93,6 +93,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `event_loop.ClientSocket`: one UDP socket for many clients of one server,
   as a proxy has towards its backend (`ClientConfig.socket`). routez relays
   256 WebTransport clients with 16% less CPU on one, and half the memory.
+- `stopSendingQuicStream` on `Session` and `ClientSession`, for native QUIC,
+  and `ClientSession.wake`, to send what was queued on `conn` itself.
 
 ### Changed
 
@@ -268,6 +270,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - NAMESPACE_DONE reaches subscribers even when another publisher holds a
   shorter prefix of the namespace, and the relay's group cache no longer mixes
   two groups that arrive at once.
+- A native-QUIC client hears `onStreamReset`, and `onStopSending` for a bidi
+  stream, as a server does. It frees the uni streams its server resets, which
+  it kept until the connection ended.
 - A server or client can be freed from the callback that finds `isStopped()`
   true. On macOS a poll of its own could still be queued, and ran on the freed
   memory.
