@@ -784,10 +784,7 @@ pub const Session = struct {
     }
 
     pub fn isDatagramSendQueueFull(self: *const Session) bool {
-        if (self.entry.wt_conn) |wtc| {
-            return wtc.isDatagramSendQueueFull();
-        }
-        return true;
+        return self.entry.conn.isDatagramSendQueueFull();
     }
 
     /// Bytes `session_id` can still write before the peer's credit is spent;
@@ -829,11 +826,13 @@ pub const Session = struct {
         return wtc.getSession(stream_id) == null;
     }
 
+    /// The largest payload `sendDatagram` takes now, null if the peer takes
+    /// none; see `Connection.maxDatagramPayloadSize`.
     pub fn maxDatagramPayloadSize(self: *const Session, session_id: u64) ?usize {
         if (self.entry.wt_conn) |wtc| {
             return wtc.maxDatagramPayloadSize(session_id);
         }
-        return null;
+        return self.entry.conn.maxDatagramPayloadSize();
     }
 
     // --- Raw QUIC methods ---
@@ -4062,17 +4061,14 @@ pub const ClientSession = struct {
     }
 
     pub fn isDatagramSendQueueFull(self: *const ClientSession) bool {
-        if (self.wt_conn) |wtc| {
-            return wtc.isDatagramSendQueueFull();
-        }
-        return true;
+        return self.conn.isDatagramSendQueueFull();
     }
 
     pub fn maxDatagramPayloadSize(self: *const ClientSession, session_id: u64) ?usize {
         if (self.wt_conn) |wtc| {
             return wtc.maxDatagramPayloadSize(session_id);
         }
-        return null;
+        return self.conn.maxDatagramPayloadSize();
     }
 
     pub fn setIncomingDatagramMaxAge(self: *ClientSession, max_age_ms: ?u64) void {
@@ -9250,6 +9246,29 @@ test "e2e: a raw-QUIC handler gets every datagram of a burst, on either end" {
     try sendDatagramBurst(&h.session.?, h.session.?.entry.conn, 0);
     try runFor(&e2e.loop, 200);
     try testing.expectEqual(@as(u32, datagram_burst), client_handler.datagrams);
+}
+
+test "e2e: maxDatagramPayloadSize on raw QUIC is what sendDatagram takes, on either end" {
+    var client_handler = QuicDatagramsSeen{};
+    var h = QuicKeeper{};
+    var e2e: E2e(QuicKeeper, QuicDatagramsSeen) = undefined;
+    try e2e.init(29703, &h, &client_handler);
+    defer e2e.deinit();
+    try runUntil(&e2e.loop, &client_handler, QuicDatagramsSeen.ready, 10_000);
+
+    var cs = e2e.client.clientSession();
+    const buf: [1500]u8 = @splat('d');
+    const up = cs.maxDatagramPayloadSize(0) orelse return error.TakesNone;
+    try testing.expectError(error.DatagramTooLarge, cs.sendDatagram(0, buf[0 .. up + 1]));
+    try testing.expect(!cs.isDatagramSendQueueFull());
+    try cs.sendDatagram(0, buf[0..up]);
+    try runUntilCount(&e2e.loop, &h.datagrams, 1, 3000);
+
+    const down = h.session.?.maxDatagramPayloadSize(0) orelse return error.TakesNone;
+    try testing.expectError(error.DatagramTooLarge, h.session.?.sendDatagram(0, buf[0 .. down + 1]));
+    try testing.expect(!h.session.?.isDatagramSendQueueFull());
+    try h.session.?.sendDatagram(0, buf[0..down]);
+    try runUntilCount(&e2e.loop, &client_handler.datagrams, 1, 3000);
 }
 
 /// Stops its client from the first datagram it gets.

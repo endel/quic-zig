@@ -290,6 +290,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   go along with it, as native QUIC's do.
 - `Connection.recvDatagram` drops a datagram longer than its buffer and goes
   on to the next. It never got past one.
+- On native QUIC, `maxDatagramPayloadSize` and `isDatagramSendQueueFull` answer
+  for the connection. They always said no datagram would fit.
 - A native-QUIC client hears `onStreamReset`, and `onStopSending` for a bidi
   stream, as a server does. It frees the uni streams its server resets, which
   it kept until the connection ended.
