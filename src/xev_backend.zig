@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const sys = @import("sys.zig");
 const xev_mod = @import("xev");
 
 // Default backend: epoll on Linux, kqueue on macOS.
@@ -19,22 +20,44 @@ pub fn forgetPollResult(c: *xev.Completion) void {
 }
 
 /// Queue the removal of `target` from `loop`, unless it is already off it.
+/// Once both it and `c` read dead, no callback of either is to come.
 pub fn cancelCompletion(loop: *xev.Loop, target: *xev.Completion, c: *xev.Completion) void {
     _ = cancelCompletionThen(loop, target, c, null, xev.noopCallback);
 }
 
-/// `cancelCompletion`, calling `callback` once the cancel is done. Whether
-/// one was queued.
+/// `cancelCompletion`, calling `callback` once `target` is off the loop:
+/// what it frees may include `target` and `c`. Whether one was queued.
 ///
-/// A cancelled completion isn't always called back: one added this tick is
-/// dropped before it reaches the kernel.
-/// Whatever tracks `target` with a flag its callback clears must look at
-/// `target.state()` from `callback` as well.
-pub fn cancelCompletionThen(loop: *xev.Loop, target: *xev.Completion, c: *xev.Completion, userdata: ?*anyopaque, callback: xev.Callback) bool {
+/// `target`'s own callback comes first, but not always at all: one added
+/// this tick can be dropped before it reaches the kernel. Whatever tracks
+/// `target` with a flag that callback clears must look at `target.state()`
+/// from `callback` as well.
+///
+/// On Windows the kernel ends an I/O operation in its own time: `target` may
+/// still be active in `callback`, with its own to come.
+pub fn cancelCompletionThen(loop: *xev.Loop, target: *xev.Completion, c: *xev.Completion, userdata: ?*anyopaque, comptime callback: xev.Callback) bool {
     if (target.state() == .dead) return false;
-    c.* = .{ .op = .{ .cancel = .{ .c = target } }, .userdata = userdata, .callback = callback };
+    // epoll calls `target` back from within the cancel, before its callback.
+    const on_cancel = if (xev.backend == .epoll) callback else NextTurn(callback).onCancel;
+    c.* = .{ .op = .{ .cancel = .{ .c = target } }, .userdata = userdata, .callback = on_cancel };
     loop.add(c);
     return true;
+}
+
+/// The other backends queue a cancelled completion's callback behind the
+/// cancel's, and call it dead meanwhile. By the loop's next turn it has run.
+fn NextTurn(comptime callback: xev.Callback) type {
+    return struct {
+        fn onCancel(ud: ?*anyopaque, loop: *xev.Loop, c: *xev.Completion, r: xev.Result) xev.CallbackAction {
+            r.cancel catch return callback(ud, loop, c, r);
+            loop.timer(c, 0, ud, onTurn);
+            return .disarm;
+        }
+
+        fn onTurn(ud: ?*anyopaque, loop: *xev.Loop, c: *xev.Completion, _: xev.Result) xev.CallbackAction {
+            return callback(ud, loop, c, .{ .cancel = {} });
+        }
+    };
 }
 
 /// A handler's optional `onLoopTurn(self)`: called on its loop's thread
@@ -149,10 +172,11 @@ pub const PortWatch = struct {
 };
 
 /// Whether the loop holds work for its next tick that `pollFd` won't
-/// announce: completions added but not yet given to the kernel, and on
-/// kqueue, results waiting for their callbacks.
+/// announce: completions added but not yet given to the kernel, cancels
+/// among them, and on kqueue, results waiting for their callbacks.
 pub fn hasQueued(loop: *const xev.Loop) bool {
     if (!loop.submissions.empty()) return true;
+    if (comptime @hasField(xev.Loop, "cancellations")) if (!loop.cancellations.empty()) return true;
     return if (comptime @hasField(xev.Loop, "completions")) !loop.completions.empty() else false;
 }
 
@@ -205,6 +229,101 @@ test "a timer is queued until the loop ticks, then nextTimerMs counts down to it
     try loop.run(.until_done);
     try testing.expect(fired);
     try testing.expect(nextTimerMs(&loop) == null);
+}
+
+/// A watch to cancel, and what the cancel's callback found of it.
+const CancelProbe = struct {
+    target: xev.Completion = .{},
+    cancel_c: xev.Completion = .{},
+    /// The target's own callbacks so far.
+    calls: u32 = 0,
+    /// `calls`, and whether the target read dead, at the cancel's callback.
+    calls_then: ?u32 = null,
+    dead_then: bool = false,
+
+    fn poll(self: *CancelProbe, loop: *xev.Loop, fd: std.posix.socket_t) void {
+        xev.File.initFd(fd).poll(loop, &self.target, .read, CancelProbe, self, onPoll);
+    }
+
+    fn onPoll(self: ?*CancelProbe, _: *xev.Loop, _: *xev.Completion, _: xev.File, _: xev.PollError!xev.PollEvent) xev.CallbackAction {
+        self.?.calls += 1;
+        return .disarm;
+    }
+
+    fn onTimer(ud: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result) xev.CallbackAction {
+        const self: *CancelProbe = @ptrCast(@alignCast(ud.?));
+        self.calls += 1;
+        return .disarm;
+    }
+
+    fn onCancelled(ud: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result) xev.CallbackAction {
+        const self: *CancelProbe = @ptrCast(@alignCast(ud.?));
+        self.calls_then = self.calls;
+        self.dead_then = self.target.state() == .dead;
+        return .disarm;
+    }
+};
+
+test "cancelCompletionThen calls back once its target is off the loop" {
+    const fd = try sys.udpSocket(std.posix.AF.INET, .{});
+    defer sys.close(fd);
+    for ([_]bool{ true, false }) |is_timer| for ([_]bool{ true, false }) |ticked| {
+        var loop = try xev.Loop.init(.{});
+        defer loop.deinit();
+        var p: CancelProbe = .{};
+        if (is_timer) loop.timer(&p.target, 60_000, &p, CancelProbe.onTimer) else p.poll(&loop, fd);
+        if (ticked) try loop.run(.no_wait);
+        try testing.expect(cancelCompletionThen(&loop, &p.target, &p.cancel_c, &p, CancelProbe.onCancelled));
+        try loop.run(.until_done);
+
+        // Windows ends an I/O operation in its own time: it may still be active then.
+        if (is_timer or xev.backend != .iocp) try testing.expect(p.dead_then);
+        if (p.dead_then) try testing.expectEqual(p.calls, p.calls_then.?);
+    };
+}
+
+test "a cancelled watch and its cancel read dead only once no callback is to come" {
+    // `isStopped` goes by that, and a caller may ask from any callback of its own.
+    const Asker = struct {
+        c: xev.Completion = .{},
+        cancel_c: xev.Completion = .{},
+        of: *CancelProbe,
+        calls_then: ?u32 = null,
+
+        fn onTimer(ud: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result) xev.CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            if (self.of.target.state() == .dead and self.of.cancel_c.state() == .dead) self.calls_then = self.of.calls;
+            return .disarm;
+        }
+    };
+    const fd = try sys.udpSocket(std.posix.AF.INET, .{});
+    defer sys.close(fd);
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var p: CancelProbe = .{};
+    p.poll(&loop, fd);
+    var asker: Asker = .{ .of = &p };
+    loop.timer(&asker.c, 60_000, &asker, Asker.onTimer);
+    try loop.run(.no_wait);
+
+    cancelCompletion(&loop, &p.target, &p.cancel_c);
+    cancelCompletion(&loop, &asker.c, &asker.cancel_c);
+    try loop.run(.until_done);
+    if (asker.calls_then) |n| try testing.expectEqual(p.calls, n);
+}
+
+test "a cancel is queued work until the loop ticks" {
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var p: CancelProbe = .{};
+    loop.timer(&p.target, 60_000, &p, CancelProbe.onTimer);
+    try loop.run(.no_wait);
+    try testing.expect(!hasQueued(&loop));
+
+    cancelCompletion(&loop, &p.target, &p.cancel_c);
+    try testing.expect(hasQueued(&loop));
+    try loop.run(.until_done);
+    try testing.expect(!hasQueued(&loop));
 }
 
 test "PortWatch wakes for packets and leaves them in the order they came" {

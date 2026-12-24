@@ -8423,6 +8423,45 @@ test "e2e: stop() from an onPass a datagram brought takes the server off a share
     try testing.expect(sh.stopped_in_pass);
 }
 
+test "e2e: a server can be freed from the callback that finds it stopped" {
+    const S = Server(QuicCounter);
+    const App = struct {
+        server: ?*S,
+        timer_c: xev.Completion = .{},
+        cancel_c: xev.Completion = .{},
+
+        fn tryFree(ud: ?*anyopaque, l: *xev.Loop, c: *xev.Completion, _: xev.Result) xev.CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            const s = self.server.?;
+            if (!s.isStopped()) {
+                l.timer(c, 0, ud, tryFree);
+                return .disarm;
+            }
+            s.deinit();
+            testing.allocator.destroy(s);
+            self.server = null;
+            return .disarm;
+        }
+        fn freed(self: *@This()) bool {
+            return self.server == null;
+        }
+    };
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var h = QuicCounter{};
+    var app: App = .{ .server = try testing.allocator.create(S) };
+    app.server.?.* = try S.init(testing.allocator, &h, .{ .port = 0, .tls_config = makeTestTlsConfig(), .loop = &loop });
+    app.server.?.start();
+    loop.timer(&app.timer_c, 60_000, null, xev.noopCallback);
+    try loop.run(.no_wait);
+
+    // The application's own timer leaves the loop in the same turn.
+    app.server.?.stop();
+    try testing.expect(xev_backend.cancelCompletionThen(&loop, &app.timer_c, &app.cancel_c, &app, App.tryFree));
+    try runUntil(&loop, &app, App.freed, 5000);
+    try runFor(&loop, 10);
+}
+
 test "e2e: stop() from onPass exits a server's own loop, with a connection open or none" {
     for ([_]bool{ false, true }, [_]u16{ 29537, 29538 }) |with_conn, port| {
         var sh = ShutdownOnPass{};

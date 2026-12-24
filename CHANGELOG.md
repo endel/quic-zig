@@ -268,6 +268,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - NAMESPACE_DONE reaches subscribers even when another publisher holds a
   shorter prefix of the namespace, and the relay's group cache no longer mixes
   two groups that arrive at once.
+- A server or client can be freed from the callback that finds `isStopped()`
+  true. On macOS a poll of its own could still be queued, and ran on the freed
+  memory.
 
 ## 0.6.0
 
