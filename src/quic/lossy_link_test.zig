@@ -417,6 +417,56 @@ const Pair = struct {
     }
 };
 
+test "datagrams: one as large as the path's packets arrives, each way" {
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    const config: connection.ConnectionConfig = .{ .max_datagram_frame_size = 65536 };
+    var p: Pair = undefined;
+    try p.initWith(config, config);
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    // Each end's MTU probes, and the ACKs held for them.
+    for (0..10) |_| {
+        sys.test_clock.? += 250 * std.time.ns_per_ms;
+        while (p.exchange()) {}
+    }
+
+    var payload: [MAX_DGRAM]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 31);
+    for ([_][2]*connection.Connection{ .{ p.client, sconn }, .{ sconn, p.client } }) |ends| {
+        const from, const to = ends;
+        const max = from.maxDatagramPayloadSize().?;
+        try testing.expect(max > 1350);
+        try testing.expectError(error.DatagramTooLarge, from.sendDatagram(payload[0 .. max + 1]));
+        try from.sendDatagram(payload[0..max]);
+        while (p.exchange()) {}
+        var buf: [MAX_DGRAM]u8 = undefined;
+        const n = to.recvDatagram(&buf) orelse return error.Dropped;
+        try testing.expectEqualSlices(u8, payload[0..max], buf[0..n]);
+    }
+}
+
+test "datagrams: an end that takes them hears from one that doesn't" {
+    // RFC 9221 §3: each end's parameter is about what it receives.
+    const takes: connection.ConnectionConfig = .{ .max_datagram_frame_size = 65536 };
+    for ([_]bool{ true, false }) |server_takes| {
+        var p: Pair = undefined;
+        try p.initWith(if (server_takes) takes else .{}, if (server_takes) .{} else takes);
+        defer p.deinit();
+        const sconn = p.mgr.entries.items[0].conn;
+        const taker = if (server_takes) sconn else p.client;
+        const other = if (server_takes) p.client else sconn;
+
+        try testing.expectError(error.DatagramsNotEnabled, taker.sendDatagram("x"));
+        try other.sendDatagram("one way");
+        while (p.exchange()) {}
+        var buf: [16]u8 = undefined;
+        const n = taker.recvDatagram(&buf) orelse return error.Dropped;
+        try testing.expectEqualStrings("one way", buf[0..n]);
+        try testing.expect(!taker.isDraining() and !other.isDraining());
+    }
+}
+
 test "ACK-only packets: a peer that never acknowledges them costs the server nothing" {
     // Every packet sent was recorded for loss detection, which only reaches
     // the largest packet acknowledged: a peer sending PINGs and never

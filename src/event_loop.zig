@@ -6369,7 +6369,7 @@ test "e2e: a datagram of maxDatagramPayloadSize arrives, and one byte more is re
     var cs = e2e.client.clientSession();
     const sid = client_handler.session_id.?;
     const max = cs.maxDatagramPayloadSize(sid).?;
-    var buf: [connection.DatagramQueue.MAX_DATAGRAM_SIZE]u8 = @splat('d');
+    var buf: [1500]u8 = @splat('d');
     try testing.expectError(error.DatagramTooLarge, cs.sendDatagram(sid, buf[0 .. max + 1]));
     try cs.sendDatagram(sid, buf[0..max]);
     try cs.sendDatagram(sid, "and one behind it");

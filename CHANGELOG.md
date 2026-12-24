@@ -179,6 +179,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   when built for one (`-Dcpu`): a TLS record takes 35% less time to open or
   seal with AVX-512, 24% with AVX2. HTTPS uploads take 9 to 16% less CPU on
   Windows, HTTP/3 ones 7%.
+- Datagrams can be as large as the path's packets carry, and
+  `maxDatagramPayloadSize` says so: both stopped at 1200 bytes.
+  `DatagramQueue.MAX_DATAGRAM_SIZE` and `popSkipExpired` are gone.
 
 ### Fixed
 
@@ -270,6 +273,13 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - NAMESPACE_DONE reaches subscribers even when another publisher holds a
   shorter prefix of the namespace, and the relay's group cache no longer mixes
   two groups that arrive at once.
+- Datagrams over 1200 bytes are no longer dropped on arrival. We advertise
+  65536, so peers that size theirs from the path, as quic-go does, lost them
+  without a sign.
+- Datagrams arrive from a peer that takes none itself: a client that only
+  sends them had every one dropped.
+- `Connection.recvDatagram` drops a datagram longer than its buffer and goes
+  on to the next. It never got past one.
 - A native-QUIC client hears `onStreamReset`, and `onStopSending` for a bidi
   stream, as a server does. It frees the uni streams its server resets, which
   it kept until the connection ended.

@@ -137,6 +137,8 @@ retransmission, ACK validation), (b) flow-control enforcement, (c) resource boun
     PROTOCOL_VIOLATION, sizes sends from MTU (`connection.go:2142-2147,3033-3040`; v0.60.0 fixed
     post-PMTUD sizing, #5650). Fix: advertise what we accept, or size buffers from negotiation +
     MTU. Effort M.
+    **Fixed:** the queue takes any size, receipt is bounded by what we advertised, and sends by
+    the path's packet size.
 
 ## Tier 2 — Performance
 

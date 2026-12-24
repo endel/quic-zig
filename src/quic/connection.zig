@@ -366,7 +366,6 @@ pub const LocalCidPool = struct {
 /// holds only what a pass queues.
 pub const DatagramQueue = struct {
     pub const DEFAULT_MAX_ITEMS: usize = limits.datagram_queue_items;
-    pub const MAX_DATAGRAM_SIZE: usize = 1200;
     /// Each entry: u16 length, i64 push time, then the payload.
     const header_len = 10;
 
@@ -409,7 +408,7 @@ pub const DatagramQueue = struct {
         return std.mem.readInt(i64, self.bytes.items[self.head + 2 ..][0..8], .little);
     }
 
-    /// False when full, too large, or out of memory.
+    /// False when full, out of memory, or past what a UDP datagram can hold.
     pub fn push(self: *DatagramQueue, gpa: std.mem.Allocator, data: []const u8) bool {
         return self.pushParts(gpa, &.{data});
     }
@@ -418,7 +417,7 @@ pub const DatagramQueue = struct {
     pub fn pushParts(self: *DatagramQueue, gpa: std.mem.Allocator, parts: []const []const u8) bool {
         var len: usize = 0;
         for (parts) |p| len += p.len;
-        if (self.count >= self.effectiveCapacity() or len > MAX_DATAGRAM_SIZE) return false;
+        if (self.isFull() or len > std.math.maxInt(u16)) return false;
         const need = header_len + len;
         // Reuse the room pops left at the front before growing.
         if (self.head > 0 and self.bytes.items.len + need > self.bytes.capacity) {
@@ -474,13 +473,6 @@ pub const DatagramQueue = struct {
         @memcpy(out[0..data.len], data);
         self.consume();
         return data.len;
-    }
-
-    /// Pop the next non-expired datagram, dropping any expired entries.
-    /// Returns null if queue is empty or all remaining entries are expired.
-    pub fn popSkipExpired(self: *DatagramQueue, out: []u8, now: i64) ?usize {
-        self.dropExpired(now);
-        return self.pop(out);
     }
 
     fn dropExpired(self: *DatagramQueue, now: i64) void {
@@ -846,6 +838,9 @@ pub const Connection = struct {
     // QUIC DATAGRAM support (RFC 9221)
     datagram_recv_queue: DatagramQueue = .{},
     datagram_send_queue: DatagramQueue = .{},
+    /// The peer takes datagrams, so we may send them. What we take ourselves
+    /// is `local_params`' business: neither side's word covers the other's
+    /// direction (RFC 9221 §3).
     datagrams_enabled: bool = false,
 
     // Connection-level statistics counters
@@ -2625,30 +2620,10 @@ pub const Connection = struct {
                 self.pkt_num_spaces[1].crypto_seal = null;
             },
 
-            .datagram => |d| {
+            // Ours to take if we said so, whatever the peer said of itself.
+            inline .datagram, .datagram_with_length => |d| {
                 try self.checkDatagramAllowed(d.data.len);
-                if (self.datagrams_enabled) {
-                    if (self.datagram_recv_callback) |cb| {
-                        cb(d.data, self.datagram_recv_ctx);
-                    } else {
-                        if (!self.datagram_recv_queue.push(self.allocator, d.data)) {
-                            self.datagrams_dropped_incoming += 1;
-                        }
-                    }
-                }
-            },
-
-            .datagram_with_length => |d| {
-                try self.checkDatagramAllowed(d.data.len);
-                if (self.datagrams_enabled) {
-                    if (self.datagram_recv_callback) |cb| {
-                        cb(d.data, self.datagram_recv_ctx);
-                    } else {
-                        if (!self.datagram_recv_queue.push(self.allocator, d.data)) {
-                            self.datagrams_dropped_incoming += 1;
-                        }
-                    }
-                }
+                if (self.datagram_recv_callback) |cb| cb(d.data, self.datagram_recv_ctx) else self.keepDatagram(d.data);
             },
 
             .ack_frequency => |af| {
@@ -3075,14 +3050,8 @@ pub const Connection = struct {
         );
         self.conn_flow_ctrl.base.send_window = peer_tp.initial_max_data;
 
-        // Enable DATAGRAM support if both sides advertise max_datagram_frame_size
-        if (peer_tp.max_datagram_frame_size != null and self.local_params.max_datagram_frame_size != null) {
-            self.datagrams_enabled = true;
-            std.log.debug("DATAGRAM support enabled (peer max_dgram={d}, local max_dgram={d})", .{
-                peer_tp.max_datagram_frame_size.?,
-                self.local_params.max_datagram_frame_size.?,
-            });
-        }
+        // RFC 9221 §3: absent and 0 both mean the peer takes none.
+        self.datagrams_enabled = (peer_tp.max_datagram_frame_size orelse 0) > 0;
 
         // Negotiate idle timeout: use min of local and peer when both non-zero (RFC 9000 §10.1)
         if (peer_tp.max_idle_timeout > 0 and self.local_params.max_idle_timeout > 0) {
@@ -3108,10 +3077,11 @@ pub const Connection = struct {
             std.log.debug("stored peer stateless reset token from transport params", .{});
         }
 
-        std.log.debug("applied peer transport params: max_bidi={d}, max_uni={d}, max_data={d}", .{
+        std.log.debug("applied peer transport params: max_bidi={d}, max_uni={d}, max_data={d}, max_datagram={?d}", .{
             peer_tp.initial_max_streams_bidi,
             peer_tp.initial_max_streams_uni,
             peer_tp.initial_max_data,
+            peer_tp.max_datagram_frame_size,
         });
     }
 
@@ -4544,10 +4514,10 @@ pub const Connection = struct {
 
     /// The largest datagram `sendDatagram` takes now: what an otherwise empty
     /// 1-RTT packet holds at the current packet size and DCID, within the
-    /// peer's max_datagram_frame_size and `DatagramQueue.MAX_DATAGRAM_SIZE`.
-    /// Null if datagrams are not enabled. It can shrink, with the path MTU
-    /// or a longer CID: a datagram queued before then and too large after
-    /// is dropped unsent.
+    /// peer's max_datagram_frame_size. Null if the peer takes none. It grows
+    /// as path MTU discovery raises the packet size, and can shrink, with the
+    /// path MTU or a longer CID: a datagram queued before then and too large
+    /// after is dropped unsent.
     pub fn maxDatagramPayloadSize(self: *const Connection) ?usize {
         if (!self.datagrams_enabled) return null;
         const pp = self.peer_params orelse return null;
@@ -4557,7 +4527,7 @@ pub const Connection = struct {
     }
 
     fn datagramLimit(self: *const Connection) usize {
-        const room = @min(self.packer.maxDatagramPayload(), DatagramQueue.MAX_DATAGRAM_SIZE);
+        const room = self.packer.maxDatagramPayload();
         const pp = self.peer_params orelse return room;
         // RFC 9221 §3: the peer's limit counts the frame's type and length too.
         const peer_max = pp.max_datagram_frame_size orelse return 0;
@@ -4575,8 +4545,6 @@ pub const Connection = struct {
         return @max(@divTrunc(min_rtt * 5, 4), DATAGRAM_MAX_AGE_FLOOR_NS);
     }
 
-    /// Receive a QUIC DATAGRAM frame (RFC 9221).
-    /// Returns the number of bytes written to buf, or null if no datagram available.
     /// The ALPN this connection settled on, or "" before the handshake
     /// has got that far. A server that advertises several — two MoQ drafts,
     /// say — needs this to know which one it is speaking.
@@ -4624,17 +4592,30 @@ pub const Connection = struct {
         self.tls13_hs = null;
     }
 
+    /// Copy the next received datagram (RFC 9221) into `buf`: its length, or
+    /// null when there is none. One longer than `buf` is dropped, counted in
+    /// the stats' `datagrams_dropped_incoming`, and the next one tried;
+    /// `peekDatagram` reads one of any length in place.
     pub fn recvDatagram(self: *Connection, buf: []u8) ?usize {
-        const q = &self.datagram_recv_queue;
-        // Polled per connection per pass, mostly empty: no clock without an age limit.
-        if (q.max_age_ns == null) return q.pop(buf);
-        return q.popSkipExpired(buf, @intCast(sys.nanoTimestamp()));
+        while (self.peekDatagram()) |d| {
+            if (d.len <= buf.len) return self.datagram_recv_queue.pop(buf);
+            self.consumeDatagram();
+            self.datagrams_dropped_incoming += 1;
+        }
+        return null;
+    }
+
+    /// Leave a received datagram for `peekDatagram`, as a `datagram_recv_callback`
+    /// does with one it can't deliver yet. Dropped and counted when the queue is full.
+    pub fn keepDatagram(self: *Connection, data: []const u8) void {
+        if (!self.datagram_recv_queue.push(self.allocator, data)) self.datagrams_dropped_incoming += 1;
     }
 
     /// Zero-copy datagram receive: returns a slice into the internal ring buffer.
     /// Caller MUST call consumeDatagram() after processing the data.
     pub fn peekDatagram(self: *Connection) ?[]const u8 {
         const q = &self.datagram_recv_queue;
+        // Polled per connection per pass, mostly empty: no clock without an age limit.
         if (q.max_age_ns == null) return q.peekData();
         return q.peekDataSkipExpired(@intCast(sys.nanoTimestamp()));
     }
@@ -5611,12 +5592,14 @@ test "DatagramQueue: full queue" {
     try std.testing.expect(!q.push(std.testing.allocator, "overflow"));
 }
 
-test "DatagramQueue: oversized datagram rejected" {
+test "DatagramQueue: takes as much as a UDP datagram holds, and no more" {
     var q: DatagramQueue = .{};
     defer q.deinitQueue(std.testing.allocator);
-    const big: [(DatagramQueue.MAX_DATAGRAM_SIZE + 1)]u8 = @splat(0xAA);
+    const big: [std.math.maxInt(u16) + 1]u8 = @splat(0xAA);
     try std.testing.expect(!q.push(std.testing.allocator, &big));
     try std.testing.expect(q.isEmpty());
+    try std.testing.expect(q.push(std.testing.allocator, big[1..]));
+    try std.testing.expectEqualSlices(u8, big[1..], q.peekData().?);
 }
 
 test "DatagramQueue: pop with small buffer" {
@@ -5655,12 +5638,9 @@ test "DatagramQueue: max age expiry on pop" {
     try std.testing.expect(q.push(std.testing.allocator, "old"));
     try std.testing.expect(q.push(std.testing.allocator, "new"));
 
-    // Both datagrams are fresh — popSkipExpired should return first
+    // Both are fresh: the first one stays first.
     const now: i64 = @intCast(sys.nanoTimestamp());
-    var buf: [1200]u8 = undefined;
-    const len = q.popSkipExpired(&buf, now);
-    try std.testing.expect(len != null);
-    try std.testing.expectEqualSlices(u8, "old", buf[0..len.?]);
+    try std.testing.expectEqualStrings("old", q.peekDataSkipExpired(now).?);
 }
 
 test "DatagramQueue: peekDataSkipExpired with no max age" {
@@ -5677,20 +5657,20 @@ test "DatagramQueue: peekDataSkipExpired with no max age" {
 test "DatagramQueue: keeps order across sizes as pops free the front" {
     var q: DatagramQueue = .{ .max_items = 8 };
     defer q.deinitQueue(std.testing.allocator);
-    var payload: [DatagramQueue.MAX_DATAGRAM_SIZE]u8 = undefined;
+    var payload: [1400]u8 = undefined;
     for (&payload, 0..) |*b, i| b.* = @truncate(i);
-    var buf: [DatagramQueue.MAX_DATAGRAM_SIZE]u8 = undefined;
+    var buf: [payload.len]u8 = undefined;
     var pushed: usize = 0;
     var popped: usize = 0;
-    // Sizes cycle 1..1200; three in, two out, until 500 have gone through.
+    // Sizes cycle 1..1400; three in, two out, until 500 have gone through.
     while (popped < 500) {
         for (0..3) |_| {
-            const n = 1 + (pushed * 37) % DatagramQueue.MAX_DATAGRAM_SIZE;
+            const n = 1 + (pushed * 37) % payload.len;
             if (q.push(std.testing.allocator, payload[0..n])) pushed += 1;
         }
         for (0..2) |_| {
             const len = q.pop(&buf) orelse break;
-            try std.testing.expectEqual(1 + (popped * 37) % DatagramQueue.MAX_DATAGRAM_SIZE, len);
+            try std.testing.expectEqual(1 + (popped * 37) % payload.len, len);
             try std.testing.expectEqualSlices(u8, payload[0..len], buf[0..len]);
             popped += 1;
         }
@@ -5713,8 +5693,7 @@ test "DatagramQueue: an age limit set late counts from when it was set" {
     defer q.deinitQueue(std.testing.allocator);
     try std.testing.expect(q.push(std.testing.allocator, "early"));
     q.setMaxAge(10_000_000, 1_000_000_000);
-    var buf: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, 5), q.popSkipExpired(&buf, 1_005_000_000));
+    try std.testing.expectEqualStrings("early", q.peekDataSkipExpired(1_005_000_000).?);
 }
 
 test "DatagramQueue: the default age counts from the first stamp an entry sees" {
@@ -5982,7 +5961,7 @@ test "Connection: DatagramTooLarge vs DatagramQueueFull" {
     conn.datagrams_enabled = true;
 
     // Too-large payload → permanent error
-    const big: [(DatagramQueue.MAX_DATAGRAM_SIZE + 1)]u8 = @splat(0xAA);
+    const big: [1200]u8 = @splat(0xAA);
     try std.testing.expectError(error.DatagramTooLarge, conn.sendDatagram(&big));
 
     // Fill the queue → transient error
@@ -6012,11 +5991,8 @@ test "Connection: maxDatagramPayloadSize" {
     conn.dcid_len = 8;
     // Short header: 1 + 8 + 4 + 16 = 29 overhead
     // max_packet_size default = 1200, payload budget = 1200 - 29 = 1171
-    // frame overhead = 3 (type + 2-byte varint), from_pkt = 1168
-    // from_peer = 65536 - 3 = 65533, capped by from_pkt and MAX_DATAGRAM_SIZE
-    const max_payload = conn.maxDatagramPayloadSize().?;
-    try std.testing.expect(max_payload > 0);
-    try std.testing.expect(max_payload <= DatagramQueue.MAX_DATAGRAM_SIZE);
+    // frame overhead = 3 (type + 2-byte varint)
+    try std.testing.expectEqual(@as(?usize, 1168), conn.maxDatagramPayloadSize());
 
     // Disabled peer param → null
     conn.peer_params.?.max_datagram_frame_size = null;
@@ -6029,7 +6005,7 @@ test "Connection: sendDatagram refuses a datagram no packet of the path holds" {
     conn.datagrams_enabled = true;
     conn.peer_params = transport_params.TransportParams{};
     conn.peer_params.?.max_datagram_frame_size = 65536;
-    var big: [DatagramQueue.MAX_DATAGRAM_SIZE + 1]u8 = @splat('d');
+    var big: [1500]u8 = @splat('d');
 
     // 1200 - (1 + 8-byte DCID + 4-byte PN) - 16 (tag) - 3 (frame header)
     try std.testing.expectEqual(@as(?usize, 1168), conn.maxDatagramPayloadSize());
@@ -6041,10 +6017,11 @@ test "Connection: sendDatagram refuses a datagram no packet of the path holds" {
     try std.testing.expectEqual(@as(?usize, 1156), conn.maxDatagramPayloadSize());
     try std.testing.expectError(error.DatagramTooLarge, conn.sendDatagram(big[0..1157]));
 
-    // A path PMTUD raised is still held to the queue's own cap.
+    // A path PMTUD raised holds more: 1452 - 44.
     conn.packer.max_packet_size = 1452;
-    try std.testing.expectEqual(@as(?usize, DatagramQueue.MAX_DATAGRAM_SIZE), conn.maxDatagramPayloadSize());
-    try std.testing.expectError(error.DatagramTooLarge, conn.sendDatagram(&big));
+    try std.testing.expectEqual(@as(?usize, 1408), conn.maxDatagramPayloadSize());
+    try conn.sendDatagram(big[0..1408]);
+    try std.testing.expectError(error.DatagramTooLarge, conn.sendDatagram(big[0..1409]));
 
     // RFC 9221 §3: the peer's limit counts the frame's type and length.
     conn.peer_params.?.max_datagram_frame_size = 100;
@@ -6094,6 +6071,65 @@ test "Connection: datagram receive" {
     const len = conn.recvDatagram(&buf).?;
     try std.testing.expectEqualSlices(u8, "incoming data", buf[0..len]);
     try std.testing.expect(conn.recvDatagram(&buf) == null);
+}
+
+test "Connection: a DATAGRAM is taken at any size up to the one we advertised" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.local_params.max_datagram_frame_size = 65536;
+
+    var payload: [9000]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 31);
+    for ([_]usize{ 1200, 1201, 1400, payload.len }) |n| {
+        try conn.processFrame(&.{ .datagram_with_length = .{ .data = payload[0..n] } }, .application, 0);
+        try std.testing.expectEqualSlices(u8, payload[0..n], conn.peekDatagram() orelse return error.Dropped);
+        conn.consumeDatagram();
+    }
+    try std.testing.expectEqual(@as(u64, 0), conn.getStats().datagrams_dropped_incoming);
+
+    // RFC 9221 §3: past it is a PROTOCOL_VIOLATION.
+    conn.local_params.max_datagram_frame_size = 1400;
+    try std.testing.expectError(error.ProtocolViolation, conn.processFrame(&.{ .datagram = .{ .data = payload[0..1401] } }, .application, 0));
+}
+
+test "Connection: a DATAGRAM is taken from a peer that takes none itself" {
+    // RFC 9221 §3: the parameter covers what its sender receives, no more.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.local_params.max_datagram_frame_size = 65536;
+    try conn.applyPeerParams(.{ .initial_source_connection_id = .init("") });
+
+    var payload = "one way".*;
+    try conn.processFrame(&.{ .datagram = .{ .data = &payload } }, .application, 0);
+    try std.testing.expectEqualStrings("one way", conn.peekDatagram() orelse return error.Dropped);
+    try std.testing.expectError(error.DatagramsNotEnabled, conn.sendDatagram("the other"));
+}
+
+test "Connection: datagrams go to a peer that takes them, whether or not we do" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    try conn.applyPeerParams(.{ .initial_source_connection_id = .init(""), .max_datagram_frame_size = 65536 });
+    try conn.sendDatagram("one way");
+
+    // RFC 9221 §3: 0 is no support, for an empty one too.
+    var other = testConnection(std.testing.allocator);
+    defer other.deinit();
+    other.local_params.max_datagram_frame_size = 65536;
+    try other.applyPeerParams(.{ .initial_source_connection_id = .init(""), .max_datagram_frame_size = 0 });
+    try std.testing.expectError(error.DatagramsNotEnabled, other.sendDatagram(""));
+}
+
+test "Connection: a datagram longer than recvDatagram's buffer doesn't hold up the ones behind it" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    try std.testing.expect(conn.datagram_recv_queue.push(std.testing.allocator, "too long"));
+    try std.testing.expect(conn.datagram_recv_queue.push(std.testing.allocator, "short"));
+
+    var buf: [5]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, 5), conn.recvDatagram(&buf));
+    try std.testing.expectEqualStrings("short", &buf);
+    try std.testing.expectEqual(@as(?usize, null), conn.recvDatagram(&buf));
+    try std.testing.expectEqual(@as(u64, 1), conn.getStats().datagrams_dropped_incoming);
 }
 
 test "Connection: getStats returns counters" {
