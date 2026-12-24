@@ -16,7 +16,8 @@
 //! to v0-v15, so 6+ blocks and 11 round keys don't fit and keys get reloaded.
 //! With PMULL (arm64) or PCLMUL (x86_64), GHASH also runs in vector registers
 //! (see `vec_ghash`). Elsewhere GHASH is `ghash.zig`, and without hardware
-//! AES, CTR is std's.
+//! AES, CTR is std's. x86_64 with VAES does both on 2 or 4 blocks to a
+//! register (`Wide`).
 //! See DECISIONS/zig_std_divergences.md.
 
 const std = @import("std");
@@ -187,6 +188,146 @@ const RoundHash = struct {
     }
 };
 
+/// Blocks to a register in `Wide`: 4 with AVX-512, 2 with AVX2, and 1 where
+/// the CPU built for has no VAES and VPCLMULQDQ, which then isn't used. LLVM
+/// only: the backend that debug builds take on Linux can't give asm a 512-bit
+/// operand.
+const wide_lanes = lanes: {
+    const cpu = builtin.target.cpu;
+    if (cpu.arch != .x86_64 or !stitch or builtin.zig_backend != .stage2_llvm) break :lanes 1;
+    if (!cpu.has(.x86, .vaes) or !cpu.has(.x86, .vpclmulqdq)) break :lanes 1;
+    if (cpu.has(.x86, .avx512f) and cpu.has(.x86, .avx512bw)) break :lanes 4;
+    break :lanes if (cpu.has(.x86, .avx2)) 2 else 1;
+};
+
+/// `ctrGhash`'s loop with several blocks to a register, 16 blocks a step.
+const Wide = struct {
+    const W = @Vector(2 * wide_lanes, u64);
+    const Bytes = @Vector(16 * wide_lanes, u8);
+    const batch = 16;
+    const regs = batch / wide_lanes;
+
+    comptime {
+        std.debug.assert(batch <= pc_count);
+        std.debug.assert(regs < Aes128.rounds); // a middle round for each register's multiplies
+    }
+
+    inline fn aesenc(x: W, k: W) W {
+        return asm ("vaesenc %[k], %[x], %[o]"
+            : [o] "=x" (-> W),
+            : [x] "x" (x),
+              [k] "x" (k),
+        );
+    }
+
+    inline fn aesenclast(x: W, k: W) W {
+        return asm ("vaesenclast %[k], %[x], %[o]"
+            : [o] "=x" (-> W),
+            : [x] "x" (x),
+              [k] "x" (k),
+        );
+    }
+
+    /// Per block, the carryless product of the halves `imm` picks.
+    inline fn clmul(comptime imm: []const u8, x: W, y: W) W {
+        return asm ("vpclmulqdq $" ++ imm ++ ", %[x], %[y], %[o]"
+            : [o] "=x" (-> W),
+            : [x] "x" (x),
+              [y] "x" (y),
+        );
+    }
+
+    /// `reverse` of each block.
+    inline fn reverseEach(x: W) W {
+        const order: [16 * wide_lanes]i32 = comptime order: {
+            var o: [16 * wide_lanes]i32 = undefined;
+            for (&o, 0..) |*b, i| b.* = i / 16 * 16 + 15 - i % 16;
+            break :order o;
+        };
+        return @bitCast(@shuffle(u8, @as(Bytes, @bitCast(x)), undefined, order));
+    }
+
+    inline fn splat(x: V) W {
+        return @bitCast(@as([wide_lanes]V, @splat(x)));
+    }
+
+    /// The XOR of its blocks.
+    inline fn fold(x: W) V {
+        const blocks: [wide_lanes]V = @bitCast(x);
+        var o = blocks[0];
+        inline for (blocks[1..]) |b| o ^= b;
+        return o;
+    }
+
+    /// CTR and GHASH over the whole batches of `src`, moving `n` and `acc`
+    /// on; returns the bytes done.
+    fn run(comptime seal: bool, rk: *const RoundKeys, hx: *const [pc_count]V, dst: []u8, src: []const u8, base: V, n: *u32, acc: *V) usize {
+        if (src.len < 16 * batch) return 0;
+        var keys: [Aes128.rounds + 1]W = undefined;
+        inline for (&keys, rk) |*k, r| k.* = splat(r.repr);
+        // For each block, the power of H it's multiplied by, and its place
+        // in the batch. Put together a register at a time: read back from an
+        // array of blocks, each load would wait for the stores behind it.
+        var h: [regs]W = undefined;
+        var place: [regs]W = undefined;
+        inline for (&h, &place, 0..) |*powers, *places, j| {
+            var p: [wide_lanes]V = undefined;
+            var at: [wide_lanes]V = undefined;
+            inline for (&p, &at, j * wide_lanes..) |*pv, *av, i| {
+                pv.* = hx[batch - 1 - i];
+                av.* = .{ i, 0 };
+            }
+            powers.* = @bitCast(p);
+            places.* = @bitCast(at);
+        }
+        // Byte-reversed, a counter is the low half's low 32 bits, and a plain
+        // add steps it: GCM's longest message ends before it could carry out.
+        const base_reversed = splat(reverse(base));
+
+        var hash: [regs]W = undefined; // the batch to hash: this one's to open, the last one's to seal
+        var pending = false; // sealing: `hash` waits for the next batch
+        var i: usize = 0;
+        while (i + 16 * batch <= src.len) : (i += 16 * batch) {
+            const in: *align(1) const [regs]W = @ptrCast(src[i..][0 .. 16 * batch]);
+            const first = base_reversed | splat(.{ n.*, 0 });
+            var x: [regs]W = undefined;
+            inline for (&x, place) |*s, at| s.* = reverseEach(first +% at) ^ keys[0];
+            if (!seal) inline for (&hash, in) |*w, c| {
+                w.* = reverseEach(c);
+            };
+            const hashing = !seal or pending;
+            var lo: W = @splat(0);
+            var hi: W = @splat(0);
+            var mid: W = @splat(0);
+            if (hashing) {
+                var carried: [wide_lanes]V = @splat(@splat(0));
+                carried[0] = acc.*;
+                hash[0] ^= @bitCast(carried);
+            }
+            // A register's multiplies after each AES round, as `RoundHash`.
+            inline for (1..Aes128.rounds) |r| {
+                inline for (&x) |*s| s.* = aesenc(s.*, keys[r]);
+                if (r <= regs and hashing) {
+                    lo ^= clmul("0x00", hash[r - 1], h[r - 1]);
+                    hi ^= clmul("0x11", hash[r - 1], h[r - 1]);
+                    mid ^= clmul("0x01", hash[r - 1], h[r - 1]) ^ clmul("0x10", hash[r - 1], h[r - 1]);
+                }
+            }
+            if (hashing) acc.* = (Products{ .lo = fold(lo), .hi = fold(hi), .mid = fold(mid) }).reduce();
+            const out: *align(1) [regs]W = @ptrCast(dst[i..][0 .. 16 * batch]);
+            inline for (&x, 0..) |s, j| {
+                const c = aesenclast(s, keys[Aes128.rounds]) ^ in[j];
+                out[j] = c;
+                if (seal) hash[j] = reverseEach(c);
+            }
+            pending = seal;
+            n.* +%= batch;
+        }
+        if (pending) acc.* = ghashBatch(batch, hx, acc.*, @bitCast(hash));
+        return i;
+    }
+};
+
 /// GHASH `msg` into `acc`, its last block zero-padded. `extra`, when given,
 /// is one more block hashed in the same final batch.
 fn ghashBlocks(hx: *const [pc_count]V, acc0: V, msg: []const u8, extra: ?V) V {
@@ -284,7 +425,7 @@ pub const Ctx = struct {
         const base = counterBase(npub);
         var acc = ghashBlocks(hx, @splat(0), ad, null);
         var n: u32 = 2;
-        var i: usize = 0;
+        var i: usize = if (wide_lanes > 1) Wide.run(seal, &rk, hx, dst, src, base, &n, &acc) else 0;
         // sealing: ciphertext waiting to be hashed
         var prev: [wide]V = @splat(@splat(0));
         var pending = false;

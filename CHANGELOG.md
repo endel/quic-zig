@@ -173,6 +173,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   a time: a body no longer gathers in the connection on its way to the
   handler, and the connection doesn't keep a buffer the size of a read.
   `tls_server.Conn.feedRecord` is `feed` for one record.
+- AES-128-GCM uses VAES and VPCLMULQDQ on the x86_64 CPUs that have them,
+  when built for one (`-Dcpu`): a TLS record takes 35% less time to open or
+  seal with AVX-512, 24% with AVX2. HTTPS uploads take 9 to 16% less CPU on
+  Windows, HTTP/3 ones 7%.
 
 ### Fixed
 
