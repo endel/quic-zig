@@ -973,6 +973,30 @@ test "ws: corked sends wait for uncork, then leave in one send, plain and over T
     try corkedSendsLeaveTogether(29494, true);
 }
 
+test "ws: over TLS, answers to frames read together leave in one send, whatever records they came in" {
+    var h: Harness = undefined;
+    try h.init(29564, .{});
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try h.upgrade(&c, "/", true);
+    const conn = h.server.http1_server.?.conns.?;
+
+    var buf: [64]u8 = undefined;
+    conn.onSocketData(try sealed(&c, maskedFrame(&buf, .text, "corked")));
+    c.tls.?.consumeOutput(c.tls.?.pendingOutput().len);
+    const alone = h.handler.corked_buffered;
+    // Read behind another record, whose answer is still here.
+    try c.tls.?.write(maskedFrame(&buf, .binary, "ping"));
+    conn.onSocketData(try sealed(&c, maskedFrame(&buf, .text, "corked")));
+    c.tls.?.consumeOutput(c.tls.?.pendingOutput().len);
+    try testing.expect(h.handler.corked_buffered > alone);
+    try testing.expectEqual(@as(usize, 0), conn.sock.buffered());
+    for ([_][]const u8{ "a", "b", "c", "ping", "a", "b", "c" }) |want| {
+        try testing.expectEqualStrings(want, (try h.frame(&c)).payload);
+    }
+}
+
 test "ws: a cork taken in onWsMessage holds past the frames it came with" {
     var h: Harness = undefined;
     try h.init(29452, .{ .tls = false });
@@ -1986,6 +2010,65 @@ test "http1: over TLS, records behind an answer that closes are left unopened" {
     c.tls.?.consumeOutput(c.tls.?.pendingOutput().len);
     try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 413 "));
     try testing.expectEqual(@as(u32, 1), h.handler.heads);
+}
+
+test "http1: over TLS, a request in many records is tried when its read is all opened, not at each of them" {
+    var h: ExchangeHarness = undefined;
+    try h.init(29562, .{});
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, true);
+    try h.handshake(&c);
+    const conn = h.server.http1_server.?.conns.?;
+
+    // A record for each byte of the body.
+    const body = "hello, a record for each byte";
+    try c.tls.?.write(std.fmt.comptimePrint("POST /now HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+    for (0..body.len - 1) |i| try c.tls.?.write(body[i..][0..1]);
+    conn.onSocketData(try sealed(&c, body[body.len - 1 ..]));
+    c.tls.?.consumeOutput(c.tls.?.pendingOutput().len);
+    try testing.expectEqual(@as(u32, 1), h.handler.offers);
+    try testing.expectEqualStrings(body, h.handler.body_buf[0..h.handler.body_len]);
+    try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 200 OK\r\n"));
+    try testing.expectEqualStrings("now", try h.bytes(&c, 3));
+
+    // Tried at each record, a head past the limit is refused at the one that
+    // crosses it, and those behind it are left unopened.
+    const start = "GET / HTTP/1.1\r\nX-Long: ";
+    const more: [100]u8 = @splat('x');
+    try c.tls.?.write(start);
+    for (0..299) |_| try c.tls.?.write(&more);
+    conn.onSocketData(try sealed(&c, &more));
+    c.tls.?.consumeOutput(c.tls.?.pendingOutput().len);
+    try testing.expectEqual(start.len + 300 * more.len, conn.tls.?.unread().len);
+    try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 431 "));
+}
+
+test "http1: over TLS, what arrives while the last answer goes out is no error, and starts no new linger" {
+    var h: HeadHarness = undefined;
+    try h.init(29563, .{});
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connectWith(h.port, true, 16 * 1024);
+    try h.handshake(&c);
+
+    // Its client reads nothing, so once the kernel is full the answer waits.
+    const conn = h.server.http1_server.?.conns.?;
+    const junk: [16 * 1024]u8 = @splat(0);
+    while (conn.sock.buffered() < 64 * 1024) conn.sock.write(&junk);
+    conn.onSocketData(try sealed(&c, "POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n"));
+    try testing.expect(conn.sock.state == .flushing);
+
+    const until = conn.deadline.at_ms;
+    sys.sleepNs(3 * std.time.ns_per_ms);
+    // The rest of a record whose start the close dropped.
+    var tail: [64]u8 = @splat(0xff);
+    conn.onSocketData(&tail);
+    try testing.expect(conn.tls.?.state == .connected);
+    try testing.expectEqual(until, conn.deadline.at_ms);
 }
 
 test "http1: an answer without a length goes chunked, paced by onHttpWritable" {

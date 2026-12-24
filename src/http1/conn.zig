@@ -638,8 +638,16 @@ pub const Conn = struct {
     pub fn onSocketData(self: *Conn, data: []u8) void {
         if (self.phase == .ws_open or self.phase == .ws_closing) self.ws.rx_bytes +|= data.len;
         if (self.tls) |t| {
+            // Closing, its last answer on the way out: nobody reads this,
+            // and it may start inside a record.
+            if (!self.sock.isOpen()) return;
             // What a record held is taken before the next is opened, so a
-            // body doesn't gather here on its way to the handler.
+            // body doesn't gather here on its way to the handler. Two things
+            // wait for the read's end, as a peer may send a record for every
+            // byte: a request cut short, parsed from its start each time, and
+            // frames, whose answers leave in one send.
+            var partial = self.phase == .head and t.unread().len > 0;
+            var waiting = false;
             var rest: []const u8 = data;
             while (t.feedRecord(&rest) catch |err| {
                 log.debug("tls: {s}", .{@errorName(err)});
@@ -648,8 +656,15 @@ pub const Conn = struct {
                 return self.finish(websocket.CloseCode.abnormal, .graceful);
             }) {
                 self.flushTls();
+                waiting = partial or (self.phase == .ws_open and t.unread().len < socket.high_water);
+                if (waiting) continue;
                 self.process();
                 // Closing: nobody reads the rest.
+                if (!self.sock.isOpen()) return;
+                partial = self.phase == .head and t.unread().len > 0;
+            }
+            if (waiting) {
+                self.process();
                 if (!self.sock.isOpen()) return;
             }
             if (t.peerClosed() and self.phase != .moving) self.onSocketEof();
