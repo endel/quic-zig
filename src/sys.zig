@@ -380,6 +380,7 @@ pub const IP_DONTFRAGMENT = 14;
 pub const IPV6_DONTFRAG = 14;
 
 /// Windows only: elsewhere a stretch leaves in `ecn_socket`'s `sendmmsg`.
+pub const splitsSegments = windows.splitsSegments;
 pub const sendSegments = windows.sendSegments;
 
 pub fn sendto(

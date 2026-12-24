@@ -92,12 +92,14 @@ const WSAMSG = extern struct {
     flags: u32,
 };
 
+const UDP_SEND_MSG_SIZE = 2;
+
 /// `UDP_SEND_MSG_SIZE`, the size to split a send into, as its one control
 /// message: WSACMSGHDR, then the value.
 const SegmentSize = extern struct {
     len: usize = @offsetOf(SegmentSize, "size") + @sizeOf(u32),
     level: i32 = posix.IPPROTO.UDP,
-    type: i32 = 2,
+    type: i32 = UDP_SEND_MSG_SIZE,
     size: u32 align(8),
 };
 
@@ -127,6 +129,7 @@ const ws2 = struct {
     extern "ws2_32" fn sendto(s: socket_t, buf: [*]const u8, len: i32, flags: i32, to: ?*const sockaddr, tolen: i32) callconv(.winapi) i32;
     extern "ws2_32" fn recvfrom(s: socket_t, buf: [*]u8, len: i32, flags: i32, from: ?*sockaddr, fromlen: ?*i32) callconv(.winapi) i32;
     extern "ws2_32" fn getsockname(s: socket_t, name: *sockaddr, namelen: *i32) callconv(.winapi) i32;
+    extern "ws2_32" fn getsockopt(s: socket_t, level: i32, optname: i32, optval: [*]u8, optlen: *i32) callconv(.winapi) i32;
     extern "ws2_32" fn setsockopt(s: socket_t, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
     extern "ws2_32" fn ioctlsocket(s: socket_t, cmd: i32, argp: *u32) callconv(.winapi) i32;
     extern "ws2_32" fn WSAIoctl(
@@ -351,8 +354,18 @@ pub fn sendto(
     };
 }
 
+/// Whether the network stack splits what `sendSegments` gives it. Asked
+/// first, as a send won't tell: Wine, before November 2026, takes no notice
+/// of the size and sends the packets as one datagram.
+pub fn splitsSegments(s: socket_t) bool {
+    var size: [@sizeOf(u32)]u8 = undefined;
+    var len: i32 = size.len;
+    return ws2.getsockopt(s, posix.IPPROTO.UDP, UDP_SEND_MSG_SIZE, &size, &len) == 0;
+}
+
 /// `bytes` as datagrams of `size` bytes, the last one maybe shorter, in one
-/// call: the network stack splits them (USO, since Windows 10 2004).
+/// call: the network stack splits them (USO, since Windows 10 2004), where
+/// `splitsSegments`.
 pub fn sendSegments(s: socket_t, bytes: []const u8, size: u32, dest_addr: ?*const sockaddr, addrlen: socklen_t) error{ Refused, SendFailed }!void {
     const buffers = [1]WSABUF{.{ .len = @intCast(bytes.len), .buf = bytes.ptr }};
     const segment: SegmentSize = .{ .size = size };

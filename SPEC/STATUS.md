@@ -626,9 +626,11 @@ lives in [`src/sys/windows.zig`](../src/sys/windows.zig).
   `WSARecvMsg` control data, and marking is a no-op. ECN validation sees an
   unmarked path.
 - **Batching is per peer.** Consecutive packets to one peer leave in one
-  `WSASendMsg` that the stack splits (USO); there is no `sendmmsg`, so another
-  peer's is another call. Receive takes one datagram a call, with no URO: the
-  loopback interface doesn't coalesce, so it is unmeasured.
+  `WSASendMsg` that the stack splits (USO), where the socket knows
+  `UDP_SEND_MSG_SIZE`: Windows 10 2004 on, and Wine since November 2026.
+  There is no `sendmmsg`, so another peer's is another call. Receive takes
+  one datagram a call, with no URO: the loopback interface doesn't coalesce,
+  so it is unmeasured.
 - **Timer resolution.** Timed waits round up to the system tick, about 15.6 ms.
   The event loop's timers wait on the completion port in milliseconds and share
   the tick. `sys.sleepNs` under a millisecond yields in a loop instead, so it

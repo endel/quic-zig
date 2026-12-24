@@ -427,10 +427,10 @@ pub const SendBatch = struct {
     data_buf: [MAX_BATCH * max_packet]u8 = undefined,
     data_len: usize = 0,
     /// Cleared for the socket's life once the kernel refuses a segmented send.
-    gso: bool = is_linux or is_windows,
+    gso: bool,
 
     pub fn init(sockfd: posix.socket_t) SendBatch {
-        return .{ .sockfd = sockfd };
+        return .{ .sockfd = sockfd, .gso = if (is_windows) sys.splitsSegments(sockfd) else is_linux };
     }
 
     /// Where the next packet should be written, so that packing it needs no
@@ -869,7 +869,7 @@ test "SendBatch: a run with odd packets in it arrives whole and in order" {
         batch.commit(len, @ptrCast(&to), to_len, 0);
     }
     batch.flush();
-    // Not refused, and then sent one by one.
+    // In one call: the stack says it splits them, and didn't refuse to.
     if (is_windows) try std.testing.expect(batch.gso);
 
     var buf: [1500]u8 = undefined;
