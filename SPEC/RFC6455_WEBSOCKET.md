@@ -127,7 +127,7 @@ pub fn onHttpExchangeGone(self: *H, ex: *event_loop.HttpExchange) void
 - A pending exchange counts as a request in flight for `drain()`.
 
 `http1.sharedReadBuffer()` is the buffer every plain connection on the
-thread reads into (epoll; null on kqueue, where each has its own). A
+thread reads into (epoll and Windows; null on kqueue, where each has its own). A
 message parsed in place lies inside it, valid until the thread's next
 read: a host can hand it on without copying, if it's done with it by then.
 
@@ -155,8 +155,9 @@ config table.
 ## Caveats
 
 - **Frames are decoded whole, where they arrive.** Input is parsed in the
-  socket's read buffer (256 KiB, one per thread on epoll; 16 KiB per socket
-  on kqueue) or in TLS's plaintext buffer, and a single-frame message is
+  socket's read buffer (one per thread, 256 KiB on epoll and 1 MiB on
+  Windows; 16 KiB per socket on kqueue) or in TLS's plaintext buffer, and a
+  single-frame message is
   handed out as a slice of it. Only the tail of a frame that hasn't finished
   arriving is copied into the connection's own buffer, which can therefore
   grow to one frame, up to `max_message_size` plus 14 bytes. Text is still

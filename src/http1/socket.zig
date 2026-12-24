@@ -47,7 +47,12 @@ const shared_read_buf = xev.backend == .epoll or polls_for_reads;
 /// Shared, it can be large: a 64 KiB message arrives in one read rather than
 /// four (uWS reads up to 512 KiB). Per socket, it is what an idle connection
 /// costs, so it stays small.
-pub const read_buffer_size = if (shared_read_buf) 256 * 1024 else 16 * 1024;
+///
+/// Windows' is larger, so that a read takes all that waits: while some is
+/// left behind, TCP copies what arrives into buffers it allocates and frees
+/// for the purpose. Linux doesn't, and there 1 MiB costs a plain upload 12
+/// to 15% more CPU than 256 KiB.
+pub const read_buffer_size = if (polls_for_reads) 1024 * 1024 else if (shared_read_buf) 256 * 1024 else 16 * 1024;
 /// Windows gives every thread of the process a DLL's static TLS, Node's
 /// dozen and more: there the buffer is allocated by the first read on a
 /// thread, and kept.
