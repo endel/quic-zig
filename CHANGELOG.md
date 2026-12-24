@@ -168,6 +168,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   through two more buffers: an upload takes 4% less CPU. `onData` gets up
   to 32 KB at a time from a plain HTTP/3 server, where it got 8.
   `H3Connection.takeBody` is `recvBody` without the copy.
+- HTTP/1.1 over TLS parses each record as it's opened, not a whole read at
+  a time: a body no longer gathers in the connection on its way to the
+  handler, and the connection doesn't keep a buffer the size of a read.
+  `tls_server.Conn.feedRecord` is `feed` for one record.
 
 ### Fixed
 

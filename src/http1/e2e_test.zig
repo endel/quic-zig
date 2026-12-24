@@ -1936,6 +1936,58 @@ test "http1: onHttpHead takes a request at its head, its body sized or chunked, 
     try testing.expectEqual(@as(u32, 0), h.handler.gone);
 }
 
+/// What `c` would send, sealed but not sent, for a server to be given as one
+/// read. Valid until `c` sends.
+fn sealed(c: *TestClient, plaintext: []const u8) ![]u8 {
+    try c.tls.?.write(plaintext);
+    return @constCast(c.tls.?.pendingOutput());
+}
+
+test "http1: over TLS, a body read at once goes to the handler a record at a time" {
+    var h: HeadHarness = undefined;
+    try h.init(29559, .{});
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, true);
+    try h.handshake(&c);
+
+    const size = 512 * 1024;
+    const request = try testing.allocator.alloc(u8, size + 100);
+    defer testing.allocator.free(request);
+    const head = try std.fmt.bufPrint(request, "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{size});
+    for (request[head.len..][0..size], 0..) |*b, i| b.* = @truncate(i *% 31);
+
+    const conn = h.server.http1_server.?.conns.?;
+    conn.onSocketData(try sealed(&c, request[0 .. head.len + size]));
+    try testing.expectEqual(@as(u32, 1), h.handler.ends);
+    try testing.expectEqualSlices(u8, request[head.len..][0..size], h.handler.body.items);
+    // The connection never held more than a record or two of it.
+    try testing.expect(conn.tls.?.app_in.capacity < 64 * 1024);
+}
+
+test "http1: over TLS, records behind an answer that closes are left unopened" {
+    var h: HeadHarness = undefined;
+    try h.init(29561, .{});
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, true);
+    try h.handshake(&c);
+
+    // The answer comes before the body's end, so the connection closes after it.
+    try c.tls.?.write("POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n");
+    const conn = h.server.http1_server.?.conns.?;
+    const part: [90_000]u8 = @splat('x');
+    conn.onSocketData(try sealed(&c, &part));
+    try testing.expectEqual(@as(usize, 0), conn.tls.?.unread().len);
+    c.tls.?.consumeOutput(c.tls.?.pendingOutput().len);
+    try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 413 "));
+    try testing.expectEqual(@as(u32, 1), h.handler.heads);
+}
+
 test "http1: an answer without a length goes chunked, paced by onHttpWritable" {
     var h: HeadHarness = undefined;
     try h.init(29551, .{ .tls = false });

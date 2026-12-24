@@ -233,8 +233,18 @@ pub const Conn = struct {
     /// Decrypted application data accumulates until `read`; a caller that
     /// stops reading should stop feeding.
     pub fn feed(self: *Conn, data: []const u8) Error!void {
+        var rest = data;
+        while (try self.feedRecord(&rest)) {}
+    }
+
+    /// `feed` one record at a time, for a caller that takes what each held
+    /// before the next is opened: `data` moves past it. False once `data`
+    /// holds no whole one more; what's left of it is kept.
+    pub fn feedRecord(self: *Conn, data: *[]const u8) Error!bool {
         if (self.state == .failed) return error.ConnectionFailed;
-        self.feedRecords(data) catch |err| {
+        // RFC 8446 §6.1: anything after close_notify is ignored.
+        if (self.peer_closed) return false;
+        return self.nextRecord(data) catch |err| {
             self.fail(err);
             return err;
         };
@@ -364,10 +374,9 @@ pub const Conn = struct {
 
     // ─── Record layer ────────────────────────────────────────────────
 
-    fn feedRecords(self: *Conn, data: []const u8) Error!void {
-        var rest = data;
-        // RFC 8446 §6.1: anything after close_notify is ignored.
-        while (!self.peer_closed) try self.processRecord(try self.records.next(self.allocator, &rest) orelse return);
+    fn nextRecord(self: *Conn, data: *[]const u8) Error!bool {
+        try self.processRecord(try self.records.next(self.allocator, data) orelse return false);
+        return true;
     }
 
     fn processRecord(self: *Conn, record: []const u8) Error!void {

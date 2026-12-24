@@ -638,14 +638,20 @@ pub const Conn = struct {
     pub fn onSocketData(self: *Conn, data: []u8) void {
         if (self.phase == .ws_open or self.phase == .ws_closing) self.ws.rx_bytes +|= data.len;
         if (self.tls) |t| {
-            t.feed(data) catch |err| {
+            // What a record held is taken before the next is opened, so a
+            // body doesn't gather here on its way to the handler.
+            var rest: []const u8 = data;
+            while (t.feedRecord(&rest) catch |err| {
                 log.debug("tls: {s}", .{@errorName(err)});
                 // The alert is queued; send it before closing.
                 self.flushTls();
                 return self.finish(websocket.CloseCode.abnormal, .graceful);
-            };
-            self.flushTls();
-            self.process();
+            }) {
+                self.flushTls();
+                self.process();
+                // Closing: nobody reads the rest.
+                if (!self.sock.isOpen()) return;
+            }
             if (t.peerClosed() and self.phase != .moving) self.onSocketEof();
             return;
         }
