@@ -7,6 +7,7 @@ const quic_connection = @import("../quic/connection.zig");
 const stream_mod = @import("../quic/stream.zig");
 const packet = @import("../quic/packet.zig");
 const h3_frame = @import("frame.zig");
+const StreamBuffer = h3_frame.StreamBuffer;
 const qpack = @import("qpack.zig");
 const priority = @import("priority.zig");
 const net = @import("../sockaddr.zig");
@@ -179,7 +180,7 @@ pub const H3Connection = struct {
 
     // Per-stream partial frame buffer for streams that haven't delivered a complete frame yet
     // Key: stream_id, Value: accumulated bytes
-    stream_bufs: std.AutoHashMap(u64, std.ArrayList(u8)),
+    stream_bufs: std.AutoHashMap(u64, StreamBuffer),
 
     // Streams that have been reported as finished (avoid duplicate events)
     finished_streams: std.AutoHashMap(u64, void),
@@ -224,13 +225,9 @@ pub const H3Connection = struct {
     qpack_scratch_owned: bool = false,
 
     // Pending DATA frame body: set by poll() when a DATA frame is found,
-    // consumed by recvBody().  poll() won't advance past this stream
-    // until the body is fully read.
-    pending_body: ?struct {
-        stream_id: u64,
-        offset: usize, // bytes of this piece recvBody() has already returned
-        remaining: usize, // bytes not yet read by recvBody()
-    } = null,
+    // taken by takeBody() or recvBody().  poll() won't advance past this
+    // stream until it all is.
+    pending_body: ?struct { stream_id: u64, remaining: usize } = null,
 
     /// Per-stream position inside a DATA or skipped frame.
     frame_progress: std.AutoHashMapUnmanaged(u64, FrameProgress) = .empty,
@@ -261,7 +258,7 @@ pub const H3Connection = struct {
             .allocator = allocator,
             .quic_conn = quic_conn,
             .is_server = is_server,
-            .stream_bufs = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
+            .stream_bufs = std.AutoHashMap(u64, StreamBuffer).init(allocator),
             .finished_streams = std.AutoHashMap(u64, void).init(allocator),
             .excluded_streams = std.AutoHashMap(u64, void).init(allocator),
             .headers_received_streams = std.AutoHashMap(u64, HeaderPhase).init(allocator),
@@ -537,7 +534,7 @@ pub const H3Connection = struct {
     }
 
     /// DATA past the declared content-length.
-    fn bodyMismatch(self: *H3Connection, rs: *stream_mod.ReceiveStream, buf: *std.ArrayList(u8), header_len: usize) error{H3MessageError} {
+    fn bodyMismatch(self: *H3Connection, rs: *stream_mod.ReceiveStream, buf: *StreamBuffer, header_len: usize) error{H3MessageError} {
         self.consumeRequestBytes(rs, buf, header_len);
         self.closeWithError(.message_error, "request body longer than its content-length");
         return error.H3MessageError;
@@ -858,21 +855,10 @@ pub const H3Connection = struct {
     /// yet stays buffered and comes back first after the resume.
     pub fn pauseBody(self: *H3Connection, stream_id: u64) !void {
         try self.paused_bodies.put(self.allocator, stream_id, {});
-        const pb = self.pending_body orelse return;
-        if (pb.stream_id != stream_id) return;
-        // Settle what was taken so poll() is free to serve other streams.
-        self.takeBody(stream_id, pb.offset);
-        self.pending_body = null;
-    }
-
-    /// Drop `n` body bytes the application has taken, crediting the peer.
-    fn takeBody(self: *H3Connection, stream_id: u64, n: usize) void {
-        const buf = self.stream_bufs.getPtr(stream_id) orelse return;
-        const rs: ?*stream_mod.ReceiveStream = if (self.quic_conn.streams.getStream(stream_id)) |s| &s.recv else null;
-        self.consumeRequestBytes(rs, buf, n);
-        const fp = self.frame_progress.getPtr(stream_id) orelse return;
-        fp.data -= n;
-        if (fp.data == 0) _ = self.frame_progress.remove(stream_id);
+        // poll() is free to serve other streams.
+        if (self.pending_body) |pb| if (pb.stream_id == stream_id) {
+            self.pending_body = null;
+        };
     }
 
     /// Undo `pauseBody`. The buffered body is surfaced by a later poll().
@@ -884,33 +870,35 @@ pub const H3Connection = struct {
         return self.paused_bodies.contains(stream_id);
     }
 
-    /// Read body data from a stream after a `.data` event.
-    /// Copies into the caller-provided buffer and returns the number of bytes read.
+    /// Up to `max` bytes of the body the last `.data` event announced, where
+    /// they lie: valid until the next poll(), and credited to the peer.
+    /// Empty once all of it was taken.
+    pub fn takeBody(self: *H3Connection, max: usize) []const u8 {
+        const pb = if (self.pending_body) |*pb| pb else return &.{};
+        const stream_id = pb.stream_id;
+        const buf = self.stream_bufs.getPtr(stream_id) orelse {
+            self.pending_body = null;
+            return &.{};
+        };
+        const n = @min(pb.remaining, max);
+        pb.remaining -= n;
+        if (pb.remaining == 0) self.pending_body = null;
+        const fp = self.frame_progress.getPtr(stream_id).?;
+        fp.data -= n;
+        if (fp.data == 0) _ = self.frame_progress.remove(stream_id);
+
+        const data = buf.unread()[0..n];
+        const rs: ?*stream_mod.ReceiveStream = if (self.quic_conn.streams.getStream(stream_id)) |s| &s.recv else null;
+        self.consumeRequestBytes(rs, buf, n);
+        return data;
+    }
+
+    /// `takeBody`, copied into `buf`: returns the number of bytes read.
     /// Call repeatedly until 0 is returned to drain the piece the event announced.
     pub fn recvBody(self: *H3Connection, buf: []u8) usize {
-        const pb = self.pending_body orelse return 0;
-        const stream_buf = self.stream_bufs.getPtr(pb.stream_id) orelse {
-            self.pending_body = null;
-            return 0;
-        };
-
-        const available = @min(pb.remaining, buf.len);
-        if (available == 0) return 0;
-
-        @memcpy(buf[0..available], stream_buf.items[pb.offset..][0..available]);
-
-        if (available == pb.remaining) {
-            self.takeBody(pb.stream_id, pb.offset + available);
-            self.pending_body = null;
-        } else {
-            self.pending_body = .{
-                .stream_id = pb.stream_id,
-                .offset = pb.offset + available,
-                .remaining = pb.remaining - available,
-            };
-        }
-
-        return available;
+        const data = self.takeBody(buf.len);
+        @memcpy(buf[0..data.len], data);
+        return data.len;
     }
 
     /// RFC 9114 §6.2.1: Closing a critical uni stream (control, QPACK encoder, QPACK decoder)
@@ -994,8 +982,8 @@ pub const H3Connection = struct {
                 self.peer_control_stream_id = stream_id;
                 // If there's remaining data, buffer it for SETTINGS parsing
                 if (remaining.len > 0) {
-                    var buf: std.ArrayList(u8) = .empty;
-                    try buf.appendSlice(self.allocator, remaining);
+                    var buf: StreamBuffer = .{};
+                    try buf.list.appendSlice(self.allocator, remaining);
                     try self.stream_bufs.put(stream_id, buf);
                 }
             },
@@ -1049,7 +1037,7 @@ pub const H3Connection = struct {
             if (self.stream_bufs.getPtr(ctrl_id)) |buf| {
                 if (self.frame_progress.getPtr(ctrl_id)) |fp| {
                     if (self.skipBuffered(ctrl_id, fp, buf, null)) continue;
-                } else if (buf.items.len > 0) {
+                } else if (buf.unread().len > 0) {
                     switch (try self.parseControlFrame(ctrl_id, buf)) {
                         .event => |ev| return ev,
                         .progressed => continue,
@@ -1064,8 +1052,8 @@ pub const H3Connection = struct {
     }
 
     /// Handle the frame at the front of the control stream buffer.
-    fn parseControlFrame(self: *H3Connection, ctrl_id: u64, buf: *std.ArrayList(u8)) !FrameStep {
-        const hdr = h3_frame.parseHeader(buf.items) catch {
+    fn parseControlFrame(self: *H3Connection, ctrl_id: u64, buf: *StreamBuffer) !FrameStep {
+        const hdr = h3_frame.parseHeader(buf.unread()) catch {
             // RFC 9114 §7.2.8: reserved HTTP/2 frame types
             self.closeWithError(.frame_unexpected, "HTTP/2 frame type on H3 control stream");
             return error.H3FrameUnexpected;
@@ -1100,15 +1088,15 @@ pub const H3Connection = struct {
             },
             // Ignored frames are dropped as they arrive, never buffered whole.
             else => {
-                h3_frame.consumeFromBuf(buf, hdr.len);
+                buf.consume(hdr.len);
                 if (hdr.length > 0) try self.frame_progress.put(self.allocator, ctrl_id, .{ .skip = hdr.length });
                 return .progressed;
             },
         }
         const total = hdr.len + @as(usize, @intCast(hdr.length));
-        if (buf.items.len < total) return .need_more;
+        if (buf.unread().len < total) return .need_more;
 
-        const result = h3_frame.parse(buf.items[0..total]) catch |err| {
+        const result = h3_frame.parse(buf.unread()[0..total]) catch |err| {
             // RFC 9114 §7: malformed frames → H3_FRAME_ERROR
             if (err == error.MalformedSettings) {
                 self.closeWithError(.frame_error, "malformed SETTINGS");
@@ -1130,7 +1118,7 @@ pub const H3Connection = struct {
             return err;
         };
         // Handled before the buffer is compacted: payload slices point into it.
-        defer h3_frame.consumeFromBuf(buf, total);
+        defer buf.consume(total);
 
         switch (result.frame) {
             .settings => |settings| {
@@ -1404,13 +1392,13 @@ pub const H3Connection = struct {
         while (true) {
             if (self.stream_bufs.getPtr(stream_id)) |buf| {
                 if (self.frame_progress.getPtr(stream_id)) |fp| switch (fp.*) {
-                    .data => |left| if (buf.items.len > 0) {
-                        const n: usize = @intCast(@min(left, buf.items.len));
-                        self.pending_body = .{ .stream_id = stream_id, .offset = 0, .remaining = n };
+                    .data => |left| if (buf.unread().len > 0) {
+                        const n: usize = @intCast(@min(left, buf.unread().len));
+                        self.pending_body = .{ .stream_id = stream_id, .remaining = n };
                         return .{ .data = .{ .stream_id = stream_id, .len = n } };
                     },
                     .skip => if (self.skipBuffered(stream_id, fp, buf, rs)) continue,
-                } else if (buf.items.len > 0) {
+                } else if (buf.unread().len > 0) {
                     switch (try self.parseRequestFrame(stream_id, rs, buf)) {
                         .event => |ev| return ev,
                         .progressed => continue,
@@ -1438,7 +1426,7 @@ pub const H3Connection = struct {
         if (rs.reset_err) |err_code| return self.reportCancelled(stream_id, err_code);
         if (!rs.finished) return null;
         // RFC 9114 §7.1: a stream may not end mid-frame.
-        if (buf.items.len > 0 or self.frame_progress.contains(stream_id)) {
+        if (buf.unread().len > 0 or self.frame_progress.contains(stream_id)) {
             self.closeWithError(.frame_error, "request stream ended mid-frame");
             return error.H3FrameError;
         }
@@ -1451,8 +1439,8 @@ pub const H3Connection = struct {
     }
 
     /// Handle the frame at the front of a request stream's buffer.
-    fn parseRequestFrame(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, buf: *std.ArrayList(u8)) !FrameStep {
-        const hdr = h3_frame.parseHeader(buf.items) catch {
+    fn parseRequestFrame(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, buf: *StreamBuffer) !FrameStep {
+        const hdr = h3_frame.parseHeader(buf.unread()) catch {
             self.closeWithError(.frame_unexpected, "HTTP/2 frame type on request stream");
             return error.H3FrameUnexpected;
         } orelse return .need_more;
@@ -1481,8 +1469,8 @@ pub const H3Connection = struct {
             .headers => {
                 if (hdr.length > MAX_HEADERS_FRAME) return self.refuseHeaderSection(stream_id, rs, buf);
                 const total = hdr.len + @as(usize, @intCast(hdr.length));
-                if (buf.items.len < total) return .need_more;
-                const ev = self.handleHeadersFrame(stream_id, rs, buf, buf.items[hdr.len..total], total) catch |err| switch (err) {
+                if (buf.unread().len < total) return .need_more;
+                const ev = self.handleHeadersFrame(stream_id, rs, buf, buf.unread()[hdr.len..total], total) catch |err| switch (err) {
                     error.FieldSectionTooLarge, error.TooManyHeaders => return self.refuseHeaderSection(stream_id, rs, buf),
                     else => |e| return e,
                 } orelse return .progressed;
@@ -1504,7 +1492,7 @@ pub const H3Connection = struct {
         self: *H3Connection,
         stream_id: u64,
         rs: *stream_mod.ReceiveStream,
-        buf: *std.ArrayList(u8),
+        buf: *StreamBuffer,
         qpack_data: []const u8,
         frame_len: usize,
     ) !?H3Event {
@@ -1612,10 +1600,11 @@ pub const H3Connection = struct {
     /// not the connection. A server answers a request it has not surfaced
     /// with 431 and stops reading it; anything else — a response, trailers —
     /// is cancelled and reported as `request_cancelled`.
-    fn refuseHeaderSection(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, buf: *std.ArrayList(u8)) !FrameStep {
+    fn refuseHeaderSection(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, buf: *StreamBuffer) !FrameStep {
         // The rest of the buffer is the refused message's.
-        self.consumeRequestBytes(rs, buf, buf.items.len);
-        buf.clearAndFree(self.allocator);
+        self.consumeRequestBytes(rs, buf, buf.unread().len);
+        buf.deinit(self.allocator);
+        buf.* = .{};
         // RFC 9204 4.4.2: with nothing inserted there is nothing to release.
         if (self.qpack_decoder) |d| if (d.dynamic.insert_count > 0) {
             d.cancelStream(stream_id);
@@ -1641,25 +1630,25 @@ pub const H3Connection = struct {
     /// has nothing more yet. With `retain`, the bytes are credited to the
     /// peer only as `consumeRequestBytes` lets them go.
     fn pullChunk(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, retain: bool) !bool {
+        try self.stream_bufs.ensureUnusedCapacity(1);
         const data = rs.read() orelse return false;
-        defer self.allocator.free(data);
-        const gop = try self.stream_bufs.getOrPut(stream_id);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.appendSlice(self.allocator, data);
         if (retain) rs.retained += data.len;
+        const gop = self.stream_bufs.getOrPutAssumeCapacity(stream_id);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        try gop.value_ptr.add(self.allocator, data);
         return true;
     }
 
     /// Drop `n` bytes from the front of a request stream's buffer and let
     /// flow control credit them.
-    fn consumeRequestBytes(_: *H3Connection, rs: ?*stream_mod.ReceiveStream, buf: *std.ArrayList(u8), n: usize) void {
-        h3_frame.consumeFromBuf(buf, n);
+    fn consumeRequestBytes(_: *H3Connection, rs: ?*stream_mod.ReceiveStream, buf: *StreamBuffer, n: usize) void {
+        buf.consume(n);
         if (rs) |r| r.release(n);
     }
 
     /// Discard what is buffered of a skipped frame. True once it is gone.
-    fn skipBuffered(self: *H3Connection, stream_id: u64, fp: *FrameProgress, buf: *std.ArrayList(u8), rs: ?*stream_mod.ReceiveStream) bool {
-        const n: usize = @intCast(@min(fp.skip, buf.items.len));
+    fn skipBuffered(self: *H3Connection, stream_id: u64, fp: *FrameProgress, buf: *StreamBuffer, rs: ?*stream_mod.ReceiveStream) bool {
+        const n: usize = @intCast(@min(fp.skip, buf.unread().len));
         self.consumeRequestBytes(rs, buf, n);
         fp.skip -= n;
         if (fp.skip > 0) return false;
@@ -1735,7 +1724,7 @@ pub const H3Connection = struct {
 test "H3Connection: init and deinit" {
     // Just verify struct construction doesn't crash
     var conn: H3Connection = undefined;
-    conn.stream_bufs = std.AutoHashMap(u64, std.ArrayList(u8)).init(testing.allocator);
+    conn.stream_bufs = std.AutoHashMap(u64, StreamBuffer).init(testing.allocator);
     conn.finished_streams = std.AutoHashMap(u64, void).init(testing.allocator);
     conn.excluded_streams = std.AutoHashMap(u64, void).init(testing.allocator);
     conn.headers_received_streams = std.AutoHashMap(u64, HeaderPhase).init(testing.allocator);
@@ -3483,6 +3472,34 @@ test "H3 streaming: RESET_STREAM on a request is reported once" {
     try testing.expect(try h3.poll() == null);
 }
 
+test "H3 takeBody: the body where it arrived, in parts, credited as it's taken" {
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3);
+    try testing.expectEqual(0, h3.takeBody(1).len); // nothing announced
+
+    var frame_buf: [512]u8 = undefined;
+    var pos = buildGetRequestFrame(&frame_buf);
+    pos += buildDataFrame(frame_buf[pos..], "hello body");
+    try injectBidiStreamData(&quic_conn, 0, frame_buf[0..pos], true);
+    try testing.expect((try h3.poll()).? == .headers);
+    try testing.expectEqual(10, (try h3.poll()).?.data.len);
+
+    const rs = &quic_conn.streams.getStream(0).?.recv;
+    const hello = h3.takeBody(5);
+    try testing.expectEqual(rs.bytes_read - 5, rs.consumed());
+    const rest = h3.takeBody(100);
+    try testing.expectEqual(rs.bytes_read, rs.consumed());
+    try testing.expectEqual(0, h3.takeBody(100).len);
+    // Neither was moved by taking the other.
+    try testing.expectEqualStrings("hello", hello);
+    try testing.expectEqualStrings(" body", rest);
+    try testing.expect((try h3.poll()).? == .finished);
+}
+
 test "H3 pauseBody: mid-frame pause holds the rest, other streams go on, resume delivers it all" {
     var quic_conn = createTestQuicConn(true);
     defer quic_conn.deinit();
@@ -3597,7 +3614,7 @@ test "H3: a huge DATA frame is surfaced as it arrives and held to the stream win
         try stream.recv.handleStreamFrame(offset, &chunk, false);
     }
     try testing.expect(try h3.poll() == null);
-    try testing.expect(h3.stream_bufs.get(0).?.items.len <= chunk.len);
+    try testing.expect(h3.stream_bufs.get(0).?.unread().len <= chunk.len);
     try testing.expect(stream.recv.getWindowUpdate() == null);
     try testing.expectError(error.FlowControlError, stream.recv.handleStreamFrame(offset, &chunk, false));
 
@@ -3630,7 +3647,7 @@ test "H3: a HEADERS frame past the size cap is refused before it is buffered" {
     try injectBidiStreamData(&quic_conn, 0, writeFrameHeaderBytes(&hdr_buf, 0x01, MAX_HEADERS_FRAME + 1), false);
     try testing.expect((try h3.poll()) == null);
     try expectRefusedWith431(&quic_conn, 0);
-    try testing.expectEqual(@as(usize, 0), h3.stream_bufs.get(0).?.capacity);
+    try testing.expectEqual(@as(usize, 0), h3.stream_bufs.get(0).?.list.capacity);
 }
 
 test "H3: an unknown frame on a request stream is skipped as it arrives" {
@@ -3652,7 +3669,7 @@ test "H3: an unknown frame on a request stream is skipped as it arrives" {
         try stream.recv.handleStreamFrame(offset, &chunk, false);
         offset += chunk.len;
         try testing.expect(try h3.poll() == null);
-        try testing.expectEqual(@as(usize, 0), h3.stream_bufs.get(0).?.items.len);
+        try testing.expectEqual(@as(usize, 0), h3.stream_bufs.get(0).?.unread().len);
     }
     // Discarded bytes are credited like consumed ones.
     try testing.expectEqual(offset, stream.recv.consumed());
@@ -3694,7 +3711,7 @@ test "H3 control stream: unknown frames are skipped as they arrive, oversized SE
         try rs.handleStreamFrame(offset, &chunk, false);
         offset += chunk.len;
         try testing.expect(try h3.poll() == null);
-        try testing.expectEqual(@as(usize, 0), h3.stream_bufs.get(2).?.items.len);
+        try testing.expectEqual(@as(usize, 0), h3.stream_bufs.get(2).?.unread().len);
     }
 
     var quic_conn2 = createTestQuicConn(true);

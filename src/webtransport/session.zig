@@ -234,7 +234,7 @@ pub const WebTransportConnection = struct {
     next_peer_bidi_to_examine: u64 = 0,
 
     // A session's capsule bytes not yet parsed, by its CONNECT stream.
-    capsule_bufs: std.AutoHashMap(u64, std.ArrayList(u8)),
+    capsule_bufs: std.AutoHashMap(u64, h3_frame.StreamBuffer),
 
     // Streams that have already delivered their FIN event (prevents repeated fin events)
     fin_delivered: std.AutoHashMap(u64, void),
@@ -252,9 +252,6 @@ pub const WebTransportConnection = struct {
     /// Outstanding `notifyWritable` requests; few, and re-checked every poll.
     writable_waits: std.ArrayList(WritableWait) = .empty,
 
-    /// Backs `request_data` slices; reused, so they last until the next poll.
-    request_body: std.ArrayList(u8) = .empty,
-
     /// The draft-13 §5.6 window each session grants its peer. Separate from
     /// `h3.local_settings`, which only decides whether the same numbers are
     /// *also* announced in SETTINGS — one shipping browser refuses a session
@@ -271,7 +268,7 @@ pub const WebTransportConnection = struct {
             .is_server = is_server,
             .wt_bidi_streams = std.AutoHashMap(u64, u64).init(allocator),
             .wt_uni_streams = std.AutoHashMap(u64, u64).init(allocator),
-            .capsule_bufs = std.AutoHashMap(u64, std.ArrayList(u8)).init(allocator),
+            .capsule_bufs = std.AutoHashMap(u64, h3_frame.StreamBuffer).init(allocator),
             .fin_delivered = std.AutoHashMap(u64, void).init(allocator),
             .reset_delivered = std.AutoHashMap(u64, ResetDelivery).init(allocator),
             // Peer-initiated bidi stream IDs: server examines 0, 4, 8...
@@ -293,7 +290,6 @@ pub const WebTransportConnection = struct {
         self.fin_delivered.deinit();
         self.reset_delivered.deinit();
         self.writable_waits.deinit(self.allocator);
-        self.request_body.deinit(self.allocator);
         self.paused_streams.deinit(self.allocator);
         self.gone_streams.deinit(self.allocator);
         self.wt_bidi_streams.deinit();
@@ -1223,9 +1219,12 @@ pub const WebTransportConnection = struct {
             // half of one, and `finished` flips only on the read after the
             // last. read() transfers ownership of the FrameSorter's copy.
             while (stream.recv.read()) |data| {
-                defer self.allocator.free(data);
-                const buf = self.streamBuf(session.session_id) catch continue;
-                buf.appendSlice(self.allocator, data) catch {};
+                const gop = self.capsule_bufs.getOrPut(session.session_id) catch {
+                    self.allocator.free(data);
+                    continue;
+                };
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.add(self.allocator, data) catch {};
             }
 
             if (session.state == .awaiting_fin) {
@@ -1255,7 +1254,7 @@ pub const WebTransportConnection = struct {
             return self.abortSession(session, @backingInt(h3_conn.H3Error.request_cancelled));
         }
         // RFC 9297 §3.3: a FIN that cuts a capsule short is a malformed message.
-        const left = if (self.capsule_bufs.getPtr(session.session_id)) |b| b.items.len else 0;
+        const left = if (self.capsule_bufs.getPtr(session.session_id)) |b| b.unread().len else 0;
         if (left > 0 or session.capsule_skip > 0) {
             return self.abortSession(session, @backingInt(h3_conn.H3Error.message_error));
         }
@@ -1271,7 +1270,7 @@ pub const WebTransportConnection = struct {
     /// CONNECT stream ends, or once it carries a byte past the capsule, which
     /// §6 answers with H3_MESSAGE_ERROR.
     fn awaitPeerFin(self: *WebTransportConnection, session: *Session, stream: *stream_mod.Stream) void {
-        const left = if (self.capsule_bufs.getPtr(session.session_id)) |b| b.items.len else 0;
+        const left = if (self.capsule_bufs.getPtr(session.session_id)) |b| b.unread().len else 0;
         if (left > 0) return self.refuseAfterClose(session);
         if (stream.recv.finished or stream.recv.reset_err != null or stream.send.peer_stop_sending != null) {
             self.finalizeSession(session);
@@ -1287,22 +1286,12 @@ pub const WebTransportConnection = struct {
     /// came in the same read — a close sent right after the 200, say — would
     /// otherwise sit in its buffer, which it no longer looks at.
     fn adoptConnectStream(self: *WebTransportConnection, stream_id: u64) !void {
-        var kv = self.h3.stream_bufs.fetchRemove(stream_id) orelse return;
-        defer kv.value.deinit(self.allocator);
-        if (kv.value.items.len == 0) return;
+        try self.capsule_bufs.ensureUnusedCapacity(1);
+        const kv = self.h3.stream_bufs.fetchRemove(stream_id) orelse return;
         // HTTP/3 held these back from flow control until consumed; we read
         // capsules as they come, so they are credited now.
-        if (self.quic.streams.getStream(stream_id)) |s| s.recv.release(kv.value.items.len);
-        const buf = try self.streamBuf(stream_id);
-        try buf.insertSlice(self.allocator, 0, kv.value.items);
-    }
-
-    /// The buffer holding a CONNECT stream's not-yet-parsed capsule bytes,
-    /// created on first use.
-    fn streamBuf(self: *WebTransportConnection, stream_id: u64) !*std.ArrayList(u8) {
-        const gop = try self.capsule_bufs.getOrPut(stream_id);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        return gop.value_ptr;
+        if (self.quic.streams.getStream(stream_id)) |s| s.recv.release(kv.value.unread().len);
+        self.capsule_bufs.putAssumeCapacityNoClobber(stream_id, kv.value);
     }
 
     /// Parse and act on every whole capsule buffered for a session.
@@ -1318,20 +1307,20 @@ pub const WebTransportConnection = struct {
 
             // Finish discarding a capsule we decided not to hold on to.
             if (session.capsule_skip > 0) {
-                const n = @min(session.capsule_skip, buf.items.len);
-                h3_frame.consumeFromBuf(buf, n);
+                const n: usize = @intCast(@min(session.capsule_skip, buf.unread().len));
+                buf.consume(n);
                 session.capsule_skip -= n;
                 if (session.capsule_skip > 0) return null;
                 continue;
             }
-            if (buf.items.len == 0) return null;
+            if (buf.unread().len == 0) return null;
 
-            const header = peekCapsuleHeader(buf.items) orelse return null;
+            const header = peekCapsuleHeader(buf.unread()) orelse return null;
 
             // A DATA frame is the RFC 9297 container, not a capsule: drop the
             // header and what follows is the capsule stream itself.
             if (header.frame_type == @backingInt(h3_frame.H3FrameType.data)) {
-                h3_frame.consumeFromBuf(buf, header.header_len);
+                buf.consume(header.header_len);
                 continue;
             }
 
@@ -1342,13 +1331,13 @@ pub const WebTransportConnection = struct {
             }
             // RFC 9297 §3.2: a capsule type we do not know is dropped.
             if (kind == null or !isSessionCapsule(kind.?) or header.length > MAX_CAPSULE_PAYLOAD) {
-                h3_frame.consumeFromBuf(buf, header.header_len);
+                buf.consume(header.header_len);
                 session.capsule_skip = header.length;
                 continue;
             }
-            if (buf.items.len < header.header_len + header.length) return null; // more to come
+            if (buf.unread().len < header.header_len + header.length) return null; // more to come
 
-            const result = h3_frame.parse(buf.items) catch return self.malformedCapsule(session);
+            const result = h3_frame.parse(buf.unread()) catch return self.malformedCapsule(session);
             const sid = session.session_id;
 
             // Act before consuming: a capsule's payload points into the buffer.
@@ -1356,14 +1345,14 @@ pub const WebTransportConnection = struct {
             // the pointer is re-read rather than reused.
             const event = self.handleCapsule(session, result.frame);
             if (self.capsule_bufs.getPtr(sid)) |live| {
-                h3_frame.consumeFromBuf(live, @min(result.consumed, live.items.len));
+                live.consume(@min(result.consumed, live.unread().len));
             }
             const ev = event orelse continue;
             // §6: stream data after a received WT_CLOSE_SESSION MUST reset the
             // stream with H3_MESSAGE_ERROR, whichever read it comes in. The
             // close itself stands.
             if (session.occupied and session.state == .awaiting_fin) {
-                const left = if (self.capsule_bufs.getPtr(sid)) |b| b.items.len else 0;
+                const left = if (self.capsule_bufs.getPtr(sid)) |b| b.unread().len else 0;
                 if (left > 0) self.refuseAfterClose(session);
             }
             return ev;
@@ -1392,7 +1381,7 @@ pub const WebTransportConnection = struct {
     /// abruptly. One we are closing ignores the rest of the stream and keeps
     /// waiting for the peer's FIN: a reset now could overtake our own close.
     fn malformedCapsule(self: *WebTransportConnection, session: *Session) ?WtEvent {
-        if (self.capsule_bufs.getPtr(session.session_id)) |buf| buf.clearRetainingCapacity();
+        if (self.capsule_bufs.getPtr(session.session_id)) |buf| buf.consume(buf.unread().len);
         if (session.state != .active) {
             session.capsule_skip = std.math.maxInt(u64);
             return null;
@@ -1722,7 +1711,7 @@ pub const WebTransportConnection = struct {
 
     /// Not a WT stream: H3 reads it from here on.
     fn handToH3(self: *WebTransportConnection, stream_id: u64) !Classified {
-        try self.h3.stream_bufs.put(stream_id, .empty);
+        try self.h3.stream_bufs.put(stream_id, .{});
         return .done;
     }
 
@@ -1982,15 +1971,9 @@ pub const WebTransportConnection = struct {
                 }
             },
             .data => |d| {
-                // The body has to be drained either way: poll stalls on it.
-                if (self.is_server) {
-                    self.request_body.clearRetainingCapacity();
-                    try self.request_body.resize(self.allocator, d.len);
-                    const n = self.h3.recvBody(self.request_body.items);
-                    return .{ .request_data = .{ .stream_id = d.stream_id, .data = self.request_body.items[0..n] } };
-                }
-                var sink: [4096]u8 = undefined;
-                while (self.h3.recvBody(&sink) > 0) {}
+                // The body has to be taken either way: poll stalls on it.
+                const data = self.h3.takeBody(d.len);
+                if (self.is_server) return .{ .request_data = .{ .stream_id = d.stream_id, .data = data } };
             },
             .finished => |stream_id| {
                 // H3 reads a client's CONNECT until it is answered with a 200:

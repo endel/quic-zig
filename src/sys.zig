@@ -48,7 +48,7 @@ pub const socklen_t = posix.socklen_t;
 pub const timespec = posix.timespec;
 
 // Not on every target's `std.posix` — Winsock's `IPPROTO` has no IPv6 entry.
-const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_IPV6: i32 = 41;
 const IPV6_V6ONLY: u32 = if (builtin.target.os.tag == .linux) 26 else 27;
 
 // --- errors ---
@@ -374,6 +374,14 @@ pub fn bind(sock: socket_t, addr: *const sockaddr, len: socklen_t) BindError!voi
         else => |err| return unexpected(err),
     }
 }
+
+/// Windows' names for the don't-fragment bit, which std doesn't have.
+pub const IP_DONTFRAGMENT = 14;
+pub const IPV6_DONTFRAG = 14;
+
+/// Windows only: elsewhere a stretch leaves in `ecn_socket`'s `sendmmsg`.
+pub const splitsSegments = windows.splitsSegments;
+pub const sendSegments = windows.sendSegments;
 
 pub fn sendto(
     sock: socket_t,
@@ -1136,6 +1144,28 @@ test "udpSocket round-trips a datagram over loopback" {
         break;
     }
     try std.testing.expectEqualStrings("ping", buf[0..n]);
+}
+
+test "a UDP socket on Windows queues more than the 64 KB it would by default" {
+    if (!is_windows) return error.SkipZigTest;
+    const rx = try udpSocket(posix.AF.INET, .{});
+    defer close(rx);
+    const tx = try udpSocket(posix.AF.INET, .{});
+    defer close(tx);
+    var addr: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: socklen_t = @sizeOf(posix.sockaddr.in);
+    try bind(rx, @ptrCast(&addr), len);
+    try getsockname(rx, @ptrCast(&addr), &len);
+
+    const packet: [1200]u8 = @splat(7);
+    const count = 512; // 600 KB
+    for (0..count) |_| _ = try sendto(tx, &packet, 0, @ptrCast(&addr), len);
+    var buf: [1500]u8 = undefined;
+    var got: usize = 0;
+    while (recvfrom(rx, &buf, 0, null, null)) |n| : (got += 1) {
+        try std.testing.expectEqual(packet.len, n);
+    } else |err| try std.testing.expectEqual(error.WouldBlock, err);
+    try std.testing.expectEqual(count, got);
 }
 
 test "a nonblocking connect gets through to a listener, and recvfrom tells nothing yet from the end" {

@@ -172,10 +172,52 @@ pub const TrafficKeys = struct {
     }
 };
 
-// Heap-allocated on first use so `Conn` itself stays small enough to embed.
-pub const Buffers = struct {
-    in: [tls.max_ciphertext_record_len]u8,
-    scratch: [tls.max_ciphertext_len]u8,
+/// The records in what a socket gives: each where it arrived, but for one
+/// whose rest came later, which is put together first.
+pub const Records = struct {
+    /// A record's bytes so far; all of them once `next` returned it.
+    part: std.ArrayList(u8) = .empty,
+    returned: bool = false,
+
+    pub fn deinit(self: *Records, gpa: Allocator) void {
+        self.part.deinit(gpa);
+    }
+
+    /// The next record of `data`, header included, with `data` moved past
+    /// it; null once `data` holds no more whole ones, and its rest is kept.
+    /// Valid until the next call.
+    pub fn next(self: *Records, gpa: Allocator, data: *[]const u8) Error!?[]const u8 {
+        if (self.returned) {
+            self.part.clearRetainingCapacity();
+            self.returned = false;
+        }
+        if (self.part.items.len == 0) if (try recordLen(data.*)) |len| if (data.len >= len) {
+            defer data.* = data.*[len..];
+            return data.*[0..len];
+        };
+        while (true) {
+            const len = try recordLen(self.part.items);
+            const want = len orelse tls.record_header_len;
+            const n = @min(want - self.part.items.len, data.len);
+            if (n == 0) {
+                self.returned = len != null and self.part.items.len == want;
+                return if (self.returned) self.part.items else null;
+            }
+            try self.part.ensureTotalCapacityPrecise(gpa, want);
+            self.part.appendSliceAssumeCapacity(data.*[0..n]);
+            data.* = data.*[n..];
+        }
+    }
+
+    /// The length of the record `bytes` start with, once its header is in.
+    fn recordLen(bytes: []const u8) Error!?usize {
+        if (bytes.len < tls.record_header_len) return null;
+        // Checked before the body arrives, so plain HTTP fails fast.
+        if (bytes[0] < ct_ccs or bytes[0] > ct_app_data) return error.UnexpectedMessage;
+        const len = mem.readInt(u16, bytes[3..5], .big);
+        if (len > tls.max_ciphertext_len) return error.RecordOverflow;
+        return tls.record_header_len + @as(usize, len);
+    }
 };
 
 // ─── Record protection and key schedule ──────────────────────────────
@@ -187,10 +229,10 @@ pub fn sealedLen(cs: CipherSuite, content_len: usize) usize {
 }
 
 /// Seals `content` as one TLSCiphertext into `dst` (exactly `sealedLen`
-/// bytes), staging the inner plaintext in `scratch`.
-pub fn sealInto(cs: CipherSuite, keys: *TrafficKeys, inner: tls.ContentType, content: []const u8, scratch: []u8, dst: []u8) void {
+/// bytes), where the inner plaintext is encrypted in place.
+pub fn sealInto(cs: CipherSuite, keys: *TrafficKeys, inner: tls.ContentType, content: []const u8, dst: []u8) void {
     std.debug.assert(content.len <= max_plaintext);
-    const pt = scratch[0 .. content.len + 1];
+    const pt = dst[tls.record_header_len..][0 .. content.len + 1];
     @memcpy(pt[0..content.len], content);
     pt[content.len] = @backingInt(inner);
     switch (cs) {
@@ -199,12 +241,11 @@ pub fn sealInto(cs: CipherSuite, keys: *TrafficKeys, inner: tls.ContentType, con
             const hdr = dst[0..tls.record_header_len];
             hdr.* = .{ ct_app_data, 0x03, 0x03, 0, 0 };
             mem.writeInt(u16, hdr[3..5], @intCast(pt.len + A.tag_length), .big);
-            const body = dst[tls.record_header_len..];
-            const tag = body[pt.len..][0..A.tag_length];
+            const tag = dst[tls.record_header_len + pt.len ..][0..A.tag_length];
             if (c == .aes_128_gcm_sha256)
-                keys.gcm.?.encrypt(body[0..pt.len], tag, pt, hdr, keys.nonce())
+                keys.gcm.?.encrypt(pt, tag, pt, hdr, keys.nonce())
             else
-                A.encrypt(body[0..pt.len], tag, pt, hdr, keys.nonce(), keys.key[0..A.key_length].*);
+                A.encrypt(pt, tag, pt, hdr, keys.nonce(), keys.key[0..A.key_length].*);
         },
     }
     keys.seq += 1;

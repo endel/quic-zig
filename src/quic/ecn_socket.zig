@@ -111,7 +111,7 @@ pub fn enableRxTimestamps(sockfd: posix.socket_t) void {
 /// Linux gets IP_PMTUDISC_PROBE: it ignores the path MTU the kernel learns
 /// from ICMP, which is the connection's PMTUD to find, and spares the kernel
 /// picking an IP ID for every packet. macOS refuses IP_DONTFRAG on a
-/// dual-stack socket, so there IPv4 peers go without. Windows: no-op.
+/// dual-stack socket, so there IPv4 peers go without.
 pub fn setDontFragment(sockfd: posix.socket_t) void {
     const opts: [2]struct { level: i32, name: u32, value: c_int } = switch (builtin.target.os.tag) {
         .linux => .{
@@ -121,6 +121,10 @@ pub fn setDontFragment(sockfd: posix.socket_t) void {
         .macos, .ios, .tvos, .watchos, .visionos => .{
             .{ .level = IPPROTO_IP, .name = posix.IP.DONTFRAG, .value = 1 },
             .{ .level = posix.IPPROTO.IPV6, .name = posix.IPV6.DONTFRAG, .value = 1 },
+        },
+        .windows => .{
+            .{ .level = IPPROTO_IP, .name = sys.IP_DONTFRAGMENT, .value = 1 },
+            .{ .level = sys.IPPROTO_IPV6, .name = sys.IPV6_DONTFRAG, .value = 1 },
         },
         else => return,
     };
@@ -389,8 +393,9 @@ pub fn mapV4ToV6(storage: *posix.sockaddr.storage) void {
 /// (same-sized packets, then at most one shorter) is a single message carrying
 /// `UDP_SEGMENT`, so the kernel does the splitting: one skb for the stretch,
 /// which is what nginx's `quic_gso` buys. Where UDP_SEGMENT is unavailable
-/// every packet is its own message. Other platforms send one `sendmsg` per
-/// packet.
+/// every packet is its own message. Windows sends such a stretch in one call
+/// too (`UDP_SEND_MSG_SIZE`), and has none for several messages. Other
+/// platforms send one `sendmsg` per packet.
 ///
 /// A packet may leave on a socket of its own, one connected to its peer
 /// (`commitOn`), queued here with the rest so that packets go out in the
@@ -422,10 +427,10 @@ pub const SendBatch = struct {
     data_buf: [MAX_BATCH * max_packet]u8 = undefined,
     data_len: usize = 0,
     /// Cleared for the socket's life once the kernel refuses a segmented send.
-    gso: bool = is_linux,
+    gso: bool,
 
     pub fn init(sockfd: posix.socket_t) SendBatch {
-        return .{ .sockfd = sockfd };
+        return .{ .sockfd = sockfd, .gso = if (is_windows) sys.splitsSegments(sockfd) else is_linux };
     }
 
     /// Where the next packet should be written, so that packing it needs no
@@ -535,7 +540,9 @@ pub const SendBatch = struct {
 
     /// Packets `from` to `to`, all on one socket.
     fn sendRun(self: *SendBatch, from: usize, to: usize) void {
-        if (!is_linux or to - from == 1) return self.sendEach(from, to);
+        if (to - from == 1) return self.sendEach(from, to);
+        if (is_windows) return self.sendStretches(from, to);
+        if (!is_linux) return self.sendEach(from, to);
         if (!self.gso) return self.sendMany(from, to);
         // GSO takes equal-sized packets and one shorter last, so a whole run
         // qualified only when every packet in it did: one ACK or short packet
@@ -602,6 +609,29 @@ pub const SendBatch = struct {
                 else => {},
             }
             return self.sendMany(starts[sent], to);
+        }
+    }
+
+    /// Windows: a call for each stretch that can be split, and for each
+    /// packet between them.
+    fn sendStretches(self: *SendBatch, from: usize, to: usize) void {
+        var i = from;
+        while (i < to) {
+            const end = if (self.gso) @max(i + 1, self.segmentEnd(i, to)) else to;
+            if (!self.gso or end - i == 1) {
+                self.sendEach(i, end);
+            } else {
+                const last = end - 1;
+                const bytes = self.data_buf[self.offsets[i] .. self.offsets[last] + self.lengths[last]];
+                sys.sendSegments(self.fds[i], bytes, self.lengths[i], self.nameOf(i), self.addr_lens[i]) catch |err| {
+                    // A Windows without it will keep saying so. One segment
+                    // over the path's MTU, as a PMTU probe leading a stretch
+                    // is, says nothing of the rest.
+                    if (err == error.Refused and self.lengths[i] <= BASE_PLPMTU) self.gso = false;
+                    self.sendEach(i, end);
+                };
+            }
+            i = end;
         }
     }
 
@@ -819,16 +849,15 @@ test "SendBatch.segmentEnd: equal packets and one shorter last" {
 }
 
 test "SendBatch: a run with odd packets in it arrives whole and in order" {
-    if (comptime !is_linux) return error.SkipZigTest;
-    const rx = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
+    const rx = try sys.udpSocket(posix.AF.INET, .{});
     defer sys.close(rx);
     const any = try net.Address.parseIp4("127.0.0.1", 0);
     try sys.bind(rx, &any.any, any.getOsSockLen());
     var to: posix.sockaddr.storage = undefined;
     var to_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(rx, @ptrCast(&to), &to_len));
+    try sys.getsockname(rx, @ptrCast(&to), &to_len);
 
-    const tx = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
+    const tx = try sys.udpSocket(posix.AF.INET, .{});
     defer sys.close(tx);
     var batch = SendBatch.init(tx);
 
@@ -840,6 +869,8 @@ test "SendBatch: a run with odd packets in it arrives whole and in order" {
         batch.commit(len, @ptrCast(&to), to_len, 0);
     }
     batch.flush();
+    // In one call: the stack says it splits them, and didn't refuse to.
+    if (is_windows) try std.testing.expect(batch.gso);
 
     var buf: [1500]u8 = undefined;
     var got: usize = 0;
@@ -860,19 +891,18 @@ test "SendBatch: a run with odd packets in it arrives whole and in order" {
 }
 
 test "SendBatch: packets for two peers, interleaved, each arrive whole and in order" {
-    if (comptime !is_linux) return error.SkipZigTest;
     var rx: [2]posix.socket_t = undefined;
     var to: [2]posix.sockaddr.storage = undefined;
     var to_len: [2]posix.socklen_t = @splat(@sizeOf(posix.sockaddr.storage));
     for (&rx, &to, &to_len) |*fd, *addr, *len| {
-        fd.* = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
+        fd.* = try sys.udpSocket(posix.AF.INET, .{});
         const any = try net.Address.parseIp4("127.0.0.1", 0);
         try sys.bind(fd.*, &any.any, any.getOsSockLen());
-        try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(fd.*, @ptrCast(addr), len));
+        try sys.getsockname(fd.*, @ptrCast(addr), len);
     }
     defer for (rx) |fd| sys.close(fd);
 
-    const tx = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
+    const tx = try sys.udpSocket(posix.AF.INET, .{});
     defer sys.close(tx);
     var batch = SendBatch.init(tx);
     // Peer 0 gets a segmentable pair; the rest alternate one packet each.

@@ -134,10 +134,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   still builds it.
 - `moq.session.Event.namespace_done` carries the namespace suffix.
 - On Windows the HTTP/1.1 listener waits for a socket to be readable and
-  reads into one 256 KiB buffer per thread, as on Linux, where it kept a
-  16 KiB read posted per socket. An idle connection holds 2.6 KB instead of
-  18.6, a message larger than 16 KiB arrives in one read rather than one
-  per 16 KiB, and `http1.sharedReadBuffer()` returns that buffer there too.
+  reads into one 1 MiB buffer per thread, as on Linux into one of 256 KiB,
+  where it kept a 16 KiB read posted per socket. An idle connection holds
+  2.6 KB instead of 18.6, a message larger than 16 KiB arrives in one read
+  rather than one per 16 KiB, and `http1.sharedReadBuffer()` returns that
+  buffer there too.
 - On Linux, cancelling a libxev operation now calls its callback with
   `error.Canceled`, as on macOS, and closes the descriptor epoll held for
   it. A callback that answered `.rearm` to stay registered for a queued
@@ -155,9 +156,37 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - TLS over TCP prefers ChaCha20 in a build without AES instructions, as QUIC
   does. Such a build, one without `-Dcpu`, chose AES-128 in software; a game
   server's WebSockets now take 22% less CPU there.
+- On Windows, consecutive packets to one peer leave in one system call that
+  the network stack splits (`UDP_SEND_MSG_SIZE`, Windows 10 2004 on), as GSO
+  does on Linux. HTTP/3 answers of a few packets take 10% less CPU over
+  loopback.
+- `tls_server` and `tls_client` open a record where it arrived, into the
+  buffer it's read from, and seal it where it's sent from: two copies fewer
+  of what's received, and no 33 KB of buffers for each connection. On
+  Windows an HTTPS upload takes 11% less CPU, and 8% more connections
+  open a second.
+- An HTTP/3 body reaches the handler where QUIC put it together, not
+  through two more buffers: an upload takes 4% less CPU. `onData` gets up
+  to 32 KB at a time from a plain HTTP/3 server, where it got 8.
+  `H3Connection.takeBody` is `recvBody` without the copy.
+- HTTP/1.1 over TLS parses each record as it's opened, not a whole read at
+  a time: a body no longer gathers in the connection on its way to the
+  handler, and the connection doesn't keep a buffer the size of a read.
+  `tls_server.Conn.feedRecord` is `feed` for one record.
+- AES-128-GCM uses VAES and VPCLMULQDQ on the x86_64 CPUs that have them,
+  when built for one (`-Dcpu`): a TLS record takes 35% less time to open or
+  seal with AVX-512, 24% with AVX2. HTTPS uploads take 9 to 16% less CPU on
+  Windows, HTTP/3 ones 7%.
 
 ### Fixed
 
+- On Windows, UDP sockets queue 1 MiB of what arrives unless
+  `Config.recv_buffer_size` says otherwise. Windows' own 64 KB overflowed
+  with a few clients sending at once: 16 HTTP/3 uploads go 67% faster with
+  40% less CPU each, and their p99 falls from 164 ms to 64. Of 50 clients
+  connecting at once some took a second, and all are in within 50 ms.
+- On Windows, QUIC's packets go with the don't-fragment bit. Without it path
+  MTU discovery took a probe that had arrived in fragments for one that fit.
 - A download no longer stalls for good when the one packet carrying its flow
   control credit (MAX_STREAM_DATA or MAX_DATA) is lost with nothing else in
   flight.

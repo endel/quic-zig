@@ -396,7 +396,8 @@ pub const Config = struct {
 
     /// SO_RCVBUF / SO_SNDBUF for the UDP socket(s). Null keeps the OS default,
     /// which is small for a busy server (~200 KB on Linux); several MB avoids
-    /// drops under bursts. The kernel may clamp it (`net.core.rmem_max`).
+    /// drops under bursts. The kernel may clamp it (`net.core.rmem_max`). On
+    /// Windows, whose default is 64 KB, null receives into 1 MiB.
     recv_buffer_size: ?u32 = null,
     send_buffer_size: ?u32 = null,
 
@@ -2992,18 +2993,9 @@ pub fn Server(comptime Handler: type) type {
                     // We never offer Extended CONNECT, so this is a peer's own idea.
                     .connect_request => |req| self.dispatchRequest(&session, req.stream_id, req.headers),
                     .data => |d| {
-                        if (comptime takes_heads or @hasDecl(Handler, "onData")) {
-                            var body_buf: [8192]u8 = undefined;
-                            while (true) {
-                                const n = h3c.recvBody(&body_buf);
-                                if (n == 0) break;
-                                self.dispatchRequestData(&session, d.stream_id, body_buf[0..n]);
-                            }
-                        } else {
-                            // Drain body even if handler doesn't consume it
-                            var sink: [4096]u8 = undefined;
-                            while (h3c.recvBody(&sink) > 0) {}
-                        }
+                        // Taken even if the handler has no use for it: poll stalls on it.
+                        const data = h3c.takeBody(d.len);
+                        if (comptime takes_heads or @hasDecl(Handler, "onData")) self.dispatchRequestData(&session, d.stream_id, data);
                     },
                     .finished => |sid| self.dispatchRequestEnd(&session, sid),
                     .request_cancelled => |rc| self.dispatchRequestCancelled(&session, rc.stream_id, rc.error_code),
@@ -4979,9 +4971,7 @@ pub fn Client(comptime Handler: type) type {
                         if (@hasDecl(Handler, "onData")) {
                             self.handler.onData(&session, d.stream_id, d.len);
                         } else {
-                            // Drain body even if handler doesn't consume it
-                            var sink: [4096]u8 = undefined;
-                            while (h3c.recvBody(&sink) > 0) {}
+                            _ = h3c.takeBody(d.len); // poll stalls on it
                         }
                     },
                     .finished => |stream_id| {
@@ -6491,7 +6481,7 @@ test "Server: port 0 puts the HTTP/1.1 listener and Alt-Svc on the port UDP got"
 }
 
 test "Server and Client sockets send with DF set, IPv4 and dual-stack" {
-    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos and builtin.target.os.tag != .windows) return error.SkipZigTest;
     var handler = TestH3Handler{};
     const S = Server(TestH3Handler);
     var v4 = try S.init(testing.allocator, &handler, .{ .port = 29417 });
@@ -6506,7 +6496,7 @@ test "Server and Client sockets send with DF set, IPv4 and dual-stack" {
     try testing.expectEqual(df_on, try dfOption(client.sockfd, .ip));
     try testing.expectEqual(df_on, try dfOption(dual.sockfd, .ipv6));
     // A dual-stack socket's IPv4 peers take the IPv4 option, where it can be set.
-    if (builtin.target.os.tag == .linux) try testing.expectEqual(df_on, try dfOption(dual.sockfd, .ip));
+    if (builtin.target.os.tag != .macos) try testing.expectEqual(df_on, try dfOption(dual.sockfd, .ip));
 }
 
 const df_on: c_int = if (builtin.target.os.tag == .linux) std.os.linux.IP.PMTUDISC_PROBE else 1;
@@ -6516,6 +6506,7 @@ fn dfOption(fd: posix.socket_t, family: enum { ip, ipv6 }) !c_int {
     const linux = std.os.linux;
     const level: i32, const name: u32 = switch (builtin.target.os.tag) {
         .linux => if (family == .ip) .{ posix.IPPROTO.IP, linux.IP.MTU_DISCOVER } else .{ posix.IPPROTO.IPV6, linux.IPV6.MTU_DISCOVER },
+        .windows => if (family == .ip) .{ posix.IPPROTO.IP, sys.IP_DONTFRAGMENT } else .{ sys.IPPROTO_IPV6, sys.IPV6_DONTFRAG },
         else => if (family == .ip) .{ posix.IPPROTO.IP, posix.IP.DONTFRAG } else .{ posix.IPPROTO.IPV6, posix.IPV6.DONTFRAG },
     };
     var v: c_int = 0;
@@ -6968,7 +6959,7 @@ const PausingServer = struct {
             for (st.recv.sorter.chunks.items) |c| total += c.data.len;
         }
         if (s.entry.h3_conn) |h| {
-            if (h.stream_bufs.get(self.stream_id)) |b| total += b.items.len;
+            if (h.stream_bufs.get(self.stream_id)) |b| total += b.unread().len;
         }
         return total;
     }

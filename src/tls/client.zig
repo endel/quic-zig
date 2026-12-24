@@ -65,7 +65,6 @@ const hashLen = common.hashLen;
 const Secret = common.Secret;
 const Transcript = common.Transcript;
 const TrafficKeys = common.TrafficKeys;
-const Buffers = common.Buffers;
 const Parser = common.Parser;
 const Builder = common.Builder;
 
@@ -184,8 +183,7 @@ pub const Conn = struct {
     /// What the server's chain must lead to; null under `skip_cert_verify`.
     anchors: ?*const Certificate.Bundle = null,
 
-    bufs: ?*Buffers = null,
-    in_len: usize = 0,
+    records: common.Records = .{},
     hs_in: std.ArrayList(u8) = .empty,
     hs_out: std.ArrayList(u8) = .empty,
     app_in: std.ArrayList(u8) = .empty,
@@ -224,10 +222,7 @@ pub const Conn = struct {
 
     pub fn deinit(self: *Conn) void {
         const gpa = self.allocator;
-        if (self.bufs) |b| {
-            crypto.secureZero(u8, &b.scratch);
-            gpa.destroy(b);
-        }
+        self.records.deinit(gpa);
         self.client_hello.deinit(gpa);
         self.hs_in.deinit(gpa);
         self.hs_out.deinit(gpa);
@@ -336,38 +331,10 @@ pub const Conn = struct {
 
     // ─── Record layer ────────────────────────────────────────────────
 
-    fn buffers(self: *Conn) Error!*Buffers {
-        if (self.bufs) |b| return b;
-        const b = try self.allocator.create(Buffers);
-        self.bufs = b;
-        return b;
-    }
-
     fn feedRecords(self: *Conn, data: []const u8) Error!void {
-        const bufs = try self.buffers();
         var rest = data;
-        while (rest.len > 0) {
-            // RFC 8446 §6.1: anything after close_notify is ignored.
-            if (self.peer_closed) return;
-            const n = @min(rest.len, bufs.in.len - self.in_len);
-            @memcpy(bufs.in[self.in_len..][0..n], rest[0..n]);
-            self.in_len += n;
-            rest = rest[n..];
-
-            var off: usize = 0;
-            while (self.in_len - off >= tls.record_header_len and !self.peer_closed) {
-                // Checked before the body arrives, so a plain-HTTP server fails fast.
-                if (bufs.in[off] < ct_ccs or bufs.in[off] > ct_app_data) return error.UnexpectedMessage;
-                const len = mem.readInt(u16, bufs.in[off + 3 ..][0..2], .big);
-                if (len > tls.max_ciphertext_len) return error.RecordOverflow;
-                const total = tls.record_header_len + len;
-                if (self.in_len - off < total) break;
-                try self.processRecord(bufs.in[off..][0..total]);
-                off += total;
-            }
-            @memmove(bufs.in[0 .. self.in_len - off], bufs.in[off..self.in_len]);
-            self.in_len -= off;
-        }
+        // RFC 8446 §6.1: anything after close_notify is ignored.
+        while (!self.peer_closed) try self.processRecord(try self.records.next(self.allocator, &rest) orelse return);
     }
 
     fn processRecord(self: *Conn, record: []const u8) Error!void {
@@ -396,7 +363,7 @@ pub const Conn = struct {
             },
             ct_app_data => {
                 if (self.read_keys == null) return error.UnexpectedMessage;
-                const plain = try common.openWith(self.suite, &self.read_keys.?, record, &self.bufs.?.scratch);
+                const plain = try common.openWith(self.suite, &self.read_keys.?, record, try self.appRoom(record.len));
                 var end = plain.len;
                 while (end > 0 and plain[end - 1] == 0) end -= 1;
                 if (end == 0) return error.UnexpectedMessage;
@@ -410,7 +377,7 @@ pub const Conn = struct {
                     ct_alert => try self.handleAlert(content),
                     ct_app_data => {
                         if (self.state != .connected) return error.UnexpectedMessage;
-                        try self.appendAppData(content);
+                        self.app_in.items.len += content.len; // opened there
                     },
                     else => return error.UnexpectedMessage,
                 }
@@ -419,15 +386,18 @@ pub const Conn = struct {
         }
     }
 
-    fn appendAppData(self: *Conn, content: []const u8) Error!void {
-        if (content.len == 0) return;
+    /// Room for `n` bytes after what `app_in` holds, compacted first where
+    /// half of it is read. A record is opened there: application data then
+    /// lies where it's read from, and anything else is left uncounted.
+    fn appRoom(self: *Conn, n: usize) Error![]u8 {
         if (self.app_in_pos > 0 and self.app_in_pos >= self.app_in.items.len / 2) {
             const live = self.app_in.items[self.app_in_pos..];
             @memmove(self.app_in.items[0..live.len], live);
             self.app_in.shrinkRetainingCapacity(live.len);
             self.app_in_pos = 0;
         }
-        try self.app_in.appendSlice(self.allocator, content);
+        try self.app_in.ensureUnusedCapacity(self.allocator, n);
+        return self.app_in.unusedCapacitySlice();
     }
 
     fn handleAlert(self: *Conn, payload: []const u8) Error!void {
@@ -446,9 +416,8 @@ pub const Conn = struct {
     fn sealRecord(self: *Conn, inner: tls.ContentType, content: []const u8) Error!void {
         const keys = &self.write_keys.?;
         if (keys.seq == std.math.maxInt(u64)) return error.InternalError;
-        const bufs = try self.buffers();
         const dst = try self.reserveOutput(common.sealedLen(self.suite, content.len));
-        common.sealInto(self.suite, keys, inner, content, &bufs.scratch, dst);
+        common.sealInto(self.suite, keys, inner, content, dst);
     }
 
     fn writePlainRecords(self: *Conn, content_type: u8, data: []const u8) Error!void {

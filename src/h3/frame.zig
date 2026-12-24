@@ -502,14 +502,45 @@ fn writeVarIntCapsule(writer: anytype, capsule: H3FrameType, value: u64) !void {
     try packet.writeVarInt(writer, value);
 }
 
-/// Drop the `n` bytes a parse consumed from the front of a stream buffer.
-/// Both the HTTP/3 request/control streams and the WebTransport capsule stream
-/// parse out of an ArrayList they then have to compact.
-pub fn consumeFromBuf(buf: *std.ArrayList(u8), n: usize) void {
-    const remaining = buf.items.len - n;
-    if (remaining > 0) @memmove(buf.items[0..remaining], buf.items[n..]);
-    buf.items.len = remaining;
-}
+/// Bytes read off a stream and not parsed yet: HTTP/3 frames, or a WebTransport
+/// session's capsules. What's consumed from the front stays where it is
+/// until more is added, so a slice of it is good until then.
+pub const StreamBuffer = struct {
+    list: std.ArrayList(u8) = .empty,
+    consumed: usize = 0,
+
+    pub fn deinit(self: *StreamBuffer, gpa: std.mem.Allocator) void {
+        self.list.deinit(gpa);
+    }
+
+    pub fn unread(self: *const StreamBuffer) []const u8 {
+        return self.list.items[self.consumed..];
+    }
+
+    pub fn consume(self: *StreamBuffer, n: usize) void {
+        std.debug.assert(n <= self.unread().len);
+        self.consumed += n;
+    }
+
+    /// Adds `data`, an allocation of `gpa`'s that is this buffer's from here
+    /// on, even on failure. With nothing unread before it, as in a body, it
+    /// becomes the buffer; only a frame cut in two has its parts joined.
+    pub fn add(self: *StreamBuffer, gpa: std.mem.Allocator, data: []const u8) !void {
+        const left = self.unread();
+        if (left.len == 0) {
+            self.list.deinit(gpa);
+            self.* = .{ .list = .fromOwnedSlice(@constCast(data)) };
+            return;
+        }
+        defer gpa.free(data);
+        if (self.consumed > 0) {
+            @memmove(self.list.items[0..left.len], left);
+            self.list.items.len = left.len;
+            self.consumed = 0;
+        }
+        try self.list.appendSlice(gpa, data);
+    }
+};
 
 /// Write a uni stream type byte to a writer.
 pub fn writeUniStreamType(writer: anytype, stream_type: UniStreamType) !void {
@@ -523,6 +554,30 @@ pub fn readUniStreamType(reader: anytype) !UniStreamType {
 }
 
 // Tests
+
+test "StreamBuffer: a chunk is kept as it came, and joined to what's left of the last" {
+    const gpa = testing.allocator;
+    var buf: StreamBuffer = .{};
+    defer buf.deinit(gpa);
+
+    const first = try gpa.dupe(u8, "headbody");
+    try buf.add(gpa, first);
+    buf.consume(4);
+    const body = buf.unread();
+    buf.consume(body.len);
+    try testing.expectEqual(first.ptr + 4, body.ptr);
+    try testing.expectEqualStrings("body", body); // still where it was
+    try testing.expectEqual(0, buf.unread().len);
+
+    const second = try gpa.dupe(u8, "more, cut he");
+    try buf.add(gpa, second);
+    try testing.expectEqual(second.ptr, buf.unread().ptr);
+    buf.consume(6);
+    try buf.add(gpa, try gpa.dupe(u8, "re"));
+    try testing.expectEqualStrings("cut here", buf.unread());
+    try buf.add(gpa, try gpa.dupe(u8, " and here"));
+    try testing.expectEqualStrings("cut here and here", buf.unread());
+}
 
 test "H3Frame: unknown frame type parsed as .unknown (RFC 9114 §7.2.8 GREASE)" {
     // GREASE frame type 0x1f*1+0x21 = 0x40 with 3-byte payload.

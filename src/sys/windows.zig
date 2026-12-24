@@ -83,6 +83,26 @@ const WSABUF = extern struct {
     buf: [*]const u8,
 };
 
+const WSAMSG = extern struct {
+    name: ?*const sockaddr,
+    namelen: i32,
+    buffers: [*]const WSABUF,
+    count: u32,
+    control: WSABUF,
+    flags: u32,
+};
+
+const UDP_SEND_MSG_SIZE = 2;
+
+/// `UDP_SEND_MSG_SIZE`, the size to split a send into, as its one control
+/// message: WSACMSGHDR, then the value.
+const SegmentSize = extern struct {
+    len: usize = @offsetOf(SegmentSize, "size") + @sizeOf(u32),
+    level: i32 = posix.IPPROTO.UDP,
+    type: i32 = UDP_SEND_MSG_SIZE,
+    size: u32 align(8),
+};
+
 const fd_set = extern struct {
     fd_count: u32,
     fd_array: [64]socket_t,
@@ -109,6 +129,7 @@ const ws2 = struct {
     extern "ws2_32" fn sendto(s: socket_t, buf: [*]const u8, len: i32, flags: i32, to: ?*const sockaddr, tolen: i32) callconv(.winapi) i32;
     extern "ws2_32" fn recvfrom(s: socket_t, buf: [*]u8, len: i32, flags: i32, from: ?*sockaddr, fromlen: ?*i32) callconv(.winapi) i32;
     extern "ws2_32" fn getsockname(s: socket_t, name: *sockaddr, namelen: *i32) callconv(.winapi) i32;
+    extern "ws2_32" fn getsockopt(s: socket_t, level: i32, optname: i32, optval: [*]u8, optlen: *i32) callconv(.winapi) i32;
     extern "ws2_32" fn setsockopt(s: socket_t, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
     extern "ws2_32" fn ioctlsocket(s: socket_t, cmd: i32, argp: *u32) callconv(.winapi) i32;
     extern "ws2_32" fn WSAIoctl(
@@ -130,6 +151,14 @@ const ws2 = struct {
         count: u32,
         sent: *u32,
         flags: u32,
+        overlapped: ?*anyopaque,
+        completion_routine: ?*anyopaque,
+    ) callconv(.winapi) i32;
+    extern "ws2_32" fn WSASendMsg(
+        s: socket_t,
+        msg: *const WSAMSG,
+        flags: u32,
+        sent: *u32,
         overlapped: ?*anyopaque,
         completion_routine: ?*anyopaque,
     ) callconv(.winapi) i32;
@@ -174,12 +203,18 @@ pub fn socket(domain: u32, sock_type: u32, protocol: u32) sys.SocketError!socket
     };
 }
 
+/// Windows queues 64 KB for a UDP socket, 45 full-size packets, and drops
+/// what comes past them: a few peers sending at once. This is a limit, not
+/// memory set aside.
+pub const udp_recv_buffer: c_int = 1 << 20;
+
 /// See `sys.udpSocket`.
 pub fn udpSocket(family: u32) sys.SocketError!socket_t {
     const s = try socket(family, posix.SOCK.DGRAM, 0);
     errdefer close(s);
     var nonblocking: u32 = 1;
     if (ws2.ioctlsocket(s, FIONBIO, &nonblocking) != 0) return unexpected(ws2.WSAGetLastError());
+    setsockopt(s, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(udp_recv_buffer)) catch {};
     // Best effort: a socket that keeps the default still works, it just sees
     // the spurious resets.
     for ([_]u32{ SIO_UDP_CONNRESET, SIO_UDP_NETRESET }) |code| {
@@ -316,6 +351,37 @@ pub fn sendto(
         .WSAENOTSOCK => error.FileDescriptorNotASocket,
         .WSAEAFNOSUPPORT => error.AddressFamilyNotSupported,
         else => |err| unexpected(err),
+    };
+}
+
+/// Whether the network stack splits what `sendSegments` gives it. Asked
+/// first, as a send won't tell: Wine, before November 2026, takes no notice
+/// of the size and sends the packets as one datagram.
+pub fn splitsSegments(s: socket_t) bool {
+    var size: [@sizeOf(u32)]u8 = undefined;
+    var len: i32 = size.len;
+    return ws2.getsockopt(s, posix.IPPROTO.UDP, UDP_SEND_MSG_SIZE, &size, &len) == 0;
+}
+
+/// `bytes` as datagrams of `size` bytes, the last one maybe shorter, in one
+/// call: the network stack splits them (USO, since Windows 10 2004), where
+/// `splitsSegments`.
+pub fn sendSegments(s: socket_t, bytes: []const u8, size: u32, dest_addr: ?*const sockaddr, addrlen: socklen_t) error{ Refused, SendFailed }!void {
+    const buffers = [1]WSABUF{.{ .len = @intCast(bytes.len), .buf = bytes.ptr }};
+    const segment: SegmentSize = .{ .size = size };
+    const msg: WSAMSG = .{
+        .name = dest_addr,
+        .namelen = @intCast(addrlen),
+        .buffers = &buffers,
+        .count = buffers.len,
+        .control = .{ .len = @sizeOf(SegmentSize), .buf = std.mem.asBytes(&segment) },
+        .flags = 0,
+    };
+    var sent: u32 = undefined;
+    if (ws2.WSASendMsg(s, &msg, 0, &sent, null, null) == 0) return;
+    return switch (ws2.WSAGetLastError()) {
+        .WSAEINVAL, .WSAENOPROTOOPT, .WSAEOPNOTSUPP => error.Refused,
+        else => error.SendFailed,
     };
 }
 

@@ -71,7 +71,6 @@ const hashLen = common.hashLen;
 const Secret = common.Secret;
 const Transcript = common.Transcript;
 const TrafficKeys = common.TrafficKeys;
-const Buffers = common.Buffers;
 const sealedLen = common.sealedLen;
 const sealInto = common.sealInto;
 const openWith = common.openWith;
@@ -185,8 +184,7 @@ pub const Conn = struct {
     /// With `Config.fingerprint_filter`, once the ClientHello is in.
     fp: ?ja4.Ja4 = null,
 
-    bufs: ?*Buffers = null,
-    in_len: usize = 0,
+    records: common.Records = .{},
     hs_in: std.ArrayList(u8) = .empty,
     hs_out: std.ArrayList(u8) = .empty,
     app_in: std.ArrayList(u8) = .empty,
@@ -214,10 +212,7 @@ pub const Conn = struct {
 
     pub fn deinit(self: *Conn) void {
         const gpa = self.allocator;
-        if (self.bufs) |b| {
-            crypto.secureZero(u8, &b.scratch);
-            gpa.destroy(b);
-        }
+        self.records.deinit(gpa);
         self.hs_in.deinit(gpa);
         self.hs_out.deinit(gpa);
         self.app_in.deinit(gpa);
@@ -238,8 +233,18 @@ pub const Conn = struct {
     /// Decrypted application data accumulates until `read`; a caller that
     /// stops reading should stop feeding.
     pub fn feed(self: *Conn, data: []const u8) Error!void {
+        var rest = data;
+        while (try self.feedRecord(&rest)) {}
+    }
+
+    /// `feed` one record at a time, for a caller that takes what each held
+    /// before the next is opened: `data` moves past it. False once `data`
+    /// holds no whole one more; what's left of it is kept.
+    pub fn feedRecord(self: *Conn, data: *[]const u8) Error!bool {
         if (self.state == .failed) return error.ConnectionFailed;
-        self.feedRecords(data) catch |err| {
+        // RFC 8446 §6.1: anything after close_notify is ignored.
+        if (self.peer_closed) return false;
+        return self.nextRecord(data) catch |err| {
             self.fail(err);
             return err;
         };
@@ -369,38 +374,9 @@ pub const Conn = struct {
 
     // ─── Record layer ────────────────────────────────────────────────
 
-    fn buffers(self: *Conn) Error!*Buffers {
-        if (self.bufs) |b| return b;
-        const b = try self.allocator.create(Buffers);
-        self.bufs = b;
-        return b;
-    }
-
-    fn feedRecords(self: *Conn, data: []const u8) Error!void {
-        const bufs = try self.buffers();
-        var rest = data;
-        while (rest.len > 0) {
-            // RFC 8446 §6.1: anything after close_notify is ignored.
-            if (self.peer_closed) return;
-            const n = @min(rest.len, bufs.in.len - self.in_len);
-            @memcpy(bufs.in[self.in_len..][0..n], rest[0..n]);
-            self.in_len += n;
-            rest = rest[n..];
-
-            var off: usize = 0;
-            while (self.in_len - off >= tls.record_header_len and !self.peer_closed) {
-                // Checked before the body arrives, so plain HTTP fails fast.
-                if (bufs.in[off] < ct_ccs or bufs.in[off] > ct_app_data) return error.UnexpectedMessage;
-                const len = mem.readInt(u16, bufs.in[off + 3 ..][0..2], .big);
-                if (len > tls.max_ciphertext_len) return error.RecordOverflow;
-                const total = tls.record_header_len + len;
-                if (self.in_len - off < total) break;
-                try self.processRecord(bufs.in[off..][0..total]);
-                off += total;
-            }
-            @memmove(bufs.in[0 .. self.in_len - off], bufs.in[off..self.in_len]);
-            self.in_len -= off;
-        }
+    fn nextRecord(self: *Conn, data: *[]const u8) Error!bool {
+        try self.processRecord(try self.records.next(self.allocator, data) orelse return false);
+        return true;
     }
 
     fn processRecord(self: *Conn, record: []const u8) Error!void {
@@ -461,7 +437,7 @@ pub const Conn = struct {
                     ct_alert => try self.handleAlert(content),
                     ct_app_data => {
                         if (self.state != .connected) return error.UnexpectedMessage;
-                        try self.appendAppData(content);
+                        self.app_in.items.len += content.len; // opened there
                     },
                     else => return error.UnexpectedMessage,
                 }
@@ -470,15 +446,18 @@ pub const Conn = struct {
         }
     }
 
-    fn appendAppData(self: *Conn, content: []const u8) Error!void {
-        if (content.len == 0) return;
+    /// Room for `n` bytes after what `app_in` holds, compacted first where
+    /// half of it is read. A record is opened there: application data then
+    /// lies where it's read from, and anything else is left uncounted.
+    fn appRoom(self: *Conn, n: usize) Error![]u8 {
         if (self.app_in_pos > 0 and self.app_in_pos >= self.app_in.items.len / 2) {
             const live = self.app_in.items[self.app_in_pos..];
             @memmove(self.app_in.items[0..live.len], live);
             self.app_in.shrinkRetainingCapacity(live.len);
             self.app_in_pos = 0;
         }
-        try self.app_in.appendSlice(self.allocator, content);
+        try self.app_in.ensureUnusedCapacity(self.allocator, n);
+        return self.app_in.unusedCapacitySlice();
     }
 
     fn handleAlert(self: *Conn, payload: []const u8) Error!void {
@@ -495,16 +474,15 @@ pub const Conn = struct {
     }
 
     fn openRecord(self: *Conn, record: []const u8) Error![]u8 {
-        return openWith(self.suite, &self.read_keys.?, record, &self.bufs.?.scratch);
+        return openWith(self.suite, &self.read_keys.?, record, try self.appRoom(record.len));
     }
 
     /// Encrypts one record of at most 2^14 bytes with the write keys.
     fn sealRecord(self: *Conn, inner: tls.ContentType, content: []const u8) Error!void {
         const keys = &self.write_keys.?;
         if (keys.seq == std.math.maxInt(u64)) return error.InternalError;
-        const bufs = try self.buffers();
         const dst = try self.reserveOutput(sealedLen(self.suite, content.len));
-        sealInto(self.suite, keys, inner, content, &bufs.scratch, dst);
+        sealInto(self.suite, keys, inner, content, dst);
     }
 
     fn writePlainRecords(self: *Conn, content_type: u8, data: []const u8) Error!void {
@@ -1693,7 +1671,7 @@ const MiniClient = struct {
     fn sendProtected(c: *MiniClient, conn: *Conn, inner: tls.ContentType, data: []const u8) !void {
         var rec: [tls.max_ciphertext_record_len]u8 = undefined;
         const len = sealedLen(c.suite, data.len);
-        sealInto(c.suite, &c.write_keys.?, inner, data, &c.scratch, rec[0..len]);
+        sealInto(c.suite, &c.write_keys.?, inner, data, rec[0..len]);
         try conn.feed(rec[0..len]);
     }
 
@@ -2254,11 +2232,57 @@ test "a tampered record is bad_record_mac" {
 
     var rec: [64]u8 = undefined;
     const len = sealedLen(client.suite, 5);
-    sealInto(client.suite, &client.write_keys.?, .application_data, "hello", &client.scratch, rec[0..len]);
+    sealInto(client.suite, &client.write_keys.?, .application_data, "hello", rec[0..len]);
     rec[7] ^= 0x80;
     try testing.expectError(error.BadRecordMac, conn.feed(rec[0..len]));
     try client.pump(&conn);
     try testing.expectEqual(tls.Alert.Description.bad_record_mac, client.alert.?);
+}
+
+test "application data comes out whole however the reads cut its records" {
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries };
+    var conn = Conn.init(testing.allocator, &config);
+    defer conn.deinit();
+    var client: MiniClient = .{ .gpa = testing.allocator };
+    defer client.deinit();
+    try client.handshake(&conn);
+
+    var prng = std.Random.DefaultPrng.init(7);
+    const rand = prng.random();
+    var data: [40_000]u8 = undefined;
+    rand.bytes(&data);
+    // An empty record among them, and one of the largest.
+    const sizes = [_]usize{ 1, 0, 300, max_plaintext, 5, 16_000, 7_310 };
+    // Small cuts, some inside a header, then ones that hold several records.
+    for ([_]usize{ 1, 3, 700, 20_000, 60_000 }) |max_cut| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(testing.allocator);
+        var at: usize = 0;
+        for (sizes) |size| {
+            const dst = try wire.addManyAsSlice(testing.allocator, sealedLen(client.suite, size));
+            sealInto(client.suite, &client.write_keys.?, .application_data, data[at..][0..size], dst);
+            at += size;
+        }
+        try testing.expectEqual(data.len, at);
+
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        var rest: []const u8 = wire.items;
+        while (rest.len > 0) {
+            const cut = @min(rest.len, 1 + rand.uintLessThan(usize, max_cut));
+            try conn.feed(rest[0..cut]);
+            rest = rest[cut..];
+            // Not all of it, so some is still there for the next record to follow.
+            const n = conn.unread().len / 3 * 2;
+            try got.appendSlice(testing.allocator, conn.unread()[0..n]);
+            conn.consume(n);
+        }
+        try got.appendSlice(testing.allocator, conn.unread());
+        conn.consume(conn.unread().len);
+        try testing.expectEqualSlices(u8, &data, got.items);
+    }
 }
 
 test "a peer's fatal alert fails the connection without an answer" {

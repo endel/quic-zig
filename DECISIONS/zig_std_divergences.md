@@ -539,6 +539,11 @@ loop, 8 blocks per step.
 - Counter blocks step by a vector add on their low byte while it doesn't
   carry, once every 32 batches. Building each from a general register needed
   a `vpinsrq`, which competes with PCLMUL for port 5.
+- Built for an x86_64 with VAES and VPCLMULQDQ, messages of 256 B on take
+  `Wide` first: the same loop on 16 blocks a step, 4 to a register with
+  AVX-512 and 2 with AVX2. It is on only under LLVM: Zig's own x86_64 backend,
+  which debug builds use on Linux, can't give asm a 512-bit operand
+  (0.17.1), so there only an optimized build tests it.
 
 `decrypt` writes plaintext before it checks the tag, as OpenSSL and
 BoringSSL do, and zeroes `m` when the check fails. Every caller already
@@ -561,6 +566,14 @@ passes):
 
 A 16 KB seal on x86_64 runs at 5.9 GB/s, against `openssl speed -evp
 aes-128-gcm -bytes 16384` at 6.0 GB/s (OpenSSL 3.0.13) on the same core.
+
+`Wide`, on an i7-11800H under Windows (seal plus open, best of 40):
+
+| ns | 240 B | 256 B | 512 B | 1200 B | 16 KB |
+|---|---|---|---|---|---|
+| without VAES | 107 | 110 | 175 | 330 | 3,874 |
+| VAES, AVX2 | 115 | 108 | 149 | 290 | 2,934 |
+| VAES, AVX-512 | 112 | 103 | 139 | 282 | 2,508 |
 
 **Upstream-shaped report:** std's AES-GCM could hash and encrypt in one
 loop. Writing plaintext before the tag is checked is a design choice std
