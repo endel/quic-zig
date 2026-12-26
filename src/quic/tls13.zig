@@ -318,9 +318,22 @@ fn extensionsOk(b: []const u8, t: Tlv) bool {
         if (value.tag != 0x04) return false;
         // Extension values are DER themselves, and get walked like it.
         if (!tlvsWellFormed(b, value.start, value.end, 0)) return false;
+        for (sequence_extensions) |oid| {
+            if (!std.mem.eql(u8, b[k[0].start..k[0].end], &oid)) continue;
+            const seq = readTlv(b, value.start, value.end) orelse return false;
+            if (seq.tag != 0x30 or seq.end != value.end) return false;
+        }
     }
     return true;
 }
+
+/// subjectAltName (and its old OID), basicConstraints and extKeyUsage. std
+/// and our readers walk these as a SEQUENCE without looking at the whole
+/// tag, and one not marked constructed has had nothing inside it checked.
+const sequence_extensions = [_][3]u8{
+    .{ 0x55, 0x1D, 0x11 }, .{ 0x55, 0x1D, 0x07 },
+    .{ 0x55, 0x1D, 0x13 }, .{ 0x55, 0x1D, 0x25 },
+};
 
 // ─── X.509 extension parsing for chain validation (RFC 5280) ─────────
 
@@ -5495,6 +5508,25 @@ test "certificateWellFormed: real certificates pass, every truncation and a lyin
             walkAccepted(copy[0..der.len]);
         }
     }
+}
+
+test "certificateWellFormed: an extension that is read as a SEQUENCE has to be one" {
+    var buf: [2048]u8 = undefined;
+    var seen: usize = 0;
+    for ([_][]const u8{ test_certs.client_pem, test_certs.test_localhost_pem }) |pem| {
+        const der = @constCast(try parsePemCert(pem, &buf));
+        for ([_][]const u8{ &.{ 0x55, 0x1D, 0x11 }, &.{ 0x55, 0x1D, 0x13 }, &.{ 0x55, 0x1D, 0x25 } }) |oid| {
+            const at = std.mem.indexOf(u8, der, oid) orelse continue;
+            // Past `critical`, if it is there: OCTET STRING, its length, the value.
+            const value = std.mem.indexOfScalarPos(u8, der, at + oid.len, 0x04).? + 2;
+            try std.testing.expectEqual(0x30, der[value]);
+            der[value] = 0x10; // no longer marked as holding other elements
+            try std.testing.expect(!certificateWellFormed(der));
+            der[value] = 0x30;
+            seen += 1;
+        }
+    }
+    try std.testing.expectEqual(4, seen); // two in each
 }
 
 /// Our client's first ClientHello, copied into `buf` for a test to rewrite.
