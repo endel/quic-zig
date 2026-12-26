@@ -2078,9 +2078,8 @@ pub const Tls13Handshake = struct {
         if (body.len < 4) return error.DecodeError;
 
         // Parse Certificate message body (RFC 8446 §4.4.2)
-        const context_len = body[0];
-        var pos: usize = 1 + context_len;
-        if (pos + 3 > body.len) return error.DecodeError;
+        if (body[0] != 0) return error.IllegalParameter; // a context answers a CertificateRequest
+        var pos: usize = 1;
 
         const cert_list_len = (@as(usize, body[pos]) << 16) | (@as(usize, body[pos + 1]) << 8) | @as(usize, body[pos + 2]);
         pos += 3;
@@ -5439,6 +5438,16 @@ test "parseCertificateRequest and parseCertificateList reject malformed input" {
 test "client: a CertificateRequest whose signature_algorithms claim more than there is is a DecodeError" {
     for ([_][2]u8{ .{ 0xff, 0xff }, .{ 0xff, 0xfe }, .{ 0, 2 } }) |claimed| {
         try std.testing.expectError(error.DecodeError, parseCertificateRequest(&(.{ 0, 0, 6, 0, 13, 0, 2 } ++ claimed)));
+    }
+}
+
+test "client: a server's Certificate with a context is refused" {
+    // Only an answer to a CertificateRequest carries one (RFC 8446 4.4.2).
+    for ([_]u8{ 1, 0xff }) |context_len| {
+        var client = Tls13Handshake.initClient(test_client_config, .{});
+        client.state = .client_wait_certificate;
+        client.provideData(&.{ 0x0b, 0, 0, 5, context_len, 0, 0, 0, 0 });
+        try std.testing.expectError(error.IllegalParameter, client.step());
     }
 }
 
