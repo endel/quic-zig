@@ -505,7 +505,7 @@ pub fn parseCertificateRequest(body: []const u8) error{ DecodeError, MissingExte
         pos += len;
         if (kind == @backingInt(tls.ExtensionType.signature_algorithms)) {
             if (sig_algs != null) return error.IllegalParameter;
-            if (data.len < 2 or readU16(data) + 2 != data.len or data.len % 2 != 0) return error.DecodeError;
+            if (data.len < 2 or readLen(data) + 2 != data.len or data.len % 2 != 0) return error.DecodeError;
             sig_algs = data[2..];
         }
     }
@@ -1150,7 +1150,7 @@ pub fn selectCertificateFor(entries: []const CertEntry, sni: ?[]const u8, sig_al
 /// Returns null for a list with no host_name entry.
 pub fn parseServerNameExtension(data: []const u8) error{DecodeError}!?[]const u8 {
     if (data.len < 2) return error.DecodeError;
-    const list_len: usize = readU16(data); // widened: + 2 overflows u16 at 0xFFFF
+    const list_len = readLen(data);
     if (list_len + 2 != data.len or list_len == 0) return error.DecodeError;
     var pos: usize = 2;
     var host: ?[]const u8 = null;
@@ -1993,7 +1993,7 @@ pub const Tls13Handshake = struct {
                 if (elen != 2) return error.DecodeError;
                 group = @fromBackingInt(@intCast(readU16(data)));
             } else if (etype == @backingInt(tls.ExtensionType.cookie)) {
-                if (elen < 3 or @as(usize, readU16(data)) + 2 != elen) return error.DecodeError;
+                if (elen < 3 or readLen(data) + 2 != elen) return error.DecodeError;
                 cookie = data[2..];
             }
             i += elen;
@@ -2419,31 +2419,26 @@ pub const Tls13Handshake = struct {
                 try self.recordPeerTransportParams(tp_data);
             } else if (etype == @backingInt(tls.ExtensionType.application_layer_protocol_negotiation)) {
                 // Parse client's ALPN list and try to match with our configured ALPNs
-                if (elen >= 2) {
-                    const list_len = readU16(ext_data[ext_pos..]);
-                    var alpn_pos: usize = 2;
-                    var matched = false;
-                    while (alpn_pos < 2 + list_len and alpn_pos + 1 <= elen) {
-                        const proto_len = ext_data[ext_pos + alpn_pos];
-                        alpn_pos += 1;
-                        if (alpn_pos + proto_len > elen) break;
-                        const proto = ext_data[ext_pos + alpn_pos ..][0..proto_len];
-                        for (self.config.alpn) |our_proto| {
-                            if (std.mem.eql(u8, proto, our_proto)) {
-                                matched = true;
-                                const n = @min(proto.len, self.selected_alpn.len);
-                                @memcpy(self.selected_alpn[0..n], proto[0..n]);
-                                self.selected_alpn_len = n;
-                                break;
-                            }
+                if (elen < 2 or readLen(ext_data[ext_pos..]) + 2 != elen) return error.DecodeError;
+                var alpn_pos: usize = 2;
+                var matched = false;
+                while (alpn_pos < elen and !matched) {
+                    const proto_len = ext_data[ext_pos + alpn_pos];
+                    alpn_pos += 1;
+                    if (proto_len == 0 or alpn_pos + proto_len > elen) return error.DecodeError;
+                    const proto = ext_data[ext_pos + alpn_pos ..][0..proto_len];
+                    alpn_pos += proto_len;
+                    for (self.config.alpn) |our_proto| {
+                        if (std.mem.eql(u8, proto, our_proto)) {
+                            matched = true;
+                            const n = @min(proto.len, self.selected_alpn.len);
+                            @memcpy(self.selected_alpn[0..n], proto[0..n]);
+                            self.selected_alpn_len = n;
+                            break;
                         }
-                        if (matched) break;
-                        alpn_pos += proto_len;
-                    }
-                    if (!matched and self.config.alpn.len > 0) {
-                        return error.NoApplicationProtocol;
                     }
                 }
+                if (!matched and self.config.alpn.len > 0) return error.NoApplicationProtocol;
             } else if (etype == @backingInt(tls.ExtensionType.pre_shared_key)) {
                 // PSK extension must be the last one (RFC 8446 §4.2.11)
                 psk_ext_offset = ext_pos;
@@ -2453,7 +2448,7 @@ pub const Tls13Handshake = struct {
             } else if (etype == @backingInt(tls.ExtensionType.server_name)) {
                 sni = parseServerNameExtension(ext_data[ext_pos..][0..elen]) catch return error.DecodeError;
             } else if (etype == @backingInt(tls.ExtensionType.signature_algorithms)) {
-                if (elen < 2 or @as(usize, readU16(ext_data[ext_pos..])) + 2 != elen or elen % 2 != 0) return error.DecodeError;
+                if (elen < 2 or readLen(ext_data[ext_pos..]) + 2 != elen or elen % 2 != 0) return error.DecodeError;
                 sig_algs = ext_data[ext_pos + 2 ..][0 .. elen - 2];
             }
             ext_pos += elen;
@@ -2982,7 +2977,7 @@ pub const Tls13Handshake = struct {
         const psk_data = ext_data[psk_ext_offset..][0..psk_ext_len];
 
         // Parse identities list
-        const identities_len = readU16(psk_data[0..]);
+        const identities_len = readLen(psk_data);
         if (2 + identities_len > psk_ext_len) return;
 
         // Parse first identity
@@ -3737,6 +3732,11 @@ fn writeExtHeader(buf: []u8, pos: usize, ext_type: u16, ext_len: usize) usize {
     writeU16(buf[pos..], ext_type);
     writeU16(buf[pos + 2 ..], @intCast(ext_len));
     return pos + 4;
+}
+
+/// A 16-bit length, widened: adding to it as a u16 can overflow.
+fn readLen(data: []const u8) usize {
+    return readU16(data);
 }
 
 fn readU16(data: []const u8) u16 {
@@ -4537,6 +4537,33 @@ test "server: a ClientHello that ends inside its session ID is a DecodeError" {
     var server = Tls13Handshake.initServer(.{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} }, .{});
     server.provideData(&ch);
     try std.testing.expectError(error.DecodeError, server.step());
+}
+
+test "server: an ALPN list that is not as long as its extension is a DecodeError" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var buf: [4096]u8 = undefined;
+    const ch = try testClientHello(&buf, test_client_config);
+    const at = helloExtension(ch, .application_layer_protocol_negotiation, false).?;
+    var server: Tls13Handshake = undefined;
+    for ([_]u16{ 0, 2, 4, 0xfffe, 0xffff }) |list_len| { // "h3" takes 3
+        writeU16(ch[at..], list_len);
+        try std.testing.expectError(error.DecodeError, testServerAnswer(&server, &certs, ch));
+    }
+}
+
+test "server: PSK identities longer than their extension fall back to a full handshake" {
+    var ticket = SessionTicket{ .psk = @splat(1), .lifetime = 3600, .ticket_len = 80 };
+    ticket.creation_time = sys.realtimeSeconds();
+    var config = test_client_config;
+    config.session_ticket = &ticket;
+    var buf: [4096]u8 = undefined;
+    const ch = try testClientHello(&buf, config);
+    writeU16(ch[helloExtension(ch, .pre_shared_key, false).?..], 0xffff);
+    var server = Tls13Handshake.initServer(.{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"}, .ticket_key = @splat(7) }, .{});
+    server.provideData(ch);
+    _ = try server.step();
+    try std.testing.expect(!server.using_psk);
 }
 
 /// A ServerHello choosing x25519 and TLS_AES_128_GCM_SHA256, followed by
@@ -5407,6 +5434,12 @@ test "parseCertificateRequest and parseCertificateList reject malformed input" {
     try std.testing.expectEqual(@as(usize, 1), (try parseCertificateList(&one, &chain)).?.len);
     const three = [_]u8{ 0, 0, 0, 18, 0, 0, 1, 0xaa, 0, 0, 0, 0, 1, 0xbb, 0, 0, 0, 0, 1, 0xcc, 0, 0 };
     try std.testing.expectError(error.BadCertificate, parseCertificateList(&three, &chain));
+}
+
+test "client: a CertificateRequest whose signature_algorithms claim more than there is is a DecodeError" {
+    for ([_][2]u8{ .{ 0xff, 0xff }, .{ 0xff, 0xfe }, .{ 0, 2 } }) |claimed| {
+        try std.testing.expectError(error.DecodeError, parseCertificateRequest(&(.{ 0, 0, 6, 0, 13, 0, 2 } ++ claimed)));
+    }
 }
 
 /// Anything `certificateWellFormed` passes must be safe to walk with std's
