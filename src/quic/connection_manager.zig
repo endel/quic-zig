@@ -1615,6 +1615,7 @@ test "a CID the peer retires stops routing, and none outlive the connection" {
         for (&e.conn.local_cid_pool.entries) |*c| {
             if (c.occupied and c.seq_num == seq) old = CidKey.fromSlice(c.cid_buf[0..c.cid_len]);
         }
+        e.conn.packer.cid_seq_sent = seq; // as if the last send announced it
         try e.conn.processFrame(&.{ .retire_connection_id = .{ .seq_num = seq } }, .application, 0);
         mgr.syncCids(e);
         try std.testing.expect(mgr.findByDcid(old.getSlice()) == null);

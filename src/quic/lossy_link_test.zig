@@ -1158,6 +1158,55 @@ test "stateless reset: the server drains a connection its client reset" {
     try testing.expect(entry.queued and entry.needs_visit);
 }
 
+test "connection IDs: a peer may retire only one it was sent" {
+    // RFC 9000 19.16. Allowed as soon as it was issued, each retirement queued
+    // the next CID to retire: 96 bytes held for 3 on the wire, without end.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    const newest = sconn.local_cid_pool.next_seq_num - 1;
+
+    // The first is the peer's to retire. The second is what replaces it.
+    for ([_]u64{ newest, newest + 1 }) |seq| p.client.pending_frames.push(.{ .retire_connection_id = seq });
+    var buf: [MAX_DGRAM]u8 = undefined;
+    var resp: [MAX_DGRAM]u8 = undefined;
+    const n = try p.client.send(&buf);
+    _ = p.mgr.recvDatagram(buf[0..n], p.c_addr, p.s_addr, 0, &resp);
+    try testing.expectEqual(newest + 1, sconn.local_cid_pool.next_seq_num - 1);
+    try testing.expectEqual(@as(?u64, 0x0a), if (sconn.local_err) |e| e.code else null);
+}
+
+test "connection IDs: a replacement routes before the peer hears of it, the frame queue full or not" {
+    // Routing is synced after a received packet: one issued while sending
+    // would leave a peer that switched to it at once cut off.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    for ([_]bool{ false, true }) |full| {
+        var p: Pair = undefined;
+        try p.init();
+        defer p.deinit();
+        const e = p.mgr.entries.items[0];
+        const pool = &e.conn.local_cid_pool;
+        const newest = pool.next_seq_num - 1;
+        var id: u64 = 1; // none merge
+        while (full and e.conn.pending_frames.tryPush(.{ .max_stream_data = .{ .stream_id = id, .max = 1 } })) id += 4;
+
+        p.client.pending_frames.push(.{ .retire_connection_id = newest });
+        var buf: [MAX_DGRAM]u8 = undefined;
+        var resp: [MAX_DGRAM]u8 = undefined;
+        const n = try p.client.send(&buf);
+        _ = p.mgr.recvDatagram(buf[0..n], p.c_addr, p.s_addr, 0, &resp);
+        while (try e.conn.send(&buf) > 0) {}
+        try testing.expectEqual(newest + 1, e.conn.packer.cid_seq_sent);
+        for (&pool.entries) |*c| {
+            if (c.occupied) try testing.expect(p.mgr.findByDcid(c.getCid()) == e);
+        }
+    }
+}
+
 const packet = @import("packet.zig");
 const io = @import("../io_compat.zig");
 

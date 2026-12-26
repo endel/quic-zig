@@ -1146,6 +1146,7 @@ pub const Connection = struct {
                 const pref_cid = pref.getCid();
                 if (pref_cid.len > 0) {
                     conn.local_cid_pool.registerPreferredCid(pref_cid, pref.stateless_reset_token);
+                    conn.packer.cid_seq_sent = 1; // in the transport parameters
                 }
             }
         }
@@ -2564,9 +2565,10 @@ pub const Connection = struct {
             },
 
             .retire_connection_id => |rcid| {
-                // RFC 9000 §19.16: only a CID we issued, and not the one this
-                // very packet came on.
-                if (rcid.seq_num >= self.local_cid_pool.next_seq_num or self.current_dcid_seq == rcid.seq_num) {
+                // RFC 9000 §19.16: only a CID the peer was sent, and not the one
+                // this very packet came on. Were issued enough, it could retire
+                // each replacement as it is queued, without end.
+                if (rcid.seq_num > self.packer.cid_seq_sent or self.current_dcid_seq == rcid.seq_num) {
                     self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.retire_connection_id), "RETIRE_CONNECTION_ID for a CID not ours to retire");
                     return error.ProtocolViolation;
                 }
@@ -8187,6 +8189,7 @@ test "rotateLocalCids: a fresh set under the new server id, retiring every earli
     try std.testing.expectEqual(LocalCidPool.issue_limit, conn.local_cid_pool.liveCount());
 
     // Their retirement asks for no replacement: the peer holds a full set.
+    conn.packer.cid_seq_sent = first; // popped above rather than sent
     conn.current_dcid_seq = first;
     for (0..first) |seq| try conn.processFrame(&.{ .retire_connection_id = .{ .seq_num = seq } }, .application, 0);
     try std.testing.expect(conn.pending_frames.pop() == null);

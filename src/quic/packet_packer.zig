@@ -82,6 +82,10 @@ pub const PacketPacker = struct {
     /// Whether to send HANDSHAKE_DONE frame in the next 1-RTT packet (server only).
     send_handshake_done: bool = false,
 
+    /// Highest sequence number of our CIDs the peer was sent, and so the
+    /// highest it may retire (RFC 9000 §19.16). The handshake's CID is 0.
+    cid_seq_sent: u64 = 0,
+
     /// Current key phase bit for 1-RTT packets (toggled on key update).
     key_phase: bool = false,
 
@@ -556,6 +560,7 @@ pub const PacketPacker = struct {
                     }
                     try writer.writeAll(encoded);
                     ack_eliciting = true;
+                    if (pcf == .new_connection_id) self.cid_seq_sent = @max(self.cid_seq_sent, pcf.new_connection_id.seq_num);
                     if (record) |r| {
                         control_frames[control_frame_count] = r;
                         control_frame_count += 1;
