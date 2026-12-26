@@ -2333,8 +2333,9 @@ pub const Tls13Handshake = struct {
 
         const session_id_len = body[pos];
         pos += 1;
+        if (session_id_len > 32 or pos + session_id_len > body.len) return error.DecodeError;
         // Save peer's legacy_session_id for ServerHello echo (RFC 8446 §4.1.3)
-        if (session_id_len > 0 and session_id_len <= 32) {
+        if (session_id_len > 0) {
             self.peer_session_id_len = session_id_len;
             @memcpy(self.peer_session_id[0..session_id_len], body[pos..][0..session_id_len]);
             std.log.debug("ClientHello: legacy_session_id len={d}", .{session_id_len});
@@ -4527,6 +4528,15 @@ test "server: a PSK identity longer than any ticket we issue falls back to a ful
     server.provideData(client.out_buf[0..client.out_len]);
     _ = try server.step();
     try std.testing.expect(!server.using_psk);
+}
+
+test "server: a ClientHello that ends inside its session ID is a DecodeError" {
+    var ch: [4 + 35]u8 = @splat(0);
+    ch[0..6].* = .{ 1, 0, 0, 35, 3, 3 };
+    ch[38] = 32; // the session ID's length, and the last byte there is
+    var server = Tls13Handshake.initServer(.{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} }, .{});
+    server.provideData(&ch);
+    try std.testing.expectError(error.DecodeError, server.step());
 }
 
 /// A ServerHello choosing x25519 and TLS_AES_128_GCM_SHA256, followed by
