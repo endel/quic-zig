@@ -120,10 +120,13 @@ const FrameStep = union(enum) {
     refused,
 };
 
-/// A `notifyWritable` request waiting on a request stream.
+/// A `notifyWritable` or `notifyDrained` request waiting on a request stream.
 const WritableWait = struct {
     stream_id: u64,
-    min_bytes: u64,
+    /// So much more has to fit under the peer's credit,
+    credit: u64,
+    /// and less than this be unsent.
+    unsent: u64,
 };
 
 /// HTTP/3 connection state machine.
@@ -594,9 +597,21 @@ pub const H3Connection = struct {
     ///
     /// Checked every poll. A second call for the same stream replaces the
     /// first. The wait is dropped without an event once the stream is reset,
-    /// finished or gone.
+    /// finished or gone. A peer whose window is smaller than `min_bytes`
+    /// never meets it: `notifyDrained` is for a writer that lets it buffer.
     pub fn notifyWritable(self: *H3Connection, stream_id: u64, min_bytes: u64) !void {
-        const wait: WritableWait = .{ .stream_id = stream_id, .min_bytes = @max(min_bytes, 1) };
+        const n = @max(min_bytes, 1);
+        return self.waitWritable(.{ .stream_id = stream_id, .credit = n, .unsent = n });
+    }
+
+    /// `notifyWritable`, whatever the peer's credit: one `.writable` once
+    /// fewer than `bytes` wait unsent in the stream's buffer.
+    pub fn notifyDrained(self: *H3Connection, stream_id: u64, bytes: u64) !void {
+        return self.waitWritable(.{ .stream_id = stream_id, .credit = 0, .unsent = @max(bytes, 1) });
+    }
+
+    fn waitWritable(self: *H3Connection, wait: WritableWait) !void {
+        const stream_id = wait.stream_id;
         for (self.writable_waits.items) |*w| {
             if (w.stream_id == stream_id) {
                 w.* = wait;
@@ -624,7 +639,7 @@ pub const H3Connection = struct {
             }
             const cap = self.quic_conn.streamSendCapacity(w.stream_id) orelse 0;
             const buffered = self.quic_conn.streamBufferedBytes(w.stream_id) orelse 0;
-            if (cap >= w.min_bytes and buffered < w.min_bytes) {
+            if (cap >= w.credit and buffered < w.unsent) {
                 _ = self.writable_waits.swapRemove(i);
                 return .{ .writable = w.stream_id };
             }
@@ -3807,6 +3822,12 @@ test "H3 streaming: notifyWritable waits for credit and a drained buffer" {
     // 397 bytes of credit left and 603 unsent: 300 does not fit behind them.
     try h3.notifyWritable(0, 300);
     try testing.expect(try h3.poll() == null);
+
+    // For a writer that lets it buffer, the credit is no matter.
+    try h3.notifyDrained(0, 603);
+    try testing.expect(try h3.poll() == null);
+    try h3.notifyDrained(0, 604);
+    try testing.expectEqual(@as(u64, 0), (try h3.poll()).?.writable);
 
     // Sent, so the backlog is gone, but the credit is still short.
     stream.send.send_offset = stream.send.write_offset;

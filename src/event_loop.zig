@@ -2906,7 +2906,8 @@ pub fn Server(comptime Handler: type) type {
                 const self = of(ptr);
                 self.session.sendResponseData(self.stream_id, data) catch return error.Closed;
                 if ((self.session.streamBufferedBytes(self.stream_id) orelse 0) >= writable_mark) {
-                    self.session.notifyWritable(0, self.stream_id, writable_mark) catch return error.Closed;
+                    const h3c = self.session.entry.h3_conn orelse return error.Closed;
+                    h3c.notifyDrained(self.stream_id, writable_mark) catch return error.Closed;
                     if (self.stalled_ms == null) self.stalled_ms = nowMs();
                 }
             }
@@ -6746,6 +6747,20 @@ test "e2e: over HTTP/3, a streamed answer its client stops reading is reset afte
 
     try runUntil(&e2e.loop, &server_handler, headServerGone, 5_000);
     try testing.expect(server_handler.sent < E2E_BODY);
+}
+
+test "e2e: over HTTP/3, a client whose window stays small gets a streamed answer whole" {
+    const request = requestTo("GET", "/stream");
+    var client_handler = CheckingClient{ .request = &request, .patterned = true };
+    var server_handler = HeadServer(.h3){};
+    var e2e: E2e(HeadServer(.h3), CheckingClient) = undefined;
+    try e2e.initServer(29821, &server_handler, &client_handler, .{}, .{ .initial_max_data = 32 * 1024 });
+    e2e.client.conn.conn_flow_ctrl.base.max_receive_window_size = 32 * 1024;
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
+    try testing.expectEqual(E2E_BODY, client_handler.received);
+    try testing.expectEqual(@as(usize, 0), client_handler.mismatches);
 }
 
 /// Answers each request at its head, with all of `body`.

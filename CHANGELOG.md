@@ -376,6 +376,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- An HTTP/3 answer streamed through an `Exchange` to a client that keeps its
+  window under 64 KiB no longer stops short: `onHttpWritable` waited for more
+  room than such a client ever gives.
 - A client that takes nothing is cut off after `stall_timeout_ms` while its
   WebSocket waits to be handed over (`WsConn.handOver`). Its connection stayed
   for as long as it liked.
