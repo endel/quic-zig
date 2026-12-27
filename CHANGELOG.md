@@ -412,6 +412,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   second answer to a FETCH, cost the client its connection. A subscription
   that ends no longer keeps one of the 512 streams the relay follows for a
   client.
+- When a publisher leaves `moq-relay` or `moq-lite-relay` in the middle of a
+  group, its subscribers get what had arrived and then a reset. Their streams
+  stayed open for good.
+- A new client of the MoQ relay could lose its session, or be sent another's
+  objects, over what the relay still had to do for the client before it.
 - `moq-lite-relay` ended a broadcast for everyone when one of two clients that
   announced it stopped. It ends with the last of them, and new subscribers go
   to the one that remains.

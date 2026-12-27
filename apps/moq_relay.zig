@@ -609,6 +609,13 @@ const Link = struct {
     fn reset(self: *Link, stream_id: u64, code: u64) void {
         if (self.raw) self.s.resetQuicStream(stream_id, code) else self.s.resetStream(stream_id, @truncate(code));
     }
+    /// Resets a stream that can't be finished, once the client has what was
+    /// written to it: a plain reset takes back all it hasn't got yet.
+    fn cutShort(self: *Link, stream_id: u64, code: u64) void {
+        const ss = self.s.entry.conn.streams.send_streams.get(stream_id) orelse return;
+        ss.resetAt(if (self.raw) code else wt.appErrorCodeToH3(@truncate(code)), ss.write_offset);
+        self.s.entry.wake();
+    }
     fn stopSending(self: *Link, stream_id: u64, code: u64) void {
         if (self.raw) {
             // A peer's uni stream has only a receive half, not in getStream.
@@ -1049,6 +1056,7 @@ const RelayHandler = struct {
         };
         std.debug.print("[relay] client {d} gone\n", .{ci});
 
+        self.cutForwards(ci); // while its tracks still have the live group
         for (self.tracks[0..self.track_count]) |*t| {
             if (!t.active) continue;
             if (t.upstream_pending and t.upstream_idx == ci) {
@@ -1100,23 +1108,45 @@ const RelayHandler = struct {
         for (&self.held_dgrams) |*d| {
             if (d.active and d.client_idx == ci) d.active = false;
         }
-        // Outputs other clients forward to it: the slot is about to be
-        // reused, and its stream ids would name a newcomer's streams.
+        // What the relay was still to do with its streams: the slot is about
+        // to be reused, and their ids would name a newcomer's.
         for (&self.clients) |*c| {
             if (!c.active) continue;
             for (c.streams.values()) |sl| {
                 const fs = &sl.fwd;
-                var i: usize = 0;
-                while (i < fs.out_count) {
-                    if (fs.outs[i].sub_ci != ci) {
-                        i += 1;
-                        continue;
-                    }
-                    fs.removeOut(i);
+                var i = fs.out_count;
+                while (i > 0) {
+                    i -= 1;
+                    if (fs.outs[i].sub_ci == ci) fs.removeOut(i);
+                }
+                i = fs.resyncs.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (fs.resyncs.items[i].ci == ci) _ = fs.resyncs.swapRemove(i);
                 }
             }
         }
+        var i = self.deadlines.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.deadlines.items[i].ci == ci) _ = self.deadlines.swapRemove(i);
+        }
         self.clients[ci].deinit();
+    }
+
+    /// Ends what the data streams of a publisher that has gone were feeding,
+    /// as nothing else will.
+    fn cutForwards(self: *RelayHandler, ci: usize) void {
+        const streams = &self.clients[ci].streams;
+        for (streams.keys(), streams.values()) |sid, sl| {
+            const fs = &sl.fwd;
+            if (fs.resyncs.items.len > 0) self.feedResyncs(fs, ci, sid, true);
+            for (fs.outs[0..fs.out_count]) |o| {
+                var l = self.link(o.sub_ci) orelse continue;
+                l.cutShort(o.sid, moq_codes.STREAM_RESET_CANCELLED);
+            }
+            fs.out_count = 0;
+        }
     }
 
     fn findOrCreateClient(self: *RelayHandler, entry: *cm.ConnEntry) ?usize {
@@ -5819,6 +5849,113 @@ test "a SUBGROUP_DELIVERY_TIMEOUT resets an output not acknowledged in time" {
     tr.r.checkDeadlines(sys.nanoTimestamp() + 100 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_DELIVERY_TIMEOUT), out.reset_err);
     try std.testing.expectEqual(@as(usize, 0), tr.r.deadlines.items.len);
+}
+
+/// Client 1 leaves, and a new one has its slot.
+fn replaceSubscriber(tr: *TestRelay) !void {
+    const draft = tr.r.clients[1].draft;
+    tr.r.dropClient(&tr.entries[1]);
+    relay_test.free(tr.conns[1]);
+    tr.conns[1] = try relay_test.conn();
+    tr.entries[1] = .{ .conn = tr.conns[1], .raw_quic = true };
+    const c = &tr.r.clients[tr.r.findOrCreateClient(&tr.entries[1]).?];
+    c.raw = true;
+    c.draft = draft;
+}
+
+test "a delivery timeout ends with the client it was for" {
+    // It reset the stream of the same number that the next client in the
+    // slot had: its control stream, and with that its session.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    _ = namedTrack(&tr);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "t", .subgroup_timeout_ms = 50 });
+    try publishGroup(&tr, 2, 1, &.{"a"}, true);
+    try replaceSubscriber(&tr);
+    try tr.r.sendSetup(1);
+    const ctrl = tr.conns[1].streams.send_streams.get(tr.r.clients[1].control_out.?).?;
+    tr.r.checkDeadlines(sys.nanoTimestamp() + 100 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?u64, null), ctrl.reset_err);
+}
+
+test "what a client was catching up on ends with it" {
+    // The next client in the slot was written it, on a stream of its own.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    _ = namedTrack(&tr);
+    try publishGroup(&tr, 2, 1, &.{ "a", "b" }, false);
+    var sub: moq_msg.Subscribe = .{ .track_namespace = test_ns, .track_name = "t", .filter = .{ .type = .latest_object } };
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub);
+    try replaceSubscriber(&tr);
+    sub.filter = .{ .type = .absolute_start, .start = .{ .group = 1, .object = 3 } };
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub);
+
+    var publisher = tr.session(0);
+    for ([_][]const u8{ "c", "d" }, 2..) |payload, id| {
+        var buf: [16]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_obj.writeSubgroupObject(&fbs, .{ .id = id, .payload = payload }, id - 1, false);
+        tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], false);
+    }
+    var ids: [4]u64 = undefined;
+    var payloads: [4][]const u8 = undefined;
+    const got = try relayedObjects(&tr, 3, &ids, &payloads);
+    try std.testing.expectEqualSlices(u64, &.{3}, ids[0..got.n]);
+}
+
+test "a publisher that leaves in the middle of a group ends its subscribers' streams, after what it sent" {
+    // They stayed open for good: nothing was left that would end them.
+    for ([_]bool{ true, false }) |raw| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        _ = namedTrack(&tr);
+        var h3c = quic.h3.H3Connection.init(std.testing.allocator, tr.conns[1], true);
+        defer h3c.deinit();
+        var wtc = wt.WebTransportConnection.init(std.testing.allocator, &h3c, tr.conns[1], true);
+        defer wtc.deinit();
+        if (!raw) {
+            wtc.sessions[0].occupied = true;
+            wtc.sessions[0].session_id = 0;
+            wtc.sessions[0].state = .active;
+            tr.entries[1] = .{ .conn = tr.conns[1], .wt_conn = &wtc, .h3_conn = &h3c };
+            tr.r.clients[1].raw = false;
+            var subscriber = tr.session(1);
+            for ([_]u64{ 8, 12 }) |sid| {
+                try wtc.wt_bidi_streams.put(sid, 0);
+                tr.r.onBidiStream(&subscriber, 0, sid);
+            }
+        }
+
+        var sub: moq_msg.Subscribe = .{ .track_namespace = test_ns, .track_name = "t" };
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub);
+        try publishGroup(&tr, 2, 1, &.{"a"}, false);
+        // One who joined since is owed nothing yet, but learns of the stream.
+        sub.filter = .{ .type = .latest_object };
+        try sendRequest(&tr, 1, 12, moq_msg.writeSubscribe, sub);
+        tr.r.dropClient(&tr.entries[0]);
+
+        const code: u64 = if (raw) moq_codes.STREAM_RESET_CANCELLED else wt.appErrorCodeToH3(moq_codes.STREAM_RESET_CANCELLED);
+        for ([_]u64{ 3, 7 }, [_]usize{ 1, 0 }) |sid, objects| {
+            const out = tr.conns[1].streams.send_streams.get(sid).?;
+            try std.testing.expectEqual(@as(?u64, code), out.reset_pending);
+            if (raw) {
+                var ids: [2]u64 = undefined;
+                var payloads: [2][]const u8 = undefined;
+                const got = try relayedObjects(&tr, sid, &ids, &payloads);
+                try std.testing.expectEqual(@as(u64, 1), got.hdr.group);
+                try std.testing.expectEqual(objects, got.n);
+            }
+            while (out.popStreamFrame(1200)) |f| try out.onAck(f.stream.offset, f.stream.length, f.stream.fin);
+            try std.testing.expectEqual(@as(?u64, code), out.reset_err);
+            try std.testing.expectEqual(out.write_offset, out.ack_offset);
+        }
+    }
 }
 
 test "NEW_GROUP_REQUEST goes upstream with the relay's SUBSCRIBE" {

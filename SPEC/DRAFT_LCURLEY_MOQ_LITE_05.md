@@ -229,6 +229,9 @@ so these also cross a version boundary inside the relay.
 - Several origins may announce one broadcast through the relay. Watchers hear
   of it once, subscriptions go to the last origin to announce it, and it ends
   when the last of them ends it or leaves.
+- When an origin's session ends, so does each subscription passed on to it
+  (SUBSCRIBE_END), and a group it was in the middle of is reset once its
+  subscriber has what came of it.
 - The subscriber never opens a Track stream, so it does not know the
   track's timescale and prints frame timestamps raw. moq-clock's are
   absolute values in its own timescale, which is why they look large.

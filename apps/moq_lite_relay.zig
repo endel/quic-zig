@@ -150,6 +150,14 @@ const Relay = struct {
             var s = self.session() orelse return;
             s.resetStream(stream_id, @truncate(code));
         }
+        /// Resets a group that can't be finished, once the client has what
+        /// was written of it: `reset` takes back all it hasn't got yet.
+        fn cutShort(self: *Ref, stream_id: u64, code: u64) void {
+            const s = self.session() orelse return;
+            const ss = s.entry.conn.streams.send_streams.get(stream_id) orelse return;
+            ss.resetAt(wt.appErrorCodeToH3(@truncate(code)), ss.write_offset);
+            s.entry.wake();
+        }
         /// Whether `n` more bytes of the group on `stream_id` may wait.
         fn groupFits(self: *Ref, stream_id: u64, n: usize) bool {
             const s = self.session() orelse return false;
@@ -632,7 +640,12 @@ const Relay = struct {
             }
         }
         for (&self.flows) |*f| {
-            if (f.active and (f.in_ci == ci or f.out_ci == ci)) self.dropFlow(f);
+            if (!f.active) continue;
+            if (f.in_ci == ci) {
+                // Nothing else will end the group.
+                self.clients[f.out_ci].ref.cutShort(f.out_stream, lite_session.ResetCode.CANCEL);
+                f.active = false;
+            } else if (f.out_ci == ci) self.dropFlow(f);
         }
         for (&self.watches) |*w| {
             if (w.active and w.ci == ci) w.active = false;
@@ -1177,6 +1190,26 @@ test "a stream past the table is refused, not ignored" {
     try t.send(0, 2, "", true);
     try t.send(0, sid, "\x00", false);
     try std.testing.expectEqual(@as(usize, 1), t.r.clients[0].sess.freeStreams());
+}
+
+test "an origin that leaves in the middle of a group ends its subscriber's stream, after what it sent" {
+    // It stayed open for good: nothing was left that would end it.
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.announce(0, .active, "alice");
+    try t.subscribe(1, 4, "alice", "video");
+    try t.group(0, 2, 0, 0, 0);
+    try t.send(0, 2, "frame", false);
+    const out = t.conns[1].streams.send_streams.get(t.r.flows[0].out_stream).?;
+    var origin = t.session(0);
+    t.r.onSessionClosed(&origin, 0, 0, "");
+    const code = wt.appErrorCodeToH3(lite_session.ResetCode.CANCEL);
+    try std.testing.expectEqual(@as(?u64, code), out.reset_pending);
+    try std.testing.expect(std.mem.endsWith(u8, out.write_buffer.items, "frame"));
+    while (out.popStreamFrame(1200)) |f| try out.onAck(f.stream.offset, f.stream.length, f.stream.fin);
+    try std.testing.expectEqual(@as(?u64, code), out.reset_err);
+    try std.testing.expectEqual(out.write_offset, out.ack_offset);
 }
 
 test "the relay's half of a stream ends with the peer's" {
