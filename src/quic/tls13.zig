@@ -1105,7 +1105,7 @@ pub const SessionTicket = struct {
     creation_time: i64 = 0, // Seconds since epoch
     lifetime: u32 = 0, // Seconds
     max_early_data_size: u32 = 0, // From early_data extension
-    alpn: [16]u8 = @splat(0), // Negotiated ALPN
+    alpn: [32]u8 = @splat(0), // Negotiated ALPN
     alpn_len: u8 = 0,
 
     // RFC 9000 §7.4.1: remembered transport parameters for 0-RTT

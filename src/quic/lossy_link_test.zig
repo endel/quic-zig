@@ -1829,6 +1829,45 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
     }
 }
 
+test "handshake: what was sent as 0-RTT for one protocol isn't sent again for another" {
+    // RFC 8446 §4.2.10. The server has gone on to a protocol the client knows
+    // too, so they connect, and the client hears that its requests are over.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var server_tls = serverTls();
+    server_tls.ticket_key = @splat(7);
+    const ticket = try ticketFrom(server_tls);
+    server_tls.alpn = &.{"bulk2"};
+    var client_tls = clientTls();
+    client_tls.alpn = &.{ "bulk", "bulk2" };
+    client_tls.session_ticket = &ticket;
+    var p: Pair = undefined;
+    try p.start(server_tls, .{}, .{}, client_tls);
+    defer p.deinit();
+
+    const request = try p.client.openStream();
+    const id = request.stream_id;
+    try request.send.writeData("for bulk");
+    request.send.close();
+    const uni = try p.client.openUniStream();
+    try uni.writeData("for bulk");
+    try p.clientSends();
+    try testing.expect(p.exchange());
+    try testing.expect(p.client.isEstablished());
+    try testing.expectEqualStrings("bulk2", p.client.tls13_hs.?.negotiatedAlpn());
+    if (p.client.streams.getStream(id)) |s| try testing.expect(s.recv.reset_err != null);
+
+    for (0..20) |_| {
+        _ = p.exchange();
+        sys.test_clock.? += 25 * ms;
+    }
+    const sconn = p.mgr.entries.items[0].conn;
+    try testing.expectEqual(0, sconn.conn_flow_ctrl.base.highest_received);
+    p.client.streams.drainDisposalQueue();
+    try testing.expect(p.client.streams.getStream(id) == null);
+    try testing.expect(try sendAndRead(&p, p.client, sconn, "for bulk2"));
+}
+
 /// A client whose server never answers, driven like an application loop
 /// that calls onTimeout() every `tick_ns` whether or not a timer is due.
 /// Returns how many datagrams it sent in [from_ns, to_ns), and when it

@@ -1757,18 +1757,24 @@ pub const StreamsMap = struct {
     /// The peer refused our 0-RTT, and has nothing of the streams we opened:
     /// each starts over under the limits it gives now. One past its
     /// MAX_STREAMS, opened when a ticket allowed more, waits for the next.
-    pub fn restartOwn(self: *StreamsMap) void {
+    /// Unless `same_protocol` was agreed on, what they carry means nothing
+    /// to the peer, and all of them are reset.
+    pub fn restartOwn(self: *StreamsMap, same_protocol: bool) void {
         var it = self.streams.valueIterator();
         while (it.next()) |sp| {
             const s = sp.*;
             if (!isLocal(s.stream_id, self.is_server)) continue;
             s.send.restart(self.peer_initial_max_stream_data_bidi_remote);
             s.send.past_limit = true;
+            if (same_protocol) continue;
+            if (s.send.reset_err == null) s.send.reset(0);
+            s.recv.resetNow(0);
         }
         var uni_it = self.send_streams.valueIterator();
         while (uni_it.next()) |sp| {
             sp.*.restart(self.peer_initial_max_stream_data_uni);
             sp.*.past_limit = true;
+            if (!same_protocol and sp.*.reset_err == null) sp.*.reset(0);
         }
         self.releaseWithinLimit();
     }

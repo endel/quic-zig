@@ -2871,12 +2871,14 @@ pub const Connection = struct {
 
                     // RFC 9001 §4.6.2: a server that took no 0-RTT has none of
                     // the streams opened for it. All of them start over, as
-                    // 1-RTT data and under the limits it gives now.
+                    // 1-RTT data and under the limits it gives now; under
+                    // another protocol, they are over (RFC 8446 §4.2.10).
                     if (!self.is_server and !hs.zero_rtt_accepted) {
                         self.pkt_handler.forgetSent(.application);
                         self.conn_flow_ctrl.base.bytes_sent = 0;
                         self.conn_flow_ctrl.base.blocked_at = null;
-                        self.streams.restartOwn();
+                        const protocol_then = if (self.remembered_params) |*rp| rp.getAlpn() else hs.negotiatedAlpn();
+                        self.streams.restartOwn(std.mem.eql(u8, protocol_then, hs.negotiatedAlpn()));
                     }
 
                     if (self.is_server) {
