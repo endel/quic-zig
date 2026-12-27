@@ -569,6 +569,9 @@ of all, moq-lite uses the QUIC varint where draft-17 uses a leading-ones one.
 | IETF MoQ Transport draft-17 and draft-18 | `src/moq/`, `quic.moq` | [DRAFT_IETF_MOQ_TRANSPORT.md](./SPEC/DRAFT_IETF_MOQ_TRANSPORT.md) |
 | moq-lite draft-05 | `src/moq/lite/`, `quic.moq.lite` | [DRAFT_LCURLEY_MOQ_LITE_05.md](./SPEC/DRAFT_LCURLEY_MOQ_LITE_05.md) |
 
+Neither relay, `moq-relay` or `moq-lite-relay`, authorises anyone. Whoever can
+reach one may publish under any name, and take over a track that is live.
+
 Interop with the [MoQ interop runner](https://github.com/englishm/moq-interop-runner):
 [SPEC/moq-interop.md](./SPEC/moq-interop.md), results in
 [SPEC/moq-interop-results.md](./SPEC/moq-interop-results.md).

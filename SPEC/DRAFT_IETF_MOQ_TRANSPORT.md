@@ -358,7 +358,9 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
 
 ## Caveats and deferred work
 
-- No AUTHORIZATION_TOKEN policy engine — wire-level decode only.
+- The relay authorises nobody: AUTHORIZATION_TOKEN is decoded and ignored.
+  Whoever can reach it may publish under any name, and take over a live track
+  by publishing it too.
 - VP8 video is in the demo app only; MoQ core treats object payloads as opaque bytes (as the spec intends: the media codec is not part of MoQ).
 - moq-lite is implemented separately — see [DRAFT_LCURLEY_MOQ_LITE_05.md](DRAFT_LCURLEY_MOQ_LITE_05.md). It is a different wire format, not a profile of this one.
 - A connection carries one MoQ session: a second WebTransport session is refused with 429 while the first is open.
