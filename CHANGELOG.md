@@ -495,6 +495,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   where it took a minute.
 - A subscriber of the MoQ relay whose WebTransport session ran out of credit
   got groups with a piece missing. Such a group's stream is reset now.
+- `moq-relay` and `moq-lite-relay` refuse a second WebTransport session on a
+  connection, with 429, while the first is open. It took over the first one's
+  client, and the end of either ended both.
+- `moq-lite serve` sends each session the SETUP it owes it.
 - The MoQ relay no longer slows down with the square of its connections: with
   256 clients of 200 open streams each, every pass of its loop took some 30 ms.
   With nothing to do it now sleeps, instead of waking every 50 ms.

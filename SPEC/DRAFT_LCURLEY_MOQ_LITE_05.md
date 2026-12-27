@@ -210,6 +210,8 @@ so these also cross a version boundary inside the relay.
   subscriber; its buffer bounds the largest frame it can reassemble.
 - `Publisher Max Latency` and the expiration rules in §6.2 are decoded but
   not acted on.
+- A connection carries one moq-lite session, at the relay and at the origin:
+  a second WebTransport session is refused with 429 while the first is open.
 - The relay's limits: 16 clients, and 128 each of broadcasts, subscriptions,
   announce streams and groups in flight, of which a client may hold as many
   as are still free: one alone gets half. A broadcast there is no room for is

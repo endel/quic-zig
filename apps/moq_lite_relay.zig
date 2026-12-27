@@ -219,6 +219,11 @@ const Relay = struct {
         _: []const u8,
         headers: []const qpack.Header,
     ) void {
+        if (self.find(session.entry)) |i| {
+            if (limits.refuseSecond(session, session_id, self.clients[i].wt_session_id)) return;
+            self.releaseClient(i); // its session is over, the end not reported yet
+        }
+
         var alpn_buf: [4][]const u8 = undefined;
         const supported = lite_version.alpnOffer(lite_version.PREFERRED, &alpn_buf);
         var scratch: [256]u8 = undefined;
@@ -310,9 +315,9 @@ const Relay = struct {
         self.streamGone(i, stream_id, code);
     }
 
-    pub fn onSessionClosed(self: *Self, session: *event_loop.Session, _: u64, _: u32, _: []const u8) void {
+    pub fn onSessionClosed(self: *Self, session: *event_loop.Session, session_id: u64, _: u32, _: []const u8) void {
         const i = self.find(session.entry) orelse return;
-        self.releaseClient(i);
+        if (self.clients[i].wt_session_id == session_id) self.releaseClient(i);
     }
 
     // --- routing ---------------------------------------------------------
@@ -1070,6 +1075,15 @@ test "what the relay prints of a client's names can't write to the terminal" {
     try t.init();
     defer t.deinit();
     try relay_test.expectEscaped(8, run, .{&t});
+}
+
+test "a connection has one session at a time" {
+    // A second took over the first one's client, and the end of either ended
+    // both.
+    const r = try std.testing.allocator.create(Relay);
+    defer std.testing.allocator.destroy(r);
+    r.* = .{};
+    try relay_test.expectOneSession(r);
 }
 
 test "one client can't fill a table the others need room in" {

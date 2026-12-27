@@ -29,6 +29,7 @@ const lite_version = lite.version;
 const moq_url = quic.moq.url;
 const resolve = @import("resolve.zig").resolve;
 const Numeric = @import("resolve.zig").Numeric;
+const limits = @import("relay_limits.zig");
 const relay_test = @import("relay_test.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
@@ -472,13 +473,18 @@ fn Server(comptime proto: event_loop.Protocol) type {
         }
 
         pub fn onConnectRequest(
-            _: *Self,
+            self: *Self,
             session: *event_loop.Session,
             session_id: u64,
             _: []const u8,
             headers: []const qpack.Header,
         ) void {
             if (!is_wt) return;
+            if (self.find(session)) |i| {
+                if (limits.refuseSecond(session, session_id, self.clients[i].wt_session_id)) return;
+                self.clients[i] = .{}; // its session is over, the end not reported yet
+            }
+
             var alpn_buf: [4][]const u8 = undefined;
             const supported = lite_version.alpnOffer(lite_version.PREFERRED, &alpn_buf);
 
@@ -491,8 +497,8 @@ fn Server(comptime proto: event_loop.Protocol) type {
                         const extra = [_]qpack.Header{
                             .{ .name = wt_protocol.HEADER_SELECTED, .value = encoded },
                         };
-                        session.acceptSessionWithHeaders(session_id, &extra) catch {};
-                        return;
+                        session.acceptSessionWithHeaders(session_id, &extra) catch return;
+                        return self.start(session, session_id);
                     } else |_| {}
                 }
                 // §3.1: the version rides the ALPN, so no overlap means no
@@ -501,11 +507,13 @@ fn Server(comptime proto: event_loop.Protocol) type {
                 session.closeSession(session_id);
                 return;
             }
-            session.acceptSession(session_id) catch {};
+            session.acceptSession(session_id) catch return;
+            self.start(session, session_id);
         }
 
-        pub fn onSessionReady(self: *Self, session: *event_loop.Session, session_id: u64) void {
-            const i = self.enter(session) orelse return;
+        /// Only a client is told that its session is ready.
+        fn start(self: *Self, session: *event_loop.Session, session_id: u64) void {
+            const i = self.enter(session) orelse return session.closeSession(session_id);
             defer self.cur = null;
             self.clients[i].wt_session_id = session_id;
             self.greet(i);
@@ -552,8 +560,9 @@ fn Server(comptime proto: event_loop.Protocol) type {
             }
         }
 
-        pub fn onSessionClosed(self: *Self, session: *event_loop.Session, _: u64, _: u32, _: []const u8) void {
+        pub fn onSessionClosed(self: *Self, session: *event_loop.Session, session_id: u64, _: u32, _: []const u8) void {
             const i = self.find(session) orelse return;
+            if (self.clients[i].wt_session_id != session_id) return;
             print("client {d} gone\n", .{i});
             self.clients[i] = .{};
         }
@@ -816,7 +825,7 @@ test "a stream the origin can't read is reset, and what it served with it" {
     defer std.testing.allocator.destroy(h);
     h.* = .{};
     var s = peer.session();
-    h.onSessionReady(&s, 0);
+    h.start(&s, 0);
 
     const st = try peer.conn.streams.getOrCreateStream(4);
     h.onBidiStream(&s, 0, 4);
@@ -844,6 +853,15 @@ test "a group the client can't read is refused over native QUIC too" {
     var cs: event_loop.ClientSession = .{ .conn = c };
     peer.onStreamData(&cs, 2, "\x3f", false);
     try std.testing.expect(rs.stop_sending_err != null);
+}
+
+test "the origin greets a connection's session, and serves one at a time" {
+    // It waited for `onSessionReady`, which only a client gets, with its
+    // SETUP and with the session's ID.
+    const h = try std.testing.allocator.create(Server(.webtransport));
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try relay_test.expectOneSession(h);
 }
 
 test "what a peer names, or publishes, can't write to the terminal" {

@@ -25,6 +25,16 @@ pub fn bidiCredit(entry: *const quic.connection_manager.ConnEntry, wt_session_id
     return @min(free, (sess.fc.bidi.max_send orelse return free) -| sess.fc.bidi.opened);
 }
 
+/// Refuses session `id` if `first`, of the same connection, is still open:
+/// a server that tells its clients apart by connection has room for one each.
+pub fn refuseSecond(session: *quic.event_loop.Session, id: u64, first: u64) bool {
+    const wtc = session.entry.wt_conn orelse return false;
+    if (!wtc.sessionActive(first)) return false;
+    std.debug.print("session {d} refused: session {d} is open on the same connection\n", .{ id, first });
+    session.rejectSession(id, 429) catch {};
+    return true;
+}
+
 /// Whether a client with `own` entries of a table all clients share may take
 /// one of the `free` left. It may hold as many as are still free: one alone
 /// gets half, and leaves room for the next whatever it does.

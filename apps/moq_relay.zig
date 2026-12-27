@@ -1197,8 +1197,9 @@ const RelayHandler = struct {
     }
 
     /// A WebTransport client is its one session.
-    pub fn onSessionClosed(self: *RelayHandler, session: *event_loop.Session, _: u64, _: u32, _: []const u8) void {
-        self.dropClient(session.entry);
+    pub fn onSessionClosed(self: *RelayHandler, session: *event_loop.Session, session_id: u64, _: u32, _: []const u8) void {
+        const ci = self.findClient(session.entry) orelse return;
+        if (self.clients[ci].wt_session_id == session_id) self.dropClient(session.entry);
     }
 
     /// The loop frees the entry right after this, so it stops being a valid
@@ -1209,10 +1210,7 @@ const RelayHandler = struct {
     }
 
     fn dropClient(self: *RelayHandler, entry: *cm.ConnEntry) void {
-        const ci = blk: {
-            for (&self.clients, 0..) |*c, i| if (c.active and c.entry == entry) break :blk i;
-            return;
-        };
+        const ci = self.findClient(entry) orelse return;
         std.debug.print("[relay] client {d} gone\n", .{ci});
 
         self.cutForwards(ci); // while its tracks still have the live group
@@ -1297,10 +1295,13 @@ const RelayHandler = struct {
         }
     }
 
+    fn findClient(self: *RelayHandler, entry: *cm.ConnEntry) ?usize {
+        for (&self.clients, 0..) |*c, i| if (c.active and c.entry == entry) return i;
+        return null;
+    }
+
     fn findOrCreateClient(self: *RelayHandler, entry: *cm.ConnEntry) ?usize {
-        for (&self.clients, 0..) |*c, i| {
-            if (c.active and c.entry == entry) return i;
-        }
+        if (self.findClient(entry)) |ci| return ci;
         for (&self.clients, 0..) |*c, i| {
             if (!c.active) {
                 self.clients_seen += 1;
@@ -1371,6 +1372,11 @@ const RelayHandler = struct {
         _: []const u8,
         headers: []const qpack.Header,
     ) void {
+        if (self.findClient(session.entry)) |ci| {
+            if (limits.refuseSecond(session, session_id, self.clients[ci].wt_session_id)) return;
+            self.dropClient(session.entry); // its session is over, the end not reported yet
+        }
+
         // draft-ietf-webtrans-http3-13 §3.3 is how a MoQ version is chosen
         // over WebTransport; the QUIC ALPN stays "h3".
         var alpn_buf: [4][]const u8 = undefined;
@@ -7153,6 +7159,16 @@ test "what the relay prints of a client's names can't write to the terminal" {
     defer tr.deinit();
     setDraft(&tr, .draft_18);
     try relay_test.expectEscaped(14, run, .{&tr});
+}
+
+test "a connection has one session at a time" {
+    // A second took over the first one's client, and the end of either ended
+    // both.
+    const r = try std.testing.allocator.create(RelayHandler);
+    defer std.testing.allocator.destroy(r);
+    r.* = .{ .alloc = std.testing.allocator };
+    defer r.deinit();
+    try relay_test.expectOneSession(r);
 }
 
 test "a native-QUIC client's STOP_SENDING reaches the peer's uni streams" {
