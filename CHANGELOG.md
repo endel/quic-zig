@@ -387,6 +387,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   handshake, as BoringSSL's servers send it after 0-RTT. It was dropped.
 - 0-RTT works with a server that uses ChaCha20. The client encrypted it with
   AES-128 all the same, so it had to be sent again as 1-RTT.
+- An upload begun as 0-RTT makes use of a larger stream window than the ticket's
+  connection had. It stopped at the old one until the server sent more credit,
+  which some, quic-go's for one, may never do.
 - `TlsConfig.cert_hashes` still asks the server to prove it has the certificate's
   key when `skip_cert_verify` is set too. A copy of the certificate was enough.
 

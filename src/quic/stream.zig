@@ -1799,11 +1799,19 @@ pub const StreamsMap = struct {
         }
     }
 
-    /// Set the peer's initial max stream data limits (from their transport parameters).
+    /// Set the peer's initial max stream data limits (from their transport
+    /// parameters), also for streams already opened, as 0-RTT data under
+    /// those of an earlier connection (RFC 9000 §7.4.1).
     pub fn setPeerInitialMaxStreamData(self: *StreamsMap, bidi_local: u64, bidi_remote: u64, uni: u64) void {
         self.peer_initial_max_stream_data_bidi_local = bidi_local;
         self.peer_initial_max_stream_data_bidi_remote = bidi_remote;
         self.peer_initial_max_stream_data_uni = uni;
+        var it = self.streams.valueIterator();
+        while (it.next()) |s| {
+            if (isLocal(s.*.stream_id, self.is_server)) s.*.send.updateSendWindow(bidi_remote);
+        }
+        var uni_it = self.send_streams.valueIterator();
+        while (uni_it.next()) |s| s.*.updateSendWindow(uni);
     }
 
     /// Set the maximum incoming stream limits (our advertised limits).

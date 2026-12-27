@@ -1738,8 +1738,12 @@ test "handshake: a client that sends no key share is asked for one, and connects
 
 /// What a client got from a server with `server_tls`, to come back with.
 fn ticketFrom(server_tls: tls13.TlsConfig) !tls13.SessionTicket {
+    return ticketUnder(server_tls, .{});
+}
+
+fn ticketUnder(server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig) !tls13.SessionTicket {
     var p: Pair = undefined;
-    try p.initTls(server_tls, .{}, .{}, clientTls());
+    try p.initTls(server_tls, server_config, .{}, clientTls());
     defer p.deinit();
     var i: usize = 0;
     while (i < 10 and p.exchange()) : (i += 1) {}
@@ -1907,6 +1911,33 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
         try testing.expectEqual(t.key == 7, p.client.tls13_hs.?.using_psk);
         try testing.expectEqual(0, p.client.getStats().packets_lost);
     }
+}
+
+test "handshake: streams opened in 0-RTT go on under what the server allows now" {
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var server_tls = serverTls();
+    server_tls.ticket_key = @splat(7);
+    server_tls.enable_early_data = true;
+    const ticket = try ticketUnder(server_tls, .{ .initial_max_stream_data_bidi_remote = 1000, .initial_max_stream_data_uni = 500 });
+    var client_tls = clientTls();
+    client_tls.session_ticket = &ticket;
+    client_tls.enable_early_data = true;
+    var p: Pair = undefined;
+    try p.start(server_tls, .{ .initial_max_stream_data_bidi_remote = 5000, .initial_max_stream_data_uni = 3000 }, .{}, client_tls);
+    defer p.deinit();
+
+    const upload: [6000]u8 = @splat('u');
+    try (try p.client.openStream()).send.writeData(&upload);
+    try (try p.client.openUniStream()).writeData(&upload);
+    try p.clientSends();
+    try testing.expectEqual(1000 + 500, p.client.conn_flow_ctrl.base.bytes_sent);
+    try testing.expect(p.exchange());
+    try testing.expect(p.client.isEstablished() and p.client.tls13_hs.?.zero_rtt_accepted);
+    // No waiting for MAX_STREAM_DATA: few servers send it for STREAM_DATA_BLOCKED,
+    // and the others think there is most of a window left.
+    try p.clientSends();
+    try testing.expectEqual(5000 + 3000, p.mgr.entries.items[0].conn.conn_flow_ctrl.base.highest_received);
 }
 
 test "handshake: what was sent as 0-RTT for one protocol isn't sent again for another" {

@@ -40,7 +40,7 @@
 | 7.2 | Negotiating Connection IDs | ✅ Done | Client→Server DCID swap |
 | 7.3 | Authenticating Connection IDs | ✅ Done | ODCID + retry_scid validation via transport params |
 | 7.4 | Transport Parameters | ✅ Done | All parameters encode/decode |
-| 7.4.1 | Values of Transport Parameters for 0-RTT | ✅ Done | Session ticket stores 7 params; client restores on 0-RTT, and refuses a server that took its 0-RTT and reduces one. A server that has reduced one since the ticket refuses the 0-RTT: every stream then starts over as 1-RTT data under the new limits, and those past the new stream limit wait for MAX_STREAMS — see [RFC9001_4.6.md](RFC9001_4.6.md) |
+| 7.4.1 | Values of Transport Parameters for 0-RTT | ✅ Done | Session ticket stores 7 params; client restores on 0-RTT, refuses a server that took its 0-RTT and reduces one, and goes on under a higher one, also in the streams it has open. A server that has reduced one since the ticket refuses the 0-RTT: every stream then starts over as 1-RTT data under the new limits, and those past the new stream limit wait for MAX_STREAMS — see [RFC9001_4.6.md](RFC9001_4.6.md) |
 | 7.4.2 | New Transport Parameters | ✅ Done | Unknown params skipped per spec |
 | 7.5 | Cryptographic Message Buffering | ✅ Done | CryptoStreamManager per encryption level; CRYPTO data more than 16 KiB past what TLS has consumed is CRYPTO_BUFFER_EXCEEDED — see [RFC9000_21.7.md](RFC9000_21.7.md) |
 | **8** | **Address Validation** | | |
