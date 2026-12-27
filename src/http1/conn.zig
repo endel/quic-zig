@@ -1155,7 +1155,6 @@ pub const Conn = struct {
         s.ex.target = "";
         s.ex.headers = &.{};
         if (s.ex.passed) {
-            s.ex.answer = .done;
             self.phase = .head;
             return .passed;
         }

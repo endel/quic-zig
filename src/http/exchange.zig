@@ -152,9 +152,11 @@ pub const Exchange = struct {
 
     /// Inside `onHttpHead` only: serve the request as if never offered. On
     /// HTTP/1.1 that is the static files, the raw handler or a 404; on
-    /// HTTP/3, a 404.
+    /// HTTP/3, a 404. The exchange is over with it.
     pub fn pass(self: *Exchange) void {
-        if (self.method.len != 0 and self.answer == .none) self.passed = true;
+        if (self.method.len == 0 or self.answer != .none) return;
+        self.passed = true;
+        self.answer = .done;
     }
 };
 
@@ -254,6 +256,19 @@ const Noted = struct {
         self.len = 0;
     }
 };
+
+test "an exchange passed on isn't answered as well" {
+    var t: Noted = .{};
+    var ex = t.exchange();
+    ex.pass();
+    ex.respond(200, &.{}, "mine");
+    try std.testing.expectError(error.Closed, ex.sendHead(200, &.{}, null));
+    try std.testing.expectError(error.Closed, ex.write("mine"));
+    ex.finish();
+    ex.abort();
+    try std.testing.expect(ex.passed);
+    try t.expect("");
+}
 
 test "a respond after the head is refused, and holds nothing back" {
     var t: Noted = .{};

@@ -2922,7 +2922,10 @@ pub fn Server(comptime Handler: type) type {
             live.ex.method = "";
             live.ex.target = "";
             live.ex.headers = &.{};
-            if (live.ex.passed) live.ex.respond(404, &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }}, "Not found\n");
+            if (live.ex.passed) {
+                live.ex.answer = .none; // ours to give
+                live.ex.respond(404, &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }}, "Not found\n");
+            }
         }
 
         /// Whether `stream_id` was an exchange's, told it may write again.
