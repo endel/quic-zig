@@ -2797,6 +2797,44 @@ test "pool: drain from two threads at once returns to both when all have stopped
     try drainTwice(pool, &c);
 }
 
+/// Two clients for two servers in turn, one of whose loops, with `flags`,
+/// fails until both are in.
+fn askPastFailure(port: u16, flags: anytype) !void {
+    var clients: [2]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| try c.connect(port, false);
+    sys.sleepNs(50 * std.time.ns_per_ms);
+    flags.in_run = false;
+    const first = try PoolHarness.ask(&clients[0]);
+    try testing.expect(first != try PoolHarness.ask(&clients[1]));
+}
+
+test "pool: a server whose loop fails runs it again, for the clients it is still given" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var handlers: [2]PoolHandler = .{ .{ .index = 0 }, .{ .index = 1 } };
+    const bound = [_]http1.Handlers{ http1.handlersFor(PoolHandler, &handlers[0]), http1.handlersFor(PoolHandler, &handlers[1]) };
+    // The second time its loop never runs, which doesn't keep the pool.
+    for ([_]bool{ true, false }) |recovers| {
+        const pool: *http1.Pool = try .create(testing.allocator, .{ .tls = false, .alt_svc = false }, .{ .quic_port = 0 }, .{ .workers = 2, .balance = .deal });
+        defer pool.destroy();
+        const flags = &pool.workers[1].loop.flags;
+        flags.in_run = true; // so running it is an error
+        try pool.start(&bound);
+        if (recovers) try askPastFailure(pool.port(), flags);
+    }
+
+    const pool: *event_loop.Pool(PoolHandler) = try .create(testing.allocator, .{
+        .port = 0,
+        .tls_config = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} },
+        .http1 = .{ .tls = false },
+    }, .{ .workers = 2, .balance = .deal });
+    defer pool.destroy();
+    const flags = &pool.workers[1].server.own_loop.flags;
+    flags.in_run = true;
+    try pool.start(&.{ &handlers[0], &handlers[1] });
+    try askPastFailure(pool.port(), flags);
+}
+
 fn quicPoolDealsTcp(balance: event_loop.Pool(PoolHandler).Balance) ![4]u32 {
     var certs: test_certs.TestCerts = undefined;
     try certs.load();

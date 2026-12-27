@@ -90,6 +90,23 @@ pub const Turn = struct {
     }
 };
 
+/// Runs one of a pool's servers on its thread until it has stopped. A loop
+/// that fails runs again a moment later: the pool goes on giving its server
+/// a share of the clients. Once `drain_until` is set and past, it ends too.
+pub fn runInPool(comptime log: type, server: anytype, drain_until: *const std.atomic.Value(i64)) void {
+    const again_ns = if (builtin.is_test) 10 * std.time.ns_per_ms else std.time.ns_per_s;
+    const say = if (builtin.is_test) log.warn else log.err; // a test that logs an error fails
+    while (true) {
+        return server.run() catch |err| {
+            say("pool: a server's loop failed, and runs again shortly: {t}", .{err});
+            sys.sleepNs(again_ns);
+            const until = drain_until.load(.acquire);
+            if (until != 0 and sys.nanoTimestamp() >= until) return;
+            continue;
+        };
+    }
+}
+
 // Running a loop from a host's own (Node's libuv, in netcode-io): watch
 // `pollFd`, tick without waiting when it turns readable, and tick again
 // after `nextTimerMs`, or at once while `hasQueued`.

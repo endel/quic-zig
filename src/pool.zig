@@ -33,7 +33,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const sys = @import("sys.zig");
-const xev = @import("xev_backend.zig").xev;
+const xev_backend = @import("xev_backend.zig");
+const xev = xev_backend.xev;
 const event_loop = @import("event_loop.zig");
 const quic_lb = @import("quic/quic_lb.zig");
 const http1 = @import("http1/server.zig");
@@ -287,7 +288,7 @@ pub fn Pool(comptime Handler: type) type {
         seed: u64,
         owned_tls: ?event_loop.OwnedTlsMaterial = null,
         draining: std.atomic.Value(bool) = .init(false),
-        /// The latest a drain may run to, in nanoseconds.
+        /// The latest a drain may run to, in nanoseconds; 0 before one.
         drain_until: std.atomic.Value(i64) = .init(0),
         /// Of the calls to `drain`, one joins the threads.
         threads: std.atomic.Value(enum(u8) { none, running, joining }) = .init(.none),
@@ -331,7 +332,7 @@ pub fn Pool(comptime Handler: type) type {
             thread: ?std.Thread = null,
 
             fn run(w: *Worker) void {
-                w.server.run() catch |err| log.err("pool: {t}", .{err});
+                xev_backend.runInPool(log, &w.server, &w.pool.drain_until);
             }
 
             fn onWake(w_opt: ?*Worker, loop: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
