@@ -110,6 +110,36 @@ pub fn isFieldValue(s: []const u8) bool {
     return true;
 }
 
+/// What a request's target may hold: nothing that ends it, or that no URI has.
+pub fn isTarget(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (c <= 0x20 or c == 0x7f) return false;
+    return true;
+}
+
+/// The host a request is for, as Host and HTTP/3's `:authority` name it: a name
+/// or an address, an IPv6 one in brackets, then a port or none (RFC 9110 §7.2),
+/// without the user name a URI may have before it (§4.2.4).
+pub fn isHost(s: []const u8) bool {
+    var host = s[0 .. std.mem.indexOfScalar(u8, s, ':') orelse s.len];
+    if (s.len > 0 and s[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, s, ']') orelse return false;
+        if (end == 1) return false;
+        for (s[1..end]) |c| if (c != ':' and !isHostChar(c)) return false;
+        host = s[0 .. end + 1];
+    } else for (host) |c| if (!isHostChar(c)) return false;
+    if (host.len == 0) return false;
+    if (host.len == s.len) return true;
+    if (s[host.len] != ':') return false;
+    for (s[host.len + 1 ..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// RFC 3986 §3.2.2: unreserved, sub-delims, and the % of an encoded byte.
+fn isHostChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~%!$&'()*+,;=", c) != null;
+}
+
 /// Index just past the blank line ending the head, or null if not there yet.
 /// `from` lets the caller resume scanning after bytes it already searched.
 pub fn findHeadEnd(buf: []const u8, from: usize) ?usize {
@@ -232,8 +262,7 @@ pub fn parseRequest(buf: []const u8, headers_out: []Header, limits: Limits) Erro
     const version_text = parts.next() orelse return error.BadRequest;
     if (parts.next() != null) return error.BadRequest;
     if (!isToken(method)) return error.BadRequest;
-    if (target.len == 0) return error.BadRequest;
-    for (target) |c| if (c <= 0x20 or c == 0x7f) return error.BadRequest;
+    if (!isTarget(target)) return error.BadRequest;
     const version = try parseVersion(version_text);
 
     const max = @min(headers_out.len, limits.max_headers);
@@ -505,6 +534,17 @@ test "smuggling defenses" {
     }
     try testing.expectError(error.NotImplemented, parseRequest("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", &hb, .{}));
     try testing.expectError(error.VersionNotSupported, parseRequest("GET / HTTP/2.0\r\nHost: a\r\n\r\n", &hb, .{}));
+}
+
+test "isHost: a name or an address, and a port" {
+    for ([_][]const u8{ "a", "example.com", "a_b.example:80", "example.com:", "127.0.0.1:8080", "[::1]", "[2001:db8::1]:443", "[v1.fe:x]", "xn--bcher-kva.example", "a%20b" }) |h| {
+        errdefer std.debug.print("refused: {s}\n", .{h});
+        try testing.expect(isHost(h));
+    }
+    for ([_][]const u8{ "", ":80", "a b", "user@a", "a/b", "a?b", "a#b", "a\\b", "a,b:x", "a:80:80", "a:-1", "[::1", "::1", "[]", "[::1]x", "[::1]:x", "[a]b]", "caf\xc3\xa9", "a\x00" }) |h| {
+        errdefer std.debug.print("accepted: {s}\n", .{h});
+        try testing.expect(!isHost(h));
+    }
 }
 
 test "head size limit" {

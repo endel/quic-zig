@@ -10,6 +10,7 @@ const h3_frame = @import("frame.zig");
 const StreamBuffer = h3_frame.StreamBuffer;
 const qpack = @import("qpack.zig");
 const priority = @import("priority.zig");
+const http1 = @import("../http1/parser.zig");
 const net = @import("../sockaddr.zig");
 
 /// Re-export the frame module so library consumers can reach `quic.h3.frame`.
@@ -1235,11 +1236,12 @@ pub const H3Connection = struct {
     /// Validate request pseudo-headers per RFC 9114 §4.1.2, §4.3.
     fn validateRequestHeaders(headers: []const qpack.Header) bool {
         if (!fieldsValid(headers)) return false;
+        var method: []const u8 = "";
+        var path: []const u8 = "";
         var method_count: u8 = 0;
         var scheme_count: u8 = 0;
         var path_count: u8 = 0;
         var authority_count: u8 = 0;
-        var path_empty = false;
         var has_status = false;
         var pseudo_done = false;
         var is_connect = false;
@@ -1253,16 +1255,18 @@ pub const H3Connection = struct {
                 if (pseudo_done) return false; // pseudo after regular
                 if (std.mem.eql(u8, h.name, ":method")) {
                     method_count += 1;
+                    method = h.value;
                     is_connect = std.mem.eql(u8, h.value, "CONNECT");
                 } else if (std.mem.eql(u8, h.name, ":scheme")) {
                     scheme_count += 1;
                     scheme_value = h.value;
                 } else if (std.mem.eql(u8, h.name, ":path")) {
                     path_count += 1;
-                    if (h.value.len == 0) path_empty = true;
+                    path = h.value;
                 } else if (std.mem.eql(u8, h.name, ":status")) {
                     has_status = true;
                 } else if (std.mem.eql(u8, h.name, ":protocol")) {
+                    if (!http1.isTarget(h.value)) return false;
                     protocol_count += 1;
                 } else if (std.mem.eql(u8, h.name, ":authority")) {
                     authority_count += 1;
@@ -1284,7 +1288,9 @@ pub const H3Connection = struct {
         }
 
         if (has_status) return false; // request must not have :status
-        if (method_count != 1) return false;
+        // Handlers get these as they get HTTP/1.1's, and so may a server behind
+        // us: in a request line, what they hold must not end it.
+        if (method_count != 1 or !http1.isToken(method)) return false;
         if (method_count > 1 or scheme_count > 1 or path_count > 1 or authority_count > 1 or protocol_count > 1) return false;
         // RFC 9220 §3: :protocol belongs to extended CONNECT alone.
         if (protocol_count == 1 and !is_connect) return false;
@@ -1293,19 +1299,28 @@ pub const H3Connection = struct {
 
         // Plain CONNECT: :authority alone (RFC 9114 §4.4)
         // Extended CONNECT (with :protocol): all pseudo-headers required
-        if (is_connect and protocol_count == 0) return authority_count == 1 and scheme_count == 0 and path_count == 0;
+        if (is_connect and protocol_count == 0)
+            return authority_count == 1 and scheme_count == 0 and path_count == 0 and http1.isHost(authority);
 
-        if (scheme_count != 1 or scheme_value.len == 0) return false;
+        if (scheme_count != 1 or !schemeValid(scheme_value)) return false;
         if (path_count != 1) return false;
+        const named = if (authority_count == 1) authority else host orelse "";
 
-        // RFC 9114 §4.3.1: for http/https, a non-empty :path, and a
-        // non-empty :authority or Host. Other schemes may have no path.
-        if (std.mem.eql(u8, scheme_value, "http") or std.mem.eql(u8, scheme_value, "https")) {
-            if (path_empty) return false;
-            const named = if (authority_count == 1) authority else host orelse "";
-            if (named.len == 0) return false;
-        }
+        // RFC 9114 §4.3.1: for http/https, a :path from the root, or * for
+        // OPTIONS, and a non-empty :authority or Host without user info.
+        // Other schemes may have no path.
+        if (std.ascii.eqlIgnoreCase(scheme_value, "http") or std.ascii.eqlIgnoreCase(scheme_value, "https")) {
+            const whole_server = std.mem.eql(u8, path, "*") and std.mem.eql(u8, method, "OPTIONS");
+            if (!whole_server and (path.len == 0 or path[0] != '/')) return false;
+            if (!http1.isHost(named)) return false;
+        } else if (named.len > 0 and !http1.isTarget(named)) return false;
+        return path.len == 0 or http1.isTarget(path);
+    }
 
+    /// RFC 3986 §3.1.
+    fn schemeValid(scheme: []const u8) bool {
+        if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return false;
+        for (scheme) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "+-.", c) == null) return false;
         return true;
     }
 
@@ -1983,6 +1998,61 @@ test "validateRequestHeaders: refuses what a proxy to HTTP/1 could be smuggled w
     try testing.expect(H3Connection.validateRequestHeaders(&same_host));
     const host_only = base ++ [_]qpack.Header{.{ .name = "host", .value = "example.com" }};
     try testing.expect(H3Connection.validateRequestHeaders(&host_only));
+}
+
+test "validateRequestHeaders: method, scheme, path and authority hold only what HTTP/1.1 lets them" {
+    // Written into a request line there, a space in one would make it another
+    // request's.
+    const T = struct { ok: bool = false, method: []const u8 = "GET", scheme: []const u8 = "https", path: []const u8 = "/", authority: []const u8 = "example.com" };
+    for ([_]T{
+        .{ .ok = true, .method = "M-SEARCH", .path = "/a%20b?c=d", .authority = "[2001:db8::1]:4433" },
+        .{ .ok = true, .method = "OPTIONS", .path = "*", .authority = "a_b.example:80" },
+        .{ .ok = true, .scheme = "coap+tcp", .path = "rootless", .authority = "user@example.com" },
+        .{ .method = "" },
+        .{ .method = "GET /admin HTTP/1.1" },
+        .{ .method = "GET\t" },
+        .{ .scheme = "https://evil.example/?" },
+        .{ .scheme = "1s" },
+        .{ .path = "/public HTTP/1.1" },
+        .{ .path = "/a\tb" },
+        .{ .path = "/a\x0bb" },
+        .{ .path = "/a\x7f" },
+        .{ .path = "rootless" },
+        .{ .path = "rootless", .scheme = "HTTPS" },
+        .{ .path = "*" },
+        .{ .path = "/a b", .scheme = "coap" },
+        .{ .authority = "user@example.com" },
+        .{ .authority = "example.com/path" },
+        .{ .authority = "example.com x" },
+        .{ .authority = "a b", .scheme = "coap" },
+        .{ .authority = ":443" },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqual(t.ok, H3Connection.validateRequestHeaders(&.{
+            .{ .name = ":method", .value = t.method },
+            .{ .name = ":scheme", .value = t.scheme },
+            .{ .name = ":path", .value = t.path },
+            .{ .name = ":authority", .value = t.authority },
+        }));
+    }
+    // What CONNECT names, and a Host that stands in for :authority.
+    for ([_][]const u8{ "", "example.com:443 x" }) |target| try testing.expect(!H3Connection.validateRequestHeaders(&.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = target },
+    }));
+    try testing.expect(!H3Connection.validateRequestHeaders(&.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":protocol", .value = "web transport" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "example.com" },
+    }));
+    try testing.expect(!H3Connection.validateRequestHeaders(&.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = "host", .value = "user@example.com" },
+    }));
 }
 
 test "validateRequestHeaders: valid POST with body headers" {

@@ -101,11 +101,10 @@ Field characters (§4.1.2) are checked by `fieldsValid` on every header
 and trailer section, using RFC 9113 §8.2.1's ranges. A name must be visible
 lowercase ASCII (no 0x00–0x20, `A`–`Z` or 0x7f–0xff). A value must not
 contain NUL, CR or LF, and that includes pseudo-header values. A violation
-makes the message malformed (§4.3 below).
+makes the message malformed (§4.3 below), and so do the connection-specific
+fields of §4.2.
 
-Caveats:
-- Leading or trailing whitespace in values is accepted.
-- Connection-specific fields other than `te` are not rejected.
+Caveat: leading or trailing whitespace in values is accepted.
 
 ### §4.2.2 Header Size Constraints — ✅ Done
 
@@ -148,16 +147,19 @@ allows, and a client cancels that one request, reported as
 Rules enforced:
 
 - Pseudo-headers must appear before regular fields.
-- Requests: exactly one `:method`. Non-CONNECT requests require a
-  non-empty `:scheme` (a scheme has at least one letter, RFC 3986 §3.1) and
-  a `:path`; for http and https, `:path` must not be empty and an
-  `:authority` or `Host` must name the host.
+- Requests: exactly one `:method`, a token. Non-CONNECT requests require a
+  `:scheme` of RFC 3986 §3.1's form and a `:path`; for http and https,
+  `:path` starts with `/`, or is `*` in an OPTIONS, and an `:authority` or
+  `Host` must name the host, without a user name.
+- No pseudo-header holds a space or a control character, in any scheme. Put in
+  an HTTP/1.1 request line, by a handler or a proxy, one would end what it is
+  part of and start something else (§10.3).
 - Only http and https forbid an empty `:path`. Another scheme's URI can
   have no path, as `moqt://relay:4443` does, so such a request is
   well-formed (§4.3.1). @moq/net 0.4 sends exactly that CONNECT for a
   `moqt://` URL.
-- Plain CONNECT: `:method` and `:authority`, and neither `:scheme` nor
-  `:path` (§4.4).
+- Plain CONNECT: `:method` and an `:authority` that names a host, and neither
+  `:scheme` nor `:path` (§4.4).
 - Extended CONNECT (RFC 9220, `:protocol` present): requires
   `:method=CONNECT`, `:protocol`, `:scheme`, `:path`, and for http and
   https an `:authority`.

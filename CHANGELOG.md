@@ -103,6 +103,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `Connection.peerAddress()`, `localAddress()` and `getEcnMark()` after every
   `send`, no longer once ahead of them all: a datagram may go to an address
   the connection isn't at yet.
+- An HTTP/3 request is malformed when its `:method`, `:scheme`, `:path` or
+  `:authority` holds what an HTTP/1.1 request line couldn't: a space or a
+  control character, a `:path` that doesn't start with `/`, a user name before
+  the host. Handlers got them as they came, and could pass them on.
 - An HTTP/3 client hears of a malformed response through `onRequestCancelled`,
   with `H3_MESSAGE_ERROR`: a `:status` that isn't three digits, no final header
   section, a body that isn't as long as its content-length. A response cut
