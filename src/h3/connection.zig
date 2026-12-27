@@ -90,6 +90,10 @@ pub const MAX_HEADERS: usize = 128;
 /// larger one is refused like an oversized section, before it is buffered.
 pub const MAX_HEADERS_FRAME: u64 = 64 * 1024;
 
+/// Unsent bytes allowed on our QPACK decoder stream: tens of thousands of
+/// acknowledgements, where a peer that takes them leaves none.
+const MAX_DECODER_BACKLOG: u64 = 64 * 1024;
+
 /// Largest SETTINGS or PRIORITY_UPDATE frame accepted on the control stream.
 pub const MAX_CONTROL_FRAME: u64 = 16 * 1024;
 
@@ -1510,7 +1514,7 @@ pub const H3Connection = struct {
         const hdrs = self.headers_buf[0..hdr_count];
 
         // Flush decoder instructions (header ack)
-        self.flushDecoderInstructions() catch {};
+        try self.flushDecoderInstructions();
 
         // RFC 9114 §4.1: one final header section, after any 1xx ones on a
         // response, then at most the trailers. A request has no 1xx.
@@ -1602,7 +1606,7 @@ pub const H3Connection = struct {
         // RFC 9204 4.4.2: with nothing inserted there is nothing to release.
         if (self.qpack_decoder) |d| if (d.dynamic.insert_count > 0) {
             d.cancelStream(stream_id);
-            self.flushDecoderInstructions() catch {};
+            try self.flushDecoderInstructions();
         };
 
         const code = @backingInt(H3Error.excessive_load);
@@ -1722,8 +1726,10 @@ pub const H3Connection = struct {
         const dec_stream = self.local_qpack_dec_stream orelse return;
         const decoder = self.qpack_decoder orelse return;
         const instructions = decoder.getInstructions();
-        if (instructions.len > 0) {
-            try dec_stream.writeData(instructions);
+        if (instructions.len == 0) return;
+        if (dec_stream.unsent() + instructions.len > MAX_DECODER_BACKLOG) {
+            self.closeWithError(.excessive_load, "QPACK decoder stream given no credit");
+            return error.H3ExcessiveLoad;
         }
     }
 };
@@ -4099,3 +4105,45 @@ test "H3: our control and QPACK streams outrank requests" {
         try testing.expectEqual(@as(u3, 0), s.?.urgency);
     }
 }
+test "H3: a peer that takes no QPACK acknowledgements can't have us keep them" {
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    quic_conn.streams.peer_initial_max_stream_data_uni = 0;
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3);
+    // A table of 4096 bytes, "a: b" in it.
+    try injectUniStreamData(&quic_conn, 6, &.{ 0x02, 0x3f, 0xe1, 0x1f, 0x41, 'a', 0x01, 'b' }, false);
+    while (try h3.poll()) |_| {}
+
+    // A request and that entry: each is acknowledged on the decoder stream.
+    var qb: [256]u8 = undefined;
+    const len = try qpack.encodeHeaders(&.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "a" },
+    }, &qb);
+    qb[0] = 0x02;
+    qb[len] = 0x80;
+    var buf: [300]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    try h3_frame.write(.{ .headers = qb[0 .. len + 1] }, &fbs);
+
+    const failed: anyerror = requests: for (0..100_000) |i| {
+        const id = 4 * i;
+        quic_conn.streams.setMaxIncomingStreams(i + 100, 100);
+        try injectBidiStreamData(&quic_conn, id, fbs.buffered(), true);
+        while (h3.poll() catch |err| break :requests err) |ev| if (ev == .headers) h3.cancelRequest(id, 0);
+        const stream = quic_conn.streams.getStream(id).?;
+        stream.send.reset_stream_sent = true;
+        quic_conn.streams.closeIfDone(stream);
+        h3.drainDisposalQueue();
+        quic_conn.streams.drainDisposalQueue();
+    } else error.NeverRefused;
+    try testing.expectEqual(error.H3ExcessiveLoad, failed);
+    try testing.expectEqual(@backingInt(H3Error.excessive_load), quic_conn.local_err.?.code);
+    try testing.expect(h3.local_qpack_dec_stream.?.unsent() <= MAX_DECODER_BACKLOG);
+}
+
