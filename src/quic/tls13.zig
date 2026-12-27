@@ -1208,6 +1208,7 @@ const SealedSession = extern struct {
     /// of the struct, or from a machine of the other byte order.
     layout: u32 = current_layout,
     quic_version: u32,
+    began_s: i64, // with a full handshake
     issued_s: i64,
     limits: EarlyDataLimits,
     age_add: u32,
@@ -1223,7 +1224,7 @@ const SealedSession = extern struct {
         std.debug.assert(fields == @sizeOf(SealedSession));
     }
 
-    const current_layout = 2;
+    const current_layout = 3;
     const purpose = "quic-zig QUIC ticket";
     const nonce_len = Aes128Gcm.nonce_length;
     const sealed_len = nonce_len + @sizeOf(SealedSession) + Aes128Gcm.tag_length;
@@ -1682,6 +1683,8 @@ pub const Tls13Handshake = struct {
 
     // PSK / 0-RTT fields
     using_psk: bool = false,
+    /// Server: when the session a client resumes had its full handshake.
+    session_began_s: ?i64 = null,
     /// Server: the client resumes with a key exchange, the only way we do it.
     psk_dhe_ke: bool = false,
 
@@ -1786,6 +1789,7 @@ pub const Tls13Handshake = struct {
         self.leaf_pub_key_len = 0;
         self.negotiated_cipher_suite = .aes_128_gcm_sha256;
         self.using_psk = false;
+        self.session_began_s = null;
         self.psk_dhe_ke = false;
         self.certificate_requested = false;
         self.client_sig_scheme = null;
@@ -1889,6 +1893,7 @@ pub const Tls13Handshake = struct {
         self.leaf_pub_key_len = 0;
         self.negotiated_cipher_suite = .aes_128_gcm_sha256;
         self.using_psk = false;
+        self.session_began_s = null;
         self.psk_dhe_ke = false;
         self.certificate_requested = false;
         self.client_sig_scheme = null;
@@ -3123,9 +3128,12 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&ticket_age_add_bytes);
         const ticket_age_add = std.mem.readInt(u32, &ticket_age_add_bytes, .big);
 
+        const now_s = sys.realtimeSeconds();
+        const began_s = self.session_began_s orelse now_s;
         var session: SealedSession = .{
             .quic_version = self.config.quic_version,
-            .issued_s = sys.realtimeSeconds(),
+            .began_s = began_s,
+            .issued_s = now_s,
             .limits = earlyDataLimits(&self.local_transport_params),
             .age_add = ticket_age_add,
             .cipher_suite = @backingInt(self.negotiated_cipher_suite),
@@ -3142,8 +3150,8 @@ pub const Tls13Handshake = struct {
         var nst: [4 + 4 + 4 + 1 + 4 + 2 + ticket.len + 2 + 8]u8 = undefined;
         var nst_pos: usize = 4; // type and length come last
 
-        // lifetime
-        std.mem.writeInt(u32, nst[nst_pos..][0..4], ticket_lifetime_s, .big);
+        // lifetime: what is left of the session's
+        std.mem.writeInt(u32, nst[nst_pos..][0..4], @intCast(std.math.clamp(began_s + ticket_lifetime_s - now_s, 0, ticket_lifetime_s)), .big);
         nst_pos += 4;
 
         // ticket_age_add
@@ -3192,12 +3200,12 @@ pub const Tls13Handshake = struct {
     fn tryProcessPsk(self: *Tls13Handshake, msg: []const u8, offer: PskOffer) error{BadPskBinder}!void {
         const ticket_key = self.config.ticket_key orelse return;
 
-        // One of ours, for this name and QUIC version, and neither past its
-        // time nor from before our clock was set back?
+        // One of ours, for this name and QUIC version, and neither past the
+        // session's time (RFC 8446 §4.6.1) nor from before our clock was set back?
         var session = SealedSession.open(offer.identity, ticket_key) orelse return;
         defer crypto.secureZero(u8, &session.psk);
-        const age_s = sys.realtimeSeconds() - session.issued_s;
-        if (age_s < 0 or age_s > ticket_lifetime_s) return;
+        const now_s = sys.realtimeSeconds();
+        if (now_s < session.issued_s or now_s - session.began_s > ticket_lifetime_s) return;
         if (session.quic_version != self.config.quic_version) return; // RFC 9369 §5
         if (!std.mem.eql(u8, &session.server_name, &self.client_sni)) return;
 
@@ -3231,6 +3239,7 @@ pub const Tls13Handshake = struct {
         // Binder verified — now safe to install PSK key schedule
         self.key_schedule = temp_ks;
         self.using_psk = true;
+        self.session_began_s = session.began_s;
         self.zero_rtt_accepted = self.early_data_offered and self.takesEarlyData(&session, offer.obfuscated_age);
         std.log.debug("PSK resumption accepted (0-RTT {s})", .{
             if (self.zero_rtt_accepted) @as([]const u8, "accepted") else if (self.early_data_offered) "refused" else "not offered",
@@ -5429,6 +5438,38 @@ test "server: a ticket past its time, or of another name or QUIC version, gets a
     }
 }
 
+test "server: a week after its full handshake a session ends, however often it was resumed" {
+    // RFC 8446 §4.6.1.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const server_config: TlsConfig = .{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+    };
+    const began = sys.realtimeSeconds();
+    sys.test_date = began;
+    defer sys.test_date = null;
+    var ticket = try issueTicket(server_config);
+    for (1..10) |i| {
+        errdefer std.debug.print("{d} times\n", .{i});
+        const age: i64 = @intCast(i * 20 * std.time.s_per_hour);
+        sys.test_date = began + age;
+        ticket.proof.until = std.math.maxInt(i64); // the client doesn't ask whether it may
+        var client_config = test_client_config;
+        client_config.session_ticket = &ticket;
+        var client = Tls13Handshake.initClient(client_config, .{});
+        var server = Tls13Handshake.initServer(server_config, .{});
+        _ = try runLoopback(&client, &server);
+        try std.testing.expectEqual(age <= std.time.s_per_week, server.using_psk);
+        ticket = client.received_ticket.?;
+        if (server.using_psk) try std.testing.expectEqual(std.time.s_per_week - age, ticket.lifetime);
+    }
+}
+
 test "server: 0-RTT is taken only as it is sent, in the ticket's suite and protocol, with no limit lowered" {
     var certs: test_certs.TestCerts = undefined;
     try certs.load();
@@ -5918,7 +5959,7 @@ test "client: however often it resumes, a server shows its certificate again aft
         var server = Tls13Handshake.initServer(site.server, .{});
         _ = try runLoopback(&client, &server);
         try std.testing.expectEqual(day % 8 != 0, client.using_psk);
-        ticket = client.received_ticket.?;
+        ticket = client.received_ticket orelse ticket; // none on the last day
     }
 }
 

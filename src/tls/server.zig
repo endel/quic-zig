@@ -105,7 +105,8 @@ pub const Config = struct {
     /// SNI they were issued under.
     ticket_key: ?[16]u8 = null,
     /// How long a ticket stays valid, in seconds. RFC 8446 caps it at 7 days,
-    /// and a longer value is clamped to that.
+    /// and a longer value is clamped to that. A resumed session gets a new
+    /// ticket, for up to 7 days after its full handshake.
     ticket_lifetime_s: u32 = 24 * 3600,
     /// Asked with the JA4 fingerprint of each connection's first
     /// ClientHello, before any key exchange: false fails the handshake with
@@ -148,6 +149,7 @@ pub const Error = error{
 const early_data_skip_budget: usize = 1 << 16;
 
 /// RFC 8446 §4.6.1: a client rejects a ticket that claims to live longer.
+/// Also how long a session does, over all of its tickets.
 const max_ticket_lifetime_s: u32 = 7 * 24 * 3600;
 
 // ─── Connection ──────────────────────────────────────────────────────
@@ -177,6 +179,8 @@ pub const Conn = struct {
     // Held from our Finished to the client's, for the resumption secret.
     master_secret: Secret = @splat(0),
     resumed: bool = false,
+    /// When the session we resume had its full handshake.
+    began_s: ?i64 = null,
     /// The selected certificate's client-auth policy, once the ClientHello is in.
     client_auth: ?*const tls13.ClientAuth = null,
     /// The client's verified leaf certificate (DER), owned.
@@ -671,6 +675,7 @@ pub const Conn = struct {
                 psk = try self.acceptTicket(key, msg, ch);
         };
         self.resumed = psk != null;
+        if (psk) |r| self.began_s = r.began_s;
 
         var sig_scheme: tls.SignatureScheme = undefined;
         if (psk == null) {
@@ -866,10 +871,14 @@ pub const Conn = struct {
         var age_add: [4]u8 = undefined;
         sys.randomBytes(&age_add);
 
+        const now_s = sys.realtimeSeconds();
+        const began_s = self.began_s orelse now_s;
+        const left_s = std.math.clamp(began_s + max_ticket_lifetime_s - now_s, 0, self.ticketLifetime());
         var ticket_buf: [max_ticket_len]u8 = undefined;
         const ticket = sealTicket(key, .{
             .suite = self.suite,
-            .issued_s = sys.realtimeSeconds(),
+            .began_s = began_s,
+            .issued_s = now_s,
             .server_name = self.serverName() orelse "",
             .psk = psk[0..len],
         }, &ticket_buf);
@@ -878,7 +887,7 @@ pub const Conn = struct {
         var b: Builder = .{ .list = &self.hs_out, .gpa = self.allocator };
         try b.u8_(hs_new_session_ticket);
         const msg = try b.begin(u24);
-        try b.bytes(&mem.toBytes(mem.nativeToBig(u32, self.ticketLifetime())));
+        try b.bytes(&mem.toBytes(mem.nativeToBig(u32, @intCast(left_s))));
         try b.bytes(&age_add);
         try b.u8_(nonce.len);
         try b.bytes(&nonce);
@@ -894,7 +903,7 @@ pub const Conn = struct {
         return @min(self.config.ticket_lifetime_s, max_ticket_lifetime_s);
     }
 
-    const Resumption = struct { psk: Secret, index: u16 };
+    const Resumption = struct { psk: Secret, index: u16, began_s: i64 };
 
     /// Picks the first offered ticket we sealed that is still valid for this
     /// suite's hash and SNI. Its binder must verify (RFC 8446 §4.2.11.2).
@@ -913,12 +922,12 @@ pub const Conn = struct {
             t = openTicket(key, identity, &plain) orelse continue;
             if (hashLen(t.suite) != hashLen(self.suite)) continue;
             const now = sys.realtimeSeconds();
-            if (now < t.issued_s or now - t.issued_s > self.ticketLifetime()) continue;
+            if (now < t.issued_s or now - t.issued_s > self.ticketLifetime() or now - t.began_s > max_ticket_lifetime_s) continue;
             if (!std.ascii.eqlIgnoreCase(t.server_name, ch.server_name orelse "")) continue;
             break;
         }
 
-        var r: Resumption = .{ .psk = @splat(0), .index = index };
+        var r: Resumption = .{ .psk = @splat(0), .index = index, .began_s = t.began_s };
         @memcpy(r.psk[0..t.psk.len], t.psk);
         crypto.secureZero(u8, &plain);
 
@@ -1137,14 +1146,16 @@ fn findKeyShare(shares: []const u8, group: Group) ?KeyShare {
 // ─── Session tickets ─────────────────────────────────────────────────
 
 const psk_dhe_ke: u8 = 1;
-const ticket_version: u8 = 1;
+const ticket_version: u8 = 2;
 const ticket_ad = "quic-zig tls_server ticket";
 const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
-// nonce | version, suite, issued, sni, psk | tag
-const max_ticket_len = Aes128Gcm.nonce_length + 1 + 2 + 8 + 1 + 255 + 48 + Aes128Gcm.tag_length;
+// nonce | version, suite, began, issued, sni, psk | tag
+const max_ticket_len = Aes128Gcm.nonce_length + 1 + 2 + 8 + 8 + 1 + 255 + 48 + Aes128Gcm.tag_length;
 
 const Ticket = struct {
     suite: CipherSuite,
+    /// The session's full handshake.
+    began_s: i64,
     issued_s: i64,
     server_name: []const u8,
     psk: []const u8,
@@ -1160,6 +1171,8 @@ fn sealTicket(key: [16]u8, t: Ticket, out: *[max_ticket_len]u8) []const u8 {
     n += 1;
     mem.writeInt(u16, plain[n..][0..2], @backingInt(t.suite), .big);
     n += 2;
+    mem.writeInt(i64, plain[n..][0..8], t.began_s, .big);
+    n += 8;
     mem.writeInt(i64, plain[n..][0..8], t.issued_s, .big);
     n += 8;
     plain[n] = @intCast(t.server_name.len);
@@ -1187,10 +1200,11 @@ fn openTicket(key: [16]u8, blob: []const u8, plain: *[max_ticket_len]u8) ?Ticket
     var p: Parser = .{ .buf = plain[0..n] };
     if ((p.int(u8) catch return null) != ticket_version) return null;
     const suite = std.enums.fromInt(CipherSuite, p.int(u16) catch return null) orelse return null;
+    const began = p.int(i64) catch return null;
     const issued = p.int(i64) catch return null;
     const sni = p.vec(u8) catch return null;
     if (p.rest() != hashLen(suite)) return null;
-    return .{ .suite = suite, .issued_s = issued, .server_name = sni, .psk = p.buf[p.pos..] };
+    return .{ .suite = suite, .began_s = began, .issued_s = issued, .server_name = sni, .psk = p.buf[p.pos..] };
 }
 
 // ─── Message builders ────────────────────────────────────────────────
@@ -2801,6 +2815,7 @@ test "tickets that do not fit fall back to a full handshake" {
     var sealed: [max_ticket_len]u8 = undefined;
     const blob = sealTicket(config.ticket_key.?, .{
         .suite = .aes_128_gcm_sha256,
+        .began_s = sys.realtimeSeconds() - 3600,
         .issued_s = sys.realtimeSeconds() - 3600,
         .server_name = "localhost",
         .psk = ticket.psk[0..32],
@@ -2813,6 +2828,31 @@ test "tickets that do not fit fall back to a full handshake" {
     defer client.deinit();
     try client.handshake(&conn);
     try testing.expect(!conn.isResumed());
+}
+
+test "a week after its full handshake a session ends, however often it was resumed" {
+    // RFC 8446 §4.6.1.
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries, .ticket_key = @splat(7) };
+    const began = sys.realtimeSeconds();
+    sys.test_date = began;
+    defer sys.test_date = null;
+    var ticket = try fullHandshakeForTicket(&config, .aes_128_gcm_sha256, null);
+    for (1..10) |i| {
+        errdefer std.debug.print("{d} times\n", .{i});
+        const age: i64 = @intCast(i * 20 * std.time.s_per_hour);
+        sys.test_date = began + age;
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator, .offer = ticket };
+        defer client.deinit();
+        try client.handshake(&conn);
+        try testing.expectEqual(age <= max_ticket_lifetime_s, conn.isResumed());
+        try client.pump(&conn);
+        ticket = client.received.?;
+        if (conn.isResumed()) try testing.expectEqual(@min(config.ticket_lifetime_s, max_ticket_lifetime_s - age), client.ticket_lifetime);
+    }
 }
 
 test "a bad binder is decrypt_error, a PSK without modes is missing_extension" {
