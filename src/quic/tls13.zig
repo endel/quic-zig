@@ -4173,81 +4173,24 @@ fn parsePemSection(pem_data: []const u8, comptime label: []const u8, out: []u8) 
 // Extract the 32-byte raw private key from a DER-encoded EC private key.
 // RFC 5915: ECPrivateKey ::= SEQUENCE { version, privateKey, ... }
 pub fn extractEcPrivateKey(der: []const u8) ![]const u8 {
-    // Simple DER walk: SEQUENCE -> version INTEGER -> OCTET STRING (the key)
-    if (der.len < 2) return error.DecodeError;
-    if (der[0] != 0x30) return error.DecodeError; // SEQUENCE
-
-    var pos: usize = 2;
-    // skip length byte(s)
-    if (der[1] & 0x80 != 0) {
-        const num_len_bytes = der[1] & 0x7f;
-        pos += num_len_bytes;
-    }
-
-    // version: INTEGER
-    if (pos >= der.len or der[pos] != 0x02) return error.DecodeError;
-    pos += 1;
-    const ver_len = der[pos];
-    pos += 1 + ver_len;
-
-    // privateKey: OCTET STRING
-    if (pos >= der.len or der[pos] != 0x04) return error.DecodeError;
-    pos += 1;
-    const key_len = der[pos];
-    pos += 1;
-    if (key_len != 32) return error.DecodeError;
-    if (pos + 32 > der.len) return error.DecodeError;
-    return der[pos..][0..32];
+    var outer_pos: usize = 0;
+    const outer = try readDerValue(der, &outer_pos, 0x30);
+    var pos: usize = 0;
+    _ = try readDerValue(outer, &pos, 0x02); // version
+    const private_key = try readDerValue(outer, &pos, 0x04);
+    if (private_key.len != 32) return error.DecodeError;
+    return private_key;
 }
 
 // Extract the 32-byte raw private key from a PKCS#8 DER-encoded private key.
 // PKCS#8: SEQUENCE { version, AlgorithmIdentifier, OCTET STRING { ECPrivateKey } }
 pub fn extractPkcs8EcPrivateKey(der: []const u8) ![]const u8 {
-    // Walk the outer SEQUENCE
-    if (der.len < 2 or der[0] != 0x30) return error.DecodeError;
-
-    var pos: usize = 2;
-    if (der[1] & 0x80 != 0) {
-        pos += der[1] & 0x7f;
-    }
-
-    // Skip version INTEGER
-    if (pos >= der.len or der[pos] != 0x02) return error.DecodeError;
-    pos += 1;
-    const ver_len = der[pos];
-    pos += 1 + ver_len;
-
-    // Skip AlgorithmIdentifier SEQUENCE (handle multi-byte length)
-    if (pos >= der.len or der[pos] != 0x30) return error.DecodeError;
-    pos += 1;
-    var alg_len: usize = der[pos];
-    pos += 1;
-    if (alg_len & 0x80 != 0) {
-        const num = alg_len & 0x7f;
-        alg_len = 0;
-        for (0..num) |i| {
-            alg_len = (alg_len << 8) | der[pos + i];
-        }
-        pos += num;
-    }
-    pos += alg_len;
-
-    // OCTET STRING containing ECPrivateKey
-    if (pos >= der.len or der[pos] != 0x04) return error.DecodeError;
-    pos += 1;
-    var octet_len: usize = der[pos];
-    pos += 1;
-    if (octet_len & 0x80 != 0) {
-        const num = octet_len & 0x7f;
-        octet_len = 0;
-        for (0..num) |i| {
-            octet_len = (octet_len << 8) | der[pos + i];
-        }
-        pos += num;
-    }
-
-    // The contained value is an ECPrivateKey
-    return extractEcPrivateKey(der[pos..][0..octet_len]);
+    var outer_pos: usize = 0;
+    const outer = try readDerValue(der, &outer_pos, 0x30);
+    var pos: usize = 0;
+    _ = try readDerValue(outer, &pos, 0x02); // version
+    _ = try readDerValue(outer, &pos, 0x30); // AlgorithmIdentifier
+    return extractEcPrivateKey(try readDerValue(outer, &pos, 0x04));
 }
 
 fn readDerValue(der: []const u8, pos: *usize, expected_tag: u8) ![]const u8 {
@@ -4267,7 +4210,7 @@ fn readDerValue(der: []const u8, pos: *usize, expected_tag: u8) ![]const u8 {
         pos.* += num;
     }
 
-    if (pos.* + len > der.len) return error.DecodeError;
+    if (len > der.len - pos.*) return error.DecodeError;
     const value = der[pos.*..][0..len];
     pos.* += len;
     return value;
@@ -4375,6 +4318,31 @@ test "parsePemCert: rejects a section larger than the scratch buffer" {
     @memcpy(pem[begin.len + 9000 ..], end);
     var out: [16384]u8 = undefined;
     try std.testing.expectError(error.DecodeError, parsePemCert(&pem, &out));
+}
+
+test "a private key with a length changed or its end missing is an error, not a crash" {
+    const secret: [32]u8 = @splat(0xff);
+    const sec1 = [_]u8{ 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20 } ++ secret;
+    const pkcs8 = [_]u8{ 0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13 } ++
+        [_]u8{ 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 } ++
+        [_]u8{ 0x04, 0x27 } ++ sec1;
+    const ed25519 = [_]u8{ 0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20 } ++ secret;
+    for ([_][]const u8{ &sec1, &pkcs8, &ed25519 }, 0..) |der, i| {
+        errdefer std.debug.print("key {d}\n", .{i});
+        try std.testing.expectEqualSlices(u8, &secret, (try extractPrivateKey(der)).bytes);
+        // In memory of its own, where reading on is a crash.
+        for (0..der.len) |len| {
+            const copy = try std.testing.allocator.dupe(u8, der[0..len]);
+            defer std.testing.allocator.free(copy);
+            try std.testing.expectError(error.UnsupportedKey, extractPrivateKey(copy));
+        }
+        for (0..der.len - secret.len) |at| for ([_]u8{ 0x7f, 0x80, 0x81, 0x84, 0x88, 0x89, 0xff }) |b| {
+            const copy = try std.testing.allocator.dupe(u8, der);
+            defer std.testing.allocator.free(copy);
+            copy[at] = b;
+            _ = extractPrivateKey(copy) catch {};
+        };
+    }
 }
 
 test "TranscriptHash: basic usage" {

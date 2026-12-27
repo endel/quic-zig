@@ -82,7 +82,7 @@ pub const PrivateKey = struct {
         if (key.n[key.n.len - 1] & 1 == 0) return error.InvalidKey;
         // std's verifier, and so our self-check, takes exponents below 2^32.
         if (key.e.len > 4) return error.UnsupportedKey;
-        if (key.e[key.e.len - 1] & 1 == 0 or (key.e.len == 1 and key.e[0] < 3)) return error.InvalidKey;
+        if (key.e.len == 0 or key.e[key.e.len - 1] & 1 == 0 or (key.e.len == 1 and key.e[0] < 3)) return error.InvalidKey;
         for ([_][]const u8{ key.p, key.q, key.dp, key.dq, key.qinv }) |v| {
             if (v.len == 0 or v.len > max_prime_len) return error.InvalidKey;
         }
@@ -400,6 +400,14 @@ test "keys that do not fit together are rejected" {
     bad.dp = good.dq;
     bad.dq = good.dp;
     try testing.expectError(error.InvalidKey, bad.check());
+}
+
+test "a public exponent of zero is rejected" {
+    var buf: [2048]u8 = undefined;
+    const der = try pemDer(test_certs.test_rsa_key_pkcs1_pem, "RSA PRIVATE KEY", &buf);
+    const e_at = mem.indexOf(u8, der, &.{ tag_integer, 3, 1, 0, 1 }).?; // 65537
+    @memset(buf[e_at + 2 ..][0..3], 0);
+    try testing.expectError(error.InvalidKey, PrivateKey.parsePkcs1(der));
 }
 
 test "malformed and unsupported encodings" {
