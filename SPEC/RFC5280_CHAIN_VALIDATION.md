@@ -4,16 +4,22 @@
 
 ### What's Implemented
 
-#### Chain Validation (via `std.crypto.Certificate`)
-- **Signature verification**: Each certificate's signature is verified against its issuer's public key
-- **Issuer/subject name matching**: Verified automatically by `Parsed.verify()`
+#### Chain Validation (`tls13.verifyPeerChain`, for clients and servers, QUIC and TCP)
+- **Trust anchor**: the chain ends at the first certificate that a CA in the
+  `Certificate.Bundle` (CA trust store) signed; what the peer sent beyond it,
+  a cross-signed root say, is not looked at. Three signatures at most may
+  turn out not to be the anchor's before the chain is given up
+- **Signature verification**: Each certificate's signature is verified against
+  its issuer's public key, from the anchor down, so a chain that no anchor
+  vouches for costs no more than those three
+- **Issuer/subject name matching**: before any signature
+- **Length**: ten certificates at most
 - **Time validity**: Not-before/not-after checked against `sys.realtimeSeconds()`.
   Until Sept 2026 this read `sys.nanoTimestamp()`, which is `CLOCK_MONOTONIC`
   — its zero is the last boot, so every real certificate came back
   `CertificateNotYetValid` and nothing here could ever succeed. See
   [`../TODO.md`](../TODO.md) I2b.
 - **Hostname verification**: Leaf cert checked against SNI via `verifyHostName()` (supports wildcards, SAN)
-- **Trust anchor verification**: Last cert in chain verified against `Certificate.Bundle` (CA trust store)
 
 #### Extension Validation (custom implementation in `tls13.zig`)
 - **Basic Constraints (§4.2.1.9)**: Issuer certs must have `CA:TRUE` when basicConstraints is present
@@ -101,7 +107,7 @@ feed what it accepts to std's parser and our extension readers.
 
 ### TLS over TCP client (`quic.tls_client`)
 
-Same checks, from the same helpers (`tls13.issuerConstraintsOk`,
+Same checks, from the same helpers (`tls13.verifyPeerChain`,
 `tls13.verifyCertificateVerifySignature`), with these differences:
 
 - Verification is all or nothing: chain, host name and CertificateVerify are
@@ -109,14 +115,11 @@ Same checks, from the same helpers (`tls13.issuerConstraintsOk`,
   `ca_bundle` means the platform's store (`ca_bundle.system()`), and `init`
   fails with `NoTrustAnchors` when it can't be loaded. There is no "chain
   without trust anchor" middle ground.
-- The chain is accepted at the first certificate a bundle CA signed, so extra
-  certificates a server appends (a cross-signed root, say) do not matter.
 - An IP literal in `server_name` is matched against iPAddress SANs
   (`std.crypto.Certificate.verifyHostName` only knows DNS names) and is not
   sent as SNI.
-- Failures are told apart: `UnknownCa`, `CertificateExpired`,
-  `CertificateHostMismatch`, `BadCertificate`, each with its alert.
-- CertificateVerify also accepts ECDSA P-384, which the QUIC client does not offer.
+- A wrong name is an error of its own, `CertificateHostMismatch`; over QUIC it
+  is `BadCertificate`.
 
 ### Verified against
 

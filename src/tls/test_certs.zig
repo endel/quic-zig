@@ -381,3 +381,88 @@ pub const ClientCerts = struct {
         return .{ .cert_chain_der = &self.chains[i], .private_key_bytes = self.ec_key };
     }
 };
+
+/// Certificates no CA would issue, built where a test needs them. ECDSA P-256
+/// with SHA-256, valid from 2020 to 2049 unless the Spec says otherwise.
+pub const CertBuilder = struct {
+    arena: std.mem.Allocator,
+
+    const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+
+    pub const Spec = struct {
+        subject: []const u8,
+        issuer: []const u8,
+        /// Numbers for `keyPair`: whose key is certified, and whose signs.
+        key: u8,
+        signer: u8,
+        /// Made with `extension` and the helpers after it. Null: X.509 v1.
+        extensions: ?[]const []const u8 = &.{},
+        not_before: *const [13]u8 = "200101000000Z",
+        not_after: *const [13]u8 = "491231235959Z",
+    };
+
+    pub fn keyPair(n: u8) Ecdsa.KeyPair {
+        return Ecdsa.KeyPair.generateDeterministic(@splat(n)) catch unreachable;
+    }
+
+    pub fn certificate(b: CertBuilder, spec: Spec) []const u8 {
+        const ecdsa_with_sha256 = b.tlv(0x30, &.{&.{ 0x06, 8, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 }});
+        const p256 = b.tlv(0x30, &.{
+            &.{ 0x06, 7, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 },
+            &.{ 0x06, 8, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 },
+        });
+        const tbs = b.tlv(0x30, &.{
+            if (spec.extensions == null) "" else &.{ 0xa0, 3, 0x02, 1, 2 }, // v3
+            &.{ 0x02, 1, 1 }, // serialNumber
+            ecdsa_with_sha256,
+            b.name(spec.issuer),
+            b.tlv(0x30, &.{ b.tlv(0x17, &.{spec.not_before}), b.tlv(0x17, &.{spec.not_after}) }),
+            b.name(spec.subject),
+            b.tlv(0x30, &.{ p256, b.tlv(0x03, &.{ &.{0}, &keyPair(spec.key).public_key.toUncompressedSec1() }) }),
+            if (spec.extensions) |list| (if (list.len == 0) "" else b.tlv(0xa3, &.{b.tlv(0x30, list)})) else "",
+        });
+        var buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+        const signature = (keyPair(spec.signer).sign(tbs, null) catch unreachable).toDer(&buf);
+        return b.tlv(0x30, &.{ tbs, ecdsa_with_sha256, b.tlv(0x03, &.{ &.{0}, signature }) });
+    }
+
+    /// `value` is the DER inside the OCTET STRING.
+    pub fn extension(b: CertBuilder, oid: []const u8, critical: bool, value: []const u8) []const u8 {
+        return b.tlv(0x30, &.{ b.tlv(0x06, &.{oid}), if (critical) &.{ 0x01, 1, 0xff } else "", b.tlv(0x04, &.{value}) });
+    }
+
+    /// Critical basicConstraints with CA:TRUE.
+    pub fn isCa(b: CertBuilder) []const u8 {
+        return b.extension(&.{ 0x55, 0x1D, 0x13 }, true, &.{ 0x30, 3, 0x01, 1, 0xff });
+    }
+
+    pub fn dnsName(b: CertBuilder, name_: []const u8) []const u8 {
+        return b.extension(&.{ 0x55, 0x1D, 0x11 }, false, b.tlv(0x30, &.{b.tlv(0x82, &.{name_})}));
+    }
+
+    /// Trusts `anchors`; freed with the arena.
+    pub fn bundle(b: CertBuilder, anchors: []const []const u8) !std.crypto.Certificate.Bundle {
+        var out: std.crypto.Certificate.Bundle = .empty;
+        for (anchors) |der| {
+            const start: u32 = @intCast(out.bytes.items.len);
+            try out.bytes.appendSlice(b.arena, der);
+            try out.parseCert(b.arena, start, @import("../sys.zig").realtimeSeconds());
+        }
+        return out;
+    }
+
+    pub fn tlv(b: CertBuilder, tag: u8, parts: []const []const u8) []const u8 {
+        const value = std.mem.concat(b.arena, u8, parts) catch @panic("OOM");
+        const len: u16 = @intCast(value.len);
+        const header: []const u8 = if (len < 0x80)
+            &.{ tag, @intCast(len) }
+        else
+            &.{ tag, 0x82, @intCast(len >> 8), @truncate(len) };
+        return std.mem.concat(b.arena, u8, &.{ header, value }) catch @panic("OOM");
+    }
+
+    fn name(b: CertBuilder, common_name: []const u8) []const u8 {
+        const attribute = b.tlv(0x30, &.{ &.{ 0x06, 3, 0x55, 0x04, 0x03 }, b.tlv(0x0c, &.{common_name}) });
+        return b.tlv(0x30, &.{b.tlv(0x31, &.{attribute})});
+    }
+};

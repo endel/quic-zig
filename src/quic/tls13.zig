@@ -534,30 +534,46 @@ pub const ChainError = error{
     CertificateExpired,
 };
 
-/// Verifies a peer's chain (leaf first) against `bundle`: each link's
-/// signature and validity, CA:TRUE / keyCertSign / pathLenConstraint on each
-/// issuer the peer sent. Anchored as soon as one link is signed by a trusted
-/// CA; certificates the peer sent beyond it (a cross-signed root, say) are
-/// not needed. Returns the parsed leaf, whose slices point into `chain[0]`.
-/// Names are not checked: the caller knows what the leaf must be for.
+/// Verifies a peer's chain (leaf first) against `bundle`: each certificate's
+/// place in it and dates, and CA:TRUE / keyCertSign / pathLenConstraint on
+/// the issuers, up to the first one that a trusted CA signed; then the
+/// signatures, from that one down to the leaf. Certificates the peer sent
+/// beyond it (a cross-signed root, say) are not needed. Returns the parsed
+/// leaf, whose slices point into `chain[0]`. What the leaf is for is not
+/// checked: the caller knows what it has to be.
 pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!Certificate.Parsed {
-    if (chain.len == 0) return error.BadCertificate;
-    var leaf: Certificate.Parsed = undefined;
-    var child: ?Certificate.Parsed = null;
-    var last_err: ChainError = error.UnknownCa;
-    for (chain, 0..) |der, i| {
+    var certs: [max_client_chain]Certificate.Parsed = undefined;
+    if (chain.len == 0 or chain.len > certs.len) return error.BadCertificate;
+    var refused: usize = 0;
+    for (chain, certs[0..chain.len], 0..) |der, *cert, i| {
         if (!certificateWellFormed(der)) return error.BadCertificate;
-        const cert: Certificate = .{ .buffer = der, .index = 0 };
-        const parsed = cert.parse() catch return error.BadCertificate;
-        if (child) |c| {
-            c.verify(parsed, now_s) catch |err| return chainError(err);
+        cert.* = (Certificate{ .buffer = der, .index = 0 }).parse() catch return error.BadCertificate;
+        if (now_s < cert.validity.not_before or now_s > cert.validity.not_after) return error.CertificateExpired;
+        if (i > 0) {
+            if (!std.mem.eql(u8, certs[i - 1].issuer(), cert.subject())) return error.BadCertificate;
             if (!issuerConstraintsOk(der, i)) return error.BadCertificate;
-        } else leaf = parsed;
-        if (bundle.verify(parsed, now_s)) |_| return leaf else |err| last_err = chainError(err);
-        child = parsed;
+        }
+        bundle.verify(cert.*, now_s) catch |err| {
+            if (err == error.CertificateIssuerNotFound) continue;
+            refused += 1;
+            if (refused < max_anchor_refusals) continue;
+            break;
+        };
+        // Downwards, so no key is used before something vouched for it.
+        var below = i;
+        while (below > 0) : (below -= 1) {
+            certs[below - 1].verify(certs[below], now_s) catch |err| return chainError(err);
+        }
+        return certs[0];
     }
-    return last_err;
+    return if (refused > 0) error.BadCertificate else error.UnknownCa;
 }
+
+/// Signatures that may turn out not to be the anchor's before the chain is
+/// given up. A stranger's chain costs no more than these, and one for each
+/// real CA certificate it borrows. A real chain has such a signature only
+/// where a CA got a new key and kept its name.
+const max_anchor_refusals = 3;
 
 pub fn chainError(err: anyerror) ChainError {
     return switch (err) {
@@ -606,7 +622,7 @@ pub fn parseCertificateList(body: []const u8, out: [][]const u8) error{ DecodeEr
     return if (n == 0) null else out[0..n];
 }
 
-/// Longest client chain we walk, leaf included.
+/// Longest chain we walk, a client's or a server's, leaf included.
 pub const max_client_chain = 10;
 
 /// Parse X.509 v3 extensions from a DER certificate buffer.
@@ -1286,9 +1302,9 @@ pub const HandshakeError = error{
     /// The client offers no signature scheme our certificate can use.
     HandshakeFailure,
     TransportParameterError,
-    /// The client's chain doesn't lead to `ClientAuth.ca_bundle`.
+    /// The peer's chain doesn't lead to a trust anchor.
     UnknownCa,
-    /// A certificate in the client's chain is expired or not yet valid.
+    /// A certificate in the peer's chain is expired or not yet valid.
     CertificateExpired,
     /// `ClientAuth.mode` is `.required` and the client sent no certificate.
     CertificateRequired,
@@ -2087,103 +2103,43 @@ pub const Tls13Handshake = struct {
 
         if (msg[0] != @backingInt(tls.HandshakeType.certificate)) return error.UnexpectedMessage;
 
-        const body = msg[4..];
-        if (body.len < 4) return error.DecodeError;
-
-        // Parse Certificate message body (RFC 8446 §4.4.2)
-        if (body[0] != 0) return error.IllegalParameter; // a context answers a CertificateRequest
-        var pos: usize = 1;
-
-        const cert_list_len = (@as(usize, body[pos]) << 16) | (@as(usize, body[pos + 1]) << 8) | @as(usize, body[pos + 2]);
-        pos += 3;
-
-        if (pos + cert_list_len > body.len) return error.DecodeError;
+        var chain_buf: [max_client_chain][]const u8 = undefined;
         // RFC 8446 §4.4.2.4: with no leaf there is nothing to verify against.
-        if (cert_list_len == 0) return error.DecodeError;
+        const chain = (try parseCertificateList(msg[4..], &chain_buf)) orelse return error.DecodeError;
 
-        const cert_list_end = pos + cert_list_len;
-        var cert_index: usize = 0;
-        var prev_parsed: ?Certificate.Parsed = null;
+        if (self.config.cert_hashes) |hashes| {
+            // Pinned by leaf fingerprint: only the leaf is examined, and
+            // only to lift the public key CertificateVerify needs.
+            if (!certificateWellFormed(chain[0])) return error.BadCertificate;
+            const cert: Certificate = .{ .buffer = chain[0], .index = 0 };
+            try self.keepLeafKey(cert.parse() catch return error.BadCertificate);
 
-        while (pos < cert_list_end) {
-            if (pos + 3 > cert_list_end) return error.DecodeError;
-            const cert_data_len = (@as(usize, body[pos]) << 16) | (@as(usize, body[pos + 1]) << 8) | @as(usize, body[pos + 2]);
-            pos += 3;
-
-            if (pos + cert_data_len > cert_list_end) return error.DecodeError;
-            const cert_der = body[pos..][0..cert_data_len];
-            pos += cert_data_len;
-
-            // Skip per-certificate extensions
-            if (pos + 2 > cert_list_end) return error.DecodeError;
-            const ext_len = (@as(usize, body[pos]) << 8) | @as(usize, body[pos + 1]);
-            pos += 2 + ext_len;
-
-            if (self.config.cert_hashes) |hashes| {
-                // Pinned by leaf fingerprint: only the leaf is examined, and
-                // only to lift the public key CertificateVerify needs.
-                if (cert_index == 0) {
-                    if (!certificateWellFormed(cert_der)) return error.BadCertificate;
-                    const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
-                    const parsed = cert.parse() catch return error.BadCertificate;
-                    const pub_key = parsed.pubKey();
-                    // Unstored, CertificateVerify could not be checked.
-                    if (pub_key.len > self.leaf_pub_key_buf.len) return error.BadCertificate;
-                    @memcpy(self.leaf_pub_key_buf[0..pub_key.len], pub_key);
-                    self.leaf_pub_key_len = @intCast(pub_key.len);
-                    self.leaf_pub_key_algo = std.meta.activeTag(parsed.pub_key_algo);
-
-                    var digest: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(cert_der, &digest, .{});
-                    var matched = false;
-                    for (hashes) |h| {
-                        if (std.mem.eql(u8, &h, &digest)) matched = true;
-                    }
-                    if (!matched) return error.BadCertificate;
-                }
-            } else if (!self.config.skip_cert_verify) {
-                if (!certificateWellFormed(cert_der)) return error.BadCertificate;
-                const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
-                const parsed = cert.parse() catch return error.BadCertificate;
-
-                if (cert_index == 0) {
-                    // Leaf cert: extract public key for CertificateVerify
-                    const pub_key = parsed.pubKey();
-                    // Unstored, CertificateVerify could not be checked.
-                    if (pub_key.len > self.leaf_pub_key_buf.len) return error.BadCertificate;
-                    @memcpy(self.leaf_pub_key_buf[0..pub_key.len], pub_key);
-                    self.leaf_pub_key_len = @intCast(pub_key.len);
-                    self.leaf_pub_key_algo = std.meta.activeTag(parsed.pub_key_algo);
-
-                    // Verify hostname if SNI was set
-                    if (self.config.server_name) |server_name| {
-                        parsed.verifyHostName(server_name) catch return error.BadCertificate;
-                    }
-                }
-
-                // Chain validation: verify each cert against its issuer
-                if (prev_parsed) |prev| {
-                    const now_sec = sys.realtimeSeconds();
-                    prev.verify(parsed, now_sec) catch return error.BadCertificate;
-                    if (!issuerConstraintsOk(cert_der, cert_index)) return error.BadCertificate;
-                }
-
-                // The chain has to end at an anchor: without one, it proves
-                // only that someone made a certificate with this name.
-                if (pos >= cert_list_end) {
-                    const bundle = self.config.ca_bundle orelse return error.BadCertificate;
-                    bundle.verify(parsed, sys.realtimeSeconds()) catch return error.BadCertificate;
-                }
-
-                prev_parsed = parsed;
-            }
-
-            cert_index += 1;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(chain[0], &digest, .{});
+            for (hashes) |h| {
+                if (std.mem.eql(u8, &h, &digest)) break;
+            } else return error.BadCertificate;
+        } else if (!self.config.skip_cert_verify) {
+            // Without an anchor, a chain proves only that someone made a
+            // certificate with this name.
+            const bundle = self.config.ca_bundle orelse return error.BadCertificate;
+            const leaf = try verifyPeerChain(chain, bundle, sys.realtimeSeconds());
+            if (self.config.server_name) |name| leaf.verifyHostName(name) catch return error.BadCertificate;
+            try self.keepLeafKey(leaf);
         }
 
         self.transcript.update(msg);
         self.state = .client_wait_certificate_verify;
         return ._continue;
+    }
+
+    /// Keeps the key that the server's CertificateVerify has to be made with.
+    fn keepLeafKey(self: *Tls13Handshake, leaf: Certificate.Parsed) error{BadCertificate}!void {
+        const key = leaf.pubKey();
+        if (key.len > self.leaf_pub_key_buf.len) return error.BadCertificate;
+        @memcpy(self.leaf_pub_key_buf[0..key.len], key);
+        self.leaf_pub_key_len = @intCast(key.len);
+        self.leaf_pub_key_algo = std.meta.activeTag(leaf.pub_key_algo);
     }
 
     fn clientProcessCertificateVerify(self: *Tls13Handshake) !Action {
@@ -5421,6 +5377,70 @@ test "QUIC client certificates: required, optional, refused" {
     try clientAuthHandshake(gpa, config, null, &peer, &buf);
     try std.testing.expectEqual(null, peer);
     try std.testing.expectError(error.UnknownCa, clientAuthHandshake(gpa, config, clients.certificate(.foreign), &peer, &buf));
+}
+
+/// What a client that trusts `bundle` says of a server's Certificate message.
+fn judgeServer(bundle: *const Certificate.Bundle, name: []const u8, msg: []const u8) !void {
+    var client = Tls13Handshake.initClient(.{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = &.{"h3"},
+        .server_name = name,
+        .ca_bundle = bundle,
+    }, .{});
+    client.state = .client_wait_certificate;
+    client.provideData(msg);
+    _ = try client.step();
+}
+
+test "client: a server's chain may go on past the CA that anchors it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    // The same root, signed by one that this client no longer trusts.
+    const crossed = b.certificate(.{ .subject = "root", .issuer = "old root", .key = 1, .signer = 9, .extensions = &.{b.isCa()} });
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{b.dnsName("a.test")} });
+    const bundle = try b.bundle(&.{root});
+
+    var buf: [4096]u8 = undefined;
+    try judgeServer(&bundle, "a.test", try buildCertificate(&buf, &.{ leaf, crossed }));
+    try std.testing.expectError(error.BadCertificate, judgeServer(&bundle, "b.test", try buildCertificate(&buf, &.{ leaf, crossed })));
+}
+
+test "client: a server's Certificate message ends where it says" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{b.dnsName("a.test")} });
+    const bundle = try b.bundle(&.{root});
+
+    var buf: [4096]u8 = undefined;
+    const len = (try buildCertificate(&buf, &.{leaf})).len;
+    std.mem.writeInt(u24, buf[1..4], @intCast(len - 4 + 1), .big);
+    buf[len] = 0;
+    try std.testing.expectError(error.DecodeError, judgeServer(&bundle, "a.test", buf[0 .. len + 1]));
+}
+
+test "verifyPeerChain: signatures are checked from the anchor down" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const bundle = try b.bundle(&.{root});
+    const now = sys.realtimeSeconds();
+
+    // No anchor for it: not worth a look at the leaf's signature, which is wrong.
+    const strange_ca = b.certificate(.{ .subject = "ca", .issuer = "nobody", .key = 3, .signer = 9, .extensions = &.{b.isCa()} });
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 2, .signer = 4 });
+    try std.testing.expectError(error.UnknownCa, verifyPeerChain(&.{ leaf, strange_ca }, &bundle, now));
+
+    // Certificates that only name the anchor are given up on after a few.
+    const forged = b.certificate(.{ .subject = "root", .issuer = "root", .key = 5, .signer = 5, .extensions = &.{b.isCa()} });
+    const issued = b.certificate(.{ .subject = "root", .issuer = "root", .key = 5, .signer = 1, .extensions = &.{b.isCa()} });
+    _ = try verifyPeerChain(&.{ forged, issued }, &bundle, now);
+    try std.testing.expectError(error.BadCertificate, verifyPeerChain(&.{ forged, forged, forged, issued }, &bundle, now));
 }
 
 test "parseCertificateRequest and parseCertificateList reject malformed input" {

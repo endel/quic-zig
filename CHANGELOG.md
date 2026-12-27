@@ -213,6 +213,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   is complete, as an HTTP/3 one does, not as it arrives: until then it may be
   a recording of another client's, sent again. Datagrams wait in the receive
   queue, 32 of them by default (`datagram_queue_capacity`).
+- A QUIC client takes a server's chain from the first certificate that a CA it
+  trusts signed, so a cross-signed root sent after it no longer fails the
+  handshake. A server it refuses gets `unknown_ca` or `certificate_expired`
+  when that is the reason, no longer always `bad_certificate`.
 
 ### Fixed
 
