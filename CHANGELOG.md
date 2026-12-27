@@ -179,7 +179,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - The MoQ relay drops a subscriber with 8 MiB waiting in all, not only one
   1 MiB behind on a group, and resets a FETCH it passes on at the same
   point. On drafts 17 and 18 it refuses a client's second subscription to a
-  track with DUPLICATE_SUBSCRIPTION, as they ask.
+  track with DUPLICATE_SUBSCRIPTION, as they ask, and its second PUBLISH of
+  one that it still publishes.
 - One client of the MoQ relay can hold at most half of its tracks,
   namespaces or waiting subscriptions, less as others fill them, and gets
   EXCESSIVE_LOAD past that; so does a PUBLISH there is no room for, which got

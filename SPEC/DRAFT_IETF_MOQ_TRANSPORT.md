@@ -247,7 +247,9 @@ makes a FIN mean only "nothing more to send".
 
 Another is **one subscription to a track at a time**
 (`one_subscription_per_track`, §5.1): the relay refuses a client's second with
-DUPLICATE_SUBSCRIPTION. draft-19 (#1775) allows several.
+DUPLICATE_SUBSCRIPTION, and its second PUBLISH of a track while the first is
+open. draft-19 (#1775) allows several; of a draft-22 client's PUBLISHes the
+relay keeps the last, and cancels the one before (§7.3).
 
 And a third is that **a subscription ends with its range**
 (`range_ends_subscription`): PUBLISH_DONE with SUBSCRIPTION_ENDED, and

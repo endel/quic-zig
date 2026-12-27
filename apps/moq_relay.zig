@@ -647,6 +647,11 @@ const Link = struct {
         const st = self.s.entry.conn.streams.getStream(stream_id) orelse return true;
         return st.recv.reset_err != null or st.send.peer_stop_sending != null;
     }
+    /// As above, or it has sent its last on it.
+    fn ended(self: *const Link, stream_id: u64) bool {
+        const st = self.s.entry.conn.streams.getStream(stream_id) orelse return true;
+        return self.cancelled(stream_id) or st.recv.sorter.fin_offset != null;
+    }
     fn openBidi(self: *Link) !u64 {
         return if (self.raw) self.s.openStream() else self.s.openBidiStream(self.wt_session_id, null);
     }
@@ -1998,8 +2003,8 @@ const RelayHandler = struct {
         return self.hasTurn(owner, self.unaccepted(owner, .upstream)[ci]);
     }
 
-    /// Takes back a request the relay sent client `ci`. Both halves go, or
-    /// one that is never answered keeps its stream.
+    /// Cancels a request the relay sent client `ci`, or took from it. Both
+    /// halves go, or one that is never answered keeps its stream.
     fn cancelRequest(self: *RelayHandler, ci: usize, stream_id: u64) void {
         var l = self.link(ci) orelse return;
         l.reset(stream_id, moq_codes.STREAM_RESET_CANCELLED);
@@ -3357,6 +3362,20 @@ const RelayHandler = struct {
         const ti = self.findOrAddTrack(ci, ns_key[0..ns_len], pub_msg.track_name) orelse
             return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
         var t = &self.tracks[ti];
+        if (t.publisher_idx == ci and t.upstream_idx == null) if (t.pub_stream_id) |first| {
+            const l = self.link(ci) orelse return;
+            if (t.done == null and !l.ended(first)) {
+                if (moq_version.Rules.of(self.clients[ci].draft).one_subscription_per_track)
+                    return self.failRequest(ci, stream_id, moq_codes.ERR_DUPLICATE_SUBSCRIPTION, "already publishing this track");
+                // draft-22 §3.1 allows several; the relay keeps one (§7.3).
+                self.cancelRequest(ci, first);
+            }
+            // It goes on under this one, and isn't withdrawn with the first.
+            for (&self.namespaces) |*n| {
+                if (n.active and n.client_idx == ci and n.stream_id == first) n.stream_id = stream_id;
+            }
+            t.dropPublisherState(self.alloc);
+        };
         t.active = true;
         @memcpy(t.namespace_buf[0..ns_len], ns_key[0..ns_len]);
         t.namespace_len = ns_len;
@@ -4047,6 +4066,63 @@ test "a track published again while its last end waits goes on" {
     try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 4));
     try tr.openGroup(6);
     try std.testing.expect(tr.conns[1].streams.send_streams.get(3) != null);
+}
+
+test "a client that publishes its own live track again is told which PUBLISH stands" {
+    // The second took the first one's place without a word: the first stayed
+    // open, and whatever its alias brought was thrown away.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        for ([_]u64{ 4, 8 }) |sid| try sendRequest(&tr, 0, sid, moq_msg.writePublish, moq_msg.Publish{
+            .request_id = sid,
+            .track_namespace = test_ns,
+            .track_name = "live",
+            .track_alias = sid,
+        });
+
+        const t = &tr.r.tracks[tr.r.findTrack("ns/", "live").?];
+        const first = tr.conns[0].streams.getStream(4).?;
+        if (d == .draft_22) {
+            // Its §3.1 allows both, but the relay keeps one: the last (§7.3).
+            try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 0, 8));
+            try std.testing.expectEqual(@as(u64, 8), t.pub_alias);
+            try std.testing.expect(first.send.reset_err != null and first.recv.stop_sending_err != null);
+        } else {
+            try std.testing.expectEqual(@as(?u64, moq_codes.ERR_DUPLICATE_SUBSCRIPTION), try sentError(&tr, 0, 8));
+            try std.testing.expectEqual(@as(u64, 4), t.pub_alias);
+            try std.testing.expect(first.send.reset_err == null);
+        }
+    }
+}
+
+test "a track published again as its first PUBLISH ends goes on, and so does its namespace" {
+    // The second can be read before the end of the first. The namespace went
+    // with the first one's stream.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for ([_]enum { finished, reset }{ .finished, .reset }) |end| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        try sendRequest(&tr, 0, 4, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "live", .track_alias = 4 });
+        const first = tr.conns[0].streams.getStream(4).?;
+        switch (end) {
+            .finished => first.recv.sorter.fin_offset = 0,
+            .reset => first.recv.reset_err = 0,
+        }
+        try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "live", .track_alias = 8 });
+        var publisher = tr.session(0);
+        switch (end) {
+            .finished => tr.r.onStreamData(&publisher, 4, "", true),
+            .reset => tr.r.onStreamReset(&publisher, 0, 4, 0),
+        }
+
+        try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 0, 8));
+        try std.testing.expectEqual(@as(u64, 8), tr.r.tracks[tr.r.findTrack("ns/", "live").?].pub_alias);
+        try std.testing.expect(tr.r.namespaceHeld("ns/"));
+    };
 }
 
 test "a publisher that leaves mid-wait ends its publication as it said" {
