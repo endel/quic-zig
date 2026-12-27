@@ -1019,6 +1019,9 @@ pub fn varIntLength(value: u64) usize {
     return 8;
 }
 
+/// The largest value a variable-length integer holds (RFC 9000 §16).
+pub const MAX_VARINT: u64 = (1 << 62) - 1;
+
 /// Writes a QUIC variable-length integer (RFC 9000 Section 16).
 pub fn writeVarInt(writer: anytype, value: u64) !void {
     if (value <= 63) {
@@ -1030,7 +1033,7 @@ pub fn writeVarInt(writer: anytype, value: u64) !void {
     } else if (value <= 1073741823) {
         // 4-byte encoding: 10xxxxxx xxxxxxxx xxxxxxxx xxxxxxxx
         try writer.writeInt(u32, @intCast(value | (0b10 << 30)), ENDIAN);
-    } else if (value <= 4611686018427387903) {
+    } else if (value <= MAX_VARINT) {
         // 8-byte encoding: 11xxxxxx xxxxxxxx ... xxxxxxxx
         try writer.writeInt(u64, value | (0b11 << 62), ENDIAN);
     } else {

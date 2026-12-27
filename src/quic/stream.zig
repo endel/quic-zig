@@ -6,6 +6,7 @@ const flow_control = @import("flow_control.zig");
 const Frame = @import("frame.zig").Frame;
 const limits = @import("limits.zig");
 const ranges = @import("ranges.zig");
+const MAX_VARINT = @import("packet.zig").MAX_VARINT;
 
 /// Stream ID encoding per RFC 9000 Section 2.1:
 ///   Bit 0: initiator (0 = client, 1 = server)
@@ -700,7 +701,7 @@ pub const ReceiveStream = struct {
 
     /// Request that the peer stop sending on this stream (sends STOP_SENDING).
     pub fn stopSending(self: *ReceiveStream, error_code: u64) void {
-        self.stop_sending_err = error_code;
+        self.stop_sending_err = @min(error_code, MAX_VARINT);
         if (self.ledger) |l| l.frames_due = true;
     }
 
@@ -1126,7 +1127,7 @@ pub const SendStream = struct {
         if (self.resetRequested()) return;
         self.reliable_size = @min(reliable, self.write_offset);
         if (self.ack_offset >= self.reliable_size) return self.resetNow(error_code);
-        self.reset_pending = error_code;
+        self.reset_pending = @min(error_code, MAX_VARINT);
     }
 
     /// Reset, or a reset waiting on its Reliable Size: nothing more goes in.
@@ -1141,7 +1142,7 @@ pub const SendStream = struct {
             if (self.ledger) |l| l.committed -= self.write_offset - self.send_offset;
         }
         self.reset_pending = null;
-        self.reset_err = error_code;
+        self.reset_err = @min(error_code, MAX_VARINT); // or its frame could not be written
         self.framesDue();
     }
 

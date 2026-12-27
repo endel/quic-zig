@@ -4330,8 +4330,9 @@ pub const Connection = struct {
     }
 
     /// Close the connection gracefully with an application error.
-    pub fn close(self: *Connection, error_code: u64, reason: []const u8) void {
+    pub fn close(self: *Connection, code: u64, reason: []const u8) void {
         if (self.hasEnded()) return;
+        const error_code = @min(code, packet.MAX_VARINT); // or its frame could not be written
         self.beginClosing(.closing, @intCast(sys.nanoTimestamp()));
         self.local_err = .init(true, error_code, reason);
         self.pending_frames.push(.{ .connection_close = .{
@@ -8205,6 +8206,32 @@ test "a MAX_STREAMS below the one before it withdraws nothing" {
     }
     try std.testing.expectEqual(@as(u64, 100), conn.streams.max_bidi_streams);
     try std.testing.expectEqual(@as(u64, 100), conn.streams.max_uni_streams);
+}
+
+test "an error code no frame can carry goes out as the largest that fits" {
+    const top: u64 = (1 << 62) - 1;
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    var buf: [1500]u8 = undefined;
+    _ = try testPingToward(&conn, &buf); // installs 1-RTT keys
+    conn.paths[0].is_validated = true;
+    conn.streams.setMaxStreams(4, 4);
+    conn.streams.setMaxIncomingStreams(4, 4);
+
+    const s = try conn.openStream();
+    s.send.reset(std.math.maxInt(u64));
+    s.recv.stopSending(std.math.maxInt(u64));
+    const at = try conn.openStream();
+    try at.send.writeData("held back until this is acknowledged");
+    at.send.resetAt(std.math.maxInt(u64), 4);
+    try std.testing.expectEqual(top, s.send.reset_err.?);
+    try std.testing.expectEqual(top, s.recv.stop_sending_err.?);
+    try std.testing.expectEqual(top, at.send.reset_pending.?);
+
+    conn.close(std.math.maxInt(u64), "");
+    try std.testing.expectEqual(top, conn.local_err.?.code);
+    try std.testing.expect(try conn.send(&buf) > 0);
+    try std.testing.expect(conn.close_pkt_len > 0);
 }
 
 test "a closing server keeps to the amplification limit, and resends its close whole" {
