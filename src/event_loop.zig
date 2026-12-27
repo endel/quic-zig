@@ -3719,7 +3719,7 @@ pub const ClientSocket = struct {
     /// Whose connection a stateless reset ends. It names no connection ID:
     /// only its last bytes, a token the server gave one client, say.
     fn resetFor(self: *ClientSocket, bytes: []const u8) ?*Member {
-        if (bytes[0] & 0x80 != 0) return null;
+        if (bytes.len < stateless_reset.MIN_PACKET_LEN or bytes[0] & 0x80 != 0) return null;
         for (self.members.items) |m| if (m.conn.matchesStatelessReset(bytes)) return m;
         return null;
     }
@@ -6868,6 +6868,16 @@ test "e2e: what a client on a ClientSocket sends from onDatagram leaves" {
     try o.sendEach();
     try o.runUntil(OnOneSocket.rallied, 3000);
     for (&o.handlers) |*h| try testing.expectEqual(@as(u32, 0), h.others);
+}
+
+test "e2e: an empty datagram on a ClientSocket is passed over" {
+    var o: OnOneSocket = undefined;
+    try o.init(29577);
+    defer o.deinit();
+    const to = try boundAddress(o.socket.sockfd);
+    _ = try sys.sendto(o.server.sockfd, "", 0, &to.any, to.getOsSockLen());
+    try o.sendEach(); // the answers come behind it
+    try o.runUntil(OnOneSocket.answered, 3000);
 }
 
 test "e2e: a restarted server's stateless resets each reach their client on a shared ClientSocket" {
