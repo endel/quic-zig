@@ -172,6 +172,12 @@ pub const PacketPacker = struct {
         return self.max_packet_size -| (short_header + AEAD_TAG_LEN + DATAGRAM_FRAME_OVERHEAD);
     }
 
+    /// New bytes MAX_DATA admits from a stream, one that `signals` or another.
+    fn connBudget(self: *const PacketPacker, signals: bool) u64 {
+        const fc = if (self.conn_flow_ctrl) |cfc| &cfc.base else return std.math.maxInt(u64);
+        return if (signals) fc.wholeWindowSize() else fc.sendWindowSize();
+    }
+
     /// Write queued datagrams into the packet while they fit. Whether any went in.
     fn packDatagrams(
         self: *PacketPacker,
@@ -596,9 +602,6 @@ pub const PacketPacker = struct {
         if (level == .application and !ack_only and send_due) {
             // Streams split anywhere, so they leave room for the held ACK.
             const stream_max = if (ack_behind_data) effective_max -| ACK_BEHIND_DATA_ROOM else effective_max;
-            // Connection-level flow control budget for this packet
-            var conn_budget: u64 = if (self.conn_flow_ctrl) |cfc| cfc.sendWindowSize() else std.math.maxInt(u64);
-
             // Bidirectional streams by RFC 9218 priority, and unidirectional
             // ones likewise; whichever is more urgent goes first, requests
             // on a tie. HTTP/3's control and QPACK streams (urgency 0) so
@@ -614,6 +617,7 @@ pub const PacketPacker = struct {
                     for (sched_buf[0..sched_count]) |s| {
                         if (fbs.seek + AEAD_TAG_LEN + 16 >= stream_max) break;
                         const retransmitting = s.send.hasRetransmitData();
+                        const conn_budget = self.connBudget(s.send.signals);
                         if (conn_budget == 0 and !retransmitting) continue;
                         if (stream_frame_info_count >= ack_handler.MAX_STREAM_FRAMES_PER_PACKET) break;
                         const remaining = stream_max - fbs.seek - AEAD_TAG_LEN;
@@ -630,10 +634,7 @@ pub const PacketPacker = struct {
                             if (stream_frame.stream.fin) streams.closeIfDone(s);
                             // Only count NEW data against connection flow control (not retransmissions)
                             const new_bytes = s.send.send_offset - prev_send_offset;
-                            if (new_bytes > 0) {
-                                conn_budget -= @min(conn_budget, new_bytes);
-                                if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes);
-                            }
+                            if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes);
                             // Record for retransmission tracking
                             stream_frame_infos[stream_frame_info_count] = .{
                                 .stream_id = stream_frame.stream.stream_id,
@@ -648,6 +649,7 @@ pub const PacketPacker = struct {
                     for (uni_sched_buf[0..uni_sched_count]) |s| {
                         if (fbs.seek + AEAD_TAG_LEN + 16 >= stream_max) break;
                         const retransmitting = s.hasRetransmitData();
+                        const conn_budget = self.connBudget(false);
                         if (conn_budget == 0 and !retransmitting) continue;
                         if (stream_frame_info_count >= ack_handler.MAX_STREAM_FRAMES_PER_PACKET) break;
                         const remaining_uni = stream_max - fbs.seek - AEAD_TAG_LEN;
@@ -663,10 +665,7 @@ pub const PacketPacker = struct {
                             ack_eliciting = true;
                             // Only count NEW data against connection flow control
                             const new_bytes_uni = s.send_offset - prev_uni_offset;
-                            if (new_bytes_uni > 0) {
-                                conn_budget -= @min(conn_budget, new_bytes_uni);
-                                if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes_uni);
-                            }
+                            if (self.conn_flow_ctrl) |cfc| cfc.base.addBytesSent(new_bytes_uni);
                             // Record for retransmission tracking
                             stream_frame_infos[stream_frame_info_count] = .{
                                 .stream_id = stream_frame.stream.stream_id,
@@ -1927,6 +1926,37 @@ test "PacketPacker: streams are walked only while one may have something to send
     w.send.updateSendWindow(6);
     try testing.expect(try rig.pack(&out, 1000) > 0);
     try testing.expectEqual(@as(u64, 6), w.send.send_offset);
+}
+
+test "PacketPacker: what is kept of the peer's credit goes to a stream that signals, ahead of the rest" {
+    var rig: AckRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var fc = flow_control.ConnectionFlowController.init(0, 0);
+    fc.base.send_window = 1000;
+    fc.base.kept = 100;
+    rig.packer.conn_flow_ctrl = &fc;
+    var out: [1500]u8 = undefined;
+
+    // More streams than a packet is made up from, and a send order puts them first.
+    for (0..stream_mod.StreamsMap.MAX_SCHEDULABLE + 8) |i| {
+        const s = try rig.streams.getOrCreateStream(4 * i);
+        s.send.send_order = 1;
+        try s.send.writeData(&@as([200]u8, @splat('x')));
+    }
+    try (try rig.streams.openUniStream()).writeData(&@as([200]u8, @splat('x')));
+    while (try rig.pack(&out, 1000) > 0) {}
+    try testing.expectEqual(900, fc.base.bytes_sent);
+    try testing.expectEqual(1000, fc.base.shouldSendBlocked());
+
+    for ([_]u64{ 1000, 1004 }) |id| {
+        const s = try rig.streams.getOrCreateStream(id);
+        s.send.signals = true;
+        try s.send.writeData(&@as([40]u8, @splat('x')));
+    }
+    while (try rig.pack(&out, 1000) > 0) {}
+    for ([_]u64{ 1000, 1004 }) |id| try testing.expectEqual(40, rig.streams.getStream(id).?.send.send_offset);
+    try testing.expectEqual(980, fc.base.bytes_sent);
 }
 
 test "PacketPacker: a more urgent unidirectional stream goes ahead of requests" {

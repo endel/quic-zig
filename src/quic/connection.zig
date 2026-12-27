@@ -4529,7 +4529,8 @@ pub const Connection = struct {
     /// they spend it on the way out. Advisory — a write past it is not refused,
     /// it waits in the send buffer for credit.
     pub fn sendCapacity(self: *const Connection) u64 {
-        return self.conn_flow_ctrl.base.send_window -| self.streams.committedSendBytes();
+        const fc = &self.conn_flow_ctrl.base;
+        return fc.send_window -| self.streams.committedSendBytes() -| fc.kept;
     }
 
     /// `sendCapacity` narrowed by the stream's own MAX_STREAM_DATA. Null for a

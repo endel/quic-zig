@@ -575,6 +575,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   what was never sent, or never read, counted against it.
 - Safari can send more than 16 MB in a WebTransport session: it waits for
   credit that a server gave it once and never raised.
+- A WebTransport session no longer stalls for good when one end has spent the
+  connection's credit on data the other won't read until it can write, as when a
+  client sends an echo server 30 MB before it reads anything.
 
 ## 0.6.0
 

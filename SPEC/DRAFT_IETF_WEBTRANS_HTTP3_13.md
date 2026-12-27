@@ -91,11 +91,13 @@ streams *opened* where QUIC's waits for them to close. A session limit that
 binds before QUIC's would be a new way for an application to stall.
 
 There is one all the same. A capsule is stream data and needs connection
-credit, so a client that has spent all of its own on streams the server has
-paused cannot send the WT_MAX_DATA that would let the server write, and resume
-them. Our client gets there by sending some 30 MB over four streams before it
-reads any of the echo. A sender would have to keep credit back for its
-capsules; ours does not yet.
+credit, so an end that has spent all of its own on streams the other has paused
+could not send the WT_MAX_DATA that would let the other write, and resume them:
+a client sending 30 MB before it reads any of the echo was enough. So data stops
+1024 bytes short of the peer's MAX_DATA, and only the CONNECT streams, which also
+go ahead of it, may spend those (`SendStream.signals`,
+`BaseFlowController.kept`). They hold some seventy capsules; the peer has long
+read on by then.
 
 `WT_STREAMS_BLOCKED` from the peer naming a limit below the one we granted
 re-sends the grant rather than waiting for the window to slide: the two crossed,

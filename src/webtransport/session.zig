@@ -36,6 +36,10 @@ pub const WEBTRANSPORT_BUFFERED_STREAM_REJECTED: u64 = 0x3994bd84;
 /// this many, a stream is reset with WEBTRANSPORT_BUFFERED_STREAM_REJECTED.
 pub const MAX_HELD_STREAMS: usize = 16;
 
+/// Connection credit kept from the streams' data for flow control capsules,
+/// some seventy of them. The peer may read no further before it has one.
+const CAPSULE_CREDIT: u64 = 1024;
+
 /// WebTransport application error code range for H3 stream resets.
 /// Maps 32-bit app error codes to range starting at 0x52e4a40fa8db,
 /// skipping reserved codepoints of form 0x1f * N + 0x21 (RFC 9114 §8.1).
@@ -1541,6 +1545,9 @@ pub const WebTransportConnection = struct {
             if (!session.occupied or session.state != .active) continue;
             const stream = self.quic.streams.getStream(session.session_id) orelse continue;
             session.fc.sent = stream.send.send_offset;
+            stream.send.signals = true;
+            // Less of a small window, or its peer may never see cause to raise it.
+            if (self.quic.peer_params) |p| self.quic.conn_flow_ctrl.base.kept = @min(CAPSULE_CREDIT, p.initial_max_data / 4);
 
             while (session.fc.nextCapsule(rtt)) |capsule| {
                 var buf: [32]u8 = undefined;
@@ -5632,6 +5639,25 @@ test "WT flow control: a credit past what a capsule can say is granted as the mo
         .{ .wt_max_streams_uni = 1 << 60 },
         .{ .wt_max_data = packet.MAX_VARINT },
     }, try collectCapsules(send.write_buffer.items[start..], &frames));
+}
+
+test "WT flow control: some of the connection's credit is kept for the capsules" {
+    // A peer without session flow control has none to wait for.
+    for ([_]struct { limits: bool, window: u64, kept: u64 }{
+        .{ .limits = true, .window = 1 << 20, .kept = 1024 },
+        .{ .limits = true, .window = 400, .kept = 100 },
+        .{ .limits = false, .window = 1 << 20, .kept = 0 },
+    }) |c| {
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initServerWith(if (c.limits) .{ .streams = 8, .data = 1000 } else null);
+        defer setup.deinit();
+        const conn = &setup.quic_conn;
+        conn.peer_params = .{ .initial_max_data = c.window };
+        try testing.expectEqual(null, try setup.wt.poll());
+        conn.conn_flow_ctrl.base.send_window = conn.streams.committedSendBytes() + 300;
+        try testing.expectEqual(300 -| c.kept, setup.wt.sendCapacity(session_id));
+        try testing.expectEqual(c.limits, conn.streams.getStream(session_id).?.send.signals);
+    }
 }
 
 test "WT flow control: capsules a peer won't take wait here one of a kind, however often it asks" {

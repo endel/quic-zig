@@ -864,6 +864,12 @@ pub const SendStream = struct {
     /// takes precedence over RFC 9218 urgency for scheduling.
     send_order: ?i64 = null,
 
+    /// Carries what the peer may be waiting for before it reads any further:
+    /// the flow control capsules of a WebTransport session. It goes ahead of
+    /// every other bidi stream, and may spend the connection credit these
+    /// leave (`BaseFlowController.kept`).
+    signals: bool = false,
+
     /// How much of the stream its WebTransport session counts against the
     /// peer's credit. That layer's to keep; nothing here reads it.
     session_charged: u64 = 0,
@@ -2122,6 +2128,7 @@ pub const StreamsMap = struct {
     /// gets the room left when the one ahead of it ends mid-packet. Without
     /// that, every response ended in a short packet: wasted space, and a
     /// packet GSO can't carry on past.
+    /// Ahead of all this goes one that `signals`.
     /// Returns the count of streams written to `out`.
     pub fn getScheduledStreams(self: *StreamsMap, out: *[MAX_SCHEDULABLE]*Stream) usize {
         // One walk fills both tiers: send_order streams (tier 1), and the
@@ -2134,6 +2141,7 @@ pub const StreamsMap = struct {
         // in ID order: the one whose turn it is, then its backfill.
         var sequential_count: usize = 0;
         var sequential_buf: [1 + MAX_BACKFILL]*Stream = undefined;
+        var signal: ?*Stream = null;
         var it = self.streams.valueIterator();
         while (it.next()) |sp| {
             const s = sp.*;
@@ -2143,6 +2151,10 @@ pub const StreamsMap = struct {
             // though retransmit_count stays 0. So the canSend() check is the
             // authoritative signal; closed_for_gc alone must not suppress it.
             if (!s.send.canSend()) continue;
+            if (s.send.signals) {
+                signal = s;
+                continue;
+            }
             if (s.send.send_order != null) {
                 if (ordered_count >= MAX_SCHEDULABLE) continue;
                 out[ordered_count] = s;
@@ -2226,6 +2238,11 @@ pub const StreamsMap = struct {
             if (total >= MAX_SCHEDULABLE) break;
             out[total] = s;
             total += 1;
+        }
+        if (signal) |s| {
+            total = @min(total + 1, MAX_SCHEDULABLE);
+            @memmove(out[1..total], out[0 .. total - 1]);
+            out[0] = s;
         }
         return total;
     }

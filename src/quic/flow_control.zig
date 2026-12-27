@@ -18,6 +18,9 @@ pub const BaseFlowController = struct {
     send_window: u64 = 0,
     // Track the limit at which we last sent a blocked frame (avoid duplicates)
     blocked_at: ?u64 = null,
+    /// The last of the send window, kept for streams that may spend all of it;
+    /// see `SendStream.signals`.
+    kept: u64 = 0,
 
     // Receive-side state
     bytes_read: u64 = 0,
@@ -49,8 +52,12 @@ pub const BaseFlowController = struct {
 
     /// Returns the number of bytes available to send.
     pub fn sendWindowSize(self: *const BaseFlowController) u64 {
-        if (self.bytes_sent >= self.send_window) return 0;
-        return self.send_window - self.bytes_sent;
+        return self.wholeWindowSize() -| self.kept;
+    }
+
+    /// `sendWindowSize` and what is kept.
+    pub fn wholeWindowSize(self: *const BaseFlowController) u64 {
+        return self.send_window -| self.bytes_sent;
     }
 
     /// Record bytes being sent.
@@ -60,7 +67,7 @@ pub const BaseFlowController = struct {
 
     /// Check if sending is blocked.
     pub fn isBlocked(self: *const BaseFlowController) bool {
-        return self.bytes_sent >= self.send_window;
+        return self.sendWindowSize() == 0;
     }
 
     // Check if we should send a BLOCKED frame and mark it as sent.
@@ -68,7 +75,7 @@ pub const BaseFlowController = struct {
     // BLOCKED frames are advisory. Emitting once per blocked limit avoids
     // packet storms while still re-arming when the peer raises credit.
     pub fn shouldSendBlocked(self: *BaseFlowController) ?u64 {
-        if (self.bytes_sent >= self.send_window and self.blocked_at != self.send_window) {
+        if (self.isBlocked() and self.blocked_at != self.send_window) {
             self.blocked_at = self.send_window;
             return self.send_window;
         }

@@ -8366,6 +8366,63 @@ test "e2e: a WebTransport client pauses a server stream the same way" {
     try testing.expect(client_handler.sink.ok);
 }
 
+/// Leaves the client's stream unread, and sends on one of its own once the
+/// client has spent the connection's credit.
+const WtUnreadingServer = struct {
+    pub const protocol: Protocol = .webtransport;
+    down: WtPump = .{},
+    accepted: ?u64 = null,
+
+    pub fn onConnectRequest(self: *@This(), session: *Session, session_id: u64, _: []const u8) void {
+        session.acceptSession(session_id) catch unreachable;
+        self.accepted = session_id;
+    }
+    pub fn onBidiStream(_: *@This(), session: *Session, _: u64, stream_id: u64) void {
+        session.pauseStream(stream_id) catch unreachable;
+    }
+    pub fn onPollComplete(self: *@This(), session: *Session) void {
+        const id = self.accepted orelse return;
+        const fc = &session.entry.conn.conn_flow_ctrl.base;
+        if (fc.receive_window - fc.highest_received > 2048) return;
+        if (self.down.open(session, id)) self.accepted = null;
+    }
+    pub fn onWritable(self: *@This(), session: *Session, _: u64, _: ?u64) void {
+        self.down.pump(session);
+    }
+    pub fn onStreamData(_: *@This(), _: *Session, _: u64, _: []const u8, _: bool) void {}
+};
+
+/// Writes twice what the connection has credit for, and reads what comes.
+const WtSpentClient = struct {
+    pub const protocol: Protocol = .webtransport;
+    sink: WtSink = .{},
+
+    pub fn onSessionReady(_: *@This(), session: *ClientSession, session_id: u64) void {
+        const id = session.openBidiStream(session_id, null) catch unreachable;
+        for (0..2 * PAUSE_WINDOW / E2E_CHUNK) |_| session.sendStreamData(id, &@as([E2E_CHUNK]u8, @splat(0))) catch unreachable;
+    }
+    pub fn onBidiStream(self: *@This(), _: *ClientSession, _: u64, stream_id: u64) void {
+        self.sink.stream_id = stream_id;
+    }
+    pub fn onStreamData(self: *@This(), _: *ClientSession, stream_id: u64, data: []const u8, fin: bool) void {
+        self.sink.data(stream_id, data, fin);
+    }
+};
+
+test "e2e: a client that has spent the connection's credit still grants the server its session's" {
+    var client_handler = WtSpentClient{};
+    var server_handler = WtUnreadingServer{};
+    var e2e: E2e(WtUnreadingServer, WtSpentClient) = undefined;
+    try e2e.initWith(29872, &server_handler, &client_handler, .{ .initial_max_data = PAUSE_WINDOW }, null);
+    defer e2e.deinit();
+    e2e.client.wt_credits.max_data = PAUSE_WINDOW;
+
+    // More than the session's first window, so the client has to raise it.
+    try runUntil(&e2e.loop, &client_handler.sink, WtSink.done, 5_000);
+    try testing.expectEqual(PAUSE_BODY, client_handler.sink.bytes);
+    try testing.expect(client_handler.sink.ok);
+}
+
 /// Runs `loop` for `ms`, so that what is in flight lands.
 fn runFor(loop: *xev.Loop, ms: i64) !void {
     const until = sys.nanoTimestamp() + ms * std.time.ns_per_ms;
