@@ -1415,9 +1415,9 @@ const RelayHandler = struct {
             buf.append(self.alloc, data) catch |e| return self.refuseStream(ci, stream_id, @errorName(e));
         }
 
-        // Native QUIC has no onBidiStream: a client-opened bidi stream is a
-        // request, the same thing a WebTransport one is.
-        if (self.clients[ci].raw and self.clients[ci].getRole(stream_id) == .unknown and stream_id & 0x2 == 0) {
+        // A bidi stream the client opened is a request. Native QUIC has no
+        // onBidiStream, and there may have been no slot free when that came.
+        if (stream_id & 0x2 == 0 and self.clients[ci].getRole(stream_id) == .unknown) {
             self.clients[ci].setRole(stream_id, .request);
         }
 
@@ -6345,6 +6345,58 @@ test "a stream that outgrows its buffer is refused, not cut short" {
     try std.testing.expectEqual(StreamRole.answered, tr.r.clients[0].getRole(2));
     tr.r.onStreamData(&publisher, 2, "more", true);
     try std.testing.expect(tr.r.clients[0].slotOf(2) == null);
+}
+
+test "a group the relay has no memory to go on with is reset for its subscribers" {
+    // Left open, it would wait for ever, and its subscriber's end of it would
+    // name a stream that is gone.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const r = tr.r;
+    const t = &r.tracks[0];
+    const st = try tr.conns[0].streams.getOrCreateRecvStream(2);
+    var publisher = tr.session(0);
+    try tr.openGroup(2);
+    const out = tr.conns[1].streams.send_streams.get(3) orelse return error.NoOutput;
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    r.alloc = failing.allocator();
+    const chunk: [4096]u8 = @splat('x');
+    r.onStreamData(&publisher, 2, &chunk, false);
+    r.alloc = std.testing.allocator;
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_INTERNAL_ERROR), st.stop_sending_err);
+    try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_INTERNAL_ERROR), out.reset_err);
+    try std.testing.expect(t.live_owner == null);
+    try std.testing.expectEqual(@as(usize, 0), t.live.bytes().len);
+
+    r.onStreamData(&publisher, 2, "", true);
+    try std.testing.expect(r.clients[0].slotOf(2) == null);
+    var subscriber = tr.session(1);
+    r.onConnectionClosed(&subscriber);
+    try std.testing.expect(!r.clients[1].active);
+}
+
+test "a bidi stream is a request, however late there is room for it" {
+    // Without a role from its opening it was read as a data stream, which the
+    // client could then stop: the slot went, and its outputs stayed.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const c = &tr.r.clients[0];
+    c.raw = false; // WebTransport, which says when a stream opens
+    var publisher = tr.session(0);
+    var sid: u64 = 1000;
+    while (c.streams.count() < MAX_STREAMS_PER_CLIENT) : (sid += 4) c.setRole(sid, .answered);
+    tr.r.onBidiStream(&publisher, 0, 8);
+    c.clearSlot(1000);
+
+    try tr.openGroup(8);
+    try std.testing.expectEqual(StreamRole.request, c.getRole(8));
+    tr.r.onStopSending(&publisher, 0, 8, 0);
+    tr.r.onStreamData(&publisher, 8, "", true);
+    try std.testing.expectEqual(@as(usize, 0), tr.r.clients[1].fed.count());
 }
 
 test "a message whose handling frees its stream's slot is the last one read there" {
