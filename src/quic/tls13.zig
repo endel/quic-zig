@@ -1211,9 +1211,8 @@ const SealedSession = extern struct {
     issued_s: i64,
     limits: EarlyDataLimits,
     age_add: u32,
-    cipher_suite: u16,
-    alpn_len: u16,
-    alpn: [32]u8 = @splat(0),
+    cipher_suite: u32,
+    alpn: [32]u8, // `hashAlpn`
     server_name: [32]u8, // `hashServerName`
     psk: [32]u8,
 
@@ -1224,7 +1223,7 @@ const SealedSession = extern struct {
         std.debug.assert(fields == @sizeOf(SealedSession));
     }
 
-    const current_layout = 1;
+    const current_layout = 2;
     const purpose = "quic-zig QUIC ticket";
     const nonce_len = Aes128Gcm.nonce_length;
     const sealed_len = nonce_len + @sizeOf(SealedSession) + Aes128Gcm.tag_length;
@@ -1266,6 +1265,13 @@ fn earlyDataLimits(tp: *const transport_params.TransportParams) EarlyDataLimits 
         tp.max_datagram_frame_size orelse 0,
         @intFromBool(tp.reset_stream_at),
     };
+}
+
+/// The protocol agreed on, "" for none, to keep and compare.
+fn hashAlpn(name: []const u8) [32]u8 {
+    var hash: [32]u8 = undefined;
+    Sha256.hash(name, &hash, .{});
+    return hash;
 }
 
 /// A server name to keep and compare, whatever its length and case.
@@ -1704,8 +1710,8 @@ pub const Tls13Handshake = struct {
     /// accepting a PSK is not on its own a licence to send it.
     early_data_offered: bool = false,
     /// The one of `config.alpn` both sides named: the server's pick, which
-    /// it echoes and the client reads back.
-    selected_alpn: [32]u8 = @splat(0),
+    /// it echoes and the client reads back. RFC 7301 §3.1 gives it 255 bytes.
+    selected_alpn: [255]u8 = @splat(0),
     selected_alpn_len: usize = 0,
 
     /// Server: `hashServerName` of the ClientHello's SNI, "" without one.
@@ -2683,9 +2689,8 @@ pub const Tls13Handshake = struct {
                     if (self.selected_alpn_len > 0) continue;
                     for (self.config.alpn) |our_proto| {
                         if (std.mem.eql(u8, proto, our_proto)) {
-                            const n = @min(proto.len, self.selected_alpn.len);
-                            @memcpy(self.selected_alpn[0..n], proto[0..n]);
-                            self.selected_alpn_len = n;
+                            @memcpy(self.selected_alpn[0..proto.len], proto);
+                            self.selected_alpn_len = proto.len;
                             break;
                         }
                     }
@@ -3123,19 +3128,17 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&ticket_age_add_bytes);
         const ticket_age_add = std.mem.readInt(u32, &ticket_age_add_bytes, .big);
 
-        const agreed = self.negotiatedAlpn();
         var session: SealedSession = .{
             .quic_version = self.config.quic_version,
             .issued_s = sys.realtimeSeconds(),
             .limits = earlyDataLimits(&self.local_transport_params),
             .age_add = ticket_age_add,
             .cipher_suite = @backingInt(self.negotiated_cipher_suite),
-            .alpn_len = @intCast(agreed.len),
+            .alpn = hashAlpn(self.negotiatedAlpn()),
             .server_name = self.client_sni,
             .psk = psk,
         };
         defer crypto.secureZero(u8, &session.psk);
-        @memcpy(session.alpn[0..agreed.len], agreed);
         const ticket = session.seal(ticket_key);
 
         // Build NewSessionTicket message (RFC 8446 §4.6.1):
@@ -3248,7 +3251,7 @@ pub const Tls13Handshake = struct {
         if (!self.config.enable_early_data) return false;
         if (self.tp_external) return false; // limits we don't know
         if (session.cipher_suite != @backingInt(self.negotiated_cipher_suite)) return false;
-        if (!std.mem.eql(u8, session.alpn[0..session.alpn_len], self.negotiatedAlpn())) return false;
+        if (!std.mem.eql(u8, &session.alpn, &hashAlpn(self.negotiatedAlpn()))) return false;
         for (session.limits, earlyDataLimits(&self.local_transport_params)) |then, now| {
             if (now < then) return false;
         }
@@ -3306,8 +3309,10 @@ pub const Tls13Handshake = struct {
         ticket.ticket_len = @intCast(ticket_data.len);
 
         const agreed = self.negotiatedAlpn();
-        ticket.alpn_len = @intCast(@min(agreed.len, ticket.alpn.len));
-        @memcpy(ticket.alpn[0..ticket.alpn_len], agreed[0..ticket.alpn_len]);
+        if (agreed.len <= ticket.alpn.len) {
+            ticket.alpn_len = @intCast(agreed.len);
+            @memcpy(ticket.alpn[0..agreed.len], agreed);
+        } else ticket.max_early_data_size = 0; // 0-RTT has to know its protocol
 
         // RFC 9000 §7.4.1: remember server's transport params for 0-RTT resumption
         if (self.peer_transport_params) |peer_tp| {
@@ -3361,7 +3366,6 @@ pub const Tls13Handshake = struct {
                 for (self.config.alpn) |ours| {
                     if (std.mem.eql(u8, ours, proto)) break;
                 } else return error.IllegalParameter;
-                if (proto.len > self.selected_alpn.len) return error.IllegalParameter;
                 @memcpy(self.selected_alpn[0..proto.len], proto);
                 self.selected_alpn_len = proto.len;
             },
@@ -7475,6 +7479,42 @@ test "loopback handshake: a protocol is agreed on, or there is no connection" {
         try std.testing.expectEqualStrings(agreed, server.negotiatedAlpn());
         try std.testing.expectEqualStrings(agreed, client.negotiatedAlpn());
         try std.testing.expectEqualStrings(agreed, client.received_ticket.?.getAlpn());
+    }
+}
+
+test "loopback handshake: a protocol's name is agreed on whole, up to the 255 bytes it may have" {
+    // RFC 7301 §3.1.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const long: [255]u8 = @splat('p');
+    for ([_]usize{ 32, 33, 255 }) |len| {
+        errdefer std.debug.print("{d} bytes\n", .{len});
+        const name = long[0..len];
+        var client_config = test_client_config;
+        client_config.alpn = &.{name};
+        client_config.enable_early_data = true;
+        const server_config: TlsConfig = .{
+            .cert_chain_der = ec.cert_chain_der,
+            .private_key_bytes = ec.private_key_bytes,
+            .private_key_algorithm = ec.private_key_algorithm,
+            .alpn = &.{ long[0 .. len - 1], name },
+            .ticket_key = @splat(7),
+            .enable_early_data = true,
+        };
+        var ticket: ?SessionTicket = null;
+        for ([_]bool{ false, true }) |resumed| {
+            client_config.session_ticket = if (ticket) |*k| k else null;
+            var client = Tls13Handshake.initClient(client_config, .{});
+            var server = Tls13Handshake.initServer(server_config, .{});
+            const r = try runLoopback(&client, &server);
+            try std.testing.expectEqualStrings(name, client.negotiatedAlpn());
+            try std.testing.expectEqualStrings(name, server.negotiatedAlpn());
+            try std.testing.expectEqual(resumed, server.using_psk);
+            // A client's ticket has room for 32 bytes, and 0-RTT goes by them.
+            try std.testing.expectEqual(resumed and len <= 32, r.server_early);
+            ticket = client.received_ticket.?;
+        }
     }
 }
 
