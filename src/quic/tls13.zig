@@ -2097,10 +2097,16 @@ pub const Tls13Handshake = struct {
         return self.state == .connected;
     }
 
-    /// Frees what the handshake allocated. The struct itself is the caller's.
+    /// Frees what the handshake allocated and wipes its secrets. The struct
+    /// itself is the caller's.
     pub fn deinit(self: *Tls13Handshake) void {
         if (self.peer_cert) |c| if (self.allocator) |a| a.free(c);
         self.peer_cert = null;
+        crypto.secureZero(u8, &self.x25519_secret);
+        crypto.secureZero(u8, &self.p256_secret);
+        crypto.secureZero(u8, std.mem.asBytes(&self.key_schedule));
+        if (self.received_ticket) |*t| crypto.secureZero(u8, &t.psk);
+        self.received_ticket = null;
     }
 
     /// Server: the client's certificate (DER, leaf only), verified against
@@ -2213,7 +2219,8 @@ pub const Tls13Handshake = struct {
         // Update transcript with ServerHello
         self.transcript.update(msg);
 
-        const shared_secret = try self.sharedSecret();
+        var shared_secret = try self.sharedSecret();
+        defer crypto.secureZero(u8, &shared_secret);
 
         // The server took no ticket: it starts from no PSK, and so do we.
         if (!self.using_psk) self.key_schedule = KeySchedule.init();
@@ -2858,7 +2865,8 @@ pub const Tls13Handshake = struct {
         self.transcript.update(msg);
         std.log.debug("server transcript after SH ({d} bytes): {f}", .{ msg.len, &self.transcript });
 
-        const shared_secret = try self.sharedSecret();
+        var shared_secret = try self.sharedSecret();
+        defer crypto.secureZero(u8, &shared_secret);
 
         // Derive handshake secrets
         const transcript_hash = self.transcript.current();
@@ -3103,7 +3111,8 @@ pub const Tls13Handshake = struct {
         self.ticket_nonce_counter += 1;
 
         // PSK = HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, 32)
-        const psk = quic_crypto.hkdfExpandLabel(self.key_schedule.resumption_master_secret, "resumption", &nonce_buf, 32);
+        var psk = quic_crypto.hkdfExpandLabel(self.key_schedule.resumption_master_secret, "resumption", &nonce_buf, 32);
+        defer crypto.secureZero(u8, &psk);
 
         // Generate random ticket_age_add
         var ticket_age_add_bytes: [4]u8 = undefined;
@@ -3121,6 +3130,7 @@ pub const Tls13Handshake = struct {
             .server_name = self.client_sni,
             .psk = psk,
         };
+        defer crypto.secureZero(u8, &session.psk);
         @memcpy(session.alpn[0..agreed.len], agreed);
         const ticket = session.seal(ticket_key);
 
@@ -3182,7 +3192,8 @@ pub const Tls13Handshake = struct {
 
         // One of ours, for this name and QUIC version, and neither past its
         // time nor from before our clock was set back?
-        const session = SealedSession.open(offer.identity, ticket_key) orelse return;
+        var session = SealedSession.open(offer.identity, ticket_key) orelse return;
+        defer crypto.secureZero(u8, &session.psk);
         const age_s = sys.realtimeSeconds() - session.issued_s;
         if (age_s < 0 or age_s > ticket_lifetime_s) return;
         if (session.quic_version != self.config.quic_version) return; // RFC 9369 §5
@@ -3190,12 +3201,14 @@ pub const Tls13Handshake = struct {
 
         // Compute binder key from PSK WITHOUT modifying self.key_schedule yet
         // (if binder fails, we must leave key_schedule untouched)
-        const temp_ks = KeySchedule.initWithPsk(session.psk);
+        var temp_ks = KeySchedule.initWithPsk(session.psk);
+        defer crypto.secureZero(u8, &temp_ks.early_secret);
 
         // Verify binder
         // binder_key = Derive-Secret(early_secret, "res binder", Hash(""))
         const empty_hash = tls.emptyHash(Sha256);
-        const binder_key = quic_crypto.hkdfExpandLabel(temp_ks.early_secret, "res binder", &empty_hash, 32);
+        var binder_key = quic_crypto.hkdfExpandLabel(temp_ks.early_secret, "res binder", &empty_hash, 32);
+        defer crypto.secureZero(u8, &binder_key);
 
         // Partial ClientHello = up to and including identities field (RFC 8446 §4.2.11.2)
         const partial_len = msg.len - offer.binders_len;
@@ -3274,9 +3287,8 @@ pub const Tls13Handshake = struct {
         const full_transcript = self.transcript.current();
         self.key_schedule.deriveResumptionMasterSecret(full_transcript);
 
-        const psk = quic_crypto.hkdfExpandLabel(self.key_schedule.resumption_master_secret, "resumption", nonce_data, 32);
-
-        var ticket: SessionTicket = .{ .psk = psk };
+        var ticket: SessionTicket = .{ .psk = quic_crypto.hkdfExpandLabel(self.key_schedule.resumption_master_secret, "resumption", nonce_data, 32) };
+        defer crypto.secureZero(u8, &ticket.psk);
         ticket.lifetime = @min(lifetime, ticket_lifetime_s);
         ticket.ticket_age_add = ticket_age_add;
         ticket.creation_time = sys.realtimeSeconds();
@@ -3715,7 +3727,8 @@ fn buildClientHello(buf: []u8, params: ClientHelloParams) ![]const u8 {
         // Now compute the real binder
         // binder_key = Derive-Secret(early_secret, "res binder", Hash(""))
         const empty_hash = tls.emptyHash(Sha256);
-        const binder_key = quic_crypto.hkdfExpandLabel(key_schedule.early_secret, "res binder", &empty_hash, 32);
+        var binder_key = quic_crypto.hkdfExpandLabel(key_schedule.early_secret, "res binder", &empty_hash, 32);
+        defer crypto.secureZero(u8, &binder_key);
 
         // partial_ch = everything up to and including identities (RFC 8446 §4.2.11.2)
         // Exclude: binders_len_field(2) + binder_len(1) + binder_value(32) = 35 bytes
@@ -5708,6 +5721,38 @@ test "client: a ticket to be discarded at once, or too long to keep whole, is no
         _ = try client.step();
         try std.testing.expectEqual(t.kept_for, if (client.received_ticket) |*k| k.lifetime else null);
         if (client.received_ticket) |*k| try std.testing.expectEqual(t.len, k.ticket_len);
+    }
+}
+
+test "deinit leaves none of a handshake's secrets in memory" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var config = test_client_config;
+    config.key_share_groups = &.{ .x25519, .secp256r1 };
+    var client = Tls13Handshake.initClient(config, .{});
+    var server = Tls13Handshake.initServer(.{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+    }, .{});
+    _ = try runLoopback(&client, &server);
+
+    const of_client = [_][32]u8{ client.p256_secret, client.received_ticket.?.psk };
+    for ([_]*Tls13Handshake{ &server, &client }) |hs| {
+        const ks = hs.key_schedule;
+        const secrets = [_][32]u8{
+            hs.x25519_secret,                   ks.handshake_secret,                ks.master_secret,
+            ks.client_handshake_traffic_secret, ks.server_handshake_traffic_secret, ks.client_app_traffic_secret,
+            ks.server_app_traffic_secret,       ks.resumption_master_secret,        ks.exporter_master_secret,
+        } ++ of_client;
+        hs.deinit();
+        for (secrets, 0..) |s, i| {
+            errdefer std.debug.print("server {}, secret {d}\n", .{ hs.is_server, i });
+            try std.testing.expectEqual(null, std.mem.indexOf(u8, std.mem.asBytes(hs), &s));
+        }
     }
 }
 

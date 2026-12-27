@@ -1299,6 +1299,11 @@ pub const Connection = struct {
             self.allocator.destroy(hs);
             self.tls13_hs = null;
         }
+        inline for (.{ "key_update", "exporter_secret", "early_data_open", "early_data_seal", "session_ticket", "remembered_params" }) |name| wipe(&@field(self, name));
+        for (&self.pkt_num_spaces) |*space| {
+            wipe(&space.crypto_open);
+            wipe(&space.crypto_seal);
+        }
         if (self.peer_cert) |cert| self.allocator.free(cert);
         self.peer_cert = null;
         self.allocator.free(self.initial_token);
@@ -5401,6 +5406,13 @@ pub fn connectInto(
     return;
 }
 
+/// Clears an optional that holds secrets, not leaving them behind in memory
+/// that is about to be freed.
+fn wipe(field: anytype) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(field));
+    field.* = null;
+}
+
 /// Convenience wrapper for callers with stack to spare. Prefer connectInto
 /// anywhere the 185 KB temporary matters.
 pub fn connect(
@@ -7997,6 +8009,29 @@ test "session tickets that come faster than TLS has room for are all read" {
     try conn.advanceHandshake();
     try std.testing.expectEqual(null, conn.local_err);
     try std.testing.expectEqual(40, conn.session_ticket.?.lifetime);
+}
+
+test "deinit leaves none of a connection's keys in memory" {
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    try connectInto(conn, std.testing.allocator, "localhost", .{}, null, null);
+    const secret: [32]u8 = @splat(0x5e);
+    var open: quic_crypto.Open = .{ .key = secret, .hp_key = secret, .nonce = @splat(0) };
+    open.prepareCtx();
+    var seal: quic_crypto.Seal = .{ .key = secret, .hp_key = secret, .nonce = @splat(0) };
+    seal.prepareCtx();
+    for (&conn.pkt_num_spaces) |*space| {
+        space.crypto_open = open;
+        space.crypto_seal = seal;
+    }
+    conn.early_data_open = open;
+    conn.early_data_seal = seal;
+    conn.key_update = .init(secret, secret, secret, secret);
+    conn.exporter_secret = secret;
+    conn.session_ticket = .{ .psk = secret };
+    conn.remembered_params = .{ .psk = secret };
+    conn.deinit();
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, std.mem.asBytes(conn), secret[0..16]));
 }
 
 test "handing CRYPTO data to TLS takes no memory" {

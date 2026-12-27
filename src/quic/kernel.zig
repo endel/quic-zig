@@ -91,10 +91,6 @@ pub const Handshake = struct {
     /// Handshake data the socket would not take yet; `tls` owns the bytes
     /// until its next `step`.
     unsent: ?tls13.SendData = null,
-    /// The 1-RTT receive secret, held back until TLS completes: with both
-    /// 1-RTT secrets in, the kernel takes the handshake as finished, and a
-    /// server drops the Handshake keys the client's Finished arrives under.
-    app_recv: ?abi.CryptoSecret = null,
     peer_tp_buf: [max_transport_params]u8 = undefined,
 
     /// What a peer's quic_transport_parameters may run to.
@@ -141,7 +137,19 @@ pub const Handshake = struct {
             switch (action) {
                 ._continue => {},
                 .send_data => |sd| self.unsent = sd,
-                .install_keys => |ik| try self.installSecrets(sock, ik.level),
+                .install_keys => |ik| switch (ik.level) {
+                    .handshake => {
+                        try self.installSecret(sock, .handshake, .send);
+                        try self.installSecret(sock, .handshake, .recv);
+                    },
+                    // The other one waits until TLS completes: with both in, the
+                    // kernel takes the handshake as finished, and a server drops
+                    // the Handshake keys the client's Finished arrives under.
+                    .application => try self.installSecret(sock, .app, .send),
+                    // No 0-RTT here: resumption needs the kernel's ticket and
+                    // token options wired up first.
+                    .early_data, .initial => {},
+                },
                 .wait_for_data => {
                     const got = sock.recv(&in) catch |err| switch (err) {
                         error.WouldBlock => return .want_read,
@@ -158,11 +166,7 @@ pub const Handshake = struct {
                     }
                 },
                 .complete => {
-                    if (self.app_recv) |*secret| {
-                        defer std.crypto.secureZero(u8, &secret.secret);
-                        try sock.setSecret(secret);
-                        self.app_recv = null;
-                    }
+                    try self.installSecret(sock, .app, .recv);
                     self.done = true;
                     return .done;
                 },
@@ -170,34 +174,23 @@ pub const Handshake = struct {
         }
     }
 
-    fn installSecrets(self: *Handshake, sock: anytype, level: quic_crypto.EncryptionLevel) Error!void {
+    fn installSecret(self: *Handshake, sock: anytype, level: abi.CryptoLevel, dir: enum { recv, send }) Error!void {
         const tls = self.tls;
         const ks = &tls.key_schedule;
-        const client: *const [32]u8, const server: *const [32]u8 = switch (level) {
-            .handshake => .{ &ks.client_handshake_traffic_secret, &ks.server_handshake_traffic_secret },
-            .application => .{ &ks.client_app_traffic_secret, &ks.server_app_traffic_secret },
-            // No 0-RTT here: resumption needs the kernel's ticket and token
-            // options wired up first.
-            .early_data, .initial => return,
+        const of_server = tls.is_server == (dir == .send);
+        const traffic_secret = switch (level) {
+            .handshake => if (of_server) &ks.server_handshake_traffic_secret else &ks.client_handshake_traffic_secret,
+            .app => if (of_server) &ks.server_app_traffic_secret else &ks.client_app_traffic_secret,
+            .initial, .early => unreachable, // not ours to install
         };
-        var send: abi.CryptoSecret = .{
-            .send = 1,
-            .level = @backingInt(kernelLevel(level)),
+        var secret: abi.CryptoSecret = .{
+            .send = @backingInt(dir),
+            .level = @backingInt(level),
             .type = @backingInt(cipherOf(tls.negotiated_cipher_suite)),
         };
-        var recv = send;
-        recv.send = 0;
-        @memcpy(send.secret[0..32], if (tls.is_server) server else client);
-        @memcpy(recv.secret[0..32], if (tls.is_server) client else server);
-        defer std.crypto.secureZero(u8, &send.secret);
-
-        try sock.setSecret(&send);
-        if (level == .application) {
-            self.app_recv = recv;
-        } else {
-            defer std.crypto.secureZero(u8, &recv.secret);
-            try sock.setSecret(&recv);
-        }
+        @memcpy(secret.secret[0..32], traffic_secret);
+        defer std.crypto.secureZero(u8, &secret.secret);
+        try sock.setSecret(&secret);
     }
 };
 
