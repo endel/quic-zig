@@ -211,6 +211,22 @@ pub const PacketPacker = struct {
         return any;
     }
 
+    /// Write the ACK of what `level` has received, if there is room for it:
+    /// else it stays due. The largest it acknowledges, for ACK-of-ACK pruning
+    /// (RFC 9000 §13.2.4).
+    fn packAck(pkt_handler: *ack_handler.PacketHandler, level: ack_handler.EncLevel, now: i64, fbs: *io.FixedBufferStream([]u8), effective_max: usize) ?u64 {
+        const ack_delay_exp = 3;
+        const ack_frame = pkt_handler.peekAckFrame(level, now, ack_delay_exp) orelse return null;
+        const mark = fbs.seek;
+        const fits = if (ack_frame.write(fbs)) |_| fbs.seek + AEAD_TAG_LEN <= effective_max else |_| false;
+        if (!fits) {
+            fbs.seek = mark;
+            return null;
+        }
+        pkt_handler.onAckSent(level);
+        return largestAck(ack_frame);
+    }
+
     /// Pack a coalesced packet (Initial + 0-RTT + Handshake + 1-RTT).
     /// Returns the number of bytes written to out_buf.
     /// When ack_only is true, only ACK/CRYPTO/HANDSHAKE_DONE/control frames are packed (no stream/datagram data).
@@ -368,6 +384,7 @@ pub const PacketPacker = struct {
 
         // Get packet number and encode it
         const pn = pkt_handler.nextPacketNumber(level);
+        errdefer pkt_handler.next_pn[@backingInt(level)] -= 1;
         const largest_acked = pkt_handler.getLargestAcked(level);
         var pn_buf: [4]u8 = undefined;
         const pn_len = crypto_mod.encodePacketNumber(pn, largest_acked, &pn_buf);
@@ -448,7 +465,6 @@ pub const PacketPacker = struct {
         var control_frames: [ack_handler.MAX_CONTROL_FRAMES_PER_PACKET]ack_handler.SentControlFrame = undefined;
         var control_frame_count: u8 = 0;
 
-        const ack_delay_exp: u64 = 3;
         // Held in step 1, sent in step 7.
         var ack_behind_data = false;
 
@@ -460,17 +476,10 @@ pub const PacketPacker = struct {
             // frames: alone it would be a packet per packet received. Not in
             // ack_only mode, where ACK-only packets bypass congestion control
             // and forcing them can loop without draining bytes_in_flight.
-            const ack_frame_opt: ?Frame = if (level != .application and !ack_only and pkt_handler.hasUnackedAckEliciting(level))
-                pkt_handler.getAckFrameForced(level, now, ack_delay_exp)
-            else
-                pkt_handler.getAckFrame(level, now, ack_delay_exp);
-            if (ack_frame_opt) |ack_frame| {
-                // Record the largest_ack for ACK-of-ACK pruning (RFC 9000 §13.2.4)
-                ack_largest_sent = largestAck(ack_frame);
-                try ack_frame.write(writer);
-            } else {
-                ack_behind_data = level == .application and !ack_only and pkt_handler.hasUnackedAckEliciting(level);
-            }
+            const unacked = !ack_only and pkt_handler.hasUnackedAckEliciting(level);
+            if ((unacked and level != .application) or pkt_handler.isAckDue(level, now)) {
+                ack_largest_sent = packAck(pkt_handler, level, now, writer, effective_max);
+            } else ack_behind_data = unacked;
 
             // 2. CRYPTO frames
             const crypto_level_idx: u8 = switch (level) {
@@ -498,7 +507,7 @@ pub const PacketPacker = struct {
                     const pcf = pending_frames.pop() orelse break;
                     switch (pcf) {
                         .ping => {
-                            if (!ack_eliciting) {
+                            if (!ack_eliciting and fbs.seek < fbs.buffer.len) {
                                 try writer.writeByte(0x01); // PING frame
                                 ack_eliciting = true;
                             } else {
@@ -506,11 +515,13 @@ pub const PacketPacker = struct {
                             }
                         },
                         .connection_close => {
-                            try pcf.beforeOneRtt().write(writer);
-                            ack_eliciting = true;
                             // Keep CONNECTION_CLOSE for higher encryption levels too
                             // (RFC 9000 §10.2.3: send at all available levels)
                             pending_frames.requeue(pcf);
+                            const mark = fbs.seek;
+                            if (pcf.beforeOneRtt().write(writer)) |_| {
+                                ack_eliciting = true;
+                            } else |_| fbs.seek = mark;
                         },
                         else => {
                             // Put it back — other control frames go in 1-RTT
@@ -693,17 +704,7 @@ pub const PacketPacker = struct {
 
         // 7. The ACK held in step 1, if anything else went in. Without the
         // room, the threshold or the alarm sends it later.
-        if (ack_behind_data and ack_eliciting) ack: {
-            const ack_frame = pkt_handler.peekAckFrame(level, now, ack_delay_exp) orelse break :ack;
-            const mark = fbs.seek;
-            const fits = if (ack_frame.write(writer)) |_| fbs.seek + AEAD_TAG_LEN <= effective_max else |_| false;
-            if (!fits) {
-                fbs.seek = mark;
-                break :ack;
-            }
-            pkt_handler.onAckSent(level);
-            ack_largest_sent = largestAck(ack_frame);
-        }
+        if (ack_behind_data and ack_eliciting) ack_largest_sent = packAck(pkt_handler, level, now, writer, effective_max);
 
         // 8. IMMEDIATE_ACK when this packet leaves the window full: the
         // peer's raised threshold would otherwise hold the ACK we wait on
@@ -1740,6 +1741,32 @@ test "PacketPacker: a stream filling the packet leaves the ACK room" {
     const second = try rig.pack(&out, 1000);
     try testing.expectEqual(rig.packer.max_packet_size, second);
     try testing.expectEqual(@as(?u64, null), rig.lastAcked());
+}
+
+test "PacketPacker: what a cut buffer has no room for waits for the next packet" {
+    const short: [1]u8 = .{1};
+    const long: [20]u8 = @splat(2);
+    const keys = try testServerKeys();
+    var out: [1500]u8 = undefined;
+    // As the amplification limit leaves it.
+    for ([_][]const u8{ &short, &long }) |cid| for (64..160) |len| {
+        var rig: AckRig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.packer = PacketPacker.init(testing.allocator, true, cid, cid, 0x00000001);
+        for (0..30) |i| try rig.pkt_handler.recv[1].onPacketReceived(2 * i, true, 1000, 0, 0);
+        rig.pending_frames.push(.{ .connection_close = .{ .error_code = 7, .frame_type = 1 << 40, .is_app = false } });
+
+        const n = rig.packer.packCoalesced(out[0..len], &rig.pkt_handler, &rig.crypto_mgr, &rig.streams, &rig.pending_frames, null, null, &keys.seal, null, 1000, null, false) catch 0;
+        try testing.expectEqual(@as(u64, @intFromBool(n > 0)), rig.pkt_handler.next_pn[1]);
+        _ = try rig.packer.packCoalesced(&out, &rig.pkt_handler, &rig.crypto_mgr, &rig.streams, &rig.pending_frames, null, null, &keys.seal, null, 1000, null, false);
+
+        try testing.expect(rig.pending_frames.len == 1); // for the levels above
+        var it = rig.pkt_handler.sent[1].sent_packets.iterator();
+        while (it.next()) |p| {
+            if (p.largest_acked == 58) break;
+        } else return error.AckLost;
+    };
 }
 
 test "PacketPacker: Initial packets are acknowledged at once" {

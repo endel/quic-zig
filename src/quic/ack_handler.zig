@@ -682,27 +682,9 @@ pub const ReceivedPacketTracker = struct {
         return self.ack_eliciting_since_last_ack > 0;
     }
 
-    pub fn getAckFrame(self: *ReceivedPacketTracker, now: i64, ack_delay_exponent: u64) ?Frame {
-        return self.getAckFrameImpl(now, ack_delay_exponent, false);
-    }
-
-    /// Generate an ACK frame regardless of threshold/alarm timers: Initial
-    /// and Handshake packets are acknowledged at once (RFC 9000 §13.2.1).
-    pub fn getAckFrameForced(self: *ReceivedPacketTracker, now: i64, ack_delay_exponent: u64) ?Frame {
-        return self.getAckFrameImpl(now, ack_delay_exponent, true);
-    }
-
-    fn getAckFrameImpl(self: *ReceivedPacketTracker, now: i64, ack_delay_exponent: u64, force: bool) ?Frame {
-        if (!force and !self.ack_queued) {
-            if (self.ack_alarm) |alarm| {
-                if (now < alarm) return null;
-            } else {
-                return null;
-            }
-        }
-        const frame = self.peekAckFrame(now, ack_delay_exponent) orelse return null;
-        self.onAckSent();
-        return frame;
+    /// Whether an ACK is due: enough has come, or its alarm has passed.
+    pub fn isAckDue(self: *const ReceivedPacketTracker, now: i64) bool {
+        return self.ack_queued or now >= self.ack_alarm orelse return false;
     }
 
     /// The ACK frame for what has been received, leaving the ACK state
@@ -922,15 +904,9 @@ pub const PacketHandler = struct {
         self.sent[idx].pto_count = 0;
     }
 
-    pub fn getAckFrame(self: *PacketHandler, level: EncLevel, now: i64, ack_delay_exponent: u64) ?Frame {
-        const idx = @backingInt(level);
-        return self.recv[idx].getAckFrame(now, ack_delay_exponent);
-    }
-
-    /// See `ReceivedPacketTracker.getAckFrameForced`.
-    pub fn getAckFrameForced(self: *PacketHandler, level: EncLevel, now: i64, ack_delay_exponent: u64) ?Frame {
-        const idx = @backingInt(level);
-        return self.recv[idx].getAckFrameForced(now, ack_delay_exponent);
+    /// See `ReceivedPacketTracker.isAckDue`.
+    pub fn isAckDue(self: *const PacketHandler, level: EncLevel, now: i64) bool {
+        return self.recv[@backingInt(level)].isAckDue(now);
     }
 
     /// See `ReceivedPacketTracker.peekAckFrame`.
@@ -1393,8 +1369,8 @@ test "ReceivedPacketTracker: ECN counters and ACK_ECN generation" {
     try testing.expectEqual(@as(u64, 0), tracker.ecn_ect1);
     try testing.expectEqual(@as(u64, 1), tracker.ecn_ce);
 
-    // getAckFrame should return ACK_ECN when ECN counters are non-zero
-    const frame = tracker.getAckFrame(now + 3_000_000, 3);
+    // ACK_ECN when ECN counters are non-zero
+    const frame = tracker.peekAckFrame(now + 3_000_000, 3);
     try testing.expect(frame != null);
     switch (frame.?) {
         .ack_ecn => |ack_ecn| {
@@ -1417,8 +1393,7 @@ test "ReceivedPacketTracker: no ECN returns plain ACK" {
     try tracker.onPacketReceived(0, true, now, 0, 0); // Not-ECT
     try tracker.onPacketReceived(1, true, now + 1_000_000, 0, 0); // Not-ECT
 
-    // getAckFrame should return plain ACK
-    const frame = tracker.getAckFrame(now + 2_000_000, 3);
+    const frame = tracker.peekAckFrame(now + 2_000_000, 3);
     try testing.expect(frame != null);
     switch (frame.?) {
         .ack => {},

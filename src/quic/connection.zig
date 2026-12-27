@@ -4156,7 +4156,7 @@ pub const Connection = struct {
 
                 // Force-arm ACKs so probes include acknowledgements.
                 // When a PTO fires, our previous packets (which carried ACK frames) likely
-                // never reached the peer. getAckFrame() clears ack_queued on first call,
+                // never reached the peer. onAckSent() cleared ack_queued with the first,
                 // so without re-arming, PTO probes go out without ACKs. This is critical
                 // for amplification-limited handshakes: the server needs ACKs to know the
                 // client received its data, and the client needs ACKs in its probes to
