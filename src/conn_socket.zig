@@ -151,7 +151,7 @@ pub const Set = struct {
     fn tryOpen(self: *Set, owner: *anyopaque, bind: *const posix.sockaddr.storage, peer: *const posix.sockaddr.storage) !*Socket {
         const s = try self.alloc.create(Socket);
         errdefer self.alloc.destroy(s);
-        const fd = try sys.udpSocket(bind.family, .{ .reuse_addr = true });
+        const fd = try sys.udpSocket(bind.family, .{});
         errdefer sys.close(fd);
         sys.setReusePort(fd) catch return error.Unshareable;
         inline for (.{ .{ self.options.recv_buffer_size, posix.SO.RCVBUF }, .{ self.options.send_buffer_size, posix.SO.SNDBUF } }) |opt| {
@@ -281,7 +281,7 @@ const TestSink = struct {
 };
 
 fn testUdp(port: u16) !posix.socket_t {
-    const fd = try sys.udpSocket(posix.AF.INET, .{ .reuse_addr = true });
+    const fd = try sys.udpSocket(posix.AF.INET, .{});
     errdefer sys.close(fd);
     try sys.setReusePort(fd);
     const at = try net.Address.parseIp4("127.0.0.1", port);

@@ -167,8 +167,6 @@ pub fn socket(domain: u32, sock_type: u32, protocol: u32) SocketError!socket_t {
 pub const UdpSocketOptions = struct {
     /// IPv6 sockets only: carry IPv4 too, as v4-mapped addresses.
     dual_stack: bool = true,
-    /// See `setReuseAddr`.
-    reuse_addr: bool = false,
 };
 
 /// A nonblocking UDP socket for `family`, ready to bind.
@@ -187,7 +185,6 @@ pub fn udpSocket(family: u32, options: UdpSocketOptions) SocketError!socket_t {
         const v6only: c_int = @intFromBool(!options.dual_stack);
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, std.mem.asBytes(&v6only)) catch {};
     }
-    if (options.reuse_addr) setReuseAddr(fd);
     return fd;
 }
 
@@ -222,9 +219,10 @@ pub fn setsockopt(sock: socket_t, level: i32, optname: u32, opt: []const u8) Set
     }
 }
 
-/// Let a restarted server bind its port straight away. A no-op on Windows,
-/// where SO_REUSEADDR means something else: it lets a second socket bind a
-/// port that is still in use.
+/// Let a restarted TCP server bind its port straight away. Not for UDP,
+/// which needs no such thing: on Linux any other process could then bind the
+/// port too, and take what comes. A no-op on Windows, where it means that
+/// for TCP as well.
 pub fn setReuseAddr(sock: socket_t) void {
     if (is_windows) return;
     setsockopt(sock, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1))) catch {};

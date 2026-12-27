@@ -3384,7 +3384,7 @@ fn openUdpSocket(config: Config, port: u16) !struct { posix.socket_t, net.Addres
     else
         try net.Address.parseIp4(config.address, port);
     const family: u32 = if (config.ipv6) posix.AF.INET6 else posix.AF.INET;
-    const fd = try sys.udpSocket(family, .{ .reuse_addr = true });
+    const fd = try sys.udpSocket(family, .{});
     errdefer sys.close(fd);
 
     // Asked for explicitly, so a failure is the caller's to see.
@@ -6793,6 +6793,24 @@ test "e2e: an RSA certificate, picked by SNI next to an EC one" {
     try runUntil(&loop, &Both{ .s = &server, .c = &client }, Both.done, 5000);
     client.deinit();
     server.deinit();
+}
+
+test "a server's port is its own: no other socket can bind it and take what comes" {
+    var handler = struct {
+        pub const protocol: Protocol = .quic;
+        pub fn onStreamData(_: *@This(), _: *Session, _: u64, _: []const u8, _: bool) void {}
+    }{};
+    var server = try Server(@TypeOf(handler)).init(testing.allocator, &handler, .{ .port = 0, .tls_config = makeTestTlsConfig() });
+    defer server.deinit();
+
+    const other = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(other);
+    try sys.setsockopt(other, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
+    const at = try net.Address.parseIp4("127.0.0.1", server.port());
+    if (sys.bind(other, &at.any, at.getOsSockLen())) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.AddressInUse, error.AccessDenied => {}, // the second on Windows
+        else => return err,
+    }
 }
 
 test "Server: socket options, ALPN and connection cap come from Config" {

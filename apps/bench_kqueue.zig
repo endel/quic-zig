@@ -94,7 +94,6 @@ const Stats = struct {
 
 fn createSocket(port: u16) posix.socket_t {
     const fd = sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0) catch @panic("socket");
-    sys.setReuseAddr(fd);
     var addr: posix.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, port),
         .addr = 0, // INADDR_ANY
