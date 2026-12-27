@@ -8893,6 +8893,21 @@ test "NEW_CONNECTION_ID: a new CID does not replace the DCID in use" {
     try std.testing.expectEqual(@as(u64, 1), conn.dcid_seq);
 }
 
+test "NEW_CONNECTION_ID: a late copy of the one in use leaves it in use" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    var cid: [8]u8 = @splat(0xab);
+    // Retiring the first moves us to it.
+    const frame: Frame = .{ .new_connection_id = .{ .seq_num = 1, .retire_prior_to = 1, .conn_id = &cid, .stateless_reset_token = @splat(0) } };
+    for (0..2) |_| {
+        try conn.processFrame(&frame, .application, 0);
+        try std.testing.expectEqual(@as(u64, 1), conn.dcid_seq);
+        try std.testing.expectEqualSlices(u64, &.{0}, conn.retiring_cids.items);
+        try std.testing.expectEqual(@as(usize, 1), conn.peer_cid_pool.count());
+        try std.testing.expect(conn.peer_cid_pool.get(1).?.in_use);
+    }
+}
+
 test "NEW_CONNECTION_ID: a late copy of one given back is given back again" {
     // RFC 9000 §19.15. Back in the pool, it would be used after the peer had
     // forgotten it.
