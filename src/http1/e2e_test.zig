@@ -1944,7 +1944,12 @@ const ExchangeHandler = struct {
     method_buf: [8]u8 = undefined,
     method_len: usize = 0,
     raw_opens: u32 = 0,
+    raw_ends: u32 = 0,
     raw_received: std.ArrayList(u8) = .empty,
+
+    pub fn onRawEnd(self: *ExchangeHandler, _: *event_loop.RawConn) void {
+        self.raw_ends += 1;
+    }
 
     pub fn onWsUpgrade(_: *ExchangeHandler, req: *WsRequest, _: []const u8) void {
         _ = req.accept(.{}) catch {};
@@ -2294,6 +2299,36 @@ test "http1: a request that comes in pieces is gone through once, not again for 
     try testing.expectEqualStrings("ok", try h.bytes(&c, 2));
     _ = try h.head(&c);
     try testing.expectEqualStrings("now", try h.bytes(&c, 3));
+}
+
+test "http1: a client's end, come while an exchange waited, reaches the raw handler it is passed to" {
+    for ([_]u16{ 29810, 29811 }, [_]bool{ false, true }) |port, use_tls| {
+        var h: ExchangeHarness = undefined;
+        try h.init(port, .{ .tls = use_tls });
+        defer h.deinit();
+        defer h.handler.raw_received.deinit(testing.allocator);
+        var c: TestClient = .{};
+        defer c.deinit();
+        try c.connect(h.port, use_tls);
+        if (use_tls) try h.handshake(&c);
+        try c.send("GET /wait HTTP/1.1\r\nHost: x\r\n\r\n");
+        try h.spinUntil(&h, exchangePending);
+        c.halfClose();
+        try h.spinUntil(h.server.http1_server.?.conns.?, heardEnd);
+
+        h.handler.pending.?.pass();
+        h.handler.pending = null;
+        try testing.expectEqual(@as(u32, 1), h.handler.raw_opens);
+        for (0..20_000) |_| {
+            if (h.handler.raw_ends > 0) break;
+            try h.loop.run(.no_wait);
+        }
+        try testing.expectEqual(@as(u32, 1), h.handler.raw_ends);
+    }
+}
+
+fn heardEnd(conn: *Conn) bool {
+    return !conn.keep_alive;
 }
 
 test "http1: a client's reset is told to the handler that has yet to answer" {

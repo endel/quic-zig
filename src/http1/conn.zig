@@ -408,6 +408,7 @@ pub const HttpExchange = struct {
         // Parsed again from the input, which still holds it whole.
         c.skip_exchange = true;
         c.takeInput();
+        c.readOn();
     }
 };
 
@@ -817,6 +818,12 @@ pub const Conn = struct {
         const self: *Conn = @alignCast(@fieldParentPtr("resume_cb", d));
         if (!self.sock.isOpen()) return;
         if (self.unreadLen() > 0) self.process();
+        self.readOn();
+    }
+
+    /// Reads on, and hears the client's end once more if it has come: it was
+    /// for whoever had the connection before.
+    fn readOn(self: *Conn) void {
         if (self.tls) |t| if (t.peerClosed()) return self.onSocketEof();
         self.sock.startReading();
     }
