@@ -1694,7 +1694,11 @@ pub fn Server(comptime Handler: type) type {
         /// Explicitly drain the socket, process connections, and handle timeouts.
         /// Use this from C API tick loops to avoid missing events between
         /// non-blocking event loop polls (edge-triggered race in kqueue/epoll).
+        /// Between callbacks: from inside one it does nothing, as the pass
+        /// that callback is part of goes on to do it all. `flush()` sends
+        /// at once from anywhere.
         pub fn pollDirect(self: *Self) void {
+            if (self.in_callback or self.halted) return;
             self.in_callback = true;
             _ = self.recvAllPackets();
             self.processConnections();
@@ -6618,6 +6622,45 @@ test "e2e: over HTTP/3, onHttpGone may abort the other requests that are timing 
     try testing.expectEqual(@as(usize, 3), server_handler.heads);
     try testing.expectEqual(@as(u32, 1), server_handler.gone);
     try testing.expectEqual(@as(u32, 0), e2e.server.h3_streams.count());
+}
+
+/// Asks for another pass from inside a callback, as if to be sooner.
+const ImpatientServer = struct {
+    pub const protocol: Protocol = .h3;
+    server: ?*anyopaque = null,
+    asking: bool = false,
+    asked: u32 = 0,
+    nested: u32 = 0,
+
+    pub fn onHttpHead(self: *@This(), ex: *Exchange) void {
+        ex.respond(200, &.{}, "");
+        self.asked += 1;
+        const server: *Server(ImpatientServer) = @ptrCast(@alignCast(self.server.?));
+        self.asking = true;
+        server.pollDirect();
+        self.asking = false;
+    }
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(_: *@This(), _: *Exchange) void {}
+
+    pub fn onPass(self: *@This(), _: i64) ?i64 {
+        if (self.asking) self.nested += 1;
+        return null;
+    }
+};
+
+test "e2e: pollDirect from inside a callback leaves the pass it is in alone" {
+    var client_handler = CheckingClient{};
+    var server_handler = ImpatientServer{};
+    var e2e: E2e(ImpatientServer, CheckingClient) = undefined;
+    try e2e.initServer(29818, &server_handler, &client_handler, .{}, .{});
+    defer e2e.deinit();
+    server_handler.server = &e2e.server;
+
+    try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 5_000);
+    try testing.expectEqual(@as(u32, 1), server_handler.asked);
+    try testing.expectEqual(@as(u32, 0), server_handler.nested);
 }
 
 /// Answers no request, and counts those that are gone.
