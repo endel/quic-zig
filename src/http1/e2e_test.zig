@@ -1183,6 +1183,8 @@ test "http1: static files with keep-alive, HEAD, 404 and 403 on the WebSocket li
     const get = try h.head(&c);
     try testing.expect(std.mem.startsWith(u8, get, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(std.mem.indexOf(u8, get, "Alt-Svc: h3=\":29448\"") != null);
+    // Pages elsewhere can't read it: the listener may be one only this browser reaches.
+    try testing.expect(std.mem.indexOf(u8, get, "Access-Control-") == null);
     try testing.expectEqualStrings(expected, try h.bytes(&c, expected.len));
     const head = try h.head(&c);
     try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 OK\r\n"));

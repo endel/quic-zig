@@ -1572,7 +1572,6 @@ pub const Conn = struct {
         var hdr: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hdr);
         w.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n" ++
-            "Access-Control-Allow-Origin: *\r\n" ++
             // Cross-origin isolation: sub-millisecond performance.now() in
             // Chrome, which the WebTransport demos time with.
             "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n", .{
