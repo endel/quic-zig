@@ -179,7 +179,7 @@ pub const H0Connection = struct {
         const full_path = resolvePath(&full_path_buf, root_dir, path) orelse return self.answerNothing(stream_id);
         var file = PiecewiseFile.init(self.allocator, full_path) catch |err| {
             if (err == error.OutOfMemory) return err;
-            std.log.err("H0: failed to read file '{f}': {any}", .{ std.zig.fmtString(full_path), err });
+            std.log.info("H0: can't serve '{f}': {any}", .{ std.zig.fmtString(full_path), err });
             return self.answerNothing(stream_id);
         };
 

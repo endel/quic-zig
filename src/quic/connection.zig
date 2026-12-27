@@ -1399,7 +1399,7 @@ pub const Connection = struct {
         const saved_open = space.crypto_open;
         space.crypto_open = self.early_data_open.?;
         const payload = packet.decrypt(header, fbs, &space) catch |err| {
-            std.log.err("can't decrypt 0-RTT packet. {any}", .{err});
+            std.log.debug("dropping a 0-RTT packet that doesn't open: {}", .{err});
             space.crypto_open = saved_open;
             return error.InvalidPacket;
         };
@@ -1758,7 +1758,7 @@ pub const Connection = struct {
 
             var frame_len: usize = undefined;
             const frame = Frame.parseSized(remaining, &frame_len) catch |err| {
-                std.log.err("Failed to parse frame: {}", .{err});
+                std.log.warn("frame that can't be parsed, closing: {}", .{err});
                 // RFC 9000 §12.4: frame encoding errors
                 if (err == error.FrameEncodingError) {
                     self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), 0, "unknown or malformed frame type");
@@ -7686,6 +7686,23 @@ test "a connection that can't be made leaves nothing behind" {
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, attempts.asClient, .{});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, attempts.asServer, .{});
+}
+
+test "what a peer sends is never an error of ours in the log" {
+    // The test runner fails the run for anything logged as one.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    const from = conn.paths[0].peer_addr;
+    var buf: [100]u8 = undefined;
+    // A 0-RTT packet that doesn't open, any number of times.
+    var n = try testPacketToward(&conn, .zero_rtt, "\x01\x00\x00\x00", &buf);
+    buf[n - 1] ^= 1;
+    conn.handleDatagram(buf[0..n], .{ .to = from, .from = from, .datagram_size = n });
+    try std.testing.expect(!conn.isClosed());
+    // A frame type there is none of, once.
+    n = try testPacketToward(&conn, .one_rtt, "\x3f\x00\x00\x00", &buf);
+    conn.handleDatagram(buf[0..n], .{ .to = from, .from = from, .datagram_size = n });
+    try std.testing.expectEqual(@as(u64, @backingInt(TransportError.frame_encoding_error)), conn.local_err.?.code);
 }
 
 test "a server keeps the first SCID its peer proved, and checks initial_source_connection_id against it" {
