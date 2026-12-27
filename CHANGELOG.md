@@ -556,6 +556,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `tls_client` and `tls_server`: when the peer closes before the handshake is
   done, `feed` fails with `error.PeerAlert`. `peerClosed()` turned true, as if a
   peer you had verified was done sending.
+- `tls_client` can connect to a server that asks for another key share and
+  compares both ClientHellos, as Go's does. It was refused with
+  `illegal_parameter`.
 - HTTP/1.1 and WebSocket connections give back the memory a large message or
   answer took. Echoing 1 MB over TLS left a connection holding 3 MB until it
   closed.
