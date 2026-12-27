@@ -399,7 +399,8 @@ pub const H3Connection = struct {
         return self.sendConnectRequestWithHeaders(protocol_name, authority, path, &.{});
     }
 
-    /// Send a CONNECT request with additional headers (client-side, RFC 9220).
+    /// Send a CONNECT request with additional headers (client-side, RFC 9220),
+    /// all of them: how many are too many is the peer's to say.
     pub fn sendConnectRequestWithHeaders(self: *H3Connection, protocol_name: []const u8, authority: []const u8, path: []const u8, extra_headers: []const qpack.Header) !u64 {
         // RFC 9114 §5.2: must not initiate requests on streams >= peer's GOAWAY ID
         if (self.peer_goaway_id) |goaway_id| {
@@ -407,22 +408,18 @@ pub const H3Connection = struct {
                 return error.H3RequestRejected;
             }
         }
+        const all_headers = try std.mem.concat(self.allocator, qpack.Header, &.{ &.{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":protocol", .value = protocol_name },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = authority },
+            .{ .name = ":path", .value = path },
+        }, extra_headers });
+        defer self.allocator.free(all_headers);
+
         const stream = try self.quic_conn.openStream();
-        const stream_id = stream.stream_id;
-
-        var all_headers: [16]qpack.Header = undefined;
-        all_headers[0] = .{ .name = ":method", .value = "CONNECT" };
-        all_headers[1] = .{ .name = ":protocol", .value = protocol_name };
-        all_headers[2] = .{ .name = ":scheme", .value = "https" };
-        all_headers[3] = .{ .name = ":authority", .value = authority };
-        all_headers[4] = .{ .name = ":path", .value = path };
-        const count = @min(extra_headers.len, 11);
-        for (0..count) |i| {
-            all_headers[5 + i] = extra_headers[i];
-        }
-
-        try self.writeHeadersFrame(&stream.send, all_headers[0 .. 5 + count]);
-        return stream_id;
+        try self.writeHeadersFrame(&stream.send, all_headers);
+        return stream.stream_id;
     }
 
     /// Send a CONNECT response (server-side, RFC 9220).
@@ -432,18 +429,16 @@ pub const H3Connection = struct {
     }
 
     /// Send a CONNECT response with additional headers (server-side, RFC 9220).
-    /// Sends :status + extra headers, does NOT close the stream.
+    /// Sends :status + all the extra headers, does NOT close the stream.
     pub fn sendConnectResponseWithHeaders(self: *H3Connection, stream_id: u64, status: []const u8, extra_headers: []const qpack.Header) !void {
         const stream = self.quic_conn.streams.getStream(stream_id) orelse return error.StreamNotFound;
 
-        var all_headers: [16]qpack.Header = undefined;
-        all_headers[0] = .{ .name = ":status", .value = status };
-        const count = @min(extra_headers.len, 15);
-        for (0..count) |i| {
-            all_headers[1 + i] = extra_headers[i];
-        }
+        const all_headers = try std.mem.concat(self.allocator, qpack.Header, &.{
+            &.{.{ .name = ":status", .value = status }}, extra_headers,
+        });
+        defer self.allocator.free(all_headers);
 
-        try self.writeHeadersFrame(&stream.send, all_headers[0 .. 1 + count]);
+        try self.writeHeadersFrame(&stream.send, all_headers);
         try self.response_states.put(self.allocator, stream_id, .final);
 
         // Do NOT close the stream — session stays open
@@ -3408,6 +3403,29 @@ test "H3 streaming: header sets past 4 KiB are encoded" {
     const count = try qpack.decodeHeaders(r.frame.headers, &decoded, &scratch);
     try testing.expectEqual(headers.len, count);
     try testing.expectEqualStrings(cookie, decoded[1].value);
+}
+
+test "H3: a CONNECT and its answer carry every extra header" {
+    var extra: [40]qpack.Header = @splat(.{ .name = "x-extra", .value = "1" });
+    extra[extra.len - 1].value = "last";
+    for ([_]bool{ false, true }) |is_server| for ([_]usize{ 11, 15, extra.len }) |n| {
+        var quic_conn = createTestQuicConn(is_server);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, is_server);
+        defer h3.deinit();
+        const own: usize = if (is_server) 1 else 5;
+        if (is_server) {
+            _ = try quic_conn.streams.getOrCreateStream(0);
+            try h3.sendConnectResponseWithHeaders(0, "200", extra[extra.len - n ..]);
+        } else _ = try h3.sendConnectRequestWithHeaders("webtransport", "example.com", "/", extra[extra.len - n ..]);
+
+        const written = try h3_frame.parse(quic_conn.streams.getStream(0).?.send.write_buffer.items);
+        var fields: [64]qpack.Header = undefined;
+        var scratch: [qpack.SCRATCH_SIZE]u8 = undefined;
+        const count = try qpack.decodeHeaders(written.frame.headers, &fields, &scratch);
+        try testing.expectEqual(own + n, count);
+        try testing.expectEqualStrings("last", fields[count - 1].value);
+    };
 }
 
 test "H3 streaming: notifyWritable waits for credit and a drained buffer" {
