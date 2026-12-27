@@ -36,7 +36,10 @@ test {
     _ = @import("webtransport/session.zig");
     _ = @import("webtransport/flow_control.zig");
     _ = @import("h3/capsule.zig");
+    _ = @import("http/exchange.zig");
     _ = @import("http1/server.zig");
+    _ = @import("http1/socket.zig");
+    _ = @import("http1/queue.zig");
     _ = @import("http1/e2e_test.zig");
     _ = @import("tls/server.zig");
     _ = @import("tls/ja4.zig");
