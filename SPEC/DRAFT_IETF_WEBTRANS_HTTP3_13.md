@@ -121,6 +121,9 @@ once nobody will read that and the peer has said where it ends: by a reset, or b
 a FIN on one we stopped (`WebTransportConnection.credit`). A stream that is only
 paused gives nothing back, which is what pausing it is for.
 
+Against `WT_MAX_STREAMS` every stream counts, ours opened before the peer's
+SETTINGS came and the peer's that came ahead of their CONNECT included.
+
 ## RESET_STREAM_AT (§4.3; draft-16 §3.1, §4.4)
 
 Both ends send the `reset_stream_at` transport parameter, as draft-16 §3.1

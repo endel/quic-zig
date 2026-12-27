@@ -356,6 +356,11 @@ pub const WebTransportConnection = struct {
                 // can send CONNECT before they do, which §5.1 allows for: what
                 // is unknown stays unlimited.
                 self.applyPeerCredit(&s.fc);
+                // Streams that came ahead of their CONNECT.
+                var held = self.held_streams.keyIterator();
+                while (held.next()) |id| if (self.sessionOf(id.*) == session_id) {
+                    (if (stream_mod.isBidi(id.*)) &s.fc.bidi else &s.fc.uni).peerOpened();
+                };
                 return s;
             }
         }
@@ -504,9 +509,8 @@ pub const WebTransportConnection = struct {
     /// when its §5.6.2 credit is spent, and a WT_STREAMS_BLOCKED then asks the
     /// peer for more.
     pub fn openBidiStream(self: *WebTransportConnection, session_id: u64, send_order: ?i64) !u64 {
-        const live = try self.liveSession(session_id);
-        const session = if (self.flowControlEnabled()) live else null;
-        if (session) |sess| try spendStreamCredit(&sess.fc.bidi);
+        const session = try self.liveSession(session_id);
+        if (self.flowControlEnabled()) try spendStreamCredit(&session.fc.bidi);
         try self.wt_bidi_streams.ensureUnusedCapacity(1);
         try self.h3.excluded_streams.ensureUnusedCapacity(1);
         const stream = try self.quic.openStream();
@@ -523,7 +527,7 @@ pub const WebTransportConnection = struct {
         self.wt_bidi_streams.putAssumeCapacity(stream_id, session_id);
         // The peer's side of it is WT data, never a response for H3 to parse.
         self.h3.excluded_streams.putAssumeCapacity(stream_id, {});
-        if (session) |sess| sess.fc.bidi.open();
+        session.fc.bidi.open(); // in force yet or not: the peer's SETTINGS may be on the way
         return stream_id;
     }
 
@@ -553,9 +557,8 @@ pub const WebTransportConnection = struct {
 
     /// `openUniStream`, its buffer sized for `extra` bytes after the prefix.
     fn openUni(self: *WebTransportConnection, session_id: u64, send_order: ?i64, extra: usize) !*stream_mod.SendStream {
-        const live = try self.liveSession(session_id);
-        const session = if (self.flowControlEnabled()) live else null;
-        if (session) |sess| try spendStreamCredit(&sess.fc.uni);
+        const session = try self.liveSession(session_id);
+        if (self.flowControlEnabled()) try spendStreamCredit(&session.fc.uni);
         try self.wt_uni_streams.ensureUnusedCapacity(1);
         const send_stream = try self.quic.openUniStream();
         errdefer send_stream.reset(@backingInt(h3_conn.H3Error.internal_error));
@@ -570,7 +573,7 @@ pub const WebTransportConnection = struct {
         try send_stream.writeData(prefix);
 
         self.wt_uni_streams.putAssumeCapacity(send_stream.stream_id, session_id);
-        if (session) |sess| sess.fc.uni.open();
+        session.fc.uni.open(); // see openBidiStream
         return send_stream;
     }
 
@@ -5209,6 +5212,53 @@ test "WT flow control: a spent stream credit blocks the open and complains once"
     try testing.expectError(error.WtStreamLimitReached, setup.wt.openBidiStream(session_id, null));
     _ = try setup.wt.poll();
     try testing.expectEqual(after, stream.send.write_buffer.items.len);
+}
+
+test "WT flow control: streams opened before the peer's SETTINGS come count against the limits these bring" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServerWith(.{ .streams = 8, .data = 4096, .peer_bidi = 1, .peer_uni = 1 });
+    defer setup.deinit();
+    setup.wt.getSession(session_id).?.fc = .init(setup.wt.grants);
+    const settings = setup.h3.peer_settings;
+    setup.h3.peer_settings = .{};
+    _ = try setup.wt.openBidiStream(session_id, null);
+    _ = try setup.wt.openUniStream(session_id, null);
+
+    setup.h3.peer_settings = settings;
+    setup.wt.applyPeerCredit(&setup.wt.getSession(session_id).?.fc);
+    try testing.expectError(error.WtStreamLimitReached, setup.wt.openBidiStream(session_id, null));
+    try testing.expectError(error.WtStreamLimitReached, setup.wt.openUniStream(session_id, null));
+}
+
+test "WT flow control: streams ahead of their CONNECT count against what the session grants" {
+    var setup: WtTestSetup = undefined;
+    _ = try setup.initServerWith(.{ .streams = 2, .data = 1000 });
+    defer setup.deinit();
+
+    var prefix: [16]u8 = undefined;
+    for ([_]u64{ 8, 12 }) |id| {
+        const len = buildWtBidiPrefix(&prefix, 4);
+        try (try setup.quic_conn.streams.getOrCreateStream(id)).recv.handleStreamFrame(0, prefix[0..len], false);
+    }
+    for ([_][2]u64{ .{ 6, 4 }, .{ 10, 4 }, .{ 14, 400 } }) |s| { // the last for another session
+        const len = buildWtUniPrefix(&prefix, s[1]);
+        try (try setup.quic_conn.streams.getOrCreateRecvStream(s[0])).handleStreamFrame(0, prefix[0..len], false);
+    }
+    try testing.expectEqual(null, try setup.wt.poll());
+    try injectConnect(&setup, 4);
+    try setup.wt.acceptSession(4);
+    const send = &setup.quic_conn.streams.getStream(4).?.send;
+    const start = send.write_buffer.items.len;
+    var events: [4]WtEvent = undefined;
+    _ = try drainEvents(&setup.wt, &events);
+
+    // Its two of each are spent. Told of no more, it could never open another.
+    var frames: [3]h3_frame.H3Frame = undefined;
+    try testing.expectEqualDeep(&[_]h3_frame.H3Frame{
+        .{ .wt_max_streams_bidi = 4 },
+        .{ .wt_max_streams_uni = 4 },
+        .{ .wt_max_data = 1000 },
+    }, try collectCapsules(send.write_buffer.items[start..], &frames));
 }
 
 test "WT flow control: WT_MAX_STREAMS from the peer unblocks the open" {
