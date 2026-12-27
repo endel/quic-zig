@@ -733,6 +733,10 @@ pub fn verifyRetryIntegrity(
     return std.crypto.timing_safe.eql([RETRY_INTEGRITY_TAG_SIZE]u8, received_tag[0..RETRY_INTEGRITY_TAG_SIZE].*, expected_tag);
 }
 
+/// The longest token a client sends back. In a datagram of 1200 bytes it
+/// leaves over 100 for the ClientHello.
+pub const MAX_INITIAL_TOKEN = 1000;
+
 // Encrypted Retry token format:
 // nonce(12) || AES-128-GCM-encrypt(plaintext) || tag(16)
 // Plaintext: odcid_len(1) + odcid(<=20) + retry_scid_len(1) + retry_scid(<=20) + timestamp_ns(8) + addr_binding(18)

@@ -122,7 +122,7 @@
 | 17.2.2 | Initial Packet | ✅ Done | Token field, 1200 byte padding |
 | 17.2.3 | 0-RTT | ✅ Done | Packet parsing, decryption, and sending |
 | 17.2.4 | Handshake Packet | ✅ Done | Full support |
-| 17.2.5 | Retry Packet | ✅ Done | Integrity tag + token |
+| 17.2.5 | Retry Packet | ✅ Done | Integrity tag + token, which a client echoes up to 1000 bytes long |
 | 17.3 | Short Header Packets | ✅ Done | 1-RTT with key phase + spin bit |
 | 17.3.1 | 1-RTT Packet | ✅ Done | Full support |
 | 17.4 | Latency Spin Bit | ✅ Done | Tracked in header |

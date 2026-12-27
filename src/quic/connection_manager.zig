@@ -2489,7 +2489,7 @@ test "a Retry token admits only the connection its Retry was for" {
 
     const replay = try alloc.create(connection.Connection);
     defer alloc.destroy(replay);
-    try connection.connectInto(replay, alloc, "example.com", .{}, null, client.conn.retry_token_buf[0..client.conn.retry_token_len]);
+    try connection.connectInto(replay, alloc, "example.com", .{}, null, client.conn.initial_token);
     defer replay.deinit();
     const n = try replay.send(&buf);
     try std.testing.expect(mgr.recvDatagram(buf[0..n], addr, addr, 0, &out) == .dropped);

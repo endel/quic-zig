@@ -981,8 +981,9 @@ pub const Connection = struct {
     odcid_buf: [packet.CONNECTION_ID_MAX_SIZE]u8 = @splat(0),
     odcid_len: u8 = 0,
     retry_received: bool = false,
-    retry_token_buf: [256]u8 = @splat(0),
-    retry_token_len: u16 = 0,
+    /// What our Initials carry: a token from NEW_TOKEN, then a Retry's.
+    /// Allocated, as `connect` returns the connection by value.
+    initial_token: []u8 = &.{},
 
     // Timing
     last_packet_received_time: i64 = 0,
@@ -1038,6 +1039,7 @@ pub const Connection = struct {
             .streams = stream_mod.StreamsMap.init(allocator, is_server),
             .crypto_streams = crypto_stream.CryptoStreamManager.init(allocator),
         };
+        errdefer conn.deinit();
 
         // Set connection IDs:
         // Server: dcid = client's SCID (for sending TO client), scid = our generated CID
@@ -1262,6 +1264,8 @@ pub const Connection = struct {
         }
         if (self.peer_cert) |cert| self.allocator.free(cert);
         self.peer_cert = null;
+        self.allocator.free(self.initial_token);
+        self.initial_token = &.{};
         if (self.qlog_writer) |*ql| {
             const now: i64 = @intCast(sys.nanoTimestamp());
             ql.connectionClosed(now, "application", 0);
@@ -1334,27 +1338,20 @@ pub const Connection = struct {
             return;
         }
 
-        // Verify integrity tag using the ODCID (which is the initial DCID we sent to)
-        const odcid = self.odcid_buf[0..self.odcid_len];
-        const valid = packet.verifyRetryIntegrity(raw_packet, odcid, self.version) catch {
-            std.log.err("Retry integrity check error", .{});
-            return;
-        };
-        if (!valid) {
-            std.log.warn("Retry integrity tag verification failed", .{});
-            return;
-        }
-
         // RFC 9000 §17.2.5.2: discard one with no token or naming our own
         // DCID; and one whose token we cannot echo back is no use either.
         // Checked before anything is committed.
+        const odcid = self.odcid_buf[0..self.odcid_len]; // the DCID we first sent to
         const token = header.token orelse &.{};
-        if (token.len == 0 or token.len > self.retry_token_buf.len or
-            std.mem.eql(u8, header.scid, self.odcid_buf[0..self.odcid_len]))
-        {
+        if (token.len == 0 or token.len > packet.MAX_INITIAL_TOKEN or std.mem.eql(u8, header.scid, odcid)) {
             std.log.warn("discarding Retry: token_len={d}", .{token.len});
             return;
         }
+        if (!(packet.verifyRetryIntegrity(raw_packet, odcid, self.version) catch false)) {
+            std.log.warn("Retry integrity tag verification failed", .{});
+            return;
+        }
+        try self.setInitialToken(token);
 
         // Update DCID to the Retry packet's SCID
         self.dcid_len = @intCast(header.scid.len);
@@ -1362,12 +1359,6 @@ pub const Connection = struct {
         self.packer.updateDcid(header.scid);
         @memcpy(self.retry_scid[0..header.scid.len], header.scid);
         self.retry_scid_len = @intCast(header.scid.len);
-
-        // Store the Retry token for inclusion in the next Initial packet
-        @memcpy(self.retry_token_buf[0..token.len], token);
-        self.retry_token_len = @intCast(token.len);
-        // Point the packer's initial_token to our owned buffer
-        self.packer.initial_token = self.retry_token_buf[0..self.retry_token_len];
 
         // Re-derive Initial keys with the new DCID (Retry SCID)
         try self.pkt_num_spaces[0].setupInitial(
@@ -1387,8 +1378,16 @@ pub const Connection = struct {
 
         std.log.info("Retry handled: new DCID={any}, token_len={d}", .{
             self.dcid[0..self.dcid_len],
-            self.retry_token_len,
+            token.len,
         });
+    }
+
+    /// Has our Initials carry `token`, of `packet.MAX_INITIAL_TOKEN` at most.
+    fn setInitialToken(self: *Connection, token: []const u8) !void {
+        const own = try self.allocator.dupe(u8, token);
+        self.allocator.free(self.initial_token);
+        self.initial_token = own;
+        self.packer.initial_token = own;
     }
 
     /// Decrypt and process a single 0-RTT packet (early data). Caller must
@@ -5276,6 +5275,7 @@ pub fn connectInto(
 
         .local_params = local_params,
     };
+    errdefer conn.deinit();
     conn.pkt_handler.is_client = true;
     conn.applyAckConfig(config);
 
@@ -5331,13 +5331,11 @@ pub fn connectInto(
         conn.version,
     );
 
-    // If a token from NEW_TOKEN was provided, include it in the Initial packet
+    // From an earlier connection's NEW_TOKEN. It only saves a round trip, so
+    // one too long to send is left out.
     if (initial_token) |token| {
-        const len = @min(token.len, conn.retry_token_buf.len);
-        @memcpy(conn.retry_token_buf[0..len], token[0..len]);
-        conn.retry_token_len = @intCast(len);
-        conn.packer.initial_token = conn.retry_token_buf[0..len];
-        std.log.debug("using NEW_TOKEN from previous connection ({d} bytes)", .{len});
+        if (token.len <= packet.MAX_INITIAL_TOKEN) try conn.setInitialToken(token);
+        std.log.debug("NEW_TOKEN from previous connection ({d} bytes)", .{token.len});
     }
 
     // Configure stream limits
@@ -7581,7 +7579,7 @@ test "a PATH_CHALLENGE flood takes one queue slot, and DATA_BLOCKED is still ans
 
 test "Retry: one with no token, our own DCID, or a token too long is discarded" {
     // RFC 9000 17.2.5.2. The long token used to commit the new DCID first.
-    var long_token: [512]u8 = @splat(0x7a);
+    var long_token: [1100]u8 = @splat(0x7a);
     var cases = [_]struct { scid: []const u8, token: []u8 }{
         .{ .scid = "retry-scid", .token = &.{} },
         .{ .scid = "", .token = long_token[0..8] }, // filled in with our DCID
@@ -7606,6 +7604,88 @@ test "Retry: one with no token, our own DCID, or a token too long is discarded" 
         try std.testing.expect(!conn.retry_received);
         try std.testing.expectEqualSlices(u8, odcid, conn.dcid[0..conn.dcid_len]);
     }
+}
+
+/// The tokens in the Initials `conn` sends now, each one whole.
+fn expectInitialsCarry(conn: *Connection, token: []const u8) !void {
+    var sent: usize = 0;
+    var buf: [1500]u8 = undefined;
+    while (true) : (sent += 1) {
+        const n = try conn.send(&buf);
+        if (n == 0) break;
+        var fbs = io.fixedBufferStream(buf[0..n]);
+        const h = try packet.Header.parse(&fbs, 0);
+        try std.testing.expectEqualSlices(u8, token, h.token orelse &.{});
+    }
+    try std.testing.expect(sent > 0);
+    // All of the ClientHello went with it.
+    try std.testing.expect(!conn.crypto_streams.getStream(0).hasData());
+}
+
+test "Retry: a token is echoed whatever its length, as long as the ClientHello fits beside it" {
+    // Over 256 bytes the Retry was discarded, so there was no connecting to
+    // a server with long ones.
+    var token: [1000]u8 = @splat(0x7a);
+    var scid = "retry-scid".*;
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    try connectInto(conn, std.testing.allocator, "example.com", .{}, null, null);
+    defer conn.deinit();
+    var buf: [1500]u8 = undefined;
+    _ = try conn.send(&buf);
+
+    var fbs = io.fixedBufferStream(&buf);
+    try packet.retry(.{ .version = conn.version, .packet_type = .initial, .dcid = conn.odcid_buf[0..conn.odcid_len], .scid = conn.scid[0..conn.scid_len] }, &scid, &token, &fbs);
+    const addr = makeIpv4Addr(192, 0, 2, 9, 4433);
+    conn.handleDatagram(buf[0..fbs.seek], .{ .to = addr, .from = addr, .datagram_size = fbs.seek });
+    try std.testing.expect(conn.retry_received);
+    try expectInitialsCarry(conn, &token);
+}
+
+noinline fn overwriteStack() void {
+    var junk: [64 * 1024]u8 = undefined;
+    @memset(&junk, 0xaa);
+    std.mem.doNotOptimizeAway(&junk);
+}
+
+test "connect: the token goes out as given, wherever the connection has moved to since" {
+    // It was a slice of the connection, which connect() returns by value:
+    // what lay on the stack by then went out in its place.
+    const long: [1100]u8 = @splat('x');
+    for ([_][]const u8{ "TOKEN-FROM-LAST-TIME", long[0..1000] }) |token| {
+        var conn = try connect(std.testing.allocator, "example.com", .{}, null, token);
+        defer conn.deinit();
+        overwriteStack();
+        try expectInitialsCarry(&conn, token);
+    }
+    // Cut to fit, it was no token any more.
+    var conn = try connect(std.testing.allocator, "example.com", .{}, null, &long);
+    defer conn.deinit();
+    try expectInitialsCarry(&conn, "");
+}
+
+test "a connection that can't be made leaves nothing behind" {
+    const attempts = struct {
+        const tls_conf: tls13.TlsConfig = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{}, .skip_cert_verify = true };
+
+        fn asClient(alloc: std.mem.Allocator) !void {
+            const conn = try std.testing.allocator.create(Connection);
+            defer std.testing.allocator.destroy(conn);
+            try connectInto(conn, alloc, "example.com", .{}, tls_conf, "a token");
+            conn.deinit();
+        }
+
+        fn asServer(alloc: std.mem.Allocator) !void {
+            const conn = try std.testing.allocator.create(Connection);
+            defer std.testing.allocator.destroy(conn);
+            const cid: [8]u8 = @splat(0x0d);
+            const addr = makeIpv4Addr(192, 0, 2, 7, 5000);
+            try Connection.acceptInto(conn, alloc, .{ .packet_type = .initial, .version = protocol.SUPPORTED_VERSIONS[0], .dcid = &cid, .scid = &cid }, addr, addr, true, .{}, tls_conf, null, null);
+            conn.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, attempts.asClient, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, attempts.asServer, .{});
 }
 
 test "a server keeps the first SCID its peer proved, and checks initial_source_connection_id against it" {
