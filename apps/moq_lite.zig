@@ -14,6 +14,7 @@
 // publishes one group per minute whose frames are the seconds.
 
 const std = @import("std");
+const fmtString = std.zig.fmtString;
 const quic = @import("quic");
 const io_compat = quic.io_compat;
 const sys = quic.sys;
@@ -255,9 +256,9 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                 .announce_ok => |a| print("announce stream open (hop {d}, {d} active)\n", .{
                     a.ok.hop_id, a.ok.active_count,
                 }),
-                .announce_broadcast => |a| print("{s}: {s}\n", .{
+                .announce_broadcast => |a| print("{s}: {f}\n", .{
                     if (a.broadcast.status == .active) "broadcast" else "gone     ",
-                    a.broadcast.suffix,
+                    fmtString(a.broadcast.suffix),
                 }),
                 .subscribe_response => |r| switch (r.response) {
                     .ok => |v| print("SUBSCRIBE_OK, starting at group {d}\n", .{v.group}),
@@ -286,7 +287,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                         // Absolute, not a delta, and in the track's
                         // timescale — which TRACK_INFO carries and we do
                         // not ask for, so it is printed raw.
-                        print("  ts={d} {s}\n", .{ item.timestamp, item.payload });
+                        print("  ts={d} {f}\n", .{ item.timestamp, fmtString(item.payload) });
                     }
                 },
                 .group_end => {},
@@ -299,7 +300,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     }
                 },
                 .probe => |p| print("probe: {d} bps, {d} ms rtt\n", .{ p.probe.bitrate, p.probe.rtt_ms }),
-                .goaway => |g| print("GOAWAY: {s}\n", .{g.goaway.uri}),
+                .goaway => |g| print("GOAWAY: {f}\n", .{fmtString(g.goaway.uri)}),
                 else => {},
             }
         }
@@ -329,7 +330,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             {
                 // §5.1.2: a refusal is a stream reset, not a message.
                 self.sess.resetStream(stream_id, lite_session.ResetCode.NOT_FOUND);
-                print("rejected {s}/{s}\n", .{ sub.broadcast, sub.track });
+                print("rejected {f}/{f}\n", .{ fmtString(sub.broadcast), fmtString(sub.track) });
                 return;
             }
             self.subscriber_stream = stream_id;
@@ -580,7 +581,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
                         !std.mem.eql(u8, sub.track, self.track))
                     {
                         c.sess.resetStream(sr.stream_id, lite_session.ResetCode.NOT_FOUND);
-                        print("client {d}: no such track {s}/{s}\n", .{ i, sub.broadcast, sub.track });
+                        print("client {d}: no such track {f}/{f}\n", .{ i, fmtString(sub.broadcast), fmtString(sub.track) });
                         return;
                     }
                     c.sub_stream = sr.stream_id;
@@ -843,6 +844,34 @@ test "a group the client can't read is refused over native QUIC too" {
     var cs: event_loop.ClientSession = .{ .conn = c };
     peer.onStreamData(&cs, 2, "\x3f", false);
     try std.testing.expect(rs.stop_sending_err != null);
+}
+
+test "what a peer names, or publishes, can't write to the terminal" {
+    const run = struct {
+        fn run(client: *Peer(.quic), origin: *Server(.webtransport)) !void {
+            const other: lite_msg.Subscribe = .{ .broadcast = "\x1broom", .track = "\x1bvideo" };
+            client.prepare(null);
+            client.handle(.{ .announce_broadcast = .{ .stream_id = 1, .broadcast = .{ .status = .active, .suffix = "\x1broom" } } });
+            client.handle(.{ .goaway = .{ .stream_id = 1, .goaway = .{ .uri = "\x1burl" } } });
+            client.handle(.{ .subscribe_request = .{ .stream_id = 1, .subscribe = other } });
+            var buf: [32]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try lite_msg.writeFrame(&fbs, .{ .payload = "\x1bframe" });
+            client.handle(.{ .group_data = .{ .stream_id = 3, .data = buf[0..fbs.seek] } });
+
+            const c = &origin.clients[0];
+            c.ref = .{ .owner = origin, .idx = 0 };
+            c.sess = .init(&c.ref);
+            origin.handle(0, .{ .subscribe_request = .{ .stream_id = 0, .subscribe = other } });
+        }
+    }.run;
+    const client = try std.testing.allocator.create(Peer(.quic));
+    defer std.testing.allocator.destroy(client);
+    client.* = .{};
+    const origin = try std.testing.allocator.create(Server(.webtransport));
+    defer std.testing.allocator.destroy(origin);
+    origin.* = .{};
+    try relay_test.expectEscaped(7, run, .{ client, origin });
 }
 
 test "a group its subscriber stopped doesn't keep the next one from starting" {

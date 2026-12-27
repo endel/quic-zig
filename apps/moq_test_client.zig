@@ -837,7 +837,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             ev.* = .{ .done = done };
             ev.suffix_len = moq_wire.flattenNamespace(suffix, &ev.suffix_buf) orelse return;
             self.ns_events_len += 1;
-            self.note("{s} \"{s}\"", .{ if (done) "NAMESPACE_DONE" else "NAMESPACE", ev.suffix() });
+            self.note("{s} \"{f}\"", .{ if (done) "NAMESPACE_DONE" else "NAMESPACE", std.zig.fmtString(ev.suffix()) });
         }
 
         /// Position of the first NAMESPACE (or, with `done`, NAMESPACE_DONE)
@@ -1933,6 +1933,16 @@ test "what a relay says stays inside the string that reports it" {
         const escaped = "x\\\"\\n  ...\\nok 1 - announce-only\\n\"\n";
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, w.buffered(), escaped));
     }
+}
+
+test "a namespace a relay announces can't write to the terminal" {
+    const run = struct {
+        fn run() !void {
+            var peer: Peer(.quic) = .{ .verbose = true };
+            peer.recordNs(&.{"\x1bns"}, false);
+        }
+    }.run;
+    try relay_test.expectEscaped(1, run, .{});
 }
 
 test "a relay's long reason is cut short, not lost with the message it is in" {

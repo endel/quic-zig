@@ -12,6 +12,7 @@
 // data path, and the limits are the admission control.
 
 const std = @import("std");
+const fmtString = std.zig.fmtString;
 const quic = @import("quic");
 const io_compat = quic.io_compat;
 const sys = quic.sys;
@@ -360,7 +361,7 @@ const Relay = struct {
         }
         // Remembered, so later announcements reach this stream too.
         const w = claim(&self.watches, "ci", ci) orelse {
-            print("client {d}: no room to watch \"{s}\"\n", .{ ci, req.prefix });
+            print("client {d}: no room to watch \"{f}\"\n", .{ ci, fmtString(req.prefix) });
             return c.sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
         };
         w.* = .{ .active = true, .ci = ci, .stream = stream_id };
@@ -378,7 +379,7 @@ const Relay = struct {
             const suffix = lite.wire.stripPathPrefix(b.name(), req.prefix) orelse continue;
             c.sess.sendAnnounceBroadcast(stream_id, .{ .status = .active, .suffix = suffix }) catch return self.endWatch(w);
         }
-        print("client {d}: watching \"{s}\" ({d} active)\n", .{ ci, req.prefix, active });
+        print("client {d}: watching \"{f}\" ({d} active)\n", .{ ci, fmtString(req.prefix), active });
     }
 
     /// §5.1.1: its stream's end tells the watcher that nothing it was told
@@ -395,7 +396,7 @@ const Relay = struct {
         } else null;
         if (b.status == .ended) {
             self.endBroadcast(own orelse return);
-            print("client {d}: unannounced \"{s}\"\n", .{ ci, b.suffix });
+            print("client {d}: unannounced \"{f}\"\n", .{ ci, fmtString(b.suffix) });
             return;
         }
 
@@ -407,12 +408,12 @@ const Relay = struct {
         if (b.suffix.len > MAX_PATH) return;
         const is_new = self.newest(b.suffix) == null;
         const e = claim(&self.broadcasts, "origin", ci) orelse {
-            print("client {d}: no room for \"{s}\"; dropped\n", .{ ci, b.suffix });
+            print("client {d}: no room for \"{f}\"; dropped\n", .{ ci, fmtString(b.suffix) });
             return;
         };
         e.* = .{ .active = true, .origin = ci, .seq = self.announce_seq, .path_len = b.suffix.len };
         @memcpy(e.path[0..b.suffix.len], b.suffix);
-        print("client {d}: announced \"{s}\"\n", .{ ci, b.suffix });
+        print("client {d}: announced \"{f}\"\n", .{ ci, fmtString(b.suffix) });
         if (is_new) self.notifyWatchers(b.suffix, .active);
     }
 
@@ -457,7 +458,7 @@ const Relay = struct {
         const origin = self.originOf(sub.broadcast) orelse {
             // §5.1.2: refusing is a stream reset, not a message.
             self.clients[ci].sess.resetStream(stream_id, lite_session.ResetCode.NOT_FOUND);
-            print("client {d}: no origin for \"{s}\"\n", .{ ci, sub.broadcast });
+            print("client {d}: no origin for \"{f}\"\n", .{ ci, fmtString(sub.broadcast) });
             return;
         };
         if (origin == ci) {
@@ -494,8 +495,8 @@ const Relay = struct {
             .up_stream = up.stream_id,
             .up_id = up.id,
         };
-        print("client {d}: subscribed to \"{s}\"/{s} via client {d}\n", .{
-            ci, sub.broadcast, sub.track, origin,
+        print("client {d}: subscribed to \"{f}\"/{f} via client {d}\n", .{
+            ci, fmtString(sub.broadcast), fmtString(sub.track), origin,
         });
     }
 
@@ -1047,6 +1048,28 @@ test "a watch there is no room for is refused, not left to wait" {
     for (&t.r.watches) |*w| w.* = .{ .active = true, .ci = 9 };
     try t.watch(1, 4);
     try std.testing.expect(t.refused(1, 4));
+}
+
+test "what the relay prints of a client's names can't write to the terminal" {
+    // An escape sequence in one reached it as it was, and a newline started a
+    // line of the client's own.
+    const run = struct {
+        fn run(t: *TestRelay(2)) !void {
+            try t.announce(0, .active, "\x1broom");
+            try t.ask(1, 4, .announce, lite_msg.writeAnnounceRequest, lite_msg.AnnounceRequest{ .prefix = "\x1b" });
+            try t.subscribe(1, 8, "\x1broom", "\x1bvideo");
+            try t.subscribe(1, 12, "\x1bnone", "video");
+            try t.announce(0, .ended, "\x1broom");
+            for (&t.r.broadcasts) |*b| b.* = .{ .active = true, .origin = 1 };
+            try t.announce(0, .active, "\x1broom");
+            for (&t.r.watches) |*w| w.* = .{ .active = true, .ci = 9 };
+            try t.ask(1, 16, .announce, lite_msg.writeAnnounceRequest, lite_msg.AnnounceRequest{ .prefix = "\x1b" });
+        }
+    }.run;
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    try relay_test.expectEscaped(8, run, .{&t});
 }
 
 test "one client can't fill a table the others need room in" {

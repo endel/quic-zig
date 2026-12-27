@@ -9,6 +9,7 @@
 //  - Relay forwards publisher uni streams to matching subscribers with alias remap
 
 const std = @import("std");
+const fmtString = std.zig.fmtString;
 const quic = @import("quic");
 const io_compat = @import("quic").io_compat;
 const sys = quic.sys;
@@ -1551,7 +1552,7 @@ const RelayHandler = struct {
             if (!n.active or n.via_publish or n.client_idx != ci or n.stream_id != stream_id) continue;
             n.active = false;
             ended = true;
-            std.debug.print("[relay] namespace \"{s}\" withdrawn by client {d}\n", .{ n.key(), ci });
+            std.debug.print("[relay] namespace \"{f}\" withdrawn by client {d}\n", .{ fmtString(n.key()), ci });
             if (!self.namespaceHeld(n.key())) self.announceNamespace(n.key(), true);
         }
         for (&self.ns_subs) |*n| {
@@ -2331,8 +2332,8 @@ const RelayHandler = struct {
         slot.active = true;
 
         self.sendRequestOk(ci, stream_id);
-        std.debug.print("[relay] {s} client={d} prefix=\"{s}\"\n", .{
-            if (msg_type == moq_codes.MSG_SUBSCRIBE_TRACKS) "SUBSCRIBE_TRACKS" else "SUBSCRIBE_NAMESPACE", ci, slot.prefix(),
+        std.debug.print("[relay] {s} client={d} prefix=\"{f}\"\n", .{
+            if (msg_type == moq_codes.MSG_SUBSCRIBE_TRACKS) "SUBSCRIBE_TRACKS" else "SUBSCRIBE_NAMESPACE", ci, fmtString(slot.prefix()),
         });
 
         if (slot.namespaces) {
@@ -2401,8 +2402,8 @@ const RelayHandler = struct {
             .answered = false,
             .forward = w.forward,
         });
-        std.debug.print("[relay] PUBLISH → client {d} ns=\"{s}\" track=\"{s}\" alias={d}\n", .{
-            ci, t.namespace_buf[0..t.namespace_len], t.name_buf[0..t.name_len], alias,
+        std.debug.print("[relay] PUBLISH → client {d} ns=\"{f}\" track=\"{f}\" alias={d}\n", .{
+            ci, fmtString(t.namespace_buf[0..t.namespace_len]), fmtString(t.name_buf[0..t.name_len]), alias,
         });
     }
 
@@ -2511,7 +2512,7 @@ const RelayHandler = struct {
             self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
             return;
         };
-        std.debug.print("[relay] PUBLISH_NAMESPACE client={d} ns=\"{s}\"\n", .{ ci, key[0..key_len] });
+        std.debug.print("[relay] PUBLISH_NAMESPACE client={d} ns=\"{f}\"\n", .{ ci, fmtString(key[0..key_len]) });
 
         const outcome = self.registerNamespace(ci, stream_id, key[0..key_len], false);
         if (outcome == .full) {
@@ -2604,7 +2605,7 @@ const RelayHandler = struct {
             self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
             return;
         };
-        std.debug.print("[relay] SUBSCRIBE client={d} ns=\"{s}\" track=\"{s}\"\n", .{ ci, ns_key[0..ns_len], sub.track_name });
+        std.debug.print("[relay] SUBSCRIBE client={d} ns=\"{f}\" track=\"{f}\"\n", .{ ci, fmtString(ns_key[0..ns_len]), fmtString(sub.track_name) });
         if (moq_version.Rules.of(self.clients[ci].draft).one_subscription_per_track and self.subscribesTo(ci, ns_key[0..ns_len], sub.track_name)) {
             self.failRequest(ci, stream_id, moq_codes.ERR_DUPLICATE_SUBSCRIPTION, "already subscribed to this track");
             return;
@@ -2785,7 +2786,7 @@ const RelayHandler = struct {
         for (&self.namespaces) |*n| {
             if (!n.active or n.client_idx != ci or n.stream_id != stream_id) continue;
             n.active = false;
-            std.debug.print("[relay] namespace \"{s}\" withdrawn by client {d}\n", .{ n.key(), ci });
+            std.debug.print("[relay] namespace \"{f}\" withdrawn by client {d}\n", .{ fmtString(n.key()), ci });
             if (!self.namespaceHeld(n.key())) self.announceNamespace(n.key(), true);
         }
         if (self.findSub(ci, stream_id)) |f| {
@@ -2875,8 +2876,8 @@ const RelayHandler = struct {
         t.upstream_idx = owner;
         t.upstream_pending = true;
         t.pub_stream_id = sid;
-        std.debug.print("[relay] SUBSCRIBE → publisher client {d} ns=\"{s}\" track=\"{s}\"\n", .{
-            owner, t.namespace_buf[0..t.namespace_len], t.name_buf[0..t.name_len],
+        std.debug.print("[relay] SUBSCRIBE → publisher client {d} ns=\"{f}\" track=\"{f}\"\n", .{
+            owner, fmtString(t.namespace_buf[0..t.namespace_len]), fmtString(t.name_buf[0..t.name_len]),
         });
         return true;
     }
@@ -3349,8 +3350,8 @@ const RelayHandler = struct {
             self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
             return;
         };
-        std.debug.print("[relay] PUBLISH client={d} ns=\"{s}\" track=\"{s}\" alias={d}\n", .{
-            ci, ns_key[0..ns_len], pub_msg.track_name, pub_msg.track_alias,
+        std.debug.print("[relay] PUBLISH client={d} ns=\"{f}\" track=\"{f}\" alias={d}\n", .{
+            ci, fmtString(ns_key[0..ns_len]), fmtString(pub_msg.track_name), pub_msg.track_alias,
         });
 
         const ti = self.findOrAddTrack(ci, ns_key[0..ns_len], pub_msg.track_name) orelse
@@ -7052,6 +7053,30 @@ test "a live group whose last object has the largest ID there is can be joined" 
     const got = try relayedObjects(&tr, 3, &ids, &payloads);
     try std.testing.expectEqualSlices(u64, &.{last}, ids[0..got.n]);
     try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.fin_queued);
+}
+
+test "what the relay prints of a client's names can't write to the terminal" {
+    // An escape sequence in one reached it as it was, and a newline started a
+    // line of the client's own.
+    const run = struct {
+        fn run(tr: *TestRelay) !void {
+            const ns: []const []const u8 = &.{"\x1bns"};
+            try sendRequest(tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = ns });
+            try sendRequest(tr, 1, 12, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .track_namespace_prefix = ns });
+            try sendRequest(tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+            try sendRequest(tr, 1, 16, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = ns, .track_name = "\x1bt" }); // passed on
+            try sendRequest(tr, 0, 12, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = ns, .track_name = "\x1bu", .track_alias = 6 }); // offered
+            var publisher = tr.session(0);
+            tr.r.onStreamData(&publisher, 8, "", true);
+            try sendRequest(tr, 0, 16, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+            tr.r.onStreamReset(&publisher, 0, 16, 0);
+        }
+    }.run;
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    try relay_test.expectEscaped(14, run, .{&tr});
 }
 
 test "a native-QUIC client's STOP_SENDING reaches the peer's uni streams" {

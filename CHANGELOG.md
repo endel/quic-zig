@@ -192,6 +192,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq-lite-relay` resets a stream it can't read, such as one of an unknown
   type; it stayed open. `moq.session.Session.onStreamData` fails on a message
   of a type MoQT has retired, where it waited for the rest of it.
+- The MoQ relays and clients print a peer's names and payloads escaped, as in
+  a Zig string: a control character can't act on the terminal or start a line
+  of its own in the log, and a letter outside ASCII reads as `\x..`.
 - `moq.lite.session.Session` follows 64 streams, not 32, and `freeStreams`
   says how many more it can.
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its

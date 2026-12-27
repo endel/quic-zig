@@ -1,6 +1,7 @@
 //! Test fixtures shared by the apps' tests.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const quic = @import("quic");
 const Connection = quic.connection.Connection;
 
@@ -36,6 +37,28 @@ pub fn conn() !*Connection {
 pub fn free(c: *Connection) void {
     c.deinit();
     std.testing.allocator.destroy(c);
+}
+
+/// Runs `f`, which is given `n` names with an escape character in them to
+/// print, and fails unless each came out as `\x1b`.
+pub fn expectEscaped(n: usize, comptime f: anytype, args: anytype) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // no dup2
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(io, "printed", .{});
+        defer file.close(io);
+        const stderr = std.c.dup(2);
+        defer _ = std.c.close(stderr);
+        if (std.c.dup2(file.handle, 2) < 0) return error.Unexpected;
+        defer _ = std.c.dup2(stderr, 2);
+        try @call(.auto, f, args);
+    }
+    const text = try tmp.dir.readFileAlloc(io, "printed", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.countScalar(u8, text, 0x1b));
+    try std.testing.expectEqual(n, std.mem.count(u8, text, "\\x1b"));
 }
 
 /// A server's WebTransport client, with its session 0 open.

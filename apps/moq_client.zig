@@ -10,6 +10,7 @@
 // --addr takes a name too, and connects to the first address it has.
 
 const std = @import("std");
+const fmtString = std.zig.fmtString;
 const quic = @import("quic");
 const io_compat = @import("quic").io_compat;
 const sys = quic.sys;
@@ -22,6 +23,7 @@ const moq_obj = quic.moq.object;
 const moq_version = quic.moq.version;
 const moq_url = quic.moq.url;
 const resolve = @import("resolve.zig").resolve;
+const relay_test = @import("relay_test.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -106,8 +108,8 @@ const MoqClientHandler = struct {
         };
         const name = if (self.trackByAlias(obj.track_alias)) |ts| ts.name else "?";
         switch (obj.body) {
-            .payload => |pl| std.debug.print("[MoQ] Datagram track=\"{s}\" group={d} payload=\"{s}\"\n", .{
-                name, obj.group, pl,
+            .payload => |pl| std.debug.print("[MoQ] Datagram track=\"{s}\" group={d} payload=\"{f}\"\n", .{
+                name, obj.group, fmtString(pl),
             }),
             .status => |st| std.debug.print("[MoQ] Datagram track=\"{s}\" group={d} status={t}\n", .{
                 name, obj.group, st,
@@ -142,7 +144,7 @@ const MoqClientHandler = struct {
             self.setup_received = true;
             const opts = moq_msg.decodeSetupPayload(parsed.env.payload) catch return;
             std.debug.print("[MoQ] Received SETUP", .{});
-            if (opts.implementation) |impl| std.debug.print(" impl=\"{s}\"", .{impl});
+            if (opts.implementation) |impl| std.debug.print(" impl=\"{f}\"", .{fmtString(impl)});
             std.debug.print("\n", .{});
 
             if (self.setup_sent and self.setup_received) {
@@ -181,7 +183,7 @@ const MoqClientHandler = struct {
             },
             moq_codes.MSG_REQUEST_ERROR => {
                 const err = moq_msg.decodeRequestError(parsed.env.payload) catch return;
-                std.debug.print("[MoQ] REQUEST_ERROR code={d} reason=\"{s}\"\n", .{ err.error_code, err.reason });
+                std.debug.print("[MoQ] REQUEST_ERROR code={d} reason=\"{f}\"\n", .{ err.error_code, fmtString(err.reason) });
             },
             else => {
                 std.debug.print("[MoQ] Response type=0x{x} on stream {d}\n", .{ parsed.env.type, stream_id });
@@ -204,7 +206,7 @@ const MoqClientHandler = struct {
         var rest = data[fbs.seek..];
         var prev: ?u64 = null;
         while (moq_obj.readSubgroupObject(rest, prev, h.per_object_properties) catch null) |r| {
-            std.debug.print("[MoQ] Object track=\"{s}\" group={d} obj={d} payload=\"{s}\"\n", .{ track_name, h.group, r.object.id, r.object.payload });
+            std.debug.print("[MoQ] Object track=\"{s}\" group={d} obj={d} payload=\"{f}\"\n", .{ track_name, h.group, r.object.id, fmtString(r.object.payload) });
             if (self.trackByAlias(h.track_alias)) |ts| ts.objects_received += 1;
             prev = r.object.id;
             rest = rest[r.consumed..];
@@ -467,4 +469,46 @@ test "an object longer than what came of it is left alone" {
         h.handleDataStream(3, buf[0..fbs.seek]);
         try std.testing.expectEqual(@as(u64, 1), h.tracks[0].objects_received);
     }
+}
+
+test "what the client prints of the relay's can't write to the terminal" {
+    const run = struct {
+        fn run() !void {
+            var h: MoqClientHandler = .{ .ns_parts = &.{"ns"}, .track_name = "t", .draft = .draft_18 };
+            const s: *event_loop.ClientSession = undefined; // used for sending only
+            var buf: [128]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try moq_msg.writeSetup(&fbs, .{ .implementation = "\x1brelay" });
+            h.onStreamData(s, 3, buf[0..fbs.seek], false);
+
+            fbs.seek = 0;
+            try moq_msg.writeRequestError(&fbs, .{ .error_code = 1, .reason = "\x1bno" });
+            h.setRole(0, .request);
+            h.onStreamData(s, 0, buf[0..fbs.seek], true);
+
+            fbs.seek = 0;
+            try moq_obj.writeSubgroupHeader(&fbs, .{
+                .track_alias = 1,
+                .group = 1,
+                .subgroup = 0,
+                .publisher_priority = 128,
+                .end_of_group = false,
+                .per_object_properties = false,
+            }, .draft_18);
+            try moq_obj.writeSubgroupObject(&fbs, .{ .id = 0, .payload = "\x1bobject" }, null, false);
+            h.handleDataStream(7, buf[0..fbs.seek]);
+
+            fbs.seek = 0;
+            try moq_obj.writeDatagramObject(&fbs, .{
+                .track_alias = 1,
+                .group = 1,
+                .object = 0,
+                .publisher_priority = null,
+                .end_of_group = false,
+                .body = .{ .payload = "\x1bdatagram" },
+            });
+            h.onDatagram(s, 0, buf[0..fbs.seek]);
+        }
+    }.run;
+    try relay_test.expectEscaped(4, run, .{});
 }
