@@ -21,7 +21,7 @@ pub const Mailbox = struct {
     /// What came, newest first.
     posted: std.atomic.Value(?*Post) = .init(null),
     hook: ?Hook = null,
-    /// Threads inside `post` with a hook: it may run after the post has.
+    /// Threads inside `post`: its last part may run after the post has.
     posting: std.atomic.Value(u32) = .init(0),
 
     pub const Hook = struct {
@@ -70,15 +70,12 @@ pub const Mailbox = struct {
 
     /// Any thread: `p.run` runs on the loop's thread, soon.
     pub fn post(self: *Mailbox, p: *Post) void {
-        const h = self.hook orelse {
-            // Behind another, the wake that one made finds both.
-            if (self.push(p)) self.wake.notify() catch {};
-            return;
-        };
         _ = self.posting.fetchAdd(1, .acquire);
         defer _ = self.posting.fetchSub(1, .release);
-        _ = self.push(p);
-        h.wake(h.ctx);
+        const first = self.push(p);
+        if (self.hook) |h| return h.wake(h.ctx);
+        // Behind another, the wake that one made finds both.
+        if (first) self.wake.notify() catch {};
     }
 
     /// `post`, for a caller that would as soon run `p` itself: where the
@@ -92,12 +89,14 @@ pub const Mailbox = struct {
         (h.serve orelse h.wake)(h.ctx);
     }
 
-    /// True when it is the only one there.
+    /// True when it is the only one there. The loop may have run it, and
+    /// freed it, by the time this returns.
     fn push(self: *Mailbox, p: *Post) bool {
         var head = self.posted.load(.monotonic);
         while (true) {
+            const first = head == null;
             p.next = head;
-            head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse return p.next == null;
+            head = self.posted.cmpxchgWeak(head, p, .release, .monotonic) orelse return first;
         }
     }
 
@@ -106,9 +105,9 @@ pub const Mailbox = struct {
         while (self.owed.load(.acquire) > 0) {
             if (!self.drain()) sys.sleepNs(std.time.ns_per_ms);
         }
-        if (self.hook == null) return self.wake.deinit();
-        // A poster still in its hook reaches what the caller frees next.
+        // A poster not done with its wake-up reaches what goes next.
         while (self.posting.load(.acquire) != 0) sys.sleepNs(20 * std.time.ns_per_us);
+        if (self.hook == null) self.wake.deinit();
     }
 
     /// Runs what came, oldest first; false when nothing had. The loop's
@@ -191,4 +190,61 @@ test "a post forgotten ends the watch, so the loop can stop" {
     mb.forget();
     try loop.run(.until_done);
     try std.testing.expect(!mb.watching);
+}
+
+test "a post is the loop's to free as soon as it is there" {
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var mb = try Mailbox.init();
+    defer mb.deinit();
+    mb.loop = &loop;
+    const Job = struct {
+        post: Mailbox.Post = .{ .run = ran },
+        done: *u32,
+        fn ran(p: *Mailbox.Post) void {
+            const job: *@This() = @fieldParentPtr("post", p);
+            job.done.* += 1;
+            std.testing.allocator.destroy(job);
+        }
+        fn send(m: *Mailbox, done: *u32) void {
+            for (0..per_thread) |_| {
+                const job = std.testing.allocator.create(@This()) catch @panic("OOM");
+                job.* = .{ .done = done };
+                m.post(&job.post);
+            }
+        }
+        const per_thread = 500;
+    };
+    var done: u32 = 0;
+    for (0..2 * Job.per_thread) |_| mb.expect();
+    var senders: [2]std.Thread = undefined;
+    for (&senders) |*s| s.* = try std.Thread.spawn(.{}, Job.send, .{ &mb, &done });
+    while (done < 2 * Job.per_thread) try loop.run(.no_wait);
+    for (senders) |s| s.join();
+}
+
+test "deinit waits for a poster that has yet to wake the loop" {
+    var mb = try Mailbox.init();
+    var post: Mailbox.Post = .{ .run = struct {
+        fn ran(_: *Mailbox.Post) void {}
+    }.ran };
+    mb.expect();
+    // `post`, stopped short of its wake-up.
+    _ = mb.posting.fetchAdd(1, .acquire);
+    _ = mb.push(&post);
+
+    var gone: std.atomic.Value(bool) = .init(false);
+    const owner = try std.Thread.spawn(.{}, struct {
+        fn end(m: *Mailbox, g: *std.atomic.Value(bool)) void {
+            m.deinit();
+            g.store(true, .release);
+        }
+    }.end, .{ &mb, &gone });
+    while (mb.owed.load(.acquire) > 0) sys.sleepNs(std.time.ns_per_ms); // it has run
+    sys.sleepNs(20 * std.time.ns_per_ms);
+    const early = gone.load(.acquire);
+    if (!early) try mb.wake.notify();
+    _ = mb.posting.fetchSub(1, .release);
+    owner.join();
+    try std.testing.expect(!early);
 }
