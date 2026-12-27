@@ -3370,9 +3370,13 @@ pub const Tls13Handshake = struct {
 
 /// The extension block a handshake message ends in, its length first. RFC
 /// 8446 §6: one that runs past the message, stops short of its end, or ends
-/// inside an extension can't be parsed, which ends the handshake.
+/// inside an extension can't be parsed, which ends the handshake. So does an
+/// extension that comes twice (§4.2): the ends could each go by another one.
 const Extensions = struct {
     rest: []const u8,
+    /// The types so far, by bit. All that we read are below 64; two unknown
+    /// ones alike mean nothing to anyone.
+    seen: u64 = 0,
 
     const Extension = struct { kind: u16, data: []const u8 };
 
@@ -3380,11 +3384,16 @@ const Extensions = struct {
         return .{ .rest = try lengthPrefixed(block) };
     }
 
-    fn next(self: *Extensions) error{DecodeError}!?Extension {
+    fn next(self: *Extensions) error{ DecodeError, IllegalParameter }!?Extension {
         if (self.rest.len == 0) return null;
         if (self.rest.len < 4 or readLen(self.rest[2..]) > self.rest.len - 4) return error.DecodeError;
         const e: Extension = .{ .kind = readU16(self.rest), .data = self.rest[4..][0..readLen(self.rest[2..])] };
         self.rest = self.rest[4 + e.data.len ..];
+        if (e.kind < 64) {
+            const bit = @as(u64, 1) << @intCast(e.kind);
+            if (self.seen & bit != 0) return error.IllegalParameter;
+            self.seen |= bit;
+        }
         return e;
     }
 };
@@ -4840,6 +4849,53 @@ test "client: a ServerHello, HelloRetryRequest or EncryptedExtensions whose leng
         writeU16(out[key_len..], wrong);
         const t: T = .{ .msg = sh, .block = 0 };
         try std.testing.expectError(error.DecodeError, t.answer(out[0..sh.len]));
+    }
+}
+
+test "an extension that comes twice in a hello or EncryptedExtensions is an IllegalParameter" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var ch_buf: [2048]u8 = undefined;
+    var sh_buf: [256]u8 = undefined;
+    var hrr_buf: [256]u8 = undefined;
+    var ee_buf: [256]u8 = undefined;
+    const ch = try testClientHello(&ch_buf, test_client_config);
+    const sh = testServerHello(&sh_buf, &.{}, null);
+    const hrr = try buildServerHello(&hrr_buf, &tls.hello_retry_request_sequence, .x25519, &.{}, "", false, .aes_128_gcm_sha256);
+    const ee = try buildEncryptedExtensionsFromEncoded(&ee_buf, &.{"h3"}, &.{ 0x04, 0x01, 0x00 }, false);
+    for ([_]struct { []const u8, usize }{
+        .{ ch, helloExtensionBlock(ch, false) },
+        .{ sh, helloExtensionBlock(sh, true) },
+        .{ hrr, helloExtensionBlock(hrr, true) },
+        .{ ee, 4 },
+    }, 0..) |m, i| {
+        const msg, const block = m;
+        // Each of its extensions again, after the last.
+        var at = block + 2;
+        while (at < msg.len) {
+            const again = msg[at..][0 .. 4 + readLen(msg[at + 2 ..])];
+            at += again.len;
+            errdefer std.debug.print("message {d}, extension {d}\n", .{ i, readU16(again) });
+            var out: [2048]u8 = undefined;
+            @memcpy(out[0..msg.len], msg);
+            @memcpy(out[msg.len..][0..again.len], again);
+            const len = msg.len + again.len;
+            writeU16(out[block..], @intCast(len - block - 2));
+            std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
+
+            if (i == 0) {
+                var server: Tls13Handshake = undefined;
+                try std.testing.expectError(error.IllegalParameter, testServerAnswer(&server, &certs, out[0..len]));
+                continue;
+            }
+            var config = test_client_config;
+            if (i == 2) config.key_share_groups = &.{};
+            var client = Tls13Handshake.initClient(config, .{});
+            _ = try client.step();
+            if (i == 3) client.state = .client_wait_encrypted_extensions;
+            client.provideData(out[0..len]);
+            try std.testing.expectError(error.IllegalParameter, client.step());
+        }
     }
 }
 
