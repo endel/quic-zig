@@ -182,7 +182,13 @@ pub const CApiHandler = struct {
     /// Queues `ev`, owning its data whether or not it fits.
     fn push(self: *CApiHandler, ev: QueuedEvent) void {
         var owned = ev;
-        self.event_queue.pushBack(self.allocator, ev) catch return owned.deinit(self.allocator);
+        self.event_queue.ensureUnusedCapacity(self.allocator, 1) catch return owned.deinit(self.allocator);
+        self.append(ev);
+    }
+
+    /// Queues `ev`, which there is a slot for.
+    fn append(self: *CApiHandler, ev: QueuedEvent) void {
+        self.event_queue.pushBackAssumeCapacity(ev);
         self.backlogs.getPtr(ev.client_id).?.bytes += ev.cost();
         self.queued += ev.cost();
     }
@@ -301,10 +307,17 @@ pub const CApiHandler = struct {
     // -----------------------------------------------------------------------
 
     pub fn onConnectRequest(self: *CApiHandler, session: *event_loop.Session, session_id: u64, path: []const u8) void {
-        if (self.queued >= max_backlog) return session.rejectSession(session_id, 503) catch {};
-        const client_id = self.getOrAssignClientId(session.entry) catch return session.rejectSession(session_id, 503) catch {};
-        const path_copy = self.allocator.dupe(u8, path) catch return;
-        self.push(.{
+        self.announce(session, session_id, path) catch session.rejectSession(session_id, 503) catch {};
+    }
+
+    /// Fails with nothing kept: the host never hears of the session.
+    fn announce(self: *CApiHandler, session: *event_loop.Session, session_id: u64, path: []const u8) error{ QueueFull, OutOfMemory }!void {
+        if (self.queued >= max_backlog) return error.QueueFull;
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        try self.event_queue.ensureUnusedCapacity(self.allocator, 1);
+        const client_id = try self.getOrAssignClientId(session.entry);
+        self.append(.{
             .event_type = .connect_request,
             .client_id = client_id,
             .id1 = session_id,
@@ -930,8 +943,9 @@ test "c_api: a client with little queued has room while others fill the queue" {
     try testing.expect(!peers[0].wt.isStreamPaused(4));
 }
 
-test "c_api: a client there is no memory for is refused, not half known to the host" {
-    for (0..3) |allocations| {
+test "c_api: a session there is no memory to announce is refused" {
+    var allocations: usize = 0;
+    while (true) : (allocations += 1) {
         var ws: WtServer = undefined;
         testServer(&ws);
         const h = &ws.handler;
@@ -946,12 +960,14 @@ test "c_api: a client there is no memory for is refused, not half known to the h
         h.onConnectRequest(&s, 0, "/");
         h.allocator = testing.allocator;
 
-        try testing.expect(failing.has_induced_failure);
+        if (!failing.has_induced_failure) break;
         try testing.expect(c.refused(0));
+        // The host hears nothing of it, nor of a client it doesn't know yet.
         try testing.expectEqual(@as(usize, 0), h.event_queue.len);
         try testing.expectEqual(@as(?u64, null), h.entry_to_client.get(&c.entry));
         try testing.expectEqual(@as(u32, 0), qz_server_connection_count(&ws));
     }
+    try testing.expect(allocations > 3);
 }
 
 test "c_api: an event too big for the host's buffer doesn't stall the queue" {
