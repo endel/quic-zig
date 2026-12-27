@@ -37,3 +37,37 @@ pub fn free(c: *Connection) void {
     c.deinit();
     std.testing.allocator.destroy(c);
 }
+
+/// A server's WebTransport client, with its session 0 open.
+pub const WtClient = struct {
+    conn: *Connection,
+    h3: quic.h3.H3Connection,
+    wt: quic.webtransport.WebTransportConnection,
+    entry: quic.connection_manager.ConnEntry,
+
+    pub fn init(self: *WtClient) !void {
+        const alloc = std.testing.allocator;
+        self.conn = try conn();
+        self.h3 = quic.h3.H3Connection.init(alloc, self.conn, true);
+        self.wt = quic.webtransport.WebTransportConnection.init(alloc, &self.h3, self.conn, true);
+        self.open(0, 0, .active);
+        self.entry = .{ .conn = self.conn, .wt_conn = &self.wt, .h3_conn = &self.h3 };
+    }
+
+    pub fn deinit(self: *WtClient) void {
+        self.wt.deinit();
+        self.h3.deinit();
+        free(self.conn);
+    }
+
+    /// Fills session slot `i`.
+    pub fn open(self: *WtClient, i: usize, id: u64, state: quic.webtransport.SessionState) void {
+        self.wt.sessions[i].occupied = true;
+        self.wt.sessions[i].session_id = id;
+        self.wt.sessions[i].state = state;
+    }
+
+    pub fn session(self: *WtClient) quic.event_loop.Session {
+        return .{ .entry = &self.entry };
+    }
+};

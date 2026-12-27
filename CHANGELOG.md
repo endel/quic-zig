@@ -189,6 +189,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   only for one 1 MiB behind on a group, and lets a client hold at most half
   of its broadcasts, subscriptions and announce streams. An announce stream
   it has no room for is reset; it was answered and then heard nothing more.
+- `moq-lite-relay` resets a stream it can't read, such as one of an unknown
+  type; it stayed open. `moq.session.Session.onStreamData` fails on a message
+  of a type MoQT has retired, where it waited for the rest of it.
 - `moq.lite.session.Session` follows 64 streams, not 32, and `freeStreams`
   says how many more it can.
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its

@@ -274,7 +274,11 @@ pub fn Session(comptime Transport: type) type {
 
             var n: usize = 0;
             while (n < most) {
-                const parsed = msg.parseEnvelope(s.buf[s.parsed..s.len]) catch break;
+                const parsed = msg.parseEnvelope(s.buf[s.parsed..s.len]) catch |e| {
+                    if (e == Error.BufferTooShort) break;
+                    // No draft defines it: not something to wait for more of.
+                    return if (n > 0) n else e;
+                };
                 s.parsed += parsed.consumed;
                 const ev = self.classify(stream_id, s, parsed.env, &self.ns_bufs[n]) catch continue;
                 if (ev) |e| {
@@ -629,6 +633,26 @@ test "coalesced namespaces each keep their own, even past a cancel" {
     try testing.expectEqualStrings("alice", first[0]);
     try testing.expectEqualStrings("cam", first[1]);
     try testing.expectEqualStrings("bob", events[1].namespace.namespace.track_namespace_suffix[0]);
+}
+
+test "a message no draft defines is an error, once what came before it is out" {
+    // It was taken for one that hadn't all arrived.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "\x20\x00\x00", Error.ReservedLegacyMessage }, // CLIENT_SETUP, up to draft-16
+        .{ "\xfc", error.InvalidVarInt }, // no varint starts like this
+    }) |case| {
+        var t = FakeTransport{};
+        var s = TestSession.init(&t);
+        var buf: [32]u8 = undefined;
+        var fbs = io.fixedBufferStream(&buf);
+        try msg.writeRequestOk(&fbs, .{});
+        try fbs.writeAll(case[0]);
+
+        var events: [4]Event = undefined;
+        try testing.expectEqual(@as(usize, 1), try s.onStreamData(0, buf[0..fbs.seek], true, &events));
+        try testing.expect(events[0] == .request_ok);
+        try testing.expectError(case[1], s.onStreamData(0, "", false, &events));
+    }
 }
 
 test "a stream that never yields a message is not buffered forever" {

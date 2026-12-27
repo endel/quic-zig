@@ -28,6 +28,7 @@ const lite_version = lite.version;
 const moq_url = quic.moq.url;
 const resolve = @import("resolve.zig").resolve;
 const Numeric = @import("resolve.zig").Numeric;
+const relay_test = @import("relay_test.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -135,11 +136,9 @@ fn Peer(comptime proto: event_loop.Protocol) type {
         }
         pub fn reset(self: *Self, stream_id: u64, code: u64) void {
             const cs = self.cur orelse return;
-            if (is_wt) {
-                cs.resetStream(stream_id, @truncate(code));
-            } else if (cs.conn.streams.getStream(stream_id)) |s| {
-                s.send.reset(code);
-            }
+            if (is_wt) return cs.resetStream(stream_id, @truncate(code));
+            cs.resetQuicStream(stream_id, code);
+            cs.stopSendingQuicStream(stream_id, code);
         }
 
         // --- lifecycle -----------------------------------------------
@@ -233,7 +232,11 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             self.cur = cs;
             defer self.cur = null;
 
-            self.feed(stream_id, data, fin) catch |e| print("stream {d}: {t}\n", .{ stream_id, e });
+            self.feed(stream_id, data, fin) catch |e| {
+                print("stream {d}: {t}\n", .{ stream_id, e });
+                self.sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
+                self.handle(.{ .stream_finished = .{ .stream_id = stream_id } });
+            };
         }
 
         fn feed(self: *Self, stream_id: u64, data: []const u8, fin: bool) !void {
@@ -532,7 +535,11 @@ fn Server(comptime proto: event_loop.Protocol) type {
             // connection first announces itself.
             if (!is_wt) self.greet(i);
 
-            self.feed(i, stream_id, data, fin) catch |e| print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
+            self.feed(i, stream_id, data, fin) catch |e| {
+                print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
+                self.clients[i].sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
+                self.handle(i, .{ .stream_finished = .{ .stream_id = stream_id } });
+            };
         }
 
         fn feed(self: *Self, i: usize, stream_id: u64, data: []const u8, fin: bool) !void {
@@ -798,6 +805,44 @@ fn serveMain(
 
     try server.run();
     return 0;
+}
+
+test "a stream the origin can't read is reset, and what it served with it" {
+    var peer: relay_test.WtClient = undefined;
+    try peer.init();
+    defer peer.deinit();
+    const h = try std.testing.allocator.create(Server(.webtransport));
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    var s = peer.session();
+    h.onSessionReady(&s, 0);
+
+    const st = try peer.conn.streams.getOrCreateStream(4);
+    h.onBidiStream(&s, 0, 4);
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try lite_msg.writeStreamType(&fbs, @backingInt(lite_msg.ControlType.subscribe));
+    try lite_msg.writeSubscribe(&fbs, .{ .broadcast = "clock", .track = "clock" });
+    h.onStreamData(&s, 4, buf[0..fbs.seek], false);
+    try std.testing.expectEqual(@as(?u64, 4), h.clients[0].sub_stream);
+
+    h.onStreamData(&s, 4, "\x01\x00", false); // a SUBSCRIBE_UPDATE with nothing in it
+    try std.testing.expect(st.send.reset_err != null);
+    try std.testing.expectEqual(@as(?u64, null), h.clients[0].sub_stream);
+}
+
+test "a group the client can't read is refused over native QUIC too" {
+    // Its `reset` knew bidi streams only.
+    const c = try relay_test.conn();
+    defer relay_test.free(c);
+    const rs = try c.streams.getOrCreateRecvStream(2);
+    const peer = try std.testing.allocator.create(Peer(.quic));
+    defer std.testing.allocator.destroy(peer);
+    peer.* = .{};
+    peer.prepare(null);
+    var cs: event_loop.ClientSession = .{ .conn = c };
+    peer.onStreamData(&cs, 2, "\x3f", false);
+    try std.testing.expect(rs.stop_sending_err != null);
 }
 
 test "a group its subscriber stopped doesn't keep the next one from starting" {

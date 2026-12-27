@@ -283,7 +283,11 @@ const Relay = struct {
         const i = self.find(session.entry) orelse return;
         // Refused, or let go of since: the session would read it as new.
         if (self.clients[i].sess.roleOf(stream_id) == null) return;
-        self.feed(i, stream_id, data, fin) catch |e| print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
+        self.feed(i, stream_id, data, fin) catch |e| {
+            print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
+            self.clients[i].sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
+            self.streamGone(i, stream_id, lite_session.ResetCode.INTERNAL);
+        };
     }
 
     fn feed(self: *Self, i: usize, stream_id: u64, data: []const u8, fin: bool) !void {
@@ -1253,6 +1257,28 @@ test "a stream past the table is refused, not ignored" {
     try t.send(0, 2, "", true);
     try t.send(0, sid, "\x00", false);
     try std.testing.expectEqual(@as(usize, 1), t.r.clients[0].sess.freeStreams());
+}
+
+test "a stream the relay can't read is reset, with what hung on it" {
+    // §7.2 has that for an unknown type. The stream was left open, its place
+    // taken, and every read on it was a line in the log.
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    const free = t.r.clients[1].sess.freeStreams();
+    try t.send(1, 0, "\x3f", false);
+    try std.testing.expect(t.refused(1, 0));
+    try t.send(1, 2, "\x3f", false);
+    try std.testing.expect(t.conns[1].streams.getRecvStream(2).?.stop_sending_err != null);
+    try std.testing.expectEqual(free, t.r.clients[1].sess.freeStreams());
+
+    try t.announce(0, .active, "room");
+    try t.subscribe(1, 4, "room", "video");
+    const up = t.r.subs[0].up_stream;
+    try t.send(1, 4, "\x01\x00", false); // a SUBSCRIBE_UPDATE with nothing in it
+    try std.testing.expect(t.refused(1, 4));
+    try std.testing.expect(!t.r.subs[0].active);
+    try std.testing.expect(t.conns[0].streams.getStream(up).?.send.reset_err != null);
 }
 
 test "an origin that leaves in the middle of a group ends its subscriber's stream, after what it sent" {
