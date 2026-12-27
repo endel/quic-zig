@@ -45,6 +45,8 @@ pub const Pool = struct {
     queue_done: std.atomic.Value(bool) = .init(true),
     /// The latest a drain may run to, in nanoseconds.
     drain_until: std.atomic.Value(i64) = .init(0),
+    /// Of the calls to `drain`, one joins the threads.
+    threads: std.atomic.Value(enum(u8) { none, running, joining }) = .init(.none),
 
     pub const Balance = enum {
         /// `kernel` on Linux, `deal` elsewhere.
@@ -225,6 +227,7 @@ pub const Pool = struct {
             // Before its thread starts: the loop is this thread's till then.
             w.wake.wait(&w.loop, &w.wake_c, Worker, w, Worker.onWake);
         }
+        self.threads.store(.running, .release);
         errdefer self.drain(0);
         for (self.workers) |*w| w.thread = try std.Thread.spawn(.{}, Worker.run, .{w});
         if (self.shared) |s| {
@@ -236,28 +239,31 @@ pub const Pool = struct {
         }
     }
 
-    /// Any thread: every server stops taking connections, and stops once
-    /// those it has are done (`Server.drain`), or `grace_ms` has passed.
-    /// Returns when all have stopped. Then `destroy`.
+    /// Any thread, several at once too: every server stops taking
+    /// connections, and stops once those it has are done (`Server.drain`),
+    /// or `grace_ms` of the latest call has passed. Returns when all have
+    /// stopped. Then `destroy`.
     pub fn drain(self: *Pool, grace_ms: u32) void {
-        const until = sys.nanoTimestamp() + @as(i64, grace_ms) * std.time.ns_per_ms;
-        self.drain_until.store(until, .release);
+        self.drain_until.store(sys.nanoTimestamp() + @as(i64, grace_ms) * std.time.ns_per_ms, .release);
         for (self.workers) |*w| if (w.thread != null) w.wake.notify() catch {};
+        if (self.threads.cmpxchgStrong(.running, .joining, .acq_rel, .acquire) != null) {
+            while (self.threads.load(.acquire) != .none) sys.sleepNs(std.time.ns_per_ms);
+            return;
+        }
         if (self.shared) |s| if (!self.queue_done.load(.acquire)) {
             s.drain();
-            while (sys.nanoTimestamp() < until and !s.isDrained()) sys.sleepNs(2 * std.time.ns_per_ms);
+            while (sys.nanoTimestamp() < self.drain_until.load(.acquire) and !s.isDrained()) sys.sleepNs(2 * std.time.ns_per_ms);
             s.stop();
             s.join();
             // The loops stop once what it passed them is done too.
             self.queue_done.store(true, .release);
         };
-        for (self.workers) |*w| if (w.thread) |t| {
-            t.join();
-            w.thread = null;
-        };
+        for (self.workers) |*w| if (w.thread) |t| t.join();
+        self.threads.store(.none, .release);
     }
 
-    /// Any thread: stops now, unless drained already, and frees everything.
+    /// Any thread, as the last use of the pool: stops now, unless drained
+    /// already, and frees everything.
     pub fn destroy(self: *Pool) void {
         self.drain(0);
         // Once every thread is done: the first deals to the rest until then.

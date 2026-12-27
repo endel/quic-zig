@@ -281,6 +281,8 @@ pub fn Pool(comptime Handler: type) type {
         draining: std.atomic.Value(bool) = .init(false),
         /// The latest a drain may run to, in nanoseconds.
         drain_until: std.atomic.Value(i64) = .init(0),
+        /// Of the calls to `drain`, one joins the threads.
+        threads: std.atomic.Value(enum(u8) { none, running, joining }) = .init(.none),
 
         pub const Balance = enum {
             /// `kernel` on Linux, `deal` elsewhere.
@@ -522,25 +524,29 @@ pub fn Pool(comptime Handler: type) type {
                 w.server.start();
                 w.inbox.wake.wait(w.server.eventLoop(), &w.wake_c, Worker, w, Worker.onWake);
             }
+            self.threads.store(.running, .release);
             errdefer self.drain(0);
             for (self.workers) |*w| w.thread = try std.Thread.spawn(.{}, Worker.run, .{w});
         }
 
-        /// Any thread: every server stops taking connections
-        /// (`Server.drain`), and all stop once the connections of every one
-        /// are done, or `grace_ms` has passed. Returns when all have
-        /// stopped. Then `destroy`.
+        /// Any thread, several at once too: every server stops taking
+        /// connections (`Server.drain`), and all stop once the connections
+        /// of every one are done, or `grace_ms` of the latest call has
+        /// passed. Returns when all have stopped. Then `destroy`.
         pub fn drain(self: *Self, grace_ms: u32) void {
             self.drain_until.store(sys.nanoTimestamp() + @as(i64, grace_ms) * std.time.ns_per_ms, .release);
             self.draining.store(true, .release);
             for (self.workers) |*w| if (w.thread != null) w.inbox.wake.notify() catch {};
-            for (self.workers) |*w| if (w.thread) |t| {
-                t.join();
-                w.thread = null;
-            };
+            if (self.threads.cmpxchgStrong(.running, .joining, .acq_rel, .acquire) != null) {
+                while (self.threads.load(.acquire) != .none) sys.sleepNs(std.time.ns_per_ms);
+                return;
+            }
+            for (self.workers) |*w| if (w.thread) |t| t.join();
+            self.threads.store(.none, .release);
         }
 
-        /// Any thread: stops now, unless drained already, and frees everything.
+        /// Any thread, as the last use of the pool: stops now, unless
+        /// drained already, and frees everything.
         pub fn destroy(self: *Self) void {
             self.drain(0);
             // Once every thread is done: each gives to the others until then.

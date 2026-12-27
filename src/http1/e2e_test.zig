@@ -2744,6 +2744,59 @@ test "pool: drain closes idle connections and the port, on every server" {
     try testing.expectError(error.ConnectionRefused, late.connect(port, false));
 }
 
+/// Drains `pool` from two threads at once while `c` has a request half sent,
+/// which holds the drain up until its grace is over.
+fn drainTwice(pool: anytype, c: *TestClient) !void {
+    try c.connect(pool.port(), false);
+    try c.send("GET / HTTP/1.1\r\n");
+    sys.sleepNs(50 * std.time.ns_per_ms);
+    const Drain = struct {
+        fn run(p: @TypeOf(pool), took: *i64) void {
+            const began = sys.nanoTimestamp();
+            p.drain(200);
+            took.* = sys.nanoTimestamp() - began;
+        }
+    };
+    var took: [2]i64 = undefined;
+    const other = try std.Thread.spawn(.{}, Drain.run, .{ pool, &took[0] });
+    Drain.run(pool, &took[1]);
+    other.join();
+    for (took) |t| try testing.expect(t >= 190 * std.time.ns_per_ms);
+}
+
+test "pool: drain from two threads at once returns to both when all have stopped" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    {
+        var h: PoolHarness = undefined;
+        try h.init(.deal);
+        defer h.pool.destroy();
+        var c: TestClient = .{};
+        defer c.deinit();
+        try drainTwice(h.pool, &c);
+    }
+    if (comptime http1.Shared.supported) {
+        var h: QueueHarness(QueueHandler) = undefined;
+        try h.init(plain_queue, .{ .quic_port = 0 }, 2, 0);
+        defer h.pool.destroy();
+        var c: TestClient = .{};
+        defer c.deinit();
+        try drainTwice(h.pool, &c);
+    }
+
+    const P = event_loop.Pool(PoolHandler);
+    const pool: *P = try .create(testing.allocator, .{
+        .port = 0,
+        .tls_config = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} },
+        .http1 = .{ .tls = false },
+    }, .{ .workers = 2 });
+    defer pool.destroy();
+    var handlers: [2]PoolHandler = .{ .{ .index = 0 }, .{ .index = 1 } };
+    try pool.start(&.{ &handlers[0], &handlers[1] });
+    var c: TestClient = .{};
+    defer c.deinit();
+    try drainTwice(pool, &c);
+}
+
 fn quicPoolDealsTcp(balance: event_loop.Pool(PoolHandler).Balance) ![4]u32 {
     var certs: test_certs.TestCerts = undefined;
     try certs.load();
