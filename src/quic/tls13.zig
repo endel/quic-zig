@@ -2120,13 +2120,12 @@ pub const Tls13Handshake = struct {
         }
 
         const session_id_len = body[pos];
-        pos += 1;
-        pos += session_id_len; // skip session_id echo
+        pos += 1 + @as(usize, session_id_len);
 
         if (pos + 3 > body.len) return error.DecodeError;
         const cipher_suite = body[pos..][0..2];
-        pos += 2;
-        pos += 1; // compression_method = 0
+        const compression = body[pos + 2];
+        pos += 3;
 
         var version: ?u16 = null;
         var found_key_share = false;
@@ -2161,6 +2160,8 @@ pub const Tls13Handshake = struct {
         };
 
         try requireTls13(version);
+        // RFC 8446 §4.1.3: our session ID back, and QUIC has none (RFC 9001 §8.4).
+        if (session_id_len != 0 or compression != 0) return error.IllegalParameter;
         // RFC 8446 4.1.3: one we offered, or illegal_parameter.
         self.negotiated_cipher_suite = selectCipherSuite(cipher_suite, self.config.cipher_suite_only) orelse
             return error.IllegalParameter;
@@ -2234,9 +2235,11 @@ pub const Tls13Handshake = struct {
         if (self.hrr_seen) return error.UnexpectedMessage;
         const body = msg[4..];
         var pos: usize = 2 + 32;
-        pos += 1 + @as(usize, body[pos]); // legacy_session_id_echo
+        const session_id_len = body[pos];
+        pos += 1 + @as(usize, session_id_len);
         if (pos + 3 > body.len) return error.DecodeError;
         const cipher_suite = body[pos..][0..2];
+        const compression = body[pos + 2];
         pos += 3;
 
         var version: ?u16 = null;
@@ -2257,6 +2260,7 @@ pub const Tls13Handshake = struct {
             else => {},
         };
         try requireTls13(version);
+        if (session_id_len != 0 or compression != 0) return error.IllegalParameter; // as in a ServerHello
         self.hrr_cipher_suite = selectCipherSuite(cipher_suite, self.config.cipher_suite_only) orelse
             return error.IllegalParameter;
         // One of ours that we sent no share for; a retry changing nothing is illegal.
@@ -2572,7 +2576,8 @@ pub const Tls13Handshake = struct {
         if (pos >= body.len) return error.DecodeError;
         const cm_len = body[pos];
         pos += 1;
-        if (cm_len > body.len - pos) return error.DecodeError;
+        if (cm_len == 0 or cm_len > body.len - pos) return error.DecodeError;
+        const compression_methods = body[pos..][0..cm_len];
         pos += cm_len;
 
         var offers_tls13 = false;
@@ -2653,6 +2658,7 @@ pub const Tls13Handshake = struct {
 
         // RFC 8446 §4.2.1; there is no older TLS over QUIC (RFC 9001 §4.2).
         if (!offers_tls13) return error.UnsupportedVersion;
+        if (!std.mem.eql(u8, compression_methods, &.{0})) return error.IllegalParameter; // RFC 8446 §4.1.2
         // RFC 9001 §8.1, also for a client that names none.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
@@ -4978,6 +4984,63 @@ test "client: a ServerHello or HelloRetryRequest that doesn't choose TLS 1.3 is 
         client.provideData(withExtension(&out, msg, .supported_versions, true, t.version));
         if (t.err) |err| try std.testing.expectError(err, client.step()) else _ = try client.step();
     };
+}
+
+test "server: a ClientHello with any compression but null is refused" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var buf: [2048]u8 = undefined;
+    const ch = try testClientHello(&buf, test_client_config);
+    const at = helloExtensionBlock(ch, false) - 2;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, ch[at..][0..2]);
+    const T = struct { methods: []const u8, err: ?anyerror = null };
+    for ([_]T{
+        .{ .methods = "\x01\x00" },
+        .{ .methods = "\x01\x01", .err = error.IllegalParameter }, // DEFLATE
+        .{ .methods = "\x02\x00\x01", .err = error.IllegalParameter },
+        .{ .methods = "\x02\x01\x00", .err = error.IllegalParameter },
+        .{ .methods = "\x00", .err = error.DecodeError },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var out: [2048]u8 = undefined;
+        const len = ch.len - 2 + t.methods.len;
+        @memcpy(out[0..at], ch[0..at]);
+        @memcpy(out[at..][0..t.methods.len], t.methods);
+        @memcpy(out[at + t.methods.len .. len], ch[at + 2 ..]);
+        std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
+        var server: Tls13Handshake = undefined;
+        const r = testServerAnswer(&server, &certs, out[0..len]);
+        if (t.err) |err| try std.testing.expectError(err, r) else _ = try r;
+    }
+}
+
+test "client: a session ID it never sent, or compression, in a ServerHello or HelloRetryRequest is refused" {
+    var sh_buf: [256]u8 = undefined;
+    var hrr_buf: [256]u8 = undefined;
+    for ([_][]const u8{
+        testServerHello(&sh_buf, &.{}, null),
+        try buildServerHello(&hrr_buf, &tls.hello_retry_request_sequence, .x25519, &.{}, "", false, .aes_128_gcm_sha256),
+    }, 0..) |msg, i| {
+        errdefer std.debug.print("message {d}\n", .{i});
+        const session_id = 4 + 2 + 32;
+        var echoed: [256]u8 = undefined; // one byte of a session ID
+        @memcpy(echoed[0 .. session_id + 1], msg[0 .. session_id + 1]);
+        echoed[session_id] = 1;
+        echoed[session_id + 1] = 0xaa;
+        @memcpy(echoed[session_id + 2 .. msg.len + 1], msg[session_id + 1 ..]);
+        std.mem.writeInt(u24, echoed[1..4], @intCast(msg.len + 1 - 4), .big);
+        var compressed: [256]u8 = undefined;
+        @memcpy(compressed[0..msg.len], msg);
+        compressed[helloExtensionBlock(msg, true) - 1] = 1;
+        for ([_][]const u8{ echoed[0 .. msg.len + 1], compressed[0..msg.len] }) |bad| {
+            var config = test_client_config;
+            if (i == 1) config.key_share_groups = &.{};
+            var client = Tls13Handshake.initClient(config, .{});
+            _ = try client.step();
+            client.provideData(bad);
+            try std.testing.expectError(error.IllegalParameter, client.step());
+        }
+    }
 }
 
 test "client: a CertificateVerify longer than its signature is a DecodeError" {
