@@ -52,19 +52,26 @@ start() { # logfile, cmd...
   sleep 1.5
 }
 
+# All the tests the client plans, whose number it says itself.
+interop() { # name, url, draft
+  local log ok plan
+  log="$TMP/tap-${2%%:*}-$3.txt"
+  zig-out/bin/moq-test-client --relay "$2" --draft "$3" --tls-disable-verify > "$log" 2>&1
+  ok=$(grep -cE '^ok ' "$log")
+  plan=$(sed -n 's/^1\.\.//p' "$log")
+  [ "$ok" = "$plan" ] && report "$1, draft-$3 ($ok/$plan)" 1 \
+                      || report "$1, draft-$3" 0 "$ok/${plan:-?}"
+}
+
 echo "=== IETF MoQ Transport ==="
 start "$TMP/ietf-relay.log" zig-out/bin/moq-relay --port "$IETF_PORT"
 
-for draft in 17 18; do
-  zig-out/bin/moq-test-client --relay "moqt://127.0.0.1:$IETF_PORT/" \
-      --draft "$draft" --tls-disable-verify > "$TMP/tap-$draft.txt" 2>&1
-  ok=$(grep -cE '^ok ' "$TMP/tap-$draft.txt")
-  [ "$ok" = 7 ] && report "interop client, draft-$draft (7/7)" 1 \
-                || report "interop client, draft-$draft" 0 "$ok/7"
+for draft in 17 18 22; do
+  interop "interop client" "moqt://127.0.0.1:$IETF_PORT/" "$draft"
 done
 
 # Objects on subgroup streams, and the same over datagrams.
-for draft in 17 18; do
+for draft in 17 18 22; do
   for mode in streams datagrams; do
     ns="d$draft-$mode"
     flag=""; [ "$mode" = datagrams ] && flag="--datagrams"
@@ -88,12 +95,8 @@ echo
 echo "=== MoQ over WebTransport ==="
 WT_PORT=4467
 start "$TMP/wt-relay.log" zig-out/bin/moq-relay --port "$WT_PORT"
-for draft in 17 18; do
-  zig-out/bin/moq-test-client --relay "https://127.0.0.1:$WT_PORT/moq" \
-      --draft "$draft" --tls-disable-verify > "$TMP/wt-tap-$draft.txt" 2>&1
-  ok=$(grep -cE '^ok ' "$TMP/wt-tap-$draft.txt")
-  [ "$ok" = 7 ] && report "WebTransport relay, draft-$draft (7/7)" 1 \
-                || report "WebTransport relay, draft-$draft" 0 "$ok/7"
+for draft in 17 18 22; do
+  interop "WebTransport relay" "https://127.0.0.1:$WT_PORT/moq" "$draft"
 done
 
 echo
