@@ -376,14 +376,20 @@ streams as it ends is never taken for another header.
 the connection's other sessions are untouched. A close capsule there would
 come before any response HEADERS, which RFC 9114 §4.1 makes
 H3_FRAME_UNEXPECTED: the peer would close the whole connection. So
-`closeSession` on a session not yet accepted refuses it with 403. A CONNECT
-past the session slots is reset with H3_REQUEST_REJECTED before the
-application sees it.
+`closeSession` on a session not yet accepted refuses it with 403.
 
 A refused session's streams go the way of any ended one's: those either side
 opened ahead of the answer are reset with `WT_SESSION_GONE`, as are those that
 arrive after it. Our client then ends its half of the CONNECT stream itself,
 since a server need not send the STOP_SENDING that would.
+
+**A client has as many sessions at once as our SETTINGS offer (§5.2).** A
+CONNECT past them, or past the four slots, is reset with H3_REQUEST_REJECTED
+before the application sees it. A session counts from its CONNECT until either
+side closes it. An offer of 0 is the draft's "not willing to receive any", so
+such a server doesn't announce WebTransport to other drafts either. §5.1's one
+session where flow control is off isn't enforced: it would hold clients of
+every older draft to one, which their drafts don't.
 
 **A capsule may not straddle a DATA frame.** RFC 9297 §3.2 puts the capsule
 stream in the HTTP message content, so in HTTP/3 capsules travel inside DATA

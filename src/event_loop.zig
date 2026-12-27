@@ -124,6 +124,10 @@ pub const Config = struct {
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
     max_datagram_frame_size: u64 = 65536,
+    /// WebTransport sessions a client may have at once on one connection, 4
+    /// at most (`webtransport.MAX_SESSIONS`): offered in SETTINGS, and a
+    /// CONNECT past them is reset with H3_REQUEST_REJECTED. 0 offers no
+    /// WebTransport and takes none.
     webtransport_max_sessions: u64 = 4,
     /// draft-ietf-webtrans-http3-13 §5.3-§5.6 session flow control: the window
     /// each session grants its peer, handed over as a WT_MAX_STREAMS /
@@ -1539,7 +1543,7 @@ pub fn Server(comptime Handler: type) type {
                 .deal_hook = config.deal_new,
                 .conn_sockets = conn_sockets,
                 .wt_settings = .{
-                    .max_sessions = config.webtransport_max_sessions,
+                    .max_sessions = @min(config.webtransport_max_sessions, wt.MAX_SESSIONS),
                     .legacy = config.wt_legacy_settings,
                     .advertise_credits = config.wt_advertise_credits,
                     .credits = config.wt_credits,
@@ -2597,7 +2601,7 @@ pub fn Server(comptime Handler: type) type {
             if (Handler.protocol == .webtransport) h3c.local_settings = .{
                 .enable_connect_protocol = true,
                 .h3_datagram = true,
-                .enable_webtransport = self.wt_settings.legacy,
+                .enable_webtransport = self.wt_settings.legacy and self.wt_settings.max_sessions > 0,
                 .webtransport_max_sessions = if (self.wt_settings.legacy) self.wt_settings.max_sessions else null,
                 .wt_max_sessions_v13 = self.wt_settings.max_sessions,
                 .wt_initial_max_data = announced(self.wt_settings.advertise_credits, self.wt_settings.credits.max_data),
@@ -6029,9 +6033,14 @@ const CheckingClient = struct {
     mismatches: usize = 0,
     body: [64]u8 = undefined,
     finished: bool = false,
+    cancelled: ?u64 = null,
 
     pub fn onConnected(self: *@This(), session: *ClientSession) void {
         self.stream_id = session.sendRequest(self.request, self.request_body) catch null;
+    }
+
+    pub fn onRequestCancelled(self: *@This(), _: *ClientSession, _: u64, error_code: u64) void {
+        self.cancelled = error_code;
     }
 
     pub fn onHeaders(self: *@This(), session: *ClientSession, stream_id: u64, headers: []const qpack.Header) void {
@@ -6066,6 +6075,10 @@ const CheckingClient = struct {
 
     fn done(self: *@This()) bool {
         return self.finished;
+    }
+
+    fn answered(self: *@This()) bool {
+        return self.status[0] != 0 or self.cancelled != null;
     }
 };
 
@@ -6354,6 +6367,28 @@ test "e2e: a WebTransport listener serves a plain GET" {
     try testing.expectEqual(@as(u32, 0), server_handler.connects);
     try testing.expectEqualStrings("200", &client_handler.status);
     try testing.expectEqualStrings("hello world", client_handler.body[0..client_handler.received]);
+}
+
+test "e2e: a server offers the WebTransport sessions it takes, and with a limit of 0 none" {
+    const connect = requestTo("CONNECT", "/wt") ++ .{qpack.Header{ .name = ":protocol", .value = "webtransport" }};
+    for ([_]u64{ 0, 1, std.math.maxInt(u64) }, [_]u64{ 0, 1, wt.MAX_SESSIONS }) |limit, offered| {
+        errdefer std.debug.print("webtransport_max_sessions = {d}\n", .{limit});
+        var client_handler = CheckingClient{ .request = &connect };
+        var server_handler = MixedServer{};
+        var e2e: E2e(MixedServer, CheckingClient) = undefined;
+        try e2e.initServer(29870, &server_handler, &client_handler, .{ .webtransport_max_sessions = limit }, null);
+        defer e2e.deinit();
+
+        try runUntil(&e2e.loop, &client_handler, CheckingClient.answered, 5_000);
+        const settings = e2e.client.h3_conn.?.peer_settings;
+        try testing.expectEqual(offered, settings.webtransport_max_sessions.?);
+        try testing.expectEqual(offered, settings.wt_max_sessions_v13.?);
+        // ENABLE_WEBTRANSPORT and WT_ENABLED are what other drafts go by.
+        try testing.expectEqual(offered > 0, settings.enable_webtransport);
+        try testing.expectEqual(@intFromBool(offered > 0), server_handler.connects);
+        const refused: ?u64 = @backingInt(H3Error.request_rejected);
+        try testing.expectEqual(if (offered > 0) null else refused, client_handler.cancelled);
+    }
 }
 
 /// Takes requests at their head (`onHttpHead`): checks a patterned body as

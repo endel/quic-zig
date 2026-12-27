@@ -337,6 +337,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A server's `fingerprint_filter` is asked about TLS clients of its HTTP/1.1
   listener too, and refuses them alike. Their JA4 begins with a `t`: a filter
   that lets in only the fingerprints it knows has to know those as well.
+- `Config.webtransport_max_sessions` is enforced, and so is the same setting in
+  the `local_settings` of an `H3Connection` you drive: a CONNECT past it is
+  reset with `H3_REQUEST_REJECTED`. A client could always have 4 sessions. 0
+  turns WebTransport off; more than 4, all there are, is offered as 4.
 
 ### Fixed
 

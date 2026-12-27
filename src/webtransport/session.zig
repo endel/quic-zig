@@ -1017,7 +1017,7 @@ pub const WebTransportConnection = struct {
     pub fn closeIfUnused(self: *WebTransportConnection) void {
         const quic = self.quic;
         if (!quic.isEstablished()) return;
-        if (!self.carried_session or self.liveSessions() or self.h3.hasOpenRequests()) {
+        if (!self.carried_session or self.liveSessions() > 0 or self.h3.hasOpenRequests()) {
             quic.closeBy(null, 0); // a request came in meanwhile
             return;
         }
@@ -1035,12 +1035,21 @@ pub const WebTransportConnection = struct {
         quic.close(no_error, "");
     }
 
-    /// A session still connecting or established.
-    fn liveSessions(self: *const WebTransportConnection) bool {
+    /// Sessions still connecting or established.
+    fn liveSessions(self: *const WebTransportConnection) u64 {
+        var live: u64 = 0;
         for (self.sessions) |s| {
-            if (s.occupied and (s.state == .connecting or s.state == .active)) return true;
+            if (s.occupied and (s.state == .connecting or s.state == .active)) live += 1;
         }
-        return false;
+        return live;
+    }
+
+    /// How many sessions a client may have at once (draft-13 §5.2): the most
+    /// our SETTINGS offer, or as many as there are slots if they name none.
+    fn maxSessions(self: *const WebTransportConnection) u64 {
+        const ours = &self.h3.local_settings;
+        const legacy = ours.webtransport_max_sessions orelse return ours.wt_max_sessions_v13 orelse MAX_SESSIONS;
+        return @max(legacy, ours.wt_max_sessions_v13 orelse 0);
     }
 
     /// Mark a session as fully closed, one never established too: its
@@ -1935,9 +1944,9 @@ pub const WebTransportConnection = struct {
                     try self.capsule_bufs.ensureUnusedCapacity(1);
                     // Exclude this stream from H3 bidi processing
                     try self.h3.excluded_streams.put(req.stream_id, {});
-                    // Register as a connecting session; past our slots the
+                    // Register as a connecting session; past our limit the
                     // request is refused before the application sees it.
-                    if (self.allocateSession(req.stream_id, .connecting) == null) {
+                    if (self.liveSessions() >= self.maxSessions() or self.allocateSession(req.stream_id, .connecting) == null) {
                         if (self.quic.streams.getStream(req.stream_id)) |st| {
                             st.send.reset(@backingInt(h3_conn.H3Error.request_rejected));
                             st.recv.stopSending(@backingInt(h3_conn.H3Error.request_rejected));
@@ -4428,6 +4437,40 @@ test "WT: a CONNECT past the session slots is rejected, never answered 200" {
 
     try testing.expectError(error.SessionNotPending, setup.wt.acceptSession(4 * MAX_SESSIONS));
     try testing.expectEqual(@as(u64, 0), extra.send.write_offset);
+}
+
+test "WT: a CONNECT past the sessions we advertise is rejected, until one of them is over" {
+    const Offer = struct { legacy: ?u64, v13: ?u64, max: u64 };
+    for ([_]Offer{
+        .{ .legacy = 1, .v13 = null, .max = 1 },
+        .{ .legacy = null, .v13 = 1, .max = 1 },
+        .{ .legacy = 1, .v13 = 2, .max = 2 }, // a client may have read either
+    }) |offer| {
+        var setup: WtTestSetup = undefined;
+        const first = try setup.initServer();
+        defer setup.deinit();
+        setup.h3.local_settings.webtransport_max_sessions = offer.legacy;
+        setup.h3.local_settings.wt_max_sessions_v13 = offer.v13;
+
+        var sid: u64 = 4;
+        while (sid < 4 * offer.max) : (sid += 4) try injectConnect(&setup, sid);
+        try testing.expectError(error.EventNotSeen, injectConnect(&setup, sid));
+        const extra = setup.quic_conn.streams.getStream(sid).?;
+        const rejected: ?u64 = @backingInt(h3_conn.H3Error.request_rejected);
+        try testing.expectEqual(rejected, extra.send.reset_err);
+        try testing.expectEqual(rejected, extra.recv.stop_sending_err);
+        try testing.expectEqual(SessionState.active, setup.wt.getSession(first).?.state);
+
+        // A session either side has closed counts no more, though its CONNECT
+        // stream has yet to end.
+        setup.wt.closeSession(first);
+        try injectConnect(&setup, sid + 4);
+        try setup.wt.acceptSession(sid + 4);
+        var buf: [64]u8 = undefined;
+        _ = try peerSends(&setup, sid + 4, wrapCapsule(&buf, .{ .close_webtransport_session = .{ .error_code = 0, .reason = "" } }), false);
+        _ = try pollFor(&setup.wt, .session_closed);
+        try injectConnect(&setup, sid + 8);
+    }
 }
 
 /// Surface a CONNECT on client bidi stream `sid` to the server's `wt`.

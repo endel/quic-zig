@@ -437,7 +437,7 @@ cross-impl byte-exact UTF-8 header check.
 | — | Uni streams (0x54 prefix) | ✅ Done | Type prefix + session ID |
 | — | Datagram demux | ✅ Done | quarter_stream_id routing |
 | — | Session management | ✅ Done | WebTransportConnection |
-| — | Multiple sessions | ✅ Done | Up to 4 sessions, peer max_sessions enforcement |
+| — | Multiple sessions | ✅ Done | Up to 4 sessions; the server's advertised limit holds on both sides |
 | — | CLOSE_WEBTRANSPORT_SESSION (0x2843) | ✅ Done | Capsule send/receive, error code + reason (up to 1024 bytes) |
 | — | DRAIN_WEBTRANSPORT_SESSION (0x78ae) | ✅ Done | Graceful shutdown capsule, session_draining event |
 | — | WEBTRANSPORT_SESSION_GONE (0x170d7b68) | ✅ Done | Streams reset with this code on session close |
