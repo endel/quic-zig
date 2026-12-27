@@ -24,7 +24,7 @@ import { MANIFEST, BODIES, assertComplete, scenariosFor, expectFailFor } from '.
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_URL = process.env.WT_SERVER || '127.0.0.1:4433';
-const CERT_PATH = path.join(__dirname, 'certs/server.crt');
+const CERT_PATH = path.join(__dirname, '../certs/browser/server.crt');
 const TEST_TIMEOUT = parseInt(process.env.TIMEOUT || '8000');
 const HTTP_PORT = 8787;
 

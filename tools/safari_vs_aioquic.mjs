@@ -1,6 +1,6 @@
 // Drive Safari against an already-running aioquic demo WT server.
 // aioquic runs on localhost:4436 with its WT echo at path /wt, using the
-// same interop/browser/certs/server.crt we use in-tree. We compute the same
+// same interop/certs/browser/server.crt we use in-tree. We compute the same
 // SHA-256 cert hash, load our browser/index.html via file://, override the
 // URL to point at aioquic's /wt, and check whether bidi echo works.
 //
@@ -16,7 +16,7 @@ import safari from 'selenium-webdriver/safari.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const CERT_PEM = readFileSync(path.join(ROOT, 'interop/browser/certs/server.crt'), 'utf8');
+const CERT_PEM = readFileSync(path.join(ROOT, 'interop/certs/browser/server.crt'), 'utf8');
 
 // Extract the first PEM block's DER bytes and SHA-256 hash it.
 const derB64 = CERT_PEM

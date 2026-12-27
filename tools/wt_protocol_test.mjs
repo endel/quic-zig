@@ -95,7 +95,7 @@ try {
 
   if (failures > 0) {
     // Chrome caps serverCertificateHashes certs at 14 days, so a stale
-    // interop/browser/certs/server.crt fails every case identically.
+    // interop/certs/browser/server.crt fails every case identically.
     console.log('\nIf every case failed the handshake, run interop/browser/generate-cert.sh.');
   }
   console.log(`\nserver log:\n${out.split('\n').filter((l) => l.includes('WT protocol')).join('\n') || '  (none)'}`);

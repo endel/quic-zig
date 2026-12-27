@@ -3,12 +3,13 @@
 # Browsers require certificates < 14 days for serverCertificateHashes.
 #
 # Usage: ./generate-cert.sh
-# Output: certs/server.key, certs/server.crt
+# Output: interop/certs/browser/server.key and server.crt. Not in this folder:
+# servers hand out everything in it.
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CERT_DIR="$SCRIPT_DIR/certs"
+CERT_DIR="$(dirname "$SCRIPT_DIR")/certs/browser"
 mkdir -p "$CERT_DIR"
 
 # macOS LibreSSL doesn't support -addext, so use a config file

@@ -26,6 +26,7 @@ const lite_msg = lite.message;
 const lite_session = lite.session;
 const lite_version = lite.version;
 const relay_test = @import("relay_test.zig");
+const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -575,8 +576,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = std.heap.smp_allocator;
 
     var port: u16 = 4450;
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
-    var key_path: []const u8 = "interop/browser/certs/server.key";
+    var cert_path: []const u8 = browser_files.cert_path;
+    var key_path: []const u8 = browser_files.key_path;
 
     var args = sys.argsIterator(init.args);
     _ = args.next();
@@ -589,6 +590,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (args.next()) |v| key_path = v;
         }
     }
+
+    browser_files.hintIfMissing(cert_path);
 
     // On the heap: a session is MAX_STREAMS control buffers and there are
     // MAX_CLIENTS of them, which the stack will not hold.

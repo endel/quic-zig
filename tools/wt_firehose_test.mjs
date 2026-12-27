@@ -19,7 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CERT_PATH = path.join(ROOT, 'interop/browser/certs/server.crt');
+const CERT_PATH = path.join(ROOT, 'interop/certs/browser/server.crt');
 const HTTP_PORT = 8788;
 
 const args = process.argv.slice(2);

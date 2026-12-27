@@ -5,6 +5,7 @@ const event_loop = quic.event_loop;
 const tls13 = quic.tls13;
 const wt_session = quic.webtransport;
 const wt_protocol = quic.webtransport_protocol;
+const browser_files = @import("browser_files.zig");
 
 // Server preference order; the first one the client also offered wins.
 const SUPPORTED_PROTOCOLS = [_][]const u8{ "echo", "moqt-18" };
@@ -762,8 +763,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Parse args
     var port: u16 = 4433;
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
-    var key_path: []const u8 = "interop/browser/certs/server.key";
+    var cert_path: []const u8 = browser_files.cert_path;
+    var key_path: []const u8 = browser_files.key_path;
 
     var args = sys.argsIterator(init.args);
     _ = args.next();
@@ -778,6 +779,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     // Print certificate SHA-256 hash for browser pinning
+    browser_files.hintIfMissing(cert_path);
     const server_cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
     var cert_der_buf: [4096]u8 = undefined;
     const cert_der = try tls13.parsePemCert(server_cert_pem, &cert_der_buf);

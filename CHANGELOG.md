@@ -103,6 +103,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   stream you leave paused counts against `initial_max_streams_uni`. Code that
   reads `Connection.streams.recv_streams` itself calls
   `streams.releaseRecvStream(id)` when it is done with a stream.
+- The browser demos' certificate is in `interop/certs/browser`, out of the
+  folder `moq-relay` and `wt-browser-server` serve. `generate-cert.sh` puts
+  it there; move an existing pair from `interop/browser/certs`.
 - Clients connect their UDP socket to the server, which makes each send
   cheaper: 30% more round trips a second and twice the upload rate on macOS
   loopback. A server that moves the client to its preferred address is

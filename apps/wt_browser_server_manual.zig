@@ -21,6 +21,7 @@ const ecn_socket = lib.ecn_socket;
 const h3 = lib.h3;
 const qpack = lib.qpack;
 const wt = lib.webtransport;
+const browser_files = @import("browser_files.zig");
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
 
@@ -35,8 +36,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Parse args
     var port: u16 = 4433;
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
-    var key_path: []const u8 = "interop/browser/certs/server.key";
+    var cert_path: []const u8 = browser_files.cert_path;
+    var key_path: []const u8 = browser_files.key_path;
 
     var args = sys.argsIterator(init.args);
     _ = args.next();
@@ -51,6 +52,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     // Print certificate SHA-256 hash for browser pinning
+    browser_files.hintIfMissing(cert_path);
     const server_cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
     var cert_der_buf: [4096]u8 = undefined;
     const cert_der = try tls13.parsePemCert(server_cert_pem, &cert_der_buf);

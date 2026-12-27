@@ -30,12 +30,12 @@ func main() {
 
 	if *certFile == "" || *keyFile == "" {
 		_, thisFile, _, _ := runtime.Caller(0)
-		browserDir := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(thisFile))), "browser")
+		certsDir := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(thisFile))), "certs", "browser")
 		if *certFile == "" {
-			*certFile = filepath.Join(browserDir, "certs", "server.crt")
+			*certFile = filepath.Join(certsDir, "server.crt")
 		}
 		if *keyFile == "" {
-			*keyFile = filepath.Join(browserDir, "certs", "server.key")
+			*keyFile = filepath.Join(certsDir, "server.key")
 		}
 	}
 

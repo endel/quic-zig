@@ -14,7 +14,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.."
 PORT="${WT_PORT:-4433}"
-CERT=interop/browser/certs/server.crt
+CERT=interop/certs/browser/server.crt
 OUT="${RESULTS_DIR:-$(mktemp -d)}"
 
 BROWSERS=(chrome)
@@ -40,7 +40,7 @@ fi
 zig build -p ./zig-out || exit 1
 
 ./zig-out/bin/wpt-server --port "$PORT" \
-  --cert "$CERT" --key interop/browser/certs/server.key >"$OUT/server.log" 2>&1 &
+  --cert "$CERT" --key interop/certs/browser/server.key >"$OUT/server.log" 2>&1 &
 SERVER_PID=$!
 trap 'kill $SERVER_PID 2>/dev/null' EXIT
 sleep 2

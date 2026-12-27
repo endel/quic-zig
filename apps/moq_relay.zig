@@ -28,6 +28,7 @@ const moq_version = quic.moq.version;
 const moq_track = quic.moq.track;
 const Location = moq_track.Location;
 const relay_test = @import("relay_test.zig");
+const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -3194,8 +3195,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = std.heap.smp_allocator;
 
     var port: u16 = 4433;
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
-    var key_path: []const u8 = "interop/browser/certs/server.key";
+    var cert_path: []const u8 = browser_files.cert_path;
+    var key_path: []const u8 = browser_files.key_path;
 
     var args = sys.argsIterator(init.args);
     _ = args.next();
@@ -3209,6 +3210,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
+    browser_files.hintIfMissing(cert_path);
     const server_cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
     var cert_der_buf: [4096]u8 = undefined;
     const cert_der = try tls13.parsePemCert(server_cert_pem, &cert_der_buf);
@@ -3229,7 +3231,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .key_path = key_path,
         .conn_config = .{ .max_datagram_frame_size = 65536 },
         .alpn = &ALPNS,
-        .http1 = .{ .static_dir = "interop/browser" },
+        .http1 = .{ .static_dir = browser_files.static_dir },
     });
     defer server.deinit();
     handler.server = ServerCtl.of(@TypeOf(server), &server);

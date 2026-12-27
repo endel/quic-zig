@@ -19,8 +19,8 @@ const SERVER_KIND = process.env.SERVER || 'zig'; // 'zig' or 'go'
 const SERVER_BIN = SERVER_KIND === 'go'
   ? path.join(ROOT, 'interop/quic-go/wt_browser_server_bin')
   : path.join(ROOT, 'zig-out/bin/wt-browser-server');
-const CERT = path.join(ROOT, 'interop/browser/certs/server.crt');
-const KEY = path.join(ROOT, 'interop/browser/certs/server.key');
+const CERT = path.join(ROOT, 'interop/certs/browser/server.crt');
+const KEY = path.join(ROOT, 'interop/certs/browser/server.key');
 const PORT = process.env.WT_PORT || '4435';
 
 // Copy index.html to a unique temp path each run so Safari can't serve a

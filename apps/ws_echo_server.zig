@@ -12,6 +12,7 @@
 const std = @import("std");
 const quic = @import("quic");
 const event_loop = quic.event_loop;
+const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -52,8 +53,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var port: u16 = 4433;
     var address: []const u8 = "0.0.0.0";
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
-    var key_path: []const u8 = "interop/browser/certs/server.key";
+    var cert_path: []const u8 = browser_files.cert_path;
+    var key_path: []const u8 = browser_files.key_path;
     var static_dir: ?[]const u8 = null;
     var plain = false;
 
@@ -75,6 +76,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
+    browser_files.hintIfMissing(cert_path);
     var handler = EchoHandler{};
     var server = try event_loop.Server(EchoHandler).init(alloc, &handler, .{
         .address = address,

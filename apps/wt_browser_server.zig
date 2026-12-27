@@ -7,6 +7,7 @@ const wt_protocol = quic.webtransport_protocol;
 const tls13 = quic.tls13;
 const connection = quic.connection;
 const quic_lb = quic.quic_lb;
+const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -68,8 +69,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Parse args
     var port: u16 = 4433;
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
-    var key_path: []const u8 = "interop/browser/certs/server.key";
+    var cert_path: []const u8 = browser_files.cert_path;
+    var key_path: []const u8 = browser_files.key_path;
     var server_id_hex: ?[]const u8 = null;
     var lb_key_hex: ?[]const u8 = null;
     var disable_pmtud = false;
@@ -133,6 +134,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     // Print certificate SHA-256 hash for browser pinning
+    browser_files.hintIfMissing(cert_path);
     const server_cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
     var cert_der_buf: [4096]u8 = undefined;
     const cert_der = try tls13.parsePemCert(server_cert_pem, &cert_der_buf);
@@ -160,7 +162,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .cert_path = cert_path,
         .key_path = key_path,
         .conn_config = conn_config,
-        .http1 = .{ .static_dir = "interop/browser" },
+        .http1 = .{ .static_dir = browser_files.static_dir },
     });
     defer server.deinit();
 

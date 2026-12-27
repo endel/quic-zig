@@ -16,7 +16,7 @@ import puppeteer from 'puppeteer';
 // an expired one. Both fail every case identically, which reads like a
 // protocol regression.
 function ensureCert() {
-  const dir = 'interop/browser/certs';
+  const dir = 'interop/certs/browser';
   const crt = `${dir}/server.crt`;
   let stale = true;
   try {
@@ -25,7 +25,7 @@ function ensureCert() {
     stale = new Date(notAfter).getTime() < Date.now() + 24 * 3600 * 1000;
   } catch { stale = true; }
   if (stale) {
-    console.log('regenerating interop/browser/certs (missing or expiring)');
+    console.log('regenerating interop/certs/browser (missing or expiring)');
     execFileSync('interop/browser/generate-cert.sh', { stdio: 'ignore' });
   }
 }

@@ -8,7 +8,7 @@ import puppeteer from 'puppeteer';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const CERT_PEM = readFileSync(path.join(ROOT, 'interop/browser/certs/server.crt'), 'utf8');
+const CERT_PEM = readFileSync(path.join(ROOT, 'interop/certs/browser/server.crt'), 'utf8');
 const derB64 = CERT_PEM
   .split('-----BEGIN CERTIFICATE-----')[1]
   .split('-----END CERTIFICATE-----')[0]

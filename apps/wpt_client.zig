@@ -10,7 +10,7 @@
 //!
 //!   ./zig-out/bin/wpt-client                    # every scenario
 //!   ./zig-out/bin/wpt-client --scenario uni-echo
-//!   ./zig-out/bin/wpt-client --port 4433 --cert interop/browser/certs/server.crt
+//!   ./zig-out/bin/wpt-client --port 4433 --cert interop/certs/browser/server.crt
 
 const std = @import("std");
 const quic = @import("quic");
@@ -19,6 +19,7 @@ const qpack = quic.qpack;
 const tls13 = quic.tls13;
 const sys = quic.sys;
 const wt_protocol = quic.webtransport_protocol;
+const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -772,7 +773,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = arena.allocator();
 
     var port: u16 = 4433;
-    var cert_path: []const u8 = "interop/browser/certs/server.crt";
+    var cert_path: []const u8 = browser_files.cert_path;
     var only: ?[]const u8 = null;
     var timeout_ms: i64 = 8000;
 
@@ -791,6 +792,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     const scenarios = try manifestScenarios(alloc);
+    browser_files.hintIfMissing(cert_path);
     const pins = [_][32]u8{try certHash(alloc, cert_path)};
 
     std.debug.print("\nServer:    127.0.0.1:{d}\nCert:      {s}\nRunner:    zig\n\n", .{ port, cert_path });

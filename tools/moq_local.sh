@@ -42,8 +42,8 @@ done
 IETF_PORT=4461
 LITE_RELAY_PORT=4462
 LITE_ORIGIN_PORT=4463
-CERT=interop/browser/certs/server.crt
-KEY=interop/browser/certs/server.key
+CERT=interop/certs/browser/server.crt
+KEY=interop/certs/browser/server.key
 
 start() { # logfile, cmd...
   local log=$1; shift

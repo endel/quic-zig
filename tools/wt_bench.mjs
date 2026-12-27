@@ -13,7 +13,7 @@ if (!certHash) {
   const { execSync } = await import('child_process');
   try {
     const hash = execSync(
-      "openssl x509 -in interop/browser/certs/server.crt -outform der 2>/dev/null | shasum -a 256 | cut -d' ' -f1"
+      "openssl x509 -in interop/certs/browser/server.crt -outform der 2>/dev/null | shasum -a 256 | cut -d' ' -f1"
     ).toString().trim();
     if (hash.length === 64) {
       process.argv[4] = hash;

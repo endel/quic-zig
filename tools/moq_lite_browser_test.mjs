@@ -14,14 +14,14 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 
+const CERT_DIR = 'interop/certs/browser';
 
 // Chrome caps a serverCertificateHashes cert at 14 days, and the certs
 // directory is untracked — so a fresh checkout has none and an old one has
 // an expired one. Both fail every case identically, which reads like a
 // protocol regression.
 function ensureCert() {
-  const dir = 'interop/browser/certs';
-  const crt = `${dir}/server.crt`;
+  const crt = `${CERT_DIR}/server.crt`;
   let stale = true;
   try {
     const notAfter = execFileSync('openssl', ['x509', '-in', crt, '-noout', '-enddate'],
@@ -29,7 +29,7 @@ function ensureCert() {
     stale = new Date(notAfter).getTime() < Date.now() + 24 * 3600 * 1000;
   } catch { stale = true; }
   if (stale) {
-    console.log('regenerating interop/browser/certs (missing or expiring)');
+    console.log(`regenerating ${CERT_DIR} (missing or expiring)`);
     execFileSync('interop/browser/generate-cert.sh', { stdio: 'ignore' });
   }
 }
@@ -48,12 +48,12 @@ try {
 
   const serverArgs = VIA_RELAY
     ? ['--port', String(MOQ_PORT),
-       '--cert', 'interop/browser/certs/server.crt',
-       '--key', 'interop/browser/certs/server.key']
+       '--cert', `${CERT_DIR}/server.crt`,
+       '--key', `${CERT_DIR}/server.key`]
     : ['serve', '--port', String(MOQ_PORT),
        '--broadcast', 'clock', '--track', 'seconds',
-       '--cert', 'interop/browser/certs/server.crt',
-       '--key', 'interop/browser/certs/server.key'];
+       '--cert', `${CERT_DIR}/server.crt`,
+       '--key', `${CERT_DIR}/server.key`];
   const server = spawn(
     VIA_RELAY ? 'zig-out/bin/moq-lite-relay' : 'zig-out/bin/moq-lite',
     serverArgs,
@@ -79,7 +79,7 @@ try {
 
   // Chrome caps serverCertificateHashes certs at 14 days; regenerate with
   // interop/browser/generate-cert.sh if the handshake fails outright.
-  const der = fs.readFileSync(path.join(ROOT, 'certs/server.crt'));
+  const der = fs.readFileSync(`${CERT_DIR}/server.crt`);
   const { createHash } = await import('node:crypto');
   const b64 = der.toString().replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
   const hash = createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex');

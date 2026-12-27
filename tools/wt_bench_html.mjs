@@ -12,7 +12,7 @@ const iterations = parseInt(process.argv[3] || '1000');
 
 // Compute cert hash
 const hash = execSync(
-  "openssl x509 -in interop/browser/certs/server.crt -outform der 2>/dev/null | shasum -a 256 | cut -d' ' -f1"
+  "openssl x509 -in interop/certs/browser/server.crt -outform der 2>/dev/null | shasum -a 256 | cut -d' ' -f1"
 ).toString().trim();
 console.log(`Cert hash: ${hash}`);
 console.log(`Target: https://127.0.0.1:${port}, ${iterations} iterations`);
