@@ -465,7 +465,8 @@ const TestClient = struct {
 
     /// Drops it with a reset, so the kernel keeps nothing of it either.
     fn reset(self: *TestClient) void {
-        const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
+        const Linger = if (builtin.target.os.tag == .windows) std.os.windows.ws2_32.linger else std.c.linger;
+        const linger: Linger = .{ .onoff = 1, .linger = 0 };
         sys.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger)) catch unreachable;
         self.abort();
     }
@@ -4655,8 +4656,7 @@ fn leaveEarly(where: Where) !void {
             .path => |path| try c.connectUnix(path),
         }
         try c.send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
-        const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
-        try sys.setsockopt(c.fd, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger));
+        c.reset();
     }
     sys.sleepNs(50 * std.time.ns_per_ms);
 }

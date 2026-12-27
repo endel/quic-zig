@@ -1164,7 +1164,12 @@ test "a connected UDP socket hears only its peer until sys.disconnect" {
 }
 
 fn recvWhenReadable(fd: posix.socket_t, buf: []u8) !RecvResult {
-    var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
-    if (std.c.poll(&pfd, 1, 2000) != 1) return error.Timeout;
-    return recvmsgEcn(fd, buf);
+    for (0..2000) |_| {
+        return recvmsgEcn(fd, buf) catch |err| {
+            if (err != error.WouldBlock) return err;
+            sys.sleepNs(std.time.ns_per_ms);
+            continue;
+        };
+    }
+    return error.Timeout;
 }
