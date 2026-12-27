@@ -756,8 +756,7 @@ pub const Conn = struct {
             self.state = .wait_finished;
             return;
         };
-        _ = try tls13.verifyPeerChain(chain, auth.ca_bundle, sys.realtimeSeconds());
-        if (!tls13.clientLeafUsageOk(chain[0])) return error.BadCertificate;
+        _ = try tls13.verifyPeerChainFor(.client_auth, chain, auth.ca_bundle, sys.realtimeSeconds());
         self.peer_cert = try self.allocator.dupe(u8, chain[0]);
         self.transcript.update(msg);
         self.state = .wait_client_certificate_verify;

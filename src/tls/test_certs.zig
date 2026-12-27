@@ -436,6 +436,22 @@ pub const CertBuilder = struct {
         return b.extension(&.{ 0x55, 0x1D, 0x13 }, true, &.{ 0x30, 3, 0x01, 1, 0xff });
     }
 
+    /// Critical keyUsage; digitalSignature is 0x80, keyCertSign 0x04.
+    pub fn keyUsage(b: CertBuilder, bits: u8) []const u8 {
+        return b.extension(&.{ 0x55, 0x1D, 0x0F }, true, &.{ 0x03, 2, @ctz(bits), bits });
+    }
+
+    /// extendedKeyUsage of id-kp.n: 1 is serverAuth, 2 clientAuth, 0 stands
+    /// for anyExtendedKeyUsage.
+    pub fn extendedKeyUsage(b: CertBuilder, critical: bool, purposes: []const u8) []const u8 {
+        var oids: []const u8 = "";
+        for (purposes) |n| {
+            const oid: []const u8 = if (n == 0) &.{ 0x55, 0x1D, 0x25, 0 } else &.{ 0x2B, 6, 1, 5, 5, 7, 3, n };
+            oids = std.mem.concat(b.arena, u8, &.{ oids, b.tlv(0x06, &.{oid}) }) catch @panic("OOM");
+        }
+        return b.extension(&.{ 0x55, 0x1D, 0x25 }, critical, b.tlv(0x30, &.{oids}));
+    }
+
     pub fn dnsName(b: CertBuilder, name_: []const u8) []const u8 {
         return b.extension(&.{ 0x55, 0x1D, 0x11 }, false, b.tlv(0x30, &.{b.tlv(0x82, &.{name_})}));
     }

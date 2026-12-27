@@ -14,9 +14,9 @@
 //!   echoed).
 //! - Server authentication against a caller-supplied CA bundle: each link's
 //!   signature and validity dates, CA:TRUE / keyCertSign / pathLenConstraint
-//!   on issuers, the host name (DNS SAN or CN, or an IP SAN for an IP
-//!   literal), and CertificateVerify with ECDSA P-256 / P-384, Ed25519 or
-//!   RSA-PSS.
+//!   on issuers, digitalSignature / serverAuth on the server's own, the host
+//!   name (DNS SAN or CN, or an IP SAN for an IP literal), and
+//!   CertificateVerify with ECDSA P-256 / P-384, Ed25519 or RSA-PSS.
 //! - SNI, ALPN, middlebox compatibility mode, KeyUpdate in both directions.
 //! - A client certificate (`Config.client_certificate`), presented when the
 //!   server asks and its key can sign with a scheme the server offers;
@@ -818,7 +818,7 @@ pub const Conn = struct {
         const leaf_cert: Certificate = .{ .buffer = chain[0], .index = 0 };
         const leaf = leaf_cert.parse() catch return error.BadCertificate;
         try self.checkName(leaf);
-        _ = try tls13.verifyPeerChain(chain, bundle, sys.realtimeSeconds());
+        _ = try tls13.verifyPeerChainFor(.server_auth, chain, bundle, sys.realtimeSeconds());
         const key = leaf.pubKey();
         if (key.len > self.leaf_key_buf.len) return error.BadCertificate;
         @memcpy(self.leaf_key_buf[0..key.len], key);
@@ -1203,6 +1203,23 @@ test "a certificate for another host name is bad_certificate" {
     try expectRejected(&.{ .server_name = "other.test", .ca_bundle = &bundle }, error.CertificateHostMismatch, .bad_certificate);
     // An IP literal needs an IP SAN, which the test certificate lacks.
     try expectRejected(&.{ .server_name = "127.0.0.1", .ca_bundle = &bundle }, error.CertificateHostMismatch, .bad_certificate);
+}
+
+test "a server's certificate has to be good for a server" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const bundle = try b.bundle(&.{root});
+    const key = test_certs.CertBuilder.keyPair(2).secret_key.toBytes();
+    for ([_]u8{ 1, 2 }) |purpose| {
+        const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{ b.dnsName("a.test"), b.extendedKeyUsage(true, &.{purpose}) } });
+        const entries = [_]tls_server.CertEntry{.{ .server_names = &.{"a.test"}, .cert = .{ .cert_chain_der = &.{leaf}, .private_key_bytes = &key } }};
+        const server_config: tls_server.Config = .{ .certs = &entries };
+        var p = try Pair.init(&.{ .server_name = "a.test", .ca_bundle = &bundle }, &server_config);
+        defer p.deinit();
+        if (purpose == 1) try expectRoundTrip(&p) else try testing.expectError(error.BadCertificate, p.pump());
+    }
 }
 
 test "a verified client needs a server name" {

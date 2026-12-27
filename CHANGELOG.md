@@ -221,6 +221,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   CA:TRUE), or the chain is refused: a private CA's intermediates need the
   extension. In a CA bundle, a certificate without it is trusted for itself
   alone, unless it is an X.509 v1 root.
+- A certificate with a critical extension this library doesn't act on is
+  refused, name constraints among them. So is a server's certificate, by our
+  clients, if its `keyUsage` leaves out digitalSignature or its
+  `extendedKeyUsage` serverAuth: some private CAs issue those.
 
 ### Fixed
 

@@ -337,6 +337,10 @@ const sequence_extensions = [_][3]u8{
 
 // ─── X.509 extension parsing for chain validation (RFC 5280) ─────────
 
+/// What a certificate is for in a handshake, as extendedKeyUsage has it
+/// (RFC 5280 §4.2.1.12).
+pub const Purpose = enum { server_auth, client_auth };
+
 const X509Extensions = struct {
     /// basicConstraints: CA flag (RFC 5280 §4.2.1.9)
     is_ca: ?bool = null,
@@ -344,10 +348,12 @@ const X509Extensions = struct {
     path_len_constraint: ?u32 = null,
     /// keyUsage bit field (RFC 5280 §4.2.1.3), MSB-first
     key_usage: ?u16 = null,
-    /// extendedKeyUsage is present (RFC 5280 §4.2.1.12) ...
-    eku_present: bool = false,
-    /// ... and lists id-kp-clientAuth or anyExtendedKeyUsage.
-    eku_client_auth: bool = false,
+    /// What extendedKeyUsage lists, when there is one; anyExtendedKeyUsage
+    /// is all of them.
+    purposes: ?std.EnumSet(Purpose) = null,
+    /// There is a critical extension that nothing here acts on, so the
+    /// certificate can't be taken for what it says (RFC 5280 §4.2).
+    unhandled_critical: bool = false,
 
     /// Check if the keyCertSign bit is set.
     /// RFC 5280: keyCertSign is bit 5 in the KeyUsage BIT STRING.
@@ -358,6 +364,13 @@ const X509Extensions = struct {
         }
         // If keyUsage extension is absent, no restriction applies
         return true;
+    }
+
+    /// Whether a leaf's key may sign a handshake (RFC 8446 §4.4.2.2), and
+    /// for `purpose`: what keyUsage and extendedKeyUsage say where present.
+    fn leafMayServe(self: X509Extensions, purpose: Purpose) bool {
+        if (self.key_usage) |ku| if (ku & 0x8000 == 0) return false;
+        return if (self.purposes) |listed| listed.contains(purpose) else true;
     }
 
     /// Whether a CA with these may sign certificates `depth` above the leaf.
@@ -373,10 +386,11 @@ const X509Extensions = struct {
 /// peer's chain, `depth` certificates above the leaf (1 for the leaf's
 /// issuer): CA:TRUE in basicConstraints (§4.2.1.9), pathLenConstraint, and
 /// keyCertSign in keyUsage when it has one (§4.2.1.3). One that doesn't say
-/// is no CA, X.509 v1 included (§6.1.4 (k)).
+/// is no CA, X.509 v1 included (§6.1.4 (k)), and one that says something
+/// critical we don't act on may not be used (§4.2).
 pub fn issuerConstraintsOk(issuer_der: []const u8, depth: usize) bool {
     const exts = parseX509Extensions(issuer_der);
-    return exts.is_ca == true and exts.mayIssueAt(depth);
+    return !exts.unhandled_critical and exts.is_ca == true and exts.mayIssueAt(depth);
 }
 
 // ─── Client certificates (RFC 8446 §4.3.2, §4.4.2) ───────────────────
@@ -544,9 +558,22 @@ pub const ChainError = error{
 /// the issuers, up to the first one that a trusted CA signed; then the
 /// signatures, from that one down to the leaf. Certificates the peer sent
 /// beyond it (a cross-signed root, say) are not needed. Returns the parsed
-/// leaf, whose slices point into `chain[0]`. What the leaf is for is not
-/// checked: the caller knows what it has to be.
+/// leaf, whose slices point into `chain[0]`. Its names are not checked, nor
+/// what it is for: `verifyPeerChainFor` does the latter.
 pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!Certificate.Parsed {
+    return walkChain(null, chain, bundle, now_s);
+}
+
+/// `verifyPeerChain` for a chain whose leaf has to be good for `purpose`:
+/// digitalSignature in its keyUsage, and the purpose (or
+/// anyExtendedKeyUsage) in its extendedKeyUsage, each when the extension is
+/// present. Keeps a CA's client certificates from passing for servers', and
+/// the other way round.
+pub fn verifyPeerChainFor(purpose: Purpose, chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!Certificate.Parsed {
+    return walkChain(purpose, chain, bundle, now_s);
+}
+
+fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!Certificate.Parsed {
     var certs: [max_client_chain]Certificate.Parsed = undefined;
     if (chain.len == 0 or chain.len > certs.len) return error.BadCertificate;
     var refused: usize = 0;
@@ -557,6 +584,10 @@ pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bun
         if (i > 0) {
             if (!std.mem.eql(u8, certs[i - 1].issuer(), cert.subject())) return error.BadCertificate;
             if (!issuerConstraintsOk(der, i)) return error.BadCertificate;
+        } else {
+            const exts = parseX509Extensions(der);
+            if (exts.unhandled_critical) return error.BadCertificate;
+            if (purpose) |p| if (!exts.leafMayServe(p)) return error.BadCertificate;
         }
         verifyAnchored(bundle, cert.*, i, now_s) catch |err| {
             if (err == error.UnknownCa) continue;
@@ -595,7 +626,7 @@ fn verifyAnchored(bundle: *const Certificate.Bundle, cert: Certificate.Parsed, d
     const exts = parseX509Extensions(der);
     // X.509 v1 can't say it is a CA; whoever trusts one here has said so.
     const is_ca = exts.is_ca orelse (anchor.version != .v3);
-    if (!is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
+    if (exts.unhandled_critical or !is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
     cert.verify(anchor, now_s) catch return error.BadCertificate;
 }
 
@@ -612,11 +643,7 @@ pub fn chainError(err: anyerror) ChainError {
 /// extendedKeyUsage, each when the extension is present (RFC 5280 §4.2.1.3,
 /// §4.2.1.12). Keeps a server certificate from the same CA out.
 pub fn clientLeafUsageOk(leaf_der: []const u8) bool {
-    if (!certificateWellFormed(leaf_der)) return false;
-    const exts = parseX509Extensions(leaf_der);
-    if (exts.key_usage) |ku| if (ku & 0x8000 == 0) return false;
-    if (exts.eku_present and !exts.eku_client_auth) return false;
-    return true;
+    return certificateWellFormed(leaf_der) and parseX509Extensions(leaf_der).leafMayServe(.client_auth);
 }
 
 /// The leaf of a Certificate message body (RFC 8446 §4.4.2) and up to
@@ -713,8 +740,8 @@ fn parseX509Extensions(cert_der: []const u8) X509Extensions {
                     const oid_elem = der.Element.parse(cert_der, extension.slice.start) catch continue;
                     if (oid_elem.identifier.tag != .object_identifier) continue;
 
-                    // Skip optional critical BOOLEAN
                     const next_elem = der.Element.parse(cert_der, oid_elem.slice.end) catch continue;
+                    const critical = next_elem.identifier.tag == .boolean and cert_der[next_elem.slice.start] != 0;
                     const value_elem = if (next_elem.identifier.tag == .boolean)
                         der.Element.parse(cert_der, next_elem.slice.end) catch continue
                     else
@@ -725,19 +752,18 @@ fn parseX509Extensions(cert_der: []const u8) X509Extensions {
 
                     const oid_bytes = cert_der[oid_elem.slice.start..oid_elem.slice.end];
 
-                    // basicConstraints: OID 2.5.29.19 = { 0x55, 0x1D, 0x13 }
-                    if (oid_bytes.len == 3 and oid_bytes[0] == 0x55 and oid_bytes[1] == 0x1D and oid_bytes[2] == 0x13) {
+                    if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x13 })) {
                         parseBasicConstraints(cert_der, value_elem, &result);
-                    }
-
-                    // keyUsage: OID 2.5.29.15 = { 0x55, 0x1D, 0x0F }
-                    if (oid_bytes.len == 3 and oid_bytes[0] == 0x55 and oid_bytes[1] == 0x1D and oid_bytes[2] == 0x0F) {
+                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x0F })) {
                         parseKeyUsage(cert_der, value_elem, &result);
-                    }
-
-                    // extendedKeyUsage: OID 2.5.29.37
-                    if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x25 })) {
+                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x25 })) {
                         parseExtendedKeyUsage(cert_der, value_elem, &result);
+                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x11 })) {
+                        // subjectAltName: read where a name is checked.
+                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x20 })) {
+                        // certificatePolicies: we require none, so any will do.
+                    } else if (critical) {
+                        result.unhandled_critical = true;
                     }
                 }
                 break;
@@ -782,7 +808,8 @@ fn parseBasicConstraints(cert_der: []const u8, octet_elem: Certificate.der.Eleme
 
 fn parseExtendedKeyUsage(cert_der: []const u8, octet_elem: Certificate.der.Element, result: *X509Extensions) void {
     const der = Certificate.der;
-    result.eku_present = true;
+    var listed: std.EnumSet(Purpose) = .empty;
+    defer result.purposes = listed;
     const seq = der.Element.parse(cert_der, octet_elem.slice.start) catch return;
     if (seq.identifier.tag != .sequence) return;
     var i = seq.slice.start;
@@ -791,9 +818,10 @@ fn parseExtendedKeyUsage(cert_der: []const u8, octet_elem: Certificate.der.Eleme
         i = oid.slice.end;
         if (oid.identifier.tag != .object_identifier) continue;
         const b = cert_der[oid.slice.start..oid.slice.end];
-        const client_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }; // 1.3.6.1.5.5.7.3.2
-        const any_usage = [_]u8{ 0x55, 0x1D, 0x25, 0x00 }; // 2.5.29.37.0
-        if (std.mem.eql(u8, b, &client_auth) or std.mem.eql(u8, b, &any_usage)) result.eku_client_auth = true;
+        const id_kp = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03 }; // 1.3.6.1.5.5.7.3
+        if (std.mem.eql(u8, b, &(id_kp ++ .{1}))) listed.insert(.server_auth);
+        if (std.mem.eql(u8, b, &(id_kp ++ .{2}))) listed.insert(.client_auth);
+        if (std.mem.eql(u8, b, &.{ 0x55, 0x1D, 0x25, 0x00 })) listed = .full; // anyExtendedKeyUsage
     }
 }
 
@@ -2147,7 +2175,7 @@ pub const Tls13Handshake = struct {
             // Without an anchor, a chain proves only that someone made a
             // certificate with this name.
             const bundle = self.config.ca_bundle orelse return error.BadCertificate;
-            const leaf = try verifyPeerChain(chain, bundle, sys.realtimeSeconds());
+            const leaf = try verifyPeerChainFor(.server_auth, chain, bundle, sys.realtimeSeconds());
             if (self.config.server_name) |name| leaf.verifyHostName(name) catch return error.BadCertificate;
             try self.keepLeafKey(leaf);
         }
@@ -2796,8 +2824,7 @@ pub const Tls13Handshake = struct {
             self.state = .server_wait_client_finished;
             return ._continue;
         };
-        _ = try verifyPeerChain(chain, auth.ca_bundle, sys.realtimeSeconds());
-        if (!clientLeafUsageOk(chain[0])) return error.BadCertificate;
+        _ = try verifyPeerChainFor(.client_auth, chain, auth.ca_bundle, sys.realtimeSeconds());
         const gpa = self.allocator orelse return error.InternalError;
         self.peer_cert = gpa.dupe(u8, chain[0]) catch return error.InternalError;
         self.transcript.update(msg);
@@ -5522,10 +5549,55 @@ test "verifyPeerChain: a trust anchor's own limits hold" {
     try std.testing.expectError(error.UnknownCa, judge(&.{ below_ca, ca }, &last_ca_bundle));
 
     // A keyUsage without keyCertSign.
-    const signs_data = b.extension(&.{ 0x55, 0x1D, 0x0F }, true, &.{ 0x03, 2, 7, 0x80 });
-    const no_issuer = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{ b.isCa(), signs_data } });
+    const no_issuer = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{ b.isCa(), b.keyUsage(0x80) } });
     const no_issuer_bundle = try b.bundle(&.{no_issuer});
     try std.testing.expectError(error.UnknownCa, judge(&.{below_root}, &no_issuer_bundle));
+}
+
+test "verifyPeerChain: a critical extension we don't act on refuses the certificate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const T = struct { oid: []const u8, critical: bool, ok: bool };
+    for ([_]T{
+        .{ .oid = &.{ 0x55, 0x1D, 0x1E }, .critical = true, .ok = false }, // nameConstraints
+        .{ .oid = &.{ 0x2A, 3, 4 }, .critical = true, .ok = false }, // nobody's
+        .{ .oid = &.{ 0x2A, 3, 4 }, .critical = false, .ok = true },
+        .{ .oid = &.{ 0x55, 0x1D, 0x20 }, .critical = true, .ok = true }, // certificatePolicies: we ask for none
+        .{ .oid = &.{ 0x55, 0x1D, 0x11 }, .critical = true, .ok = true }, // subjectAltName: whoever wants a name reads it
+    }) |t| {
+        const it = b.extension(t.oid, t.critical, b.tlv(0x30, &.{b.tlv(0xa0, &.{b.tlv(0x30, &.{b.tlv(0x82, &.{"corp.test"})})})}));
+        for (0..3) |at| {
+            const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = if (at == 0) &.{ b.isCa(), it } else &.{b.isCa()} });
+            const ca = b.certificate(.{ .subject = "ca", .issuer = "root", .key = 2, .signer = 1, .extensions = if (at == 1) &.{ b.isCa(), it } else &.{b.isCa()} });
+            const leaf = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 3, .signer = 2, .extensions = if (at == 2) &.{it} else &.{} });
+            const bundle = try b.bundle(&.{root});
+            const verdict = judge(&.{ leaf, ca }, &bundle);
+            if (t.ok) try verdict else try std.testing.expectError(if (at == 0) error.UnknownCa else error.BadCertificate, verdict);
+        }
+    }
+}
+
+test "client: a server's certificate has to be good for a server" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const bundle = try b.bundle(&.{root});
+    const T = struct { usage: []const u8, ok: bool };
+    for ([_]T{
+        .{ .usage = b.keyUsage(0x80), .ok = true },
+        .{ .usage = b.keyUsage(0x20), .ok = false }, // keyEncipherment alone: it may not sign a handshake
+        .{ .usage = b.extendedKeyUsage(true, &.{ 2, 1 }), .ok = true },
+        .{ .usage = b.extendedKeyUsage(false, &.{0}), .ok = true },
+        .{ .usage = b.extendedKeyUsage(true, &.{2}), .ok = false }, // a client's
+        .{ .usage = b.extendedKeyUsage(false, &.{2}), .ok = false },
+    }) |t| {
+        const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{ b.dnsName("a.test"), t.usage } });
+        var buf: [4096]u8 = undefined;
+        const verdict = judgeServer(&bundle, "a.test", try buildCertificate(&buf, &.{leaf}));
+        if (t.ok) try verdict else try std.testing.expectError(error.BadCertificate, verdict);
+    }
 }
 
 test "parseCertificateRequest and parseCertificateList reject malformed input" {

@@ -4,7 +4,7 @@
 
 ### What's Implemented
 
-#### Chain Validation (`tls13.verifyPeerChain`, for clients and servers, QUIC and TCP)
+#### Chain Validation (`tls13.verifyPeerChainFor`, for clients and servers, QUIC and TCP)
 - **Trust anchor**: the chain ends at the first certificate that a CA in the
   `Certificate.Bundle` (CA trust store) signed; what the peer sent beyond it,
   a cross-signed root say, is not looked at. Three signatures at most may
@@ -25,12 +25,20 @@
 - **Basic Constraints (§4.2.1.9)**: every issuer the peer sends must say
   `CA:TRUE`; one without the extension, X.509 v1 included, issues nothing
 - **Path Length Constraint**: `pathLenConstraint` enforced on every issuer
-- **Key Usage (§4.2.1.3)**: If keyUsage extension is present on an issuer cert, `keyCertSign` bit must be set
-- **Trust anchors** are held to the same three, as Go's crypto/x509 and OpenSSL
-  do, with one allowance: a v1 root, which has no extension to say `CA:TRUE`
-  with, is a CA because you trust it. A v3 certificate in the bundle that is
-  no CA (a self-signed server's) is accepted for itself, byte for byte, and
-  vouches for no other
+- **Key Usage (§4.2.1.3)**: when present, an issuer's must have `keyCertSign`,
+  and a leaf's `digitalSignature` (RFC 8446 §4.4.2.2)
+- **Extended Key Usage (§4.2.1.12)**: when present, a server's leaf must list
+  `id-kp-serverAuth` and a client's `id-kp-clientAuth`, or either
+  `anyExtendedKeyUsage`
+- **Critical extensions (§4.2)**: a certificate with one that is not acted on
+  is refused, wherever in the chain it is. Acted on: those above and
+  subjectAltName. A critical certificatePolicies passes, since no policy is
+  asked for
+- **Trust anchors** are held to the rules for issuers, as Go's crypto/x509 and
+  OpenSSL do, with one allowance: a v1 root, which has no extension to say
+  `CA:TRUE` with, is a CA because you trust it. A v3 certificate in the bundle
+  that is no CA (a self-signed server's) is accepted for itself, byte for
+  byte, and vouches for no other
 
 #### System Root CAs
 - `src/quic/ca_bundle.zig`: `loadSystem()` for the OS store, `loadFile()` for a
@@ -59,9 +67,9 @@ const tls_config = TlsConfig{
 
 - **Certificate Revocation Lists (CRL)** — RFC 5280 §5
 - **OCSP stapling** — RFC 6960
-- **Extended Key Usage** — `id-kp-serverAuth` not checked on a server's leaf (recommended but not required by TLS 1.3); `id-kp-clientAuth` is checked on a client's
-- **Name Constraints** — RFC 5280 §4.2.1.10
-- **Policy Constraints** — RFC 5280 §4.2.1.11
+- **Name Constraints** — RFC 5280 §4.2.1.10. A CA with critical ones, as the
+  RFC wants them, can't be used; ones not marked critical are ignored
+- **Policy Constraints** — RFC 5280 §4.2.1.11. The same
 
 #### Client certificates
 - A server asks for one when the certificate SNI selected has
@@ -70,11 +78,8 @@ const tls_config = TlsConfig{
   `signature_algorithms`, and `certificate_authorities` when
   `ClientAuth.authorities` is set (`tls13.certificateAuthorities` builds it
   from the bundle, or nothing past 8 KiB). Same for QUIC and `tls_server`.
-- The client's chain goes through `tls13.verifyPeerChain` — the same links,
-  dates and issuer constraints as a server chain, anchored in
-  `ClientAuth.ca_bundle` — and the leaf must allow client authentication:
-  `digitalSignature` in keyUsage and `clientAuth` (or anyExtendedKeyUsage) in
-  extendedKeyUsage, each when present. No name is checked; the application
+- The client's chain is judged as a server's is (`tls13.verifyPeerChainFor`),
+  anchored in `ClientAuth.ca_bundle`. No name is checked; the application
   reads the leaf from `peerCertificate()` and decides what it proves.
 - `ClientAuth.mode = .required` fails a client that sends no certificate
   with `certificate_required`; `.optional` lets it in with no identity. A
@@ -112,7 +117,7 @@ feed what it accepts to std's parser and our extension readers.
 
 ### TLS over TCP client (`quic.tls_client`)
 
-Same checks, from the same helpers (`tls13.verifyPeerChain`,
+Same checks, from the same helpers (`tls13.verifyPeerChainFor`,
 `tls13.verifyCertificateVerifySignature`), with these differences:
 
 - Verification is all or nothing: chain, host name and CertificateVerify are
