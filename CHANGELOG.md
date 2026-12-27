@@ -324,6 +324,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A QUIC client connecting to an IP address doesn't send it as SNI, as clients
   over TCP already didn't: a server with several certificates answers with its
   default one.
+- If you drive a `Tls13Handshake` yourself: `step` can fail with
+  `CryptoBufferExceeded` and `BadPskBinder`, and `inputRoom` is how much
+  `provideData` takes.
 
 ### Fixed
 
