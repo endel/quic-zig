@@ -106,6 +106,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `Config.cert_path` and `key_path` have no default: a server given neither
   them nor `tls_config` fails with `error.NoCertificate`. They named the test
   certificate, whose key is in this repo for anyone to read.
+- `onH0Finished` is gone. A server called it only for streams that ended
+  without a request, which it closes itself now; `onRequestEnd` and
+  `onRequestCancelled` no longer fire for those either.
 - `quic-lb` opens a UDP socket towards the backends for each client address,
   up to 4096, so answers reach the right client whatever connection IDs it
   uses: two browsers on one backend used to break each other. Backends must

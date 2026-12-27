@@ -1348,6 +1348,10 @@ pub const H3Connection = struct {
             if (stream.send.peer_stop_sending) |code| {
                 const gop = try self.cancelled_streams.getOrPut(self.allocator, stream_id);
                 if (!gop.found_existing) {
+                    if (!self.headers_received_streams.contains(stream_id)) {
+                        try self.dropUnannounced(stream_id, stream);
+                        return null;
+                    }
                     try self.finished_streams.put(stream_id, {});
                     return .{ .request_cancelled = .{ .stream_id = stream_id, .error_code = code } };
                 }
@@ -1408,18 +1412,23 @@ pub const H3Connection = struct {
         }
 
         const buf = self.stream_bufs.getPtr(stream_id) orelse {
-            // Client: reset before a byte of response arrived, e.g. a
-            // request the server rejected. A server never surfaced it.
-            if (rs.reset_err != null and !self.is_server) {
-                return self.reportCancelled(stream_id, rs.reset_err.?);
+            if (rs.reset_err == null and !rs.finished) return null;
+            if (self.is_server) {
+                try self.dropUnannounced(stream_id, stream);
+                return null;
             }
-            // Ended before a byte of it arrived: still news to whoever waits.
-            if (!rs.finished) return null;
-            return self.reportFinished(stream_id);
+            // Before a byte of the response, e.g. a request the server
+            // rejected: still news to whoever waits.
+            return if (rs.reset_err) |code| self.reportCancelled(stream_id, code) else self.reportFinished(stream_id);
         };
+        const unannounced = self.is_server and !self.headers_received_streams.contains(stream_id);
         // RFC 9114 §4.1.1: the peer cancelled. Everything that could be
         // delivered has been; a partial frame never will be.
-        if (rs.reset_err) |err_code| return self.reportCancelled(stream_id, err_code);
+        if (rs.reset_err) |err_code| {
+            if (!unannounced) return self.reportCancelled(stream_id, err_code);
+            try self.dropUnannounced(stream_id, stream);
+            return null;
+        }
         if (!rs.finished) return null;
         // RFC 9114 §7.1: a stream may not end mid-frame.
         if (buf.unread().len > 0 or self.frame_progress.contains(stream_id)) {
@@ -1429,6 +1438,10 @@ pub const H3Connection = struct {
         if ((self.body_owed.get(stream_id) orelse 0) != 0) {
             self.closeWithError(.message_error, "request body shorter than its content-length");
             return error.H3MessageError;
+        }
+        if (unannounced) {
+            try self.dropUnannounced(stream_id, stream);
+            return null;
         }
         return self.reportFinished(stream_id);
     }
@@ -1649,6 +1662,14 @@ pub const H3Connection = struct {
         if (fp.skip > 0) return false;
         _ = self.frame_progress.remove(stream_id);
         return true;
+    }
+
+    /// Server: a stream over before its request's headers. Nobody was told of
+    /// it, so nobody hears that it ended, and only we would end our half.
+    fn dropUnannounced(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream) !void {
+        try self.finished_streams.put(stream_id, {});
+        if (self.stream_bufs.getPtr(stream_id)) |buf| self.consumeRequestBytes(&stream.recv, buf, buf.unread().len);
+        self.cancelRequest(stream_id, @backingInt(H3Error.request_incomplete));
     }
 
     fn reportFinished(self: *H3Connection, stream_id: u64) !?H3Event {
@@ -3546,6 +3567,35 @@ test "H3 streaming: RESET_STREAM on a request is reported once" {
     const ev = (try h3.poll()).?;
     try testing.expectEqual(@as(u64, 0), ev.request_cancelled.stream_id);
     try testing.expect(try h3.poll() == null);
+}
+
+test "H3 streaming: a request stream that ends before its headers is reset, and nobody is told" {
+    const Frame = @import("../quic/frame.zig").Frame;
+    const reset: Frame = .{ .reset_stream = .{ .stream_id = 0, .error_code = 0x10c, .final_size = 9 } };
+    const stop: Frame = .{ .stop_sending = .{ .stream_id = 0, .error_code = 0x10c } };
+    // An unknown frame, and nothing after it.
+    var grease = [_]u8{ 0x21, 0x01, 'x' };
+    const part: Frame = .{ .stream = .{ .stream_id = 0, .offset = 0, .length = 3, .data = &grease, .fin = false } };
+    const fin: Frame = .{ .stream = .{ .stream_id = 0, .offset = 0, .length = 3, .data = &grease, .fin = true } };
+    // With and without WebTransport, which reads a new stream first.
+    for ([_]bool{ false, true }) |examined| {
+        for ([_][]const Frame{ &.{reset}, &.{ stop, reset }, &.{ part, reset }, &.{fin}, &.{ part, stop, reset } }) |frames| {
+            var quic_conn = createTestQuicConn(true);
+            defer quic_conn.deinit();
+            quic_conn.streams.setMaxIncomingStreams(1, 1);
+            var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+            defer h3.deinit();
+            for (frames) |f| {
+                try quic_conn.processFrame(&f, .application, 0);
+                if (examined and !h3.stream_bufs.contains(0)) try h3.stream_bufs.put(0, .{});
+                while (try h3.poll()) |ev| try testing.expect(ev == .settings);
+            }
+            const s = quic_conn.streams.getStream(0).?;
+            try testing.expect(s.send.reset_err != null);
+            quic_conn.streams.closeIfDone(s);
+            try testing.expectEqual(@as(u64, 1), quic_conn.streams.consumed_bidi_streams); // the client may have another
+        }
+    }
 }
 
 test "H3 takeBody: the body where it arrived, in parts, credited as it's taken" {

@@ -1103,20 +1103,20 @@ pub fn Server(comptime Handler: type) type {
         }
 
         const known = [_][]const u8{
-            "onConnectRequest",   "onSessionReady",     "onStreamData",
-            "onDatagram",         "onSessionClosed",    "onSessionDraining",
-            "onBidiStream",       "onUniStream",        "onStreamReset",
-            "onStopSending",      "onPollComplete",     "onRequest",
-            "onData",             "onH0Request",        "onH0Data",
-            "onH0Finished",       "onWritable",         "onRequestEnd",
-            "onRequestCancelled", "onConnectionClosed", "onQuicConnected",
-            "onWsUpgrade",        "onWsMessage",        "onWsClose",
-            "onPass",             "onHandover",         "onWsHandover",
-            "onHttpRequest",      "onRawOpen",          "onRawData",
-            "onRawClose",         "onRawDrain",         "onRawEnd",
-            "onHttpExchange",     "onHttpExchangeGone", "onHttpHead",
-            "onHttpBody",         "onHttpEnd",          "onHttpGone",
-            "onHttpWritable",     "onLoopTurn",
+            "onConnectRequest",   "onSessionReady",  "onStreamData",
+            "onDatagram",         "onSessionClosed", "onSessionDraining",
+            "onBidiStream",       "onUniStream",     "onStreamReset",
+            "onStopSending",      "onPollComplete",  "onRequest",
+            "onData",             "onH0Request",     "onH0Data",
+            "onWritable",         "onRequestEnd",    "onRequestCancelled",
+            "onConnectionClosed", "onQuicConnected", "onWsUpgrade",
+            "onWsMessage",        "onWsClose",       "onPass",
+            "onHandover",         "onWsHandover",    "onHttpRequest",
+            "onRawOpen",          "onRawData",       "onRawClose",
+            "onRawDrain",         "onRawEnd",        "onHttpExchange",
+            "onHttpExchangeGone", "onHttpHead",      "onHttpBody",
+            "onHttpEnd",          "onHttpGone",      "onHttpWritable",
+            "onLoopTurn",
         };
 
         for (@typeInfo(Handler).@"struct".decl_names) |decl_name| {
@@ -1135,7 +1135,7 @@ pub fn Server(comptime Handler: type) type {
                         "onSessionReady, onStreamData, onDatagram, onSessionClosed, " ++
                         "onSessionDraining, onBidiStream, onUniStream, onStreamReset, " ++
                         "onStopSending, onWritable, onPollComplete, onConnectionClosed, " ++
-                        "onQuicConnected, onH0Request, onH0Data, onH0Finished, " ++
+                        "onQuicConnected, onH0Request, onH0Data, " ++
                         "onWsUpgrade, onWsMessage, onWsClose, onPass, onHandover, onWsHandover, " ++
                         "onHttpRequest, onRawOpen, onRawData, onRawClose, onRawDrain, onRawEnd, " ++
                         "onHttpExchange, onHttpExchangeGone, onHttpHead, onHttpBody, onHttpEnd, " ++
@@ -3103,11 +3103,7 @@ pub fn Server(comptime Handler: type) type {
                             self.handler.onH0Data(&session, d.stream_id, d.data);
                         }
                     },
-                    .finished => |stream_id| {
-                        if (@hasDecl(Handler, "onH0Finished")) {
-                            self.handler.onH0Finished(&session, stream_id);
-                        }
-                    },
+                    .finished => {}, // a client's
                 }
             }
         }

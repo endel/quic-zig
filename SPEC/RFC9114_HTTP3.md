@@ -88,6 +88,10 @@ HTTP-client concern rather than an H3 protocol concern and is deferred.
   delivered (a partial one is dropped) —
   RESET_STREAM on the request, or (server) STOP_SENDING on the response,
   including after the request is complete. Reported once per stream.
+- A request stream that ends, is reset or gets STOP_SENDING before its header
+  section was no request: the server resets it with `H3_REQUEST_INCOMPLETE`
+  and reports nothing, so `finished` and `request_cancelled` always follow
+  `headers`.
 
 ## §4.2 HTTP Fields — ✅ Done (via QPACK)
 

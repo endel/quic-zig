@@ -36,7 +36,7 @@ pub const H0Event = union(enum) {
         stream_id: u64,
         data: []const u8,
     },
-    /// Stream finished (FIN received).
+    /// Client: the response is complete.
     finished: u64,
 };
 
@@ -271,57 +271,53 @@ pub const H0Connection = struct {
             // Skip already-finished streams
             if (self.finished_streams.get(stream_id) != null) continue;
 
-            // Try to read available data
-            const data = stream.recv.read() orelse {
-                // No data available - check if stream is finished
-                if (stream.recv.finished) {
-                    self.finished_streams.put(stream_id, {}) catch {};
-                    return H0Event{ .finished = stream_id };
-                }
-                continue;
-            };
-
             if (self.is_server) {
-                // Server: accumulate request data and look for \r\n
-                defer self.allocator.free(data);
-                const buf_entry = try self.stream_bufs.getOrPut(stream_id);
-                if (!buf_entry.found_existing) {
-                    buf_entry.value_ptr.* = .empty;
-                }
-                try buf_entry.value_ptr.appendSlice(self.allocator, data);
-
-                // Check for complete request line
-                const buf_data = buf_entry.value_ptr.items;
-                const idx = mem.indexOf(u8, buf_data, "\r\n") orelse {
-                    if (buf_data.len > MAX_REQUEST_LINE) self.refuse(stream_id);
-                    continue;
-                };
-                // Parse "GET /path"
-                const line = buf_data[0..idx];
-                if (!mem.startsWith(u8, line, "GET ") or line.len - 4 > self.path_buf.len) {
-                    self.refuse(stream_id);
-                    continue;
-                }
-                const path = line[4..];
-                @memcpy(self.path_buf[0..path.len], path);
-                self.path_len = path.len;
-                // Mark as finished so subsequent polls skip this stream
+                if (try self.readRequest(stream)) |ev| return ev;
+                continue;
+            }
+            if (stream.recv.read()) |data| return .{ .data = .{ .stream_id = stream_id, .data = data } };
+            if (stream.recv.finished) {
                 self.finished_streams.put(stream_id, {}) catch {};
-                self.dropRequestBuf(stream_id);
-                return H0Event{ .request = .{
-                    .stream_id = stream_id,
-                    .path = self.path_buf[0..self.path_len],
-                } };
-            } else {
-                // Client: return raw data
-                return H0Event{ .data = .{
-                    .stream_id = stream_id,
-                    .data = data,
-                } };
+                return .{ .finished = stream_id };
             }
         }
 
         self.sendFiles();
+        return null;
+    }
+
+    /// Server: reads a stream up to the end of its request line.
+    fn readRequest(self: *H0Connection, stream: *stream_mod.Stream) !?H0Event {
+        const stream_id = stream.stream_id;
+        while (stream.recv.read()) |data| {
+            defer self.allocator.free(data);
+            const buf_entry = try self.stream_bufs.getOrPut(stream_id);
+            if (!buf_entry.found_existing) buf_entry.value_ptr.* = .empty;
+            try buf_entry.value_ptr.appendSlice(self.allocator, data);
+
+            const buf_data = buf_entry.value_ptr.items;
+            const idx = mem.indexOf(u8, buf_data, "\r\n") orelse {
+                if (buf_data.len <= MAX_REQUEST_LINE) continue;
+                self.refuse(stream_id);
+                return null;
+            };
+            // "GET /path"
+            const line = buf_data[0..idx];
+            if (!mem.startsWith(u8, line, "GET ") or line.len - 4 > self.path_buf.len) {
+                self.refuse(stream_id);
+                return null;
+            }
+            const path = line[4..];
+            @memcpy(self.path_buf[0..path.len], path);
+            self.path_len = path.len;
+            // The rest of the stream says nothing.
+            self.finished_streams.put(stream_id, {}) catch {};
+            self.dropRequestBuf(stream_id);
+            return .{ .request = .{ .stream_id = stream_id, .path = self.path_buf[0..self.path_len] } };
+        }
+        // Over before its request line was: nobody was told of it, and only
+        // we would end our half.
+        if (stream.recv.finished or stream.recv.reset_err != null) self.refuse(stream_id);
         return null;
     }
 };
@@ -459,6 +455,32 @@ test "a request leaves nothing behind once its stream is gone" {
         try testing.expectEqual(null, conn.streams.getStream(id));
         try testing.expectEqual(@as(u32, 0), h0.finished_streams.count());
         try testing.expectEqual(@as(u32, 0), h0.stream_bufs.count());
+    }
+}
+
+test "a stream that ends before its request does is closed, and nobody is told" {
+    const Frame = @import("../quic/frame.zig").Frame;
+    var line = "GET /x".*;
+    const part: Frame = .{ .stream = .{ .stream_id = 0, .offset = 0, .length = line.len, .data = &line, .fin = false } };
+    const whole: Frame = .{ .stream = .{ .stream_id = 0, .offset = 0, .length = line.len, .data = &line, .fin = true } };
+    const reset: Frame = .{ .reset_stream = .{ .stream_id = 0, .error_code = 0, .final_size = line.len } };
+    for ([_][]const Frame{ &.{reset}, &.{ part, reset }, &.{whole} }) |frames| {
+        const conn = try testing.allocator.create(quic_connection.Connection);
+        defer testing.allocator.destroy(conn);
+        try testServer(conn);
+        defer conn.deinit();
+        conn.streams.setMaxIncomingStreams(1, 1);
+        var h0 = H0Connection.init(testing.allocator, conn, true);
+        defer h0.deinit();
+        for (frames) |f| {
+            try conn.processFrame(&f, .application, 0);
+            try testing.expectEqual(null, try h0.poll());
+        }
+        const s = conn.streams.getStream(0).?;
+        try testing.expect(s.send.fin_queued);
+        _ = s.send.popStreamFrame(100);
+        conn.streams.closeIfDone(s);
+        try testing.expectEqual(@as(u64, 1), conn.streams.consumed_bidi_streams); // the client may have another
     }
 }
 
