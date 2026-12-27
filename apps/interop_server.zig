@@ -234,13 +234,9 @@ pub fn main(_: std.process.Init.Minimal) !void {
                 pref.ipv6_addr = v6;
                 pref.ipv6_port = preferred_port;
             }
-            pref.cid_len = 8;
-            sys.randomBytes(pref.cid_buf[0..8]);
-            const stateless_reset = lib.stateless_reset;
-            pref.stateless_reset_token = stateless_reset.computeToken(static_reset_key, pref.cid_buf[0..8]);
             preferred_addr = pref;
-            std.log.info("connectionmigration: preferred_address ipv4={any} ipv6={any} port={d} cid_len={d}", .{
-                addrs.ipv4, addrs.ipv6, preferred_port, pref.cid_len,
+            std.log.info("connectionmigration: preferred_address ipv4={any} ipv6={any} port={d}", .{
+                addrs.ipv4, addrs.ipv6, preferred_port,
             });
         } else {
             std.log.warn("connectionmigration: could not determine server addresses for preferred_address", .{});

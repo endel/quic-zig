@@ -261,25 +261,6 @@ pub const LocalCidPool = struct {
         }
     }
 
-    /// Register the preferred_address CID at sequence number 1 (RFC 9000 §5.1.1).
-    pub fn registerPreferredCid(self: *LocalCidPool, cid: []const u8, reset_token: [16]u8) void {
-        self.generation +%= 1;
-        // Find a free slot for seq 1
-        for (&self.entries) |*entry| {
-            if (!entry.occupied) {
-                entry.occupied = true;
-                entry.retired = false;
-                entry.seq_num = 1;
-                entry.cid_len = @intCast(cid.len);
-                @memcpy(entry.cid_buf[0..cid.len], cid);
-                entry.stateless_reset_token = reset_token;
-                // Ensure next_seq_num is at least 2
-                if (self.next_seq_num <= 1) self.next_seq_num = 2;
-                return;
-            }
-        }
-    }
-
     /// Issue a new CID with the given length. Returns the entry or null if pool full.
     /// If static_key is provided, compute a deterministic reset token; otherwise random.
     pub fn issueNewCid(self: *LocalCidPool, cid_len: u8, static_key: ?[16]u8) ?*const LocalCidEntry {
@@ -606,6 +587,9 @@ pub const ConnectionConfig = struct {
     initial_max_streams_bidi: u64 = 100,
     initial_max_streams_uni: u64 = 100,
     max_datagram_frame_size: ?u64 = null,
+    /// Servers only: where clients are asked to go on once their handshake is
+    /// done (RFC 9000 §9.6). Only the addresses and ports count; the
+    /// connection ID and reset token are each connection's own.
     preferred_address: ?transport_params.PreferredAddress = null,
     // Key for NEW_TOKEN generation (server) — should match the Retry token key
     token_key: ?[16]u8 = null,
@@ -1074,6 +1058,15 @@ pub const Connection = struct {
         // Register initial SCID in local CID pool with deterministic token
         conn.local_cid_pool.registerInitialCid(conn.scid[0..conn.scid_len], conn.static_reset_key);
 
+        // Its CID and token are this client's alone: a token ends a connection.
+        var preferred: ?transport_params.PreferredAddress = if (is_server) config.preferred_address else null;
+        if (preferred) |*pref| {
+            const own = conn.issueLocalCid().?; // sequence number 1 (RFC 9000 §5.1.1)
+            pref.cid_buf = own.cid_buf;
+            pref.cid_len = own.cid_len;
+            pref.stateless_reset_token = own.stateless_reset_token;
+        }
+
         // For Retry: use the original DCID (before Retry) for the transport param
         const tp_odcid: ?[]const u8 = odcid orelse (if (is_server) header.dcid else null);
 
@@ -1097,8 +1090,7 @@ pub const Connection = struct {
             .reset_stream_at = true,
             .max_ack_delay = config.max_ack_delay,
             .min_ack_delay = minAckDelayUs(config.max_ack_delay),
-            // Server's preferred address (RFC 9000 §9.6) — only for servers, must not coexist with disable_active_migration
-            .preferred_address = if (is_server and config.preferred_address != null) config.preferred_address else null,
+            .preferred_address = preferred,
         };
 
         // RFC 9368: Include version_information transport parameter when v2 is enabled
@@ -1153,16 +1145,7 @@ pub const Connection = struct {
             header.version,
         );
 
-        // Register the preferred_address CID in local CID pool (RFC 9000 §5.1.1: seq=1)
-        if (is_server) {
-            if (config.preferred_address) |pref| {
-                const pref_cid = pref.getCid();
-                if (pref_cid.len > 0) {
-                    conn.local_cid_pool.registerPreferredCid(pref_cid, pref.stateless_reset_token);
-                    conn.packer.cid_seq_sent = 1; // in the transport parameters
-                }
-            }
-        }
+        if (preferred != null) conn.packer.cid_seq_sent = 1; // in the transport parameters
 
         // Initialize QLOG if configured
         if (config.qlog_dir) |dir| {

@@ -10,6 +10,7 @@ const protocol = @import("protocol.zig");
 const stateless_reset = @import("stateless_reset.zig");
 const quic_lb = @import("quic_lb.zig");
 const tls13 = @import("tls13.zig");
+const transport_params = @import("transport_params.zig");
 const h3 = @import("../h3/connection.zig");
 const h0 = @import("../h0/connection.zig");
 const wt = @import("../webtransport/session.zig");
@@ -1639,18 +1640,16 @@ test "every change to a CID pool reaches routing, and a CID another connection h
 
     // Each CID the pool has held routes to `a` exactly while it is active.
     const pool = &a.conn.local_cid_pool;
-    const preferred: [8]u8 = @splat(0x5a);
     const initial: [8]u8 = @splat(0x6b);
     var held: [16]CidKey = undefined;
     var n_held: usize = 0;
-    for (0..6) |step| {
+    for (0..5) |step| {
         switch (step) {
             0 => {},
-            1 => pool.registerPreferredCid(&preferred, @splat(0)),
-            2 => _ = pool.issueNewCid(8, null),
-            3 => _ = pool.issueNewCidLb(&lbConfig(1), null),
-            4 => pool.retireBySeq(0),
-            5 => pool.registerInitialCid(&initial, null),
+            1 => _ = pool.issueNewCid(8, null),
+            2 => _ = pool.issueNewCidLb(&lbConfig(1), null),
+            3 => pool.retireBySeq(0),
+            4 => pool.registerInitialCid(&initial, null),
             else => unreachable,
         }
         for (&pool.entries) |*c| {
@@ -1668,16 +1667,44 @@ test "every change to a CID pool reaches routing, and a CID another connection h
             try std.testing.expectEqual(ConnectionManager.poolHasActive(pool, key), mgr.findByDcid(key.getSlice()) == a);
         }
     }
-    try std.testing.expectEqual(@as(usize, 5), n_held);
+    try std.testing.expectEqual(@as(usize, 4), n_held);
 
     // Handed one of `a`'s CIDs, `b` leaves it to `a`, and takes it with its
     // next packet once `a` is gone, though its own pool hasn't changed since.
-    b.conn.local_cid_pool.registerPreferredCid(&preferred, @splat(0));
+    b.conn.local_cid_pool.registerInitialCid(&initial, null);
     mgr.syncCids(b);
-    try std.testing.expect(mgr.findByDcid(&preferred) == a);
+    try std.testing.expect(mgr.findByDcid(&initial) == a);
     mgr.removeConnection(a);
     mgr.syncCids(b);
-    try std.testing.expect(mgr.findByDcid(&preferred) == b);
+    try std.testing.expect(mgr.findByDcid(&initial) == b);
+}
+
+test "preferred_address: each client gets a connection ID and reset token of its own" {
+    // Whoever knows a token can end the connection it belongs to.
+    const alloc = std.testing.allocator;
+    var mgr = testManager(alloc);
+    defer mgr.deinit();
+    var config: transport_params.PreferredAddress = .{ .ipv4_addr = .{ 192, 0, 2, 1 }, .ipv4_port = 4433, .cid_len = 8, .stateless_reset_token = @splat(7) };
+    @memset(config.cid_buf[0..8], 7);
+    mgr.conn_config.preferred_address = config;
+    var told: [2]transport_params.PreferredAddress = undefined;
+    for (&told, 1..) |*t, n| {
+        const e = try acceptTest(&mgr, n);
+        mgr.syncCids(e);
+        t.* = e.conn.local_params.preferred_address.?;
+        try std.testing.expectEqual(config.ipv4_addr, t.ipv4_addr);
+        try std.testing.expectEqual(config.ipv4_port, t.ipv4_port);
+        // Sequence number 1 (RFC 9000 §5.1.1), routed here, and with the
+        // token a reset for it is signed with.
+        try std.testing.expect(mgr.findByDcid(t.getCid()) == e);
+        try std.testing.expectEqual(stateless_reset.computeToken(mgr.static_reset_key, t.getCid()), t.stateless_reset_token);
+        try std.testing.expectEqual(@as(u64, 1), e.conn.packer.cid_seq_sent);
+        for (&e.conn.local_cid_pool.entries) |*c| {
+            if (c.occupied and c.seq_num == 1) try std.testing.expectEqualStrings(t.getCid(), c.getCid());
+        }
+    }
+    try std.testing.expect(!std.mem.eql(u8, told[0].getCid(), told[1].getCid()));
+    try std.testing.expect(!std.mem.eql(u8, &told[0].stateless_reset_token, &told[1].stateless_reset_token));
 }
 
 fn acceptTest(mgr: *ConnectionManager, n: u64) !*ConnEntry {
