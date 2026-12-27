@@ -4164,7 +4164,10 @@ test "H3: a frame there is no memory for is not begun" {
         defer h3.deinit();
         try setupRequestStream(&quic_conn, &h3, true);
         const send = &quic_conn.streams.getStream(0).?.send;
-        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = k,
+            .resize_fail_index = 0, // Linux would grow a large buffer without asking for another
+        });
         send.allocator = failing.allocator();
 
         const status = [_]qpack.Header{.{ .name = ":status", .value = "200" }};
