@@ -95,6 +95,22 @@ const CachedGroup = struct {
     payload: std.ArrayListUnmanaged(u8) = .empty,
     /// It outgrew CACHE_GROUP_SIZE, or memory ran out: not to be cached.
     overflowed: bool = false,
+    /// How far its objects have been read, which is as they arrive: up to
+    /// 350,000 fit, too many to go through for a request.
+    read: ReadPos = .{},
+    count: usize = 0,
+    /// Where every MARK_EVERY-th object ends, to start reading from.
+    marks: std.ArrayListUnmanaged(Mark) = .empty,
+
+    const MARK_EVERY = 256;
+    const Mark = struct {
+        pos: usize,
+        prev: u64,
+
+        fn isBefore(id: u64, m: Mark) bool {
+            return m.prev < id;
+        }
+    };
 
     fn bytes(self: *const CachedGroup) []const u8 {
         return self.payload.items;
@@ -108,7 +124,29 @@ const CachedGroup = struct {
         }
         self.payload.appendSlice(alloc, data) catch {
             self.overflowed = true;
+            return;
         };
+        var it: CachedObjects = .{ .g = self, .at = self.read };
+        while (it.next()) |o| {
+            self.count += 1;
+            if (self.count % MARK_EVERY == 0) self.marks.append(alloc, .{ .pos = it.at.pos, .prev = o.id }) catch {};
+        }
+        self.read = it.at;
+    }
+
+    /// Its objects from `start` on, behind at most MARK_EVERY before it.
+    fn from(self: *const CachedGroup, start: Location) CachedObjects {
+        const end: CachedObjects = .{ .g = self, .at = self.read };
+        const last: Location = .{ .group = self.hdr.group, .object = self.read.prev orelse return end };
+        if (last.order(start) == .lt) return end;
+        const id = if (self.hdr.group == start.group) start.object else 0;
+        const n = std.sort.partitionPoint(Mark, self.marks.items, id, Mark.isBefore);
+        var at: ReadPos = .{ .first = self.read.first };
+        if (n > 0) {
+            at.pos = self.marks.items[n - 1].pos;
+            at.prev = self.marks.items[n - 1].prev;
+        }
+        return .{ .g = self, .at = at };
     }
 
     /// Empties it for the next group, keeping its buffer.
@@ -116,35 +154,65 @@ const CachedGroup = struct {
         self.valid = false;
         self.overflowed = false;
         self.payload.clearRetainingCapacity();
+        self.read = .{};
+        self.count = 0;
+        self.marks.clearRetainingCapacity();
     }
 
     fn deinit(self: *CachedGroup, alloc: std.mem.Allocator) void {
         self.payload.deinit(alloc);
+        self.marks.deinit(alloc);
         self.* = .{};
     }
 };
 
+/// A place in a cached group's bytes, between two objects.
+const ReadPos = struct {
+    pos: usize = 0,
+    /// The group's first object, once one has been read, and the one before
+    /// `pos`.
+    first: ?u64 = null,
+    prev: ?u64 = null,
+    /// `prev` was a status: every one there is says that nothing follows it.
+    ended: bool = false,
+};
+
+/// Objects read out of cached groups, for the tests.
+var objects_read: usize = 0;
+
 /// The objects of one cached group, in the order they arrived.
 const CachedObjects = struct {
     g: *const CachedGroup,
-    pos: usize = 0,
-    prev: ?u64 = null,
-    first: ?u64 = null,
+    at: ReadPos = .{},
 
     /// Null past the last whole object: a group is cut short at
     /// CACHE_GROUP_SIZE, and the live one is still arriving.
     fn next(self: *CachedObjects) ?moq_obj.SubgroupObject {
-        const data = self.g.bytes()[self.pos..];
-        const r = (moq_obj.readSubgroupObject(data, self.prev, self.g.hdr.per_object_properties) catch return null) orelse return null;
-        self.pos += r.consumed;
-        self.prev = r.object.id;
-        if (self.first == null) self.first = r.object.id;
+        const at = &self.at;
+        if (at.ended) return null;
+        const data = self.g.bytes()[at.pos..];
+        const r = (moq_obj.readSubgroupObject(data, at.prev, self.g.hdr.per_object_properties) catch return null) orelse return null;
+        if (@import("builtin").is_test) objects_read += 1;
+        at.pos += r.consumed;
+        at.prev = r.object.id;
+        if (at.first == null) at.first = r.object.id;
+        at.ended = r.object.status != 0;
         return r.object;
+    }
+
+    /// The next one in [start, end].
+    fn nextWithin(self: *CachedObjects, start: Location, end: ?Location) ?moq_obj.SubgroupObject {
+        while (self.next()) |o| {
+            const at: Location = .{ .group = self.g.hdr.group, .object = o.id };
+            if (at.order(start) == .lt) continue;
+            return if (within(start, end, at)) o else null;
+        }
+        return null;
     }
 
     /// A header without one names the subgroup by its first object.
     fn subgroup(self: *const CachedObjects) u64 {
-        return self.g.hdr.subgroup orelse self.first orelse 0;
+        return self.g.hdr.subgroup orelse self.at.first orelse 0;
     }
 };
 
@@ -410,10 +478,7 @@ const Track = struct {
         var held: [N_CACHED_GROUPS + 1]*const CachedGroup = undefined;
         var best: ?Location = self.upstream_largest;
         for (self.heldGroups(&held)) |g| {
-            var it = CachedObjects{ .g = g };
-            var last: ?u64 = null;
-            while (it.next()) |o| last = o.id;
-            const at: Location = .{ .group = g.hdr.group, .object = last orelse continue };
+            const at: Location = .{ .group = g.hdr.group, .object = g.read.prev orelse continue };
             if (best == null or at.order(best.?) == .gt) best = at;
         }
         return best;
@@ -423,9 +488,7 @@ const Track = struct {
     fn firstHeld(self: *const Track) ?Location {
         var held: [N_CACHED_GROUPS + 1]*const CachedGroup = undefined;
         for (self.heldGroups(&held)) |g| {
-            var it = CachedObjects{ .g = g };
-            const o = it.next() orelse continue;
-            return .{ .group = g.hdr.group, .object = o.id };
+            return .{ .group = g.hdr.group, .object = g.read.first orelse continue };
         }
         return null;
     }
@@ -1488,11 +1551,10 @@ const RelayHandler = struct {
         var sent: usize = 0;
         for (groups) |g| {
             if (g.hdr.group < start.group or g.hdr.group > end.group) continue;
-            var it = CachedObjects{ .g = g };
-            while (it.next()) |o| {
+            var it = g.from(start);
+            while (it.nextWithin(start, end)) |o| {
                 if (o.status != 0) continue; // a status, not an object to fetch
                 const at: Location = .{ .group = g.hdr.group, .object = o.id };
-                if (!within(start, end, at)) continue;
                 fbs.seek = 0;
                 if (!descending) if (unknownBefore(c.at, start, at)) |gap| {
                     moq_obj.writeFetchItemHead(&fbs, .{ .end_of_range = .{ .kind = .unknown, .at = gap } }, &c) catch {};
@@ -2690,7 +2752,7 @@ const RelayHandler = struct {
         fs.resyncs.append(self.alloc, .{
             .ci = sub.client_idx,
             .sid = o.sid,
-            .it = .{ .g = &t.live },
+            .it = t.live.from(sub.start),
             .alias = sub.alias,
             .start = sub.start,
             .end = sub.end,
@@ -2744,20 +2806,19 @@ const RelayHandler = struct {
     fn feedResync(t: *const Track, l: *Link, rs: *FwdState.Resync, draft: moq_version.Draft, fin: bool) bool {
         const hdr = t.live.hdr;
         const w: LinkWriter = .{ .l = l, .sid = rs.sid };
-        while (rs.it.next()) |obj| {
-            if (!within(rs.start, rs.end, .{ .group = hdr.group, .object = obj.id })) continue;
-            if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, obj.id == rs.it.first);
+        while (rs.it.nextWithin(rs.start, rs.end)) |obj| {
+            if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, obj.id == rs.it.at.first);
             moq_obj.writeSubgroupObject(w, obj, rs.sent, hdr.per_object_properties) catch return false;
             rs.sent = obj.id;
         }
-        const next: Location = .{ .group = hdr.group, .object = if (rs.it.prev) |p| p +| 1 else 0 };
+        const next: Location = .{ .group = hdr.group, .object = if (rs.it.at.prev) |p| p +| 1 else 0 };
         const rest_wanted = next.order(rs.start) != .lt and (if (rs.end) |e| e.group > hdr.group else true);
-        if (rs.sent == rs.it.prev and rest_wanted) {
-            if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.first == null);
-            l.send(rs.sid, t.live.bytes()[rs.it.pos..]) catch {};
+        if (rs.sent == rs.it.at.prev and rest_wanted) {
+            if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.at.first == null);
+            l.send(rs.sid, t.live.bytes()[rs.it.at.pos..]) catch {};
             return true;
         }
-        if (fin and !rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.first == null);
+        if (fin and !rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.at.first == null);
         return false;
     }
 
@@ -2777,13 +2838,9 @@ const RelayHandler = struct {
         var replayed: usize = 0;
         for (slots[0..n]) |cg| {
             if (!sub.wantsGroup(cg.hdr.group)) continue;
-            var it = CachedObjects{ .g = cg };
-            var any = false;
-            var whole = true;
-            while (it.next()) |o| {
-                if (sub.passes(.{ .group = cg.hdr.group, .object = o.id })) any = true else whole = false;
-            }
-            if (!any) continue;
+            var objs = cg.from(sub.start);
+            const head = objs.nextWithin(sub.start, sub.end) orelse continue;
+            const whole = head.id == cg.read.first and sub.passes(.{ .group = cg.hdr.group, .object = cg.read.prev.? });
 
             const out = l.openUniOrdered(sub.sendOrder(cg.hdr.publisher_priority, cg.hdr.group)) catch continue;
             sub.streams += 1;
@@ -2791,7 +2848,7 @@ const RelayHandler = struct {
             var out_hdr = cg.hdr;
             if (!whole) {
                 // Objects drop out of the front: name the subgroup outright.
-                out_hdr.subgroup = it.subgroup();
+                out_hdr.subgroup = objs.subgroup();
                 out_hdr.first_object = false;
             }
             if (!sendSubgroupHeader(&l, out, out_hdr, sub.alias, self.clients[sub_ci].draft)) continue;
@@ -2799,10 +2856,9 @@ const RelayHandler = struct {
                 l.send(out, cg.bytes()) catch {};
             } else {
                 const w: LinkWriter = .{ .l = &l, .sid = out };
-                var objs = CachedObjects{ .g = cg };
                 var prev: ?u64 = null;
-                while (objs.next()) |o| {
-                    if (!sub.passes(.{ .group = cg.hdr.group, .object = o.id })) continue;
+                var next: ?moq_obj.SubgroupObject = head;
+                while (next) |o| : (next = objs.nextWithin(sub.start, sub.end)) {
                     moq_obj.writeSubgroupObject(w, o, prev, cg.hdr.per_object_properties) catch break;
                     prev = o.id;
                 }
@@ -4534,6 +4590,126 @@ test "a group too large to cache is forwarded but not cached" {
     tr.r.onStreamData(&publisher, 2, "", true);
     for (t.cached) |g| try std.testing.expect(!g.valid);
     try std.testing.expectEqual(@as(usize, 0), t.live.bytes().len);
+}
+
+/// `n` objects of one byte each on the publisher's uni stream `sid`.
+fn publishTiny(tr: *TestRelay, sid: u64, group: u64, n: usize, fin: bool) !void {
+    const objects = try std.testing.allocator.alloc([3]u8, n);
+    defer std.testing.allocator.free(objects);
+    @memset(objects, .{ 0, 1, 'v' }); // the next ID, one byte
+    try publishGroup(tr, sid, group, &.{}, false);
+    var s = tr.session(0);
+    tr.r.onStreamData(&s, sid, @ptrCast(objects), fin);
+}
+
+test "what a request costs doesn't grow with the objects held" {
+    // Each TRACK_STATUS, SUBSCRIBE and FETCH read through every group held, up
+    // to 350,000 objects in each: 50 of them in one read, 950 bytes, held the
+    // relay up for half a second.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    const t = namedTrack(&tr);
+    const n = 3000;
+    try publishTiny(&tr, 2, 1, n, true);
+    try publishTiny(&tr, 6, 2, n, true);
+    try publishTiny(&tr, 10, 3, n, false);
+
+    objects_read = 0;
+    try sendRequest(&tr, 1, 8, moq_msg.writeTrackStatus, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t" });
+    try std.testing.expectEqual(@as(usize, 0), objects_read);
+    try std.testing.expectEqual(Location{ .group = 3, .object = n - 1 }, t.largest().?);
+
+    // One object each: past the end, in a complete group, in the live one.
+    const one = [_]struct { sid: u64, filter: moq_msg.Filter }{
+        .{ .sid = 12, .filter = .{ .type = .latest_object } },
+        .{ .sid = 16, .filter = .{ .type = .absolute_range, .start = .{ .group = 2, .object = 2000 }, .end_group_delta = 0, .end_object = 2000 } },
+        .{ .sid = 20, .filter = .{ .type = .absolute_range, .start = .{ .group = 3, .object = 2000 }, .end_group_delta = 0, .end_object = 2000 } },
+    };
+    for (one) |c| {
+        objects_read = 0;
+        try sendRequest(&tr, 1, c.sid, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = c.sid, .track_namespace = test_ns, .track_name = "t", .filter = c.filter });
+        try std.testing.expect(objects_read < 300);
+    }
+    for ([_]u64{ 1, 3 }, [_]u64{ 24, 28 }) |group, sid| {
+        objects_read = 0;
+        try sendRequest(&tr, 1, sid, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = sid, .body = .{ .standalone = .{
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_RANGE, .start_group = group, .start_object = 2000, .end_object = 2000 },
+        } } });
+        try std.testing.expect(objects_read < 300);
+    }
+    // The answers are the ones asked for.
+    var ids: [2]u64 = undefined;
+    var payloads: [2][]const u8 = undefined;
+    for ([_]u64{ 7, 11 }, [_]u64{ 2, 3 }) |sid, group| {
+        const got = try relayedObjects(&tr, sid, &ids, &payloads);
+        try std.testing.expectEqual(group, got.hdr.group);
+        try std.testing.expectEqualSlices(u64, &.{2000}, ids[0..got.n]);
+    }
+    for ([_]u64{ 15, 19 }, [_]u64{ 1, 3 }) |sid, group| {
+        var items: [2]moq_obj.FetchItem = undefined;
+        const got = try fetched(&tr, sid, &items);
+        try std.testing.expectEqual(@as(usize, 1), got.len);
+        try expectFetched(got[0], group, 2000, "v");
+    }
+}
+
+test "a cached group finds the objects of a range, however its bytes came" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(37);
+    const rnd = prng.random();
+    for (0..40) |round| {
+        const with_properties = rnd.boolean();
+        var g: CachedGroup = .{};
+        defer g.deinit(a);
+        g.hdr.group = 7;
+        g.hdr.per_object_properties = with_properties;
+
+        // From some object on, with gaps; every other group ends in a status.
+        var bytes = std.Io.Writer.Allocating.init(a);
+        defer bytes.deinit();
+        var ids: [1500]u64 = undefined;
+        var prev: ?u64 = null;
+        for (&ids, 1..) |*id, n| {
+            id.* = if (prev) |x| x + 1 + rnd.uintLessThan(u64, 3) else rnd.uintLessThan(u64, 50);
+            const last = n == ids.len and round % 2 == 0;
+            try moq_obj.writeSubgroupObject(&bytes.writer, .{
+                .id = id.*,
+                .properties = if (with_properties) "ab"[0..rnd.uintAtMost(usize, 2)] else "",
+                .payload = if (last) "" else "payload"[0..rnd.uintAtMost(usize, 7)],
+                .status = if (last) 3 else 0,
+            }, prev, with_properties);
+            prev = id.*;
+        }
+        var left: []const u8 = bytes.written();
+        while (left.len > 0) {
+            const n = @min(left.len, 1 + rnd.uintLessThan(usize, 200));
+            g.append(a, left[0..n]);
+            left = left[n..];
+        }
+        try std.testing.expectEqual(ids[0], g.read.first.?);
+        try std.testing.expectEqual(ids[ids.len - 1], g.read.prev.?);
+        try std.testing.expectEqual(bytes.written().len, g.read.pos);
+
+        for (0..50) |_| {
+            // As often as not at a mark or the last object, or right behind it.
+            const mark = (1 + rnd.uintAtMost(usize, ids.len / CachedGroup.MARK_EVERY)) * CachedGroup.MARK_EVERY;
+            const start: Location = .{
+                .group = 6 + rnd.uintLessThan(u64, 3),
+                .object = if (rnd.boolean()) ids[@min(mark, ids.len) - 1] + rnd.uintAtMost(u64, 1) else rnd.uintLessThan(u64, prev.? + 5),
+            };
+            const end: ?Location = if (rnd.boolean()) .{ .group = start.group + rnd.uintLessThan(u64, 2), .object = rnd.uintLessThan(u64, prev.? + 5) } else null;
+            var it = g.from(start);
+            for (ids) |id| {
+                if (!within(start, end, .{ .group = 7, .object = id })) continue;
+                try std.testing.expectEqual(id, (it.nextWithin(start, end) orelse return error.Missing).id);
+            }
+            try std.testing.expect(it.nextWithin(start, end) == null);
+        }
+    }
 }
 
 /// The group, ids and payloads client 1 got on uni stream `sid`.
