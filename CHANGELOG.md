@@ -103,6 +103,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   ending without the peer's close_notify.
 - `releaseBuffers` on `tls_server.Conn` and `tls_client.Conn` frees what their
   buffers keep for the next message, for a connection that has gone quiet.
+- C API: `qz_stream_writable` says whether a stream has room for a write, with a
+  STREAM_WRITABLE event (10) once it has, `qz_stream_buffered` how much of one is
+  unsent, and `qz_client_close` closes one client's connection. `qz_stream_send`
+  still takes everything, so a host has to ask first, or a client that stops
+  reading costs it the memory for all it sends.
 
 ### Changed
 

@@ -15,6 +15,11 @@ const ConnEntry = quic.connection_manager.ConnEntry;
 /// stream, or the connection ended under it, so the code is 0. Every session
 /// a client had gets one SESSION_CLOSED, by its own id, before the client's
 /// CLIENT_DISCONNECTED, which is its last event.
+///
+/// The extended fields are the code (u32) on SESSION_CLOSED, the stream id
+/// (u64) on BIDI_STREAM and UNI_STREAM, whose id is the session's, and the
+/// session id (u64) on the events whose id is a stream's: STREAM_DATA and
+/// STREAM_WRITABLE. Types are added at the end; skip one you don't know.
 const EventType = enum(u8) {
     none = 0,
     connect_request = 1,
@@ -26,6 +31,8 @@ const EventType = enum(u8) {
     stream_data = 7,
     datagram = 8,
     client_disconnected = 9,
+    /// `qz_stream_writable` found no room on the stream, and there is now.
+    stream_writable = 10,
 };
 
 const HEADER_SIZE: usize = 24;
@@ -41,7 +48,7 @@ const QueuedEvent = struct {
     id1: u64 = 0, // session_id or stream_id depending on event type
     // Extended fields (event-type specific):
     error_code: u32 = 0, // SESSION_CLOSED
-    extra_id: u64 = 0, // stream_id for BIDI/UNI, session_id for STREAM_DATA
+    extra_id: u64 = 0, // stream_id for BIDI/UNI, session_id for STREAM_DATA/WRITABLE
     data: ?[]u8 = null, // owned copy — freed when event is consumed
     /// Bytes of `data` already delivered, in parts.
     sent: usize = 0,
@@ -62,7 +69,7 @@ const QueuedEvent = struct {
     fn extendedSize(self: *const QueuedEvent) usize {
         return switch (self.event_type) {
             .session_closed => 4,
-            .bidi_stream, .uni_stream, .stream_data => 8,
+            .bidi_stream, .uni_stream, .stream_data, .stream_writable => 8,
             else => 0,
         };
     }
@@ -98,7 +105,7 @@ const QueuedEvent = struct {
                 std.mem.writeInt(u32, out[offset..][0..4], self.error_code, .little);
                 offset += 4;
             },
-            .bidi_stream, .uni_stream, .stream_data => {
+            .bidi_stream, .uni_stream, .stream_data, .stream_writable => {
                 std.mem.writeInt(u64, out[offset..][0..8], self.extra_id, .little);
                 offset += 8;
             },
@@ -129,11 +136,17 @@ const max_backlog = 64 << 20;
 /// Past this its connection is closed.
 const max_excess = 128 << 10;
 
-const Backlog = struct {
-    /// What the client's events cost.
+const Client = struct {
+    entry: *ConnEntry,
+    /// What its queued events cost.
     bytes: usize = 0,
     /// What they did when its streams were paused, for as long as they are.
     held_at: ?usize = null,
+    /// The streams the host waits for room on, and for how much.
+    waits: std.array_hash_map.Auto(u64, u32) = .empty,
+    /// The packets its connection had sent and received when `waits` were last
+    /// looked at.
+    packets: u64 = 0,
 };
 
 pub const CApiHandler = struct {
@@ -142,9 +155,8 @@ pub const CApiHandler = struct {
     allocator: Allocator,
     next_client_id: u64 = 1,
     entry_to_client: std.AutoHashMapUnmanaged(*ConnEntry, u64) = .empty,
-    client_to_entry: std.AutoHashMapUnmanaged(u64, *ConnEntry) = .empty,
+    clients: std.AutoHashMapUnmanaged(u64, Client) = .empty,
     event_queue: std.Deque(QueuedEvent) = .empty,
-    backlogs: std.AutoHashMapUnmanaged(u64, Backlog) = .empty,
     /// What the events of `event_queue` cost.
     queued: usize = 0,
 
@@ -152,9 +164,10 @@ pub const CApiHandler = struct {
         var it = self.event_queue.iterator();
         while (it.nextPtr()) |ev| ev.deinit(self.allocator);
         self.event_queue.deinit(self.allocator);
-        self.backlogs.deinit(self.allocator);
         self.entry_to_client.deinit(self.allocator);
-        self.client_to_entry.deinit(self.allocator);
+        var clients = self.clients.valueIterator();
+        while (clients.next()) |c| c.waits.deinit(self.allocator);
+        self.clients.deinit(self.allocator);
     }
 
     /// The client's id, which it gets with its first event.
@@ -163,13 +176,11 @@ pub const CApiHandler = struct {
         // All or nothing: the host can't act on a client it knows by half.
         try self.reserve();
         try self.entry_to_client.ensureUnusedCapacity(self.allocator, 1);
-        try self.client_to_entry.ensureUnusedCapacity(self.allocator, 1);
-        try self.backlogs.ensureUnusedCapacity(self.allocator, 1);
+        try self.clients.ensureUnusedCapacity(self.allocator, 1);
         const id = self.next_client_id;
         self.next_client_id += 1;
         self.entry_to_client.putAssumeCapacity(entry, id);
-        self.client_to_entry.putAssumeCapacity(id, entry);
-        self.backlogs.putAssumeCapacity(id, .{});
+        self.clients.putAssumeCapacity(id, .{ .entry = entry });
         return id;
     }
 
@@ -184,7 +195,7 @@ pub const CApiHandler = struct {
     /// SESSION_CLOSED each session and a CLIENT_DISCONNECTED, which the host
     /// has to hear whatever there is no memory for.
     fn reserve(self: *CApiHandler) !void {
-        const clients = self.client_to_entry.count() + 1; // or one about to be
+        const clients = self.clients.count() + 1; // or one about to be
         try self.event_queue.ensureUnusedCapacity(self.allocator, 1 + clients * (quic.webtransport.MAX_SESSIONS + 1));
     }
 
@@ -202,17 +213,17 @@ pub const CApiHandler = struct {
     /// Queues `ev` in a slot kept by `reserve`.
     fn append(self: *CApiHandler, ev: QueuedEvent) void {
         self.event_queue.pushBackAssumeCapacity(ev);
-        self.backlogs.getPtr(ev.client_id).?.bytes += ev.cost();
+        self.clients.getPtr(ev.client_id).?.bytes += ev.cost();
         self.queued += ev.cost();
     }
 
     fn backlogOf(self: *const CApiHandler, client_id: u64) usize {
-        return if (self.backlogs.get(client_id)) |b| b.bytes else 0;
+        return if (self.clients.getPtr(client_id)) |c| c.bytes else 0;
     }
 
     fn isHeld(self: *const CApiHandler, client_id: u64) bool {
-        const b = self.backlogs.get(client_id) orelse return false;
-        return b.held_at != null;
+        const c = self.clients.getPtr(client_id) orelse return false;
+        return c.held_at != null;
     }
 
     /// What a client may have queued, as full as the queue is.
@@ -229,13 +240,13 @@ pub const CApiHandler = struct {
     /// hold the client back once it is past its limit. Data is copied, which
     /// gives the peer its credit back, so only pausing does.
     fn holdBack(self: *CApiHandler, session: *event_loop.Session, client_id: u64, stream_id: ?u64) void {
-        const b = self.backlogs.getPtr(client_id) orelse return;
+        const c = self.clients.getPtr(client_id) orelse return;
         const wtc = session.entry.wt_conn orelse return;
-        if (b.held_at) |at| {
-            if (b.bytes > at + max_excess) wtc.h3.closeWithError(.excessive_load, "too many streams or sessions");
+        if (c.held_at) |at| {
+            if (c.bytes > at + max_excess) wtc.h3.closeWithError(.excessive_load, "too many streams or sessions");
         } else {
-            if (b.bytes <= self.clientLimit()) return;
-            b.held_at = b.bytes;
+            if (c.bytes <= self.clientLimit()) return;
+            c.held_at = c.bytes;
             // All of them: each could bring a chunk more.
             for ([_]@TypeOf(wtc.wt_bidi_streams){ wtc.wt_bidi_streams, wtc.wt_uni_streams }) |streams| {
                 var it = streams.keyIterator();
@@ -248,13 +259,12 @@ pub const CApiHandler = struct {
     /// The host took `n` of what `client_id`'s events cost.
     fn release(self: *CApiHandler, client_id: u64, n: usize) void {
         self.queued -= n;
-        const b = self.backlogs.getPtr(client_id) orelse return;
-        b.bytes -= n;
-        if (b.held_at == null or b.bytes > self.clientLimit() / 2) return;
-        b.held_at = null;
-        const entry = self.client_to_entry.get(client_id) orelse return;
-        const wtc = entry.wt_conn orelse return;
-        var session: event_loop.Session = .{ .entry = entry };
+        const c = self.clients.getPtr(client_id) orelse return;
+        c.bytes -= n;
+        if (c.held_at == null or c.bytes > self.clientLimit() / 2) return;
+        c.held_at = null;
+        const wtc = c.entry.wt_conn orelse return;
+        var session: event_loop.Session = .{ .entry = c.entry };
         // In batches: a stream that resumes leaves the map.
         while (wtc.paused_streams.count() > 0) {
             var ids: [64]u64 = undefined;
@@ -262,6 +272,55 @@ pub const CApiHandler = struct {
             var it = wtc.paused_streams.keyIterator();
             while (len < ids.len) : (len += 1) ids[len] = (it.next() orelse break).*;
             for (ids[0..len]) |id| session.resumeStream(id);
+        }
+    }
+
+    /// The session of a WebTransport stream.
+    fn sessionOf(entry: *const ConnEntry, stream_id: u64) ?u64 {
+        const wtc = entry.wt_conn orelse return null;
+        return wtc.wt_bidi_streams.get(stream_id) orelse wtc.wt_uni_streams.get(stream_id);
+    }
+
+    /// Whether fewer than `len` bytes wait unsent on a stream and its session
+    /// has the credit for `len` more. Fails once the stream takes no more.
+    fn hasStreamRoom(entry: *ConnEntry, stream_id: u64, len: u32) !bool {
+        const wtc = entry.wt_conn orelse return error.StreamNotFound;
+        const session_id = sessionOf(entry, stream_id) orelse
+            return if (wtc.gone_streams.contains(stream_id)) error.SessionGone else error.StreamNotFound;
+        const send = entry.conn.streams.getSendStream(stream_id) orelse return error.StreamNotFound;
+        if (send.resetRequested() or send.fin_queued) return error.StreamFinished;
+        const session = wtc.getSession(session_id) orelse return error.SessionGone;
+        return send.unsent() < len and session.fc.canSend(len);
+    }
+
+    /// STREAM_WRITABLE for each wait that is over, after a tick's sends. One
+    /// whose stream has ended meanwhile goes without.
+    fn pollWaits(self: *CApiHandler) void {
+        var it = self.clients.iterator();
+        while (it.next()) |kv| {
+            const c = kv.value_ptr;
+            if (c.waits.count() == 0) continue;
+            const conn = c.entry.conn;
+            const packets = conn.total_packets_sent + conn.total_packets_received;
+            if (packets == c.packets) continue; // nothing they wait for has moved
+            c.packets = packets;
+            var session: event_loop.Session = .{ .entry = c.entry };
+            var i: usize = 0;
+            while (i < c.waits.count()) {
+                const stream_id = c.waits.keys()[i];
+                const room = hasStreamRoom(c.entry, stream_id, c.waits.values()[i]) catch null;
+                if (room == false) {
+                    i += 1;
+                    continue;
+                }
+                c.waits.swapRemoveAt(i);
+                if (room != null) self.push(&session, .{
+                    .event_type = .stream_writable,
+                    .client_id = kv.key_ptr.*,
+                    .id1 = stream_id,
+                    .extra_id = sessionOf(c.entry, stream_id).?,
+                });
+            }
         }
     }
 
@@ -283,8 +342,8 @@ pub const CApiHandler = struct {
                 .session_closed => return self.take(buf, room, true),
                 .connect_request => {
                     // Cut short, it would name another resource.
-                    if (self.client_to_entry.get(ev.client_id)) |entry| {
-                        var session: event_loop.Session = .{ .entry = entry };
+                    if (self.clients.getPtr(ev.client_id)) |c| {
+                        var session: event_loop.Session = .{ .entry = c.entry };
                         session.resetRequest(ev.id1, @backingInt(quic.h3.H3Error.request_rejected));
                     }
                     self.discard();
@@ -350,23 +409,13 @@ pub const CApiHandler = struct {
 
     pub fn onStreamData(self: *CApiHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
-
-        // Look up session_id from the WebTransport connection's stream maps
-        const session_id: u64 = blk: {
-            if (session.entry.wt_conn) |wtc| {
-                if (wtc.wt_bidi_streams.get(stream_id)) |sid| break :blk sid;
-                if (wtc.wt_uni_streams.get(stream_id)) |sid| break :blk sid;
-            }
-            break :blk 0;
-        };
-
         const data_copy = self.allocator.dupe(u8, data) catch return outOfMemory(session);
         self.push(session, .{
             .event_type = .stream_data,
             .flags = if (fin) 1 else 0,
             .client_id = client_id,
             .id1 = stream_id,
-            .extra_id = session_id,
+            .extra_id = sessionOf(session.entry, stream_id) orelse 0,
             .data = data_copy,
         });
         self.holdBack(session, client_id, stream_id);
@@ -403,9 +452,9 @@ pub const CApiHandler = struct {
     /// client's last event. Its entry is freed once this returns.
     pub fn onConnectionClosed(self: *CApiHandler, session: *event_loop.Session) void {
         const kv = self.entry_to_client.fetchRemove(session.entry) orelse return;
-        _ = self.client_to_entry.remove(kv.value);
         self.append(.{ .event_type = .client_disconnected, .client_id = kv.value });
-        _ = self.backlogs.remove(kv.value);
+        var client = self.clients.fetchRemove(kv.value).?.value;
+        client.waits.deinit(self.allocator);
     }
 
     pub fn onSessionDraining(self: *CApiHandler, session: *event_loop.Session, session_id: u64) void {
@@ -481,7 +530,8 @@ fn getWtServer(handle: ?*anyopaque) ?*WtServer {
 }
 
 fn getEntry(ws: *WtServer, client_id: u64) ?*ConnEntry {
-    return ws.handler.client_to_entry.get(client_id);
+    const client = ws.handler.clients.getPtr(client_id) orelse return null;
+    return client.entry;
 }
 
 /// Null when NULL stands for a non-zero length.
@@ -529,6 +579,7 @@ export fn qz_server_tick(handle: ?*anyopaque) i32 {
     // In no_wait mode, kqueue/epoll edge-triggered events can be missed
     // between ticks, so we must poll directly to ensure packets are read.
     ws.server.pollDirect();
+    ws.handler.pollWaits();
     return 0;
 }
 
@@ -579,12 +630,12 @@ export fn qz_server_destroy(handle: ?*anyopaque) void {
 
 export fn qz_server_connection_count(handle: ?*anyopaque) u32 {
     const ws = getWtServer(handle) orelse return 0;
-    return @intCast(ws.handler.client_to_entry.count());
+    return @intCast(ws.handler.clients.count());
 }
 
 export fn qz_is_client_connected(handle: ?*anyopaque, client_id: u64) i32 {
     const ws = getWtServer(handle) orelse return 0;
-    const entry = ws.handler.client_to_entry.get(client_id) orelse return 0;
+    const entry = getEntry(ws, client_id) orelse return 0;
     return if (entry.conn.isClosed()) 0 else 1;
 }
 
@@ -639,6 +690,18 @@ export fn qz_client_drain(handle: ?*anyopaque, client_id: u64) i32 {
     return ERR_OK;
 }
 
+/// Close one client's connection, whatever is open on it: one that takes
+/// nothing of what it is sent, say. `err_code` is HTTP/3's (RFC 9114 §8.1),
+/// 0x100 for no error. SESSION_CLOSED follows for each of its sessions, then
+/// CLIENT_DISCONNECTED; before them may come what it had already sent.
+export fn qz_client_close(handle: ?*anyopaque, client_id: u64, err_code: u64) i32 {
+    const ws = getWtServer(handle) orelse return ERR_INVALID_ARG;
+    const entry = getEntry(ws, client_id) orelse return ERR_INVALID_CLIENT;
+    entry.conn.close(err_code, "");
+    entry.wake();
+    return ERR_OK;
+}
+
 export fn qz_session_close_error(
     handle: ?*anyopaque,
     client_id: u64,
@@ -675,6 +738,11 @@ export fn qz_stream_open_uni(handle: ?*anyopaque, client_id: u64, session_id: u6
     return session.openUniStream(session_id, null) catch return STREAM_ERROR;
 }
 
+/// Write to a stream. All of it is taken, and kept until the client takes it:
+/// a host that sends more than a few messages has to ask `qz_stream_writable`
+/// before each write, or a client that stops reading costs it the memory for
+/// everything it writes. ERR_STREAM, with nothing taken, also means that the
+/// client's WebTransport credit is short of `len`.
 export fn qz_stream_send(
     handle: ?*anyopaque,
     client_id: u64,
@@ -688,6 +756,32 @@ export fn qz_stream_send(
     var session = event_loop.Session{ .entry = entry };
     session.sendStreamData(stream_id, bytes) catch |err| return sendError(err);
     return ERR_OK;
+}
+
+/// Whether a stream has room for `len` bytes: fewer than that are waiting to
+/// be sent on it, and the client's WebTransport credit covers them. 1 when it
+/// has. 0 when not, and one STREAM_WRITABLE comes once it has, for the `len`
+/// asked for last. Negative for a stream that takes no more. No event comes for
+/// one that ends first, nor for more than the client ever gives credit for.
+export fn qz_stream_writable(handle: ?*anyopaque, client_id: u64, stream_id: u64, len: u32) i32 {
+    const ws = getWtServer(handle) orelse return ERR_INVALID_ARG;
+    const client = ws.handler.clients.getPtr(client_id) orelse return ERR_INVALID_CLIENT;
+    const room = CApiHandler.hasStreamRoom(client.entry, stream_id, @max(len, 1)) catch |err| return sendError(err);
+    if (room) {
+        _ = client.waits.swapRemove(stream_id);
+        return 1;
+    }
+    client.waits.put(ws.handler.allocator, stream_id, @max(len, 1)) catch return ERR_STREAM;
+    return 0;
+}
+
+/// Bytes written to a stream that are not sent yet, whether the client takes
+/// no more or the network is slow. Negative (ERR_*) for one we don't send on.
+export fn qz_stream_buffered(handle: ?*anyopaque, client_id: u64, stream_id: u64) i64 {
+    const ws = getWtServer(handle) orelse return ERR_INVALID_ARG;
+    const entry = getEntry(ws, client_id) orelse return ERR_INVALID_CLIENT;
+    const session = event_loop.Session{ .entry = entry };
+    return @intCast(session.streamBufferedBytes(stream_id) orelse return ERR_STREAM);
 }
 
 export fn qz_stream_close(handle: ?*anyopaque, client_id: u64, stream_id: u64) void {
@@ -1134,6 +1228,41 @@ test "c_api: an abrupt end is flagged, and a client's sessions all close before 
     try testing.expectEqual(@as(u32, 0), qz_server_poll(&ws, &buf, buf.len));
 }
 
+test "c_api: an event fills the size that was checked against the buffer" {
+    for (std.enums.values(EventType)) |t| {
+        const ev: QueuedEvent = .{ .event_type = t };
+        var buf: [64]u8 = undefined;
+        try testing.expectEqual(ev.totalSize(), ev.serialize(buf[0..ev.totalSize()], 0));
+    }
+}
+
+test "c_api: an event about a stream names its session" {
+    var ws: WtServer = undefined;
+    testServer(&ws);
+    const h = &ws.handler;
+    defer h.deinit();
+    var c: TestClient = undefined;
+    try c.init(.active);
+    defer c.deinit();
+    try c.open(4, .active);
+    var s = c.session();
+
+    h.onStreamData(&s, 2, "stray", false);
+    const id = qz_stream_open_uni(&ws, 1, 4);
+    h.onStreamData(&s, id, "hello", false);
+    try testing.expectEqual(@as(i32, 0), qz_stream_writable(&ws, 1, id, 1));
+    const send = c.conn.streams.getSendStream(id).?;
+    send.send_offset = send.write_offset;
+    c.conn.total_packets_sent += 1;
+    h.pollWaits();
+
+    var buf: [64]u8 = undefined;
+    for ([_]struct { EventType, u64, u64 }{ .{ .stream_data, 2, 0 }, .{ .stream_data, id, 4 }, .{ .stream_writable, id, 4 } }) |want| {
+        const ev: HostEvent = .read(buf[0..qz_server_poll(&ws, &buf, buf.len)]);
+        try testing.expectEqual(want, .{ ev.kind, ev.id, std.mem.readInt(u64, ev.rest[0..8], .little) });
+    }
+}
+
 test "c_api: a send on a closed session says so" {
     try testing.expectEqual(ERR_SESSION_GONE, sendError(error.SessionGone));
     try testing.expectEqual(ERR_STREAM, sendError(error.StreamNotFound));
@@ -1149,6 +1278,9 @@ test "c_api: NULL from C is refused, not dereferenced" {
     try testing.expectEqual(@as(i32, 0), qz_server_is_drained(null));
     try testing.expectEqual(ERR_INVALID_ARG, qz_session_drain(null, 1, 0));
     try testing.expectEqual(ERR_INVALID_ARG, qz_client_drain(null, 1));
+    try testing.expectEqual(ERR_INVALID_ARG, qz_client_close(null, 1, 0x100));
+    try testing.expectEqual(ERR_INVALID_ARG, qz_stream_writable(null, 1, 0, 1));
+    try testing.expectEqual(@as(i64, ERR_INVALID_ARG), qz_stream_buffered(null, 1, 0));
     qz_server_stop(null);
     qz_server_destroy(null);
     try testing.expectEqual(@as(u32, 0), qz_server_connection_count(null));
@@ -1185,12 +1317,20 @@ const ShutdownClient = struct {
     closed: u32 = 0,
     /// The status its session was refused with.
     refused: u16 = 0,
+    /// It reads nothing of the streams the host opens.
+    stalled: bool = false,
+    /// The last of those.
+    opened: u64 = 0,
 
     pub fn onSessionReady(self: *ShutdownClient, _: *event_loop.ClientSession, session_id: u64) void {
         self.session_id = session_id;
     }
     pub fn onSessionRejected(self: *ShutdownClient, _: *event_loop.ClientSession, _: u64, status: []const u8) void {
         self.refused = std.fmt.parseInt(u16, status, 10) catch 1;
+    }
+    pub fn onUniStream(self: *ShutdownClient, session: *event_loop.ClientSession, _: u64, stream_id: u64) void {
+        self.opened = stream_id;
+        if (self.stalled) session.pauseStream(stream_id) catch unreachable;
     }
     pub fn onStreamData(_: *ShutdownClient, _: *event_loop.ClientSession, _: u64, _: []const u8, _: bool) void {}
     pub fn onSessionDraining(self: *ShutdownClient, _: *event_loop.ClientSession, _: u64) void {
@@ -1296,10 +1436,17 @@ const Loopback = struct {
     buf: [64 * 1024]u8,
 
     fn init(self: *Loopback, port: u16) !void {
+        return self.initWith(port, .{});
+    }
+
+    fn initWith(self: *Loopback, port: u16, client: event_loop.ClientConfig) !void {
         self.ch = .{};
         self.ws = createServer(testing.allocator, .{ .port = port, .tls_config = testTlsConfig() }) orelse return error.TestUnexpectedResult;
         errdefer qz_server_destroy(self.ws);
-        self.client = try .init(testing.allocator, &self.ch, .{ .port = port, .skip_cert_verify = true });
+        var config = client;
+        config.port = port;
+        config.skip_cert_verify = true;
+        self.client = try .init(testing.allocator, &self.ch, config);
         self.client.start();
     }
 
@@ -1328,6 +1475,24 @@ const Loopback = struct {
 
     fn refused(self: *Loopback) bool {
         return self.ch.refused != 0;
+    }
+
+    fn reached(self: *Loopback) bool {
+        return self.ch.opened != 0;
+    }
+
+    /// The client reads what it was stalled on.
+    fn read(self: *Loopback) void {
+        var cs = self.client.clientSession();
+        cs.resumeStream(self.ch.opened);
+    }
+
+    /// Lets things settle, and fails if the host is told anything meanwhile.
+    fn quiet(self: *Loopback) !void {
+        for (0..200) |_| {
+            try self.tick();
+            try testing.expectEqual(@as(u32, 0), qz_server_poll(self.ws, &self.buf, self.buf.len));
+        }
     }
 
     fn held(self: *Loopback) bool {
@@ -1422,4 +1587,101 @@ test "c_api: a session asked for while the queue is full gets a 503" {
     try testing.expectEqual(@as(u16, 503), lo.ch.refused);
     lo.ws.handler.queued -= max_backlog;
     try testing.expectEqual(@as(u32, 0), qz_server_poll(lo.ws, &lo.buf, lo.buf.len));
+}
+
+test "c_api: a host sees what a client leaves unread, and is told once there is room again" {
+    var lo: Loopback = undefined;
+    try lo.init(29843);
+    defer lo.deinit();
+    const session_id = try lo.open();
+    lo.ch.stalled = true;
+
+    const chunk: [64 * 1024]u8 = @splat('d');
+    const id = qz_stream_open_uni(lo.ws, 1, session_id);
+    try testing.expectEqual(@as(i32, 1), qz_stream_writable(lo.ws, 1, id, chunk.len));
+    for (0..64) |_| try testing.expectEqual(ERR_OK, qz_stream_send(lo.ws, 1, id, &chunk, chunk.len));
+    try testing.expectEqual(@as(i32, 0), qz_stream_writable(lo.ws, 1, id, chunk.len));
+    // What was asked last is what counts.
+    try testing.expectEqual(@as(i32, 1), qz_stream_writable(lo.ws, 1, id, 8 << 20));
+    try testing.expectEqual(@as(usize, 0), lo.ws.handler.clients.getPtr(1).?.waits.count());
+    try testing.expectEqual(@as(i32, 0), qz_stream_writable(lo.ws, 1, id, 1));
+    try testing.expectEqual(@as(i32, 0), qz_stream_writable(lo.ws, 1, id, chunk.len));
+
+    // The client takes what its window holds, which leaves the most of it.
+    try lo.until(Loopback.reached);
+    try lo.quiet();
+    try testing.expect(qz_stream_buffered(lo.ws, 1, id) > 2 << 20);
+
+    lo.read();
+    const ev = try lo.next(.stream_writable);
+    try testing.expectEqual(id, ev.id);
+    try testing.expectEqual(session_id, std.mem.readInt(u64, ev.rest[0..8], .little));
+    try testing.expect(qz_stream_buffered(lo.ws, 1, id) < chunk.len);
+    try lo.quiet(); // once
+    try testing.expectEqual(@as(i32, 1), qz_stream_writable(lo.ws, 1, id, chunk.len));
+}
+
+test "c_api: a host is told once a client has the WebTransport credit for a write" {
+    var lo: Loopback = undefined;
+    try lo.initWith(29844, .{ .wt_credits = .{ .max_streams_uni = 100, .max_data = 10_000 } });
+    defer lo.deinit();
+    const session_id = try lo.open();
+    try lo.quiet(); // the credit comes in a capsule of its own
+    lo.ch.stalled = true;
+
+    const chunk: [8000]u8 = @splat('d');
+    const id = qz_stream_open_uni(lo.ws, 1, session_id);
+    try testing.expectEqual(ERR_OK, qz_stream_send(lo.ws, 1, id, &chunk, chunk.len));
+    try testing.expectEqual(ERR_STREAM, qz_stream_send(lo.ws, 1, id, &chunk, chunk.len));
+    try testing.expectEqual(@as(i32, 0), qz_stream_writable(lo.ws, 1, id, chunk.len));
+    try lo.until(Loopback.reached);
+    try lo.quiet();
+    try testing.expectEqual(@as(i64, 0), qz_stream_buffered(lo.ws, 1, id)); // it isn't for want of sending
+
+    lo.read();
+    try testing.expectEqual(id, (try lo.next(.stream_writable)).id);
+    try testing.expectEqual(ERR_OK, qz_stream_send(lo.ws, 1, id, &chunk, chunk.len));
+    try testing.expectEqual(@as(i32, 0), qz_stream_writable(lo.ws, 1, id, chunk.len)); // as the server goes
+}
+
+test "c_api: a stream that ends is not waited on" {
+    var lo: Loopback = undefined;
+    try lo.init(29845);
+    defer lo.deinit();
+    const session_id = try lo.open();
+    lo.ch.stalled = true;
+    const waits = &lo.ws.handler.clients.getPtr(1).?.waits;
+
+    const chunk: [64 * 1024]u8 = @splat('d');
+    var ids: [2]u64 = undefined;
+    for (&ids) |*id| {
+        id.* = qz_stream_open_uni(lo.ws, 1, session_id);
+        for (0..32) |_| try testing.expectEqual(ERR_OK, qz_stream_send(lo.ws, 1, id.*, &chunk, chunk.len));
+        try testing.expectEqual(@as(i32, 0), qz_stream_writable(lo.ws, 1, id.*, chunk.len));
+    }
+    try testing.expectEqual(@as(usize, 2), waits.count());
+
+    // By the host, which finishes one and resets the other.
+    qz_stream_close(lo.ws, 1, ids[0]);
+    qz_stream_reset(lo.ws, 1, ids[1], 7);
+    for (ids) |id| try testing.expectEqual(ERR_STREAM, qz_stream_writable(lo.ws, 1, id, chunk.len));
+    try lo.quiet();
+    try testing.expectEqual(@as(usize, 0), waits.count());
+}
+
+test "c_api: a host can close one client's connection" {
+    var lo: Loopback = undefined;
+    try lo.init(29846);
+    defer lo.deinit();
+    const session_id = try lo.open();
+    try lo.quiet(); // or what is on its way would take the close along
+    try testing.expectEqual(ERR_INVALID_CLIENT, qz_client_close(lo.ws, 2, 0x107));
+    try testing.expectEqual(ERR_OK, qz_client_close(lo.ws, 1, 0x107));
+
+    const ended = try lo.next(.session_closed);
+    try testing.expectEqual(session_id, ended.id);
+    try testing.expectEqual(@as(u8, 1), ended.flags);
+    try testing.expectEqual(@as(u64, 1), (try lo.next(.client_disconnected)).client);
+    try testing.expectEqual(@as(u32, 0), qz_server_connection_count(lo.ws));
+    try testing.expectEqual(@as(u64, 0x107), lo.client.conn.local_err.?.code);
 }
