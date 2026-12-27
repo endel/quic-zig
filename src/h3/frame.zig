@@ -248,7 +248,7 @@ pub fn parse(data: []const u8) !struct { frame: H3Frame, consumed: usize } {
             const sreader = &sfbs;
 
             while (sfbs.seek < payload.len) {
-                const id_raw = packet.readVarInt(sreader) catch break;
+                const id_raw = packet.readVarInt(sreader) catch return error.MalformedSettings;
                 const value = packet.readVarInt(sreader) catch return error.MalformedSettings;
 
                 // RFC 9114 §7.2.4.1: reserved HTTP/2 settings MUST cause H3_SETTINGS_ERROR

@@ -2313,21 +2313,15 @@ test "H3Error: all error codes defined" {
     try testing.expectEqual(@as(u64, 0x0110), @backingInt(H3Error.version_fallback));
 }
 
-test "H3 frame error: malformed SETTINGS detected" {
-    // Verify that MalformedSettings maps to H3_FRAME_ERROR in frame parsing
-    // A SETTINGS frame with incomplete varint value should fail
-    var buf: [10]u8 = undefined;
-    var fbs = io.fixedBufferStream(&buf);
-    const writer = &fbs;
-    // Write SETTINGS type (0x04) + length (3) + valid id varint + truncated value
-    packet.writeVarInt(writer, 0x04) catch unreachable;
-    packet.writeVarInt(writer, 3) catch unreachable;
-    // Write a setting ID that's valid but value is incomplete (starts with 0xC0 = 8-byte varint prefix)
-    buf[fbs.seek] = 0x01; // QPACK_MAX_TABLE_CAPACITY
-    buf[fbs.seek + 1] = 0xC0; // 8-byte varint prefix but only 2 bytes follow
-    buf[fbs.seek + 2] = 0x00;
-    const result = h3_frame.parse(buf[0 .. fbs.seek + 3]);
-    try testing.expectError(error.MalformedSettings, result);
+test "H3 frame error: SETTINGS that end inside a setting are malformed" {
+    // RFC 9114 §7.1. An identifier of two bytes cut short, and a value.
+    for ([_][]const u8{ &.{ 0x01, 0x00, 0x40 }, &.{ 0x01, 0x40 }, &.{0x01} }) |payload| {
+        var buf: [8]u8 = undefined;
+        buf[0] = 0x04; // SETTINGS
+        buf[1] = @intCast(payload.len);
+        @memcpy(buf[2..][0..payload.len], payload);
+        try testing.expectError(error.MalformedSettings, h3_frame.parse(buf[0 .. 2 + payload.len]));
+    }
 }
 
 test "H3 frame error: reserved HTTP/2 frame type" {
