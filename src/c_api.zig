@@ -378,10 +378,12 @@ pub const CApiHandler = struct {
                 .stream_data => return if (room > 0) self.take(buf, room, false) else 0,
                 .session_closed => return self.take(buf, room, true),
                 .connect_request => {
-                    // Cut short, it would name another resource.
+                    // Cut short, it would name another resource. Refused, the
+                    // session has no end to tell of either.
                     if (self.clients.getPtr(ev.client_id)) |c| {
                         var session: event_loop.Session = .{ .entry = c.entry };
-                        session.resetRequest(ev.id1, @backingInt(quic.h3.H3Error.request_rejected));
+                        session.rejectSession(ev.id1, 414) catch {};
+                        self.forgetRequest(ev.client_id, ev.id1);
                     }
                     self.discard();
                 },
@@ -1886,6 +1888,25 @@ test "c_api: a host sees whose page asks for a session, and where" {
     }
     try testing.expectEqual(ERR_NO_HEADER, headerOf(lo.ws, id, "referer", &buf));
     try testing.expectEqual(ERR_NO_HEADER, headerOf(lo.ws, id, "https://example.com", &buf));
+}
+
+test "c_api: a session at a path the host's buffer can't hold is refused, and never heard of" {
+    const path: [500]u8 = @splat('p');
+    var lo: Loopback = undefined;
+    try lo.initWith(29849, .{ .path = "/" ++ path });
+    defer lo.deinit();
+
+    var small: [256]u8 = undefined;
+    const deadline = quic.sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (lo.ch.refused == 0) {
+        if (quic.sys.nanoTimestamp() > deadline) return error.Timeout;
+        try lo.tick();
+        try testing.expectEqual(@as(u32, 0), qz_server_poll(lo.ws, &small, small.len));
+    }
+    try testing.expectEqual(@as(u16, 414), lo.ch.refused);
+    try testing.expectEqual(@as(usize, 0), lo.ws.handler.requests.count());
+    try testing.expectEqual(null, getEntry(lo.ws, 1).?.wt_conn.?.getSession(0));
+    try lo.quiet();
 }
 
 test "c_api: a session's headers go once it is answered or over" {
