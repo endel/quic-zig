@@ -457,7 +457,7 @@ const Relay = struct {
             return;
         }
 
-        const slot = (if (self.hasRoomAt(origin, ci)) claim(&self.subs, "down_ci", ci) else null) orelse {
+        const slot = (if (self.maySubscribeAt(origin, ci)) claim(&self.subs, "down_ci", ci) else null) orelse {
             self.clients[ci].sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
             return;
         };
@@ -495,10 +495,22 @@ const Relay = struct {
     /// `origin`. Each of its subscriptions takes one there, and so does each
     /// of their groups, from what is left for everyone else's.
     fn hasRoomAt(self: *Self, origin: usize, ci: usize) bool {
+        return limits.withinShare(self.slotsAt(origin, ci), self.clients[origin].sess.freeStreams());
+    }
+
+    /// The same for a subscription, which takes one of the bidi streams the
+    /// origin allows as well.
+    fn maySubscribeAt(self: *Self, origin: usize, ci: usize) bool {
+        const c = &self.clients[origin];
+        const streams = limits.bidiCredit(c.entry orelse return false, c.wt_session_id);
+        return limits.withinShare(self.slotsAt(origin, ci), @intCast(@min(c.sess.freeStreams(), streams)));
+    }
+
+    fn slotsAt(self: *Self, origin: usize, ci: usize) usize {
         var own: usize = 0;
         for (&self.subs) |*s| own += @intFromBool(s.active and s.up_ci == origin and s.down_ci == ci);
         for (&self.flows) |*f| own += @intFromBool(f.active and f.in_ci == origin and f.out_ci == ci);
-        return limits.withinShare(own, self.clients[origin].sess.freeStreams());
+        return own;
     }
 
     fn subByUpstream(self: *Self, up_ci: usize, up_stream: u64) ?*Subscription {
@@ -1101,6 +1113,31 @@ test "one subscriber can't take the slots that others' groups come through" {
             sid += 4;
             try std.testing.expect(t.conns[1].sendBufferedBytes() >= before + 100);
         }
+    }
+}
+
+test "one subscriber leaves the others some of the streams an origin allows" {
+    for ([_]enum { quic, webtransport }{ .quic, .webtransport }) |limit| {
+        var t: TestRelay(3) = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.announce(0, .active, "alice");
+        const streams = &t.conns[0].streams;
+        switch (limit) {
+            .quic => streams.setMaxStreams(streams.next_bidi_stream_id / 4 + 8, 100),
+            .webtransport => {
+                t.h3s[0].local_settings.wt_max_sessions_v13 = 2; // draft-13 §5.1: or there is none
+                t.h3s[0].peer_settings.wt_max_sessions_v13 = 2;
+                t.wts[0].sessions[0].fc.bidi.raiseSendLimit(8);
+            },
+        }
+        for (0..8) |i| try t.subscribe(1, 4 + 4 * i, "alice", "x");
+        try t.subscribe(2, 4, "alice", "x");
+        var passed_on: [3]usize = @splat(0);
+        for (t.r.subs) |s| if (s.active) {
+            passed_on[s.down_ci] += 1;
+        };
+        try std.testing.expectEqual([_]usize{ 0, 4, 1 }, passed_on);
     }
 }
 

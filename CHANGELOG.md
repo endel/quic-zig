@@ -417,6 +417,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   stayed open for good.
 - A new client of the MoQ relay could lose its session, or be sent another's
   objects, over what the relay still had to do for the client before it.
+- The MoQ relay refuses a SUBSCRIBE it can't pass on to a publisher, where it
+  answered SUBSCRIBE_OK and nothing came. One client's unanswered requests no
+  longer take every stream the publisher allows, and an EXCESSIVE_LOAD error
+  says to try again a second later.
 - `moq-lite-relay` ended a broadcast for everyone when one of two clients that
   announced it stopped. It ends with the last of them, and new subscribers go
   to the one that remains.

@@ -355,6 +355,11 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   subscribed to it where the relay asked for it; a request passed on counts
   for its publisher too. A FETCH with no room to be passed on is answered
   from the cache, the rest marked unknown.
+- The streams a publisher allows the relay are shared by the same rule among
+  the requests it hasn't accepted yet and the cancelled ones still closing. A
+  SUBSCRIBE past its client's share waits for its turn, a TRACK_STATUS gets
+  EXCESSIVE_LOAD. So does a SUBSCRIBE when there is no stream left for it at
+  all. Every EXCESSIVE_LOAD carries a Retry Interval of one second (§9.4.2).
 - The relay waits for a publisher 60 s at most: for one to appear, whatever
   RENDEZVOUS_TIMEOUT a SUBSCRIBE carries (§9.20.6 allows less), and for a
   sign of one that a FETCH or TRACK_STATUS was passed on to. The requester

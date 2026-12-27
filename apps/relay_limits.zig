@@ -15,6 +15,16 @@ pub fn backlog(conn: *const Connection) u64 {
     return conn.sendBufferedBytes() + streams * STREAM_COST;
 }
 
+/// How many more bidi streams the client lets us open, in WebTransport
+/// session `wt_session_id` unless it speaks plain QUIC.
+pub fn bidiCredit(entry: *const quic.connection_manager.ConnEntry, wt_session_id: ?u64) u64 {
+    const streams = &entry.conn.streams;
+    const free = streams.max_bidi_streams -| streams.next_bidi_stream_id / 4;
+    const wtc = entry.wt_conn orelse return free;
+    const sess = wtc.getSession(wt_session_id orelse return free) orelse return 0;
+    return @min(free, (sess.fc.bidi.max_send orelse return free) -| sess.fc.bidi.opened);
+}
+
 /// Whether a client with `own` entries of a table all clients share may take
 /// one of the `free` left. It may hold as many as are still free: one alone
 /// gets half, and leaves room for the next whatever it does.
