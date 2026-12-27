@@ -7,6 +7,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `tls()` on `WsRequest`, `HttpRequest`, `HttpExchange`, `Exchange` and
+  `RawConn`: the name the client asked for, its certificate and the policy it
+  was asked for one under, so that HTTP/1.1 and WebSocket handlers can tell who
+  a client is. `Session.serverName()` is the name for QUIC.
 - `onLoopTurn()`, an optional handler callback: on the loop's thread before
   its first turn and after each, outside every callback, where a scheduler
   of your own can resume tasks that wait on the loop. Called where the
@@ -118,6 +122,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Changed
 
+- A server with several names answers 421 when a request's host has a
+  `CertEntry.client_auth` that its connection's handshake didn't ask by. A
+  client could open its connection for a name without one, and then ask for the
+  other.
 - A peer whose address changes is followed there once it has answered from it,
   a round trip later than before. A send loop of your own has to ask
   `Connection.peerAddress()`, `localAddress()` and `getEcnMark()` after every

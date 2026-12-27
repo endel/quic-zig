@@ -173,13 +173,20 @@ fn HarnessFor(comptime H: type) type {
 
         /// In place: the server keeps pointers into `self` once started.
         fn init(self: *Self, port: u16, h1: event_loop.Http1Config) !void {
-            return self.initFiltered(port, h1, null);
+            return self.initTls(port, h1, .{});
         }
 
-        fn initFiltered(self: *Self, port: u16, h1: event_loop.Http1Config, filter: ?ja4.Filter) !void {
+        const TlsOptions = struct {
+            filter: ?ja4.Filter = null,
+            /// What *.example.com asks of its clients; the others ask nothing.
+            client_auth: ?*const tls13.ClientAuth = null,
+        };
+
+        fn initTls(self: *Self, port: u16, h1: event_loop.Http1Config, tls: TlsOptions) !void {
             self.port = port;
             self.handler = .{};
             try self.certs.load();
+            self.certs.entries[1].client_auth = tls.client_auth;
             self.loop = try xev.Loop.init(.{});
             errdefer self.loop.deinit();
             self.server = try event_loop.Server(H).init(testing.allocator, &self.handler, .{
@@ -187,9 +194,9 @@ fn HarnessFor(comptime H: type) type {
                 .tls_config = .{
                     .cert_chain_der = &.{},
                     .private_key_bytes = &.{},
-                    .certs = self.certs.entries[0..1],
+                    .certs = &self.certs.entries,
                     .alpn = &.{"h3"},
-                    .fingerprint_filter = filter,
+                    .fingerprint_filter = tls.filter,
                 },
                 .loop = &self.loop,
                 .http1 = h1,
@@ -407,11 +414,13 @@ const TestClient = struct {
         if (std.c.connect(fd, &addr.any, addr.getOsSockLen()) != 0) return error.ConnectionRefused;
         sys.setNonBlocking(fd);
         self.fd = fd;
-        if (use_tls) {
-            self.tls_config = .{ .server_name = "localhost", .skip_cert_verify = true, .alpn = &.{"http/1.1"} };
-            self.tls = try tls_client.Conn.init(testing.allocator, &self.tls_config);
-            self.flushTls();
-        }
+        if (use_tls) try self.startTls("localhost", null);
+    }
+
+    fn startTls(self: *TestClient, server_name: []const u8, certificate: ?tls13.ServerCertificate) !void {
+        self.tls_config = .{ .server_name = server_name, .skip_cert_verify = true, .alpn = &.{"http/1.1"}, .client_certificate = certificate };
+        self.tls = try tls_client.Conn.init(testing.allocator, &self.tls_config);
+        self.flushTls();
     }
 
     fn connectUnix(self: *TestClient, path: []const u8) !void {
@@ -1231,7 +1240,7 @@ test "http1: a client the QUIC server's fingerprint_filter refuses is refused ov
     };
     var filter: Filter = .{};
     var h: Harness = undefined;
-    try h.initFiltered(29763, .{}, .{ .ctx = &filter, .func = Filter.refuse });
+    try h.initTls(29763, .{}, .{ .filter = .{ .ctx = &filter, .func = Filter.refuse } });
     defer h.deinit();
     var c: TestClient = .{};
     defer c.deinit();
@@ -2113,6 +2122,128 @@ test "http1: a chunked request isn't offered; a half-closed peer still gets its 
     try testing.expect(h.handler.pending == null);
 }
 
+test "http1: a name that asks for a client certificate isn't served on a connection made for another" {
+    var clients: test_certs.ClientCerts = undefined;
+    try clients.load(testing.allocator);
+    defer clients.deinit(testing.allocator);
+    const policy: tls13.ClientAuth = .{ .ca_bundle = &clients.bundle };
+    var h: HeadHarness = undefined;
+    try h.initTls(29806, .{}, .{ .client_auth = &policy });
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+
+    const T = struct { sni: []const u8 = "localhost", request: []const u8, status: []const u8 };
+    for ([_]T{
+        .{ .request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", .status = "200" },
+        .{ .request = "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n", .status = "200" },
+        .{ .request = "GET / HTTP/1.0\r\n\r\n", .status = "200" },
+        .{ .request = "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n", .status = "421" },
+        .{ .request = "GET / HTTP/1.1\r\nHost: A.example.com.:8443\r\n\r\n", .status = "421" },
+        .{ .request = "GET http://a.example.com/ HTTP/1.1\r\nHost: localhost\r\n\r\n", .status = "421" },
+        .{ .sni = "other.test", .request = "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n", .status = "421" },
+        // With what it asks for, and from there to one that asks for nothing.
+        .{ .sni = "b.example.com", .request = "GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n", .status = "200" },
+        .{ .sni = "b.example.com", .request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", .status = "200" },
+    }) |t| {
+        errdefer std.debug.print("SNI {s}, {s}", .{ t.sni, t.request });
+        var c: TestClient = .{};
+        defer c.deinit();
+        try c.connect(h.port, false);
+        try c.startTls(t.sni, clients.certificate(.valid));
+        try h.handshake(&c);
+        const before = h.handler.heads;
+        try c.send(t.request);
+        try testing.expectEqualStrings(t.status, (try h.head(&c))["HTTP/1.1 ".len..][0..3]);
+        try testing.expectEqual(@intFromBool(t.status[0] == '2'), h.handler.heads - before);
+        if (h.handler.heads == before) continue;
+        const asked = std.mem.endsWith(u8, t.sni, ".example.com");
+        try expectWho(.{
+            .server_name = t.sni,
+            .peer_certificate = if (asked) clients.chains[0][0] else null,
+            .client_auth = if (asked) &policy else null,
+        }, h.handler.who);
+    }
+}
+
+fn expectWho(want: event_loop.TlsInfo, who: event_loop.TlsInfo) !void {
+    try testing.expectEqualDeep(want.server_name, who.server_name);
+    try testing.expectEqualDeep(want.peer_certificate, who.peer_certificate);
+    try testing.expectEqual(want.client_auth, who.client_auth);
+}
+
+/// Takes a request in every way but `onHttpHead`, and notes who each says it
+/// is from.
+const WhoHandler = struct {
+    pub const protocol: event_loop.Protocol = .webtransport;
+
+    said: [8]event_loop.TlsInfo = undefined,
+    n: usize = 0,
+
+    fn note(self: *WhoHandler, who: event_loop.TlsInfo) void {
+        self.said[self.n] = who;
+        self.n += 1;
+    }
+
+    pub fn onWsUpgrade(self: *WhoHandler, req: *WsRequest, _: []const u8) void {
+        self.note(req.tls());
+        req.reject(404);
+    }
+
+    pub fn onHttpRequest(self: *WhoHandler, req: *event_loop.HttpRequest, target: []const u8) void {
+        self.note(req.tls());
+        if (std.mem.eql(u8, target, "/request")) req.respond(200, "text/plain", "");
+    }
+
+    pub fn onHttpExchange(self: *WhoHandler, ex: *event_loop.HttpExchange) void {
+        self.note(ex.tls());
+        if (std.mem.eql(u8, ex.target(), "/exchange")) ex.respond(200, "", "") else ex.pass();
+    }
+
+    pub fn onHttpExchangeGone(_: *WhoHandler, _: *event_loop.HttpExchange) void {}
+
+    pub fn onRawOpen(self: *WhoHandler, raw: *event_loop.RawConn) void {
+        self.note(raw.tls());
+        raw.write("HTTP/1.1 200 OK\r\n\r\n") catch unreachable;
+    }
+
+    pub fn onRawData(_: *WhoHandler, _: *event_loop.RawConn, _: []const u8) void {}
+    pub fn onRawClose(_: *WhoHandler, _: *event_loop.RawConn) void {}
+};
+
+test "http1: every kind of request says who its client is by TLS, or that there is none" {
+    var clients: test_certs.ClientCerts = undefined;
+    try clients.load(testing.allocator);
+    defer clients.deinit(testing.allocator);
+    const policy: tls13.ClientAuth = .{ .ca_bundle = &clients.bundle };
+    for ([_]u16{ 29808, 29809 }, [_]bool{ true, false }) |port, use_tls| {
+        var h: HarnessFor(WhoHandler) = undefined;
+        try h.initTls(port, .{ .tls = use_tls }, .{ .client_auth = &policy });
+        defer h.deinit();
+        const upgrade = "/ws HTTP/1.1\r\nHost: a.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        var clients_of: [2]TestClient = .{ .{}, .{} };
+        defer for (&clients_of) |*c| c.deinit();
+        for (&clients_of, [_][]const []const u8{ &.{upgrade}, &.{ "/request", "/exchange", "/raw" } }) |*c, targets| {
+            try c.connect(h.port, false);
+            if (use_tls) {
+                try c.startTls("a.example.com", clients.certificate(.valid));
+                try h.handshake(c);
+            }
+            for (targets) |target| {
+                try c.send("GET ");
+                try c.send(target);
+                if (target.len < 16) try c.send(" HTTP/1.1\r\nHost: a.example.com\r\n\r\n");
+                _ = try h.head(c);
+            }
+        }
+        // The upgrade; the request; it again and the exchange; both and the raw one.
+        try testing.expectEqual(@as(usize, 7), h.handler.n);
+        for (h.handler.said[0..7]) |who| {
+            try expectWho(if (use_tls) .{ .server_name = "a.example.com", .peer_certificate = clients.chains[0][0], .client_auth = &policy } else .{}, who);
+        }
+    }
+}
+
 /// Sends `piece`, and waits until all `unread` bytes so far are in and seen to.
 fn trickle(h: *ExchangeHarness, c: *TestClient, conn: *Conn, piece: []const u8) !void {
     const want = conn.in.items.len + piece.len;
@@ -2396,11 +2527,13 @@ const HeadHandler = struct {
     body: std.ArrayList(u8) = .empty,
     pending: ?*event_loop.Exchange = null,
     sent: usize = 0,
+    who: event_loop.TlsInfo = .{},
 
     const stream_total = 1 << 20;
 
     pub fn onHttpHead(self: *HeadHandler, ex: *event_loop.Exchange) void {
         self.heads += 1;
+        self.who = ex.tls();
         self.body.clearRetainingCapacity();
         if (std.mem.eql(u8, ex.target, "/pass") or std.mem.endsWith(u8, ex.target, ".zig")) return ex.pass();
         if (std.mem.eql(u8, ex.target, "/early")) return ex.respond(413, &.{}, "too big\n");

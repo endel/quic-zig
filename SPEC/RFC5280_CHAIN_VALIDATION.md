@@ -95,9 +95,15 @@ const tls_config = TlsConfig{
   differed in `client_auth` it could choose not to be asked: a server refuses
   to start with such entries (`tls13.checkClientAuth`). Without SNI, or with a
   name no entry has, only entries that agree with `certs[0]` stand in for it
+- A client asks for one name in SNI and may name another in a request. One
+  whose clients owe a certificate this one wasn't asked for gets a 421
+  (RFC 9110 §15.5.20), over HTTP/1.1 (which then closes), HTTP/3 and for a
+  WebTransport session alike, as nginx answers (`tls13.servesHost`). After its
+  first request, a raw connection's are the handler's to check
 - The client's chain is judged as a server's is (`tls13.verifyPeerChainFor`),
   anchored in `ClientAuth.ca_bundle`. No name is checked; the application
-  reads the leaf from `peerCertificate()` and decides what it proves.
+  reads the leaf from `peerCertificate()`, or a request's `tls()`, and decides
+  what it proves.
 - `ClientAuth.mode = .required` fails a client that sends no certificate
   with `certificate_required`; `.optional` lets it in with no identity. A
   certificate that does not verify fails either way (`bad_certificate`,

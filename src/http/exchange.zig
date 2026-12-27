@@ -18,8 +18,21 @@ const std = @import("std");
 const posix = std.posix;
 const Mailbox = @import("../mailbox.zig").Mailbox;
 const parser = @import("../http1/parser.zig");
+const tls13 = @import("../quic/tls13.zig");
 
 pub const Header = @import("../h3/qpack.zig").Header;
+
+/// Who a request is from, by its connection's TLS handshake; all null without
+/// one. Valid as long as the connection.
+pub const TlsInfo = struct {
+    /// The name the client asked for in SNI.
+    server_name: ?[]const u8 = null,
+    /// The client's certificate (DER, leaf only), verified against `client_auth`.
+    peer_certificate: ?[]const u8 = null,
+    /// The policy of the certificate entry the client was served, which may
+    /// let one in without a certificate.
+    client_auth: ?*const tls13.ClientAuth = null,
+};
 
 pub const Exchange = struct {
     /// The request head, during `onHttpHead` only.
@@ -82,6 +95,7 @@ pub const Exchange = struct {
     /// What a transport does; the rules around it are the `Exchange`'s.
     pub const VTable = struct {
         peer: *const fn (*anyopaque) *const posix.sockaddr.storage,
+        tls: *const fn (*anyopaque) TlsInfo,
         /// The status line and `headers`, less those `transportsOwn`.
         head: *const fn (*anyopaque, status: u16, headers: []const Header, framing: Framing) WriteError!void,
         body: *const fn (*anyopaque, data: []const u8) WriteError!void,
@@ -98,6 +112,10 @@ pub const Exchange = struct {
 
     pub fn peerAddress(self: *const Exchange) *const posix.sockaddr.storage {
         return self.vtable.peer(self.impl);
+    }
+
+    pub fn tls(self: *const Exchange) TlsInfo {
+        return self.vtable.tls(self.impl);
     }
 
     /// The whole answer, in one send where the transport can: head,
@@ -248,7 +266,11 @@ const Noted = struct {
     len: usize = 0,
     corked: bool = false,
 
-    const vtable: Exchange.VTable = .{ .peer = peer, .head = head, .body = body, .end = end, .reset = reset, .buffered = buffered, .cork = cork };
+    const vtable: Exchange.VTable = .{ .peer = peer, .tls = who, .head = head, .body = body, .end = end, .reset = reset, .buffered = buffered, .cork = cork };
+
+    fn who(_: *anyopaque) TlsInfo {
+        return .{};
+    }
 
     fn exchange(self: *Noted) Exchange {
         return .{ .method = "GET", .impl = self, .vtable = &vtable };

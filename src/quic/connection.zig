@@ -794,10 +794,11 @@ pub const Connection = struct {
     /// RFC 8446 §7.5's exporter master secret, kept past the handshake's
     /// release for `exportKeyingMaterial`. Null until the handshake has it.
     exporter_secret: ?[32]u8 = null,
-    /// What a released handshake leaves for `negotiatedAlpn`, `peerCertificate`
-    /// and `clientAuth`.
+    /// What a released handshake leaves for `negotiatedAlpn`, `serverName`,
+    /// `peerCertificate` and `clientAuth`.
     alpn_buf: [32]u8 = undefined,
     alpn_len: u8 = 0,
+    server_name: ?[]u8 = null,
     peer_cert: ?[]u8 = null,
     client_auth: ?*const tls13.ClientAuth = null,
     fp: ?ja4.Ja4 = null,
@@ -1304,6 +1305,8 @@ pub const Connection = struct {
             wipe(&space.crypto_open);
             wipe(&space.crypto_seal);
         }
+        if (self.server_name) |name| self.allocator.free(name);
+        self.server_name = null;
         if (self.peer_cert) |cert| self.allocator.free(cert);
         self.peer_cert = null;
         self.allocator.free(self.initial_token);
@@ -4617,6 +4620,13 @@ pub const Connection = struct {
         return hs.negotiatedAlpn();
     }
 
+    /// Server: the host name the client sent in SNI, once its ClientHello is
+    /// in, whether or not a certificate matched it.
+    pub fn serverName(self: *const Connection) ?[]const u8 {
+        const hs = self.tls13_hs orelse return self.server_name;
+        return hs.serverName();
+    }
+
     /// Server: the client's verified certificate (DER leaf); see
     /// `Tls13Handshake.peerCertificate`.
     pub fn peerCertificate(self: *const Connection) ?[]const u8 {
@@ -4644,6 +4654,7 @@ pub const Connection = struct {
         const hs = self.tls13_hs orelse return;
         const alpn = hs.negotiatedAlpn();
         if (alpn.len > self.alpn_buf.len) return;
+        if (hs.serverName()) |name| self.server_name = self.allocator.dupe(u8, name) catch return; // stays there
         @memcpy(self.alpn_buf[0..alpn.len], alpn);
         self.alpn_len = @intCast(alpn.len);
         self.client_auth = hs.client_auth;

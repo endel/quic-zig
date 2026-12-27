@@ -1329,6 +1329,18 @@ pub fn checkClientAuth(entries: []const CertEntry) error{ClientAuthDiffers}!void
     }
 }
 
+/// Whether a request for `host`, a name without its port, belongs on a
+/// connection that asked for `server_name` and came in under `client_auth`.
+/// Not when `host`'s clients owe a certificate this one wasn't asked for: a 421
+/// (RFC 9110 §15.5.20) sends it to a connection of its own, where it is.
+pub fn servesHost(entries: []const CertEntry, server_name: ?[]const u8, client_auth: ?*const ClientAuth, host: []const u8) bool {
+    if (host.len == 0) return true;
+    if (server_name) |name| if (std.ascii.eqlIgnoreCase(name, host)) return true;
+    const selection = selectCertificate(entries, host) orelse return true;
+    const asks = selection.entry.client_auth orelse return true;
+    return ClientAuth.agree(asks, client_auth);
+}
+
 pub const CertSelection = struct {
     entry: *const CertEntry,
     /// False when the client sent no SNI or nothing matched it, so the first
@@ -1421,7 +1433,7 @@ pub fn parseServerNameExtension(data: []const u8) error{DecodeError}!?[]const u8
         pos += 3;
         if (pos + len > data.len) return error.DecodeError;
         if (name_type == 0) {
-            if (host != null or len == 0) return error.DecodeError;
+            if (host != null or len == 0 or len > max_server_name) return error.DecodeError;
             host = data[pos..][0..len];
         }
         pos += len;
@@ -1726,8 +1738,9 @@ pub const Tls13Handshake = struct {
     selected_alpn: [255]u8 = @splat(0),
     selected_alpn_len: usize = 0,
 
-    /// Server: `hashServerName` of the ClientHello's SNI, "" without one.
-    client_sni: [32]u8 = undefined,
+    /// Server: `serverName`.
+    client_sni: [max_server_name]u8 = undefined,
+    client_sni_len: ?u8 = null,
     /// Server: the certificate we present — the config's single one, or the
     /// `config.certs` entry the ClientHello's SNI selected.
     server_cert: ServerCertificate = undefined,
@@ -1806,6 +1819,7 @@ pub const Tls13Handshake = struct {
         self.peer_cert = null;
         self.allocator = null;
         self.fp = null;
+        self.client_sni_len = null;
         self.selected_alpn_len = 0;
         self.zero_rtt_accepted = false;
         self.received_ticket = null;
@@ -1910,6 +1924,7 @@ pub const Tls13Handshake = struct {
         self.peer_cert = null;
         self.allocator = null;
         self.fp = null;
+        self.client_sni_len = null;
         self.early_data_offered = false;
         self.selected_alpn_len = 0;
         self.zero_rtt_accepted = false;
@@ -2130,6 +2145,12 @@ pub const Tls13Handshake = struct {
         crypto.secureZero(u8, std.mem.asBytes(&self.key_schedule));
         if (self.received_ticket) |*t| crypto.secureZero(u8, &t.psk);
         self.received_ticket = null;
+    }
+
+    /// Server: the host name the client sent in SNI, whether or not a
+    /// certificate matched it.
+    pub fn serverName(self: *const Tls13Handshake) ?[]const u8 {
+        return self.client_sni[0 .. self.client_sni_len orelse return null];
     }
 
     /// Server: the client's certificate (DER, leaf only), verified against
@@ -2723,7 +2744,8 @@ pub const Tls13Handshake = struct {
         // RFC 9001 §8.1, also for a client that names none.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
-        self.client_sni = hashServerName(sni orelse "");
+        self.client_sni_len = if (sni) |name| @intCast(name.len) else null;
+        if (sni) |name| @memcpy(self.client_sni[0..name.len], name);
         self.client_auth = self.config.client_auth;
         if (self.config.certs.len > 0) {
             const entry = selectCertificateFor(self.config.certs, sni, sig_algs).?.entry;
@@ -3147,7 +3169,7 @@ pub const Tls13Handshake = struct {
             .age_add = ticket_age_add,
             .cipher_suite = @backingInt(self.negotiated_cipher_suite),
             .alpn = hashAlpn(self.negotiatedAlpn()),
-            .server_name = self.client_sni,
+            .server_name = hashServerName(self.serverName() orelse ""),
             .psk = psk,
         };
         defer crypto.secureZero(u8, &session.psk);
@@ -3218,7 +3240,7 @@ pub const Tls13Handshake = struct {
         const now_s = sys.realtimeSeconds();
         if (now_s < session.issued_s or now_s - session.began_s > ticket_lifetime_s) return;
         if (session.quic_version != self.config.quic_version) return; // RFC 9369 §5
-        if (!std.mem.eql(u8, &session.server_name, &self.client_sni)) return;
+        if (!std.mem.eql(u8, &session.server_name, &hashServerName(self.serverName() orelse ""))) return;
 
         // Compute binder key from PSK WITHOUT modifying self.key_schedule yet
         // (if binder fails, we must leave key_schedule untouched)
@@ -6789,6 +6811,41 @@ test "selectCertificateFor: the default's client_auth isn't lost with its key ty
     try std.testing.expectEqual(&entries[1], selectCertificateFor(&entries, "open.test", &pss).?.entry);
 }
 
+test "servesHost: a name whose clients owe a certificate takes no connection that wasn't asked for it" {
+    var bundle: Certificate.Bundle = .empty;
+    const required: ClientAuth = .{ .ca_bundle = &bundle };
+    const same: ClientAuth = .{ .ca_bundle = &bundle };
+    const optional: ClientAuth = .{ .ca_bundle = &bundle, .mode = .optional };
+    const cert: ServerCertificate = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{} };
+    const entries = [_]CertEntry{
+        .{ .server_names = &.{"open.test"}, .cert = cert },
+        .{ .server_names = &.{"*.closed.test"}, .cert = cert, .client_auth = &required },
+        .{ .server_names = &.{"closed.test"}, .cert = cert, .client_auth = &same },
+        .{ .server_names = &.{"half.test"}, .cert = cert, .client_auth = &optional },
+    };
+    const T = struct { sni: ?[]const u8, policy: ?*const ClientAuth, host: []const u8, serves: bool };
+    for ([_]T{
+        .{ .sni = "open.test", .policy = null, .host = "Open.test", .serves = true },
+        .{ .sni = "open.test", .policy = null, .host = "other.test", .serves = true },
+        .{ .sni = "open.test", .policy = null, .host = "a.closed.test", .serves = false },
+        .{ .sni = "open.test", .policy = null, .host = "CLOSED.test.", .serves = false },
+        .{ .sni = null, .policy = null, .host = "closed.test", .serves = false },
+        .{ .sni = "half.test", .policy = &optional, .host = "closed.test", .serves = false },
+        .{ .sni = "closed.test", .policy = &same, .host = "half.test", .serves = false },
+        .{ .sni = "closed.test", .policy = &same, .host = "a.closed.test", .serves = true },
+        .{ .sni = "closed.test", .policy = &same, .host = "open.test", .serves = true },
+        .{ .sni = "closed.test", .policy = &same, .host = "", .serves = true },
+        .{ .sni = "open.test", .policy = null, .host = "", .serves = true },
+    }) |t| {
+        errdefer std.debug.print("SNI {?s}, host {s}\n", .{ t.sni, t.host });
+        try std.testing.expectEqual(t.serves, servesHost(&entries, t.sni, t.policy, t.host));
+    }
+    // A name no entry has gets what the default asks.
+    try std.testing.expect(!servesHost(&.{ entries[1], entries[0] }, "open.test", null, "other.test"));
+    try std.testing.expect(servesHost(&.{ entries[1], entries[0] }, "open.test", null, ""));
+    try std.testing.expect(servesHost(&.{}, "open.test", &same, "closed.test"));
+}
+
 /// A QUIC handshake between a server under `server_config` (given an
 /// allocator, as a Connection does) and a client presenting `client_cert`.
 /// Returns the server's error if it refuses, and on success the server's
@@ -6810,6 +6867,8 @@ fn clientAuthHandshake(gpa: std.mem.Allocator, server_config: TlsConfig, client_
         .skip_cert_verify = true, // against a self-signed test server
         .client_certificate = client_cert,
     }, tp);
+    try std.testing.expectEqual(null, server.serverName());
+    try std.testing.expectEqual(null, client.serverName());
 
     var client_done = false;
     var server_done = false;
@@ -6828,6 +6887,7 @@ fn clientAuthHandshake(gpa: std.mem.Allocator, server_config: TlsConfig, client_
     }
     try std.testing.expect(client_done and server_done);
     try std.testing.expectEqual(server_config.certs[0].client_auth, server.client_auth);
+    try std.testing.expectEqualStrings("localhost", server.serverName().?);
     try std.testing.expect(!server.using_psk);
     peer_out.* = null;
     if (server.peerCertificate()) |c| {

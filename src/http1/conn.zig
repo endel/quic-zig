@@ -17,6 +17,7 @@ const std = @import("std");
 const posix = std.posix;
 const sys = @import("../sys.zig");
 const tls_server = @import("../tls/server.zig");
+const tls13 = @import("../quic/tls13.zig");
 const parser = @import("parser.zig");
 const websocket = @import("websocket.zig");
 const socket = @import("socket.zig");
@@ -253,6 +254,10 @@ pub const WsRequest = struct {
         return &self.conn.peer;
     }
 
+    pub fn tls(self: *const WsRequest) http.TlsInfo {
+        return self.conn.tlsInfo();
+    }
+
     /// Answers 101 and returns the WebSocket, which can send right away.
     pub fn accept(self: *WsRequest, opts: AcceptOptions) AcceptError!*WsConn {
         if (self.decision != .pending) return error.AlreadyDecided;
@@ -300,6 +305,10 @@ pub const HttpRequest = struct {
     /// A request header, matched case-insensitively.
     pub fn header(self: *const HttpRequest, name: []const u8) ?[]const u8 {
         return self.head.get(name);
+    }
+
+    pub fn tls(self: *const HttpRequest) http.TlsInfo {
+        return self.conn.tlsInfo();
     }
 
     /// Answers with `body` (left out for HEAD), all of it queued now.
@@ -370,6 +379,10 @@ pub const HttpExchange = struct {
 
     pub fn peerAddress(self: *HttpExchange) *const posix.sockaddr.storage {
         return &self.conn().peer;
+    }
+
+    pub fn tls(self: *HttpExchange) http.TlsInfo {
+        return self.conn().tlsInfo();
     }
 
     /// Answers with `body` (left out for HEAD) after `extra_headers`: whole
@@ -513,6 +526,12 @@ pub const RawConn = struct {
 
     pub fn peerAddress(self: *const RawConn) *const posix.sockaddr.storage {
         return &self.constConn().peer;
+    }
+
+    /// The first request was for a name this client may ask for. Later ones are
+    /// the handler's to check, with `tls13.servesHost`.
+    pub fn tls(self: *const RawConn) http.TlsInfo {
+        return self.constConn().tlsInfo();
     }
 };
 
@@ -1039,6 +1058,14 @@ pub const Conn = struct {
         self.http10 = head.version == .http10;
         self.head_only = std.mem.eql(u8, head.method, "HEAD");
 
+        if (self.tls) |t| if (head.host) |host| {
+            const info = self.tlsInfo();
+            if (!tls13.servesHost(t.config.certs, info.server_name, info.client_auth, parser.withoutPort(host))) {
+                self.respond(421, parser.reason(421), .close, null);
+                return null;
+            }
+        };
+
         const h = self.server.handlers;
         if (self.sock.cell != null and self.needsLoop(head)) {
             // Parsed again there, the input untouched.
@@ -1227,8 +1254,14 @@ pub const Conn = struct {
         h.stream.?.end(h.ctx, &self.stream.ex);
     }
 
+    fn tlsInfo(self: *const Conn) http.TlsInfo {
+        const t = self.tls orelse return .{};
+        return .{ .server_name = t.serverName(), .peer_certificate = t.peerCertificate(), .client_auth = t.clientAuth() };
+    }
+
     const stream_vtable: Exchange.VTable = .{
         .peer = streamPeer,
+        .tls = streamTls,
         .head = streamHead,
         .body = streamBody,
         .end = streamEnd,
@@ -1243,6 +1276,10 @@ pub const Conn = struct {
 
     fn streamPeer(ptr: *anyopaque) *const posix.sockaddr.storage {
         return &streamConn(ptr).peer;
+    }
+
+    fn streamTls(ptr: *anyopaque) http.TlsInfo {
+        return streamConn(ptr).tlsInfo();
     }
 
     fn streamHead(ptr: *anyopaque, status: u16, headers: []const Header, framing: Exchange.Framing) Exchange.WriteError!void {

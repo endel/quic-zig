@@ -77,6 +77,8 @@ pub const HttpExchange = http1.HttpExchange;
 /// A request offered at its head with its body streamed, over HTTP/1.1 and
 /// HTTP/3 alike, for `onHttpHead`; see `http/exchange.zig`.
 pub const Exchange = http.Exchange;
+/// Who an HTTP request is from: its `tls()`.
+pub const TlsInfo = http.TlsInfo;
 pub const WsMessageKind = http1.WsMessageKind;
 pub const WsCloseCode = http1.WsCloseCode;
 
@@ -494,6 +496,12 @@ pub const Session = struct {
     /// This connection's id: unique within the server, never reused.
     pub fn id(self: *const Session) u64 {
         return self.entry.id;
+    }
+
+    /// The host name the client sent in SNI, whether or not a certificate
+    /// matched it.
+    pub fn serverName(self: *const Session) ?[]const u8 {
+        return self.entry.conn.serverName();
     }
 
     /// The client's verified certificate (DER leaf), when the certificate
@@ -2735,6 +2743,7 @@ pub fn Server(comptime Handler: type) type {
 
         fn dispatchRequest(self: *Self, session: *Session, stream_id: u64, headers: []const qpack.Header) void {
             defer self.forgetHeaders();
+            if (!self.serves(session, headers)) return misdirected(session, stream_id);
             if (comptime takes_heads) {
                 self.startStream(session, stream_id, headers);
             } else if (@hasDecl(Handler, "onRequest")) {
@@ -2743,6 +2752,22 @@ pub fn Server(comptime Handler: type) type {
                 // Nobody will answer it, so say so instead of leaving it open.
                 session.resetRequest(stream_id, @backingInt(h3.H3Error.request_rejected));
             }
+        }
+
+        /// Whether a request may be for whom it names, on a connection its
+        /// client opened for another name: see `tls13.servesHost`.
+        fn serves(self: *const Self, session: *const Session, headers: []const qpack.Header) bool {
+            const host = for (headers) |h| {
+                if (std.mem.eql(u8, h.name, ":authority") or std.mem.eql(u8, h.name, "host")) break h.value;
+            } else return true;
+            const conn = session.entry.conn;
+            return tls13.servesHost(self.conn_mgr.tls_config.certs, conn.serverName(), conn.clientAuth(), http1.parser.withoutPort(host));
+        }
+
+        /// RFC 9110 §15.5.20: not here.
+        fn misdirected(session: *Session, stream_id: u64) void {
+            session.sendResponse(stream_id, &.{.{ .name = ":status", .value = "421" }}, "") catch
+                session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
         }
 
         fn dispatchRequestEnd(self: *Self, session: *Session, stream_id: u64) void {
@@ -2796,6 +2821,7 @@ pub fn Server(comptime Handler: type) type {
 
             const vtable: Exchange.VTable = .{
                 .peer = peer,
+                .tls = tls,
                 .head = head,
                 .body = body,
                 .end = end,
@@ -2822,6 +2848,11 @@ pub fn Server(comptime Handler: type) type {
 
             fn peer(ptr: *anyopaque) *const posix.sockaddr.storage {
                 return of(ptr).session.entry.conn.peerAddress();
+            }
+
+            fn tls(ptr: *anyopaque) TlsInfo {
+                const conn = of(ptr).session.entry.conn;
+                return .{ .server_name = conn.serverName(), .peer_certificate = conn.peerCertificate(), .client_auth = conn.clientAuth() };
             }
 
             fn head(ptr: *anyopaque, status: u16, headers: []const http.Header, framing: Exchange.Framing) Exchange.WriteError!void {
@@ -2897,11 +2928,7 @@ pub fn Server(comptime Handler: type) type {
             }
             // RFC 9110 §7.4: exchanges serve http and https; a target in any
             // other scheme is misdirected, and may have no path to offer.
-            if (scheme.len > 0 and !std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "http")) {
-                session.sendResponse(stream_id, &.{.{ .name = ":status", .value = "421" }}, "") catch
-                    session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
-                return;
-            }
+            if (scheme.len > 0 and !std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "http")) return misdirected(session, stream_id);
             if (method.len == 0 or path.len == 0) return session.resetRequest(stream_id, @backingInt(h3.H3Error.message_error));
             // A browser names the host in :authority alone. A handler that checks
             // Host would find none here, and may let that pass.
@@ -3042,6 +3069,7 @@ pub fn Server(comptime Handler: type) type {
         // is where WebTransport carries the application-protocol offer.
         fn dispatchConnectRequest(self: *Self, session: *Session, session_id: u64, path: []const u8, headers: []const qpack.Header) void {
             defer self.forgetHeaders();
+            if (!self.serves(session, headers)) return session.rejectSession(session_id, 421) catch {};
             if (!@hasDecl(Handler, "onConnectRequest")) return;
 
             if (comptime @typeInfo(@TypeOf(Handler.onConnectRequest)).@"fn".param_types.len == 5) {
@@ -6846,6 +6874,7 @@ const OneSessionServer = struct {
 /// Asks for a second session as soon as the first is ready.
 const SecondSessionClient = struct {
     pub const protocol: Protocol = .webtransport;
+    authority: []const u8 = "localhost",
     first: ?u64 = null,
     second: ?u64 = null,
     rejected: ?u64 = null,
@@ -6854,7 +6883,7 @@ const SecondSessionClient = struct {
     pub fn onSessionReady(self: *@This(), session: *ClientSession, session_id: u64) void {
         if (self.first != null) return;
         self.first = session_id;
-        self.second = session.wt_conn.?.connect("localhost", "/second") catch unreachable;
+        self.second = session.wt_conn.?.connect(self.authority, "/second") catch unreachable;
     }
     pub fn onSessionRejected(self: *@This(), _: *ClientSession, session_id: u64, status: []const u8) void {
         self.rejected = session_id;
@@ -6891,6 +6920,98 @@ test "e2e: a second CONNECT refused with rejectSession leaves the first session 
 
 test "e2e: closeSession on a CONNECT never accepted refuses it, and the first session stays" {
     try expectSecondSessionRefused(29681, true, "403");
+}
+
+/// Takes every request and session.
+const OpenServer = struct {
+    pub const protocol: Protocol = .webtransport;
+    heads: u32 = 0,
+    sessions: u32 = 0,
+    who: TlsInfo = .{},
+
+    pub fn onConnectRequest(self: *@This(), session: *Session, session_id: u64, _: []const u8) void {
+        self.sessions += 1;
+        session.acceptSession(session_id) catch unreachable;
+    }
+    pub fn onHttpHead(self: *@This(), ex: *Exchange) void {
+        self.heads += 1;
+        self.who = ex.tls();
+        ex.respond(200, &.{}, "");
+    }
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(_: *@This(), _: *Exchange) void {}
+};
+
+test "e2e: a name that asks for a client certificate isn't served on a connection made for another" {
+    const test_certs = @import("tls/test_certs.zig");
+    var clients: test_certs.ClientCerts = undefined;
+    try clients.load(testing.allocator);
+    defer clients.deinit(testing.allocator);
+    const policy: tls13.ClientAuth = .{ .ca_bundle = &clients.bundle, .mode = .optional };
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    certs.entries[1].client_auth = &policy; // *.example.com
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var sh = OpenServer{};
+    var server = try Server(OpenServer).init(testing.allocator, &sh, .{
+        .port = 29807,
+        .tls_config = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .certs = &certs.entries, .alpn = &.{"h3"} },
+        .loop = &loop,
+    });
+    server.start();
+    defer stopped(&loop, &server);
+
+    const T = struct { sni: []const u8, authority: []const u8, status: []const u8 };
+    for ([_]T{
+        .{ .sni = "localhost", .authority = "localhost:29807", .status = "200" },
+        .{ .sni = "localhost", .authority = "a.example.com", .status = "421" },
+        .{ .sni = "other.test", .authority = "a.example.com:29807", .status = "421" },
+        .{ .sni = "b.example.com", .authority = "a.example.com", .status = "200" },
+        .{ .sni = "b.example.com", .authority = "localhost", .status = "200" },
+    }) |t| {
+        errdefer std.debug.print("SNI {s}, authority {s}\n", .{ t.sni, t.authority });
+        var request = requestTo("GET", "/");
+        request[2].value = t.authority;
+        var ch = CheckingClient{ .request = &request };
+        var client = try Client(CheckingClient).init(testing.allocator, &ch, .{ .port = 29807, .server_name = t.sni, .loop = &loop, .tls_config = .{
+            .cert_chain_der = &.{},
+            .private_key_bytes = &.{},
+            .alpn = &.{"h3"},
+            .server_name = t.sni,
+            .skip_cert_verify = true,
+            .client_certificate = clients.certificate(.valid),
+        } });
+        client.start();
+        defer stopped(&loop, &client);
+        const before = sh.heads;
+        try runUntil(&loop, &ch, CheckingClient.done, 10_000);
+        try testing.expectEqualStrings(t.status, &ch.status);
+        try testing.expectEqual(@intFromBool(t.status[0] == '2'), sh.heads - before);
+        if (sh.heads > before) {
+            const asked = t.sni[0] == 'b';
+            try testing.expectEqualDeep(@as(?[]const u8, t.sni), sh.who.server_name);
+            try testing.expectEqualDeep(if (asked) clients.chains[0][0] else null, sh.who.peer_certificate);
+            try testing.expectEqual(if (asked) &policy else null, sh.who.client_auth);
+        }
+    }
+
+    var second = SecondSessionClient{ .authority = "a.example.com" };
+    var client = try Client(SecondSessionClient).init(testing.allocator, &second, .{ .port = 29807, .server_name = "localhost", .skip_cert_verify = true, .loop = &loop });
+    client.start();
+    defer stopped(&loop, &client);
+    try runUntil(&loop, &second, SecondSessionClient.settled, 5_000);
+    try testing.expectEqualStrings("421", &second.status);
+    try testing.expectEqual(@as(u32, 1), sh.sessions);
+}
+
+/// Ends a server or client on the test's own loop, whatever became of the test.
+fn stopped(loop: *xev.Loop, end: anytype) void {
+    end.stop();
+    runUntil(loop, end, @TypeOf(end.*).isStopped, 5_000) catch @panic("did not stop");
+    end.deinit();
 }
 
 const ReadyClient = struct {

@@ -151,6 +151,12 @@ pub fn isHostAndPort(s: []const u8) bool {
     return (portOf(s) catch null) != null;
 }
 
+/// The host in `host[:port]`.
+pub fn withoutPort(s: []const u8) []const u8 {
+    const name = std.mem.lastIndexOfScalar(u8, s, ']') orelse 0; // an IPv6 address has colons
+    return s[0 .. std.mem.indexOfScalarPos(u8, s, name, ':') orelse s.len];
+}
+
 /// The port in `host[:port]`, null without one.
 fn portOf(s: []const u8) error{NotAHost}!?u16 {
     var host = s[0 .. std.mem.indexOfScalar(u8, s, ':') orelse s.len];
@@ -394,6 +400,7 @@ pub fn reason(status: u16) []const u8 {
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
         416 => "Range Not Satisfiable",
+        421 => "Misdirected Request",
         422 => "Unprocessable Content",
         426 => "Upgrade Required",
         429 => "Too Many Requests",
@@ -650,6 +657,14 @@ test "a target is a path, and Host names one host" {
     const old = (try parseRequest("GET http://other.example/x HTTP/1.0\r\n\r\n", &hb, .{})).?;
     try testing.expectEqualStrings("other.example", old.head.host.?);
     try testing.expectEqualStrings("/x", old.head.target);
+}
+
+test "withoutPort: the host alone" {
+    for ([_][2][]const u8{
+        .{ "a.test", "a.test" },          .{ "a.test:80", "a.test" }, .{ "a.test:", "a.test" },
+        .{ "[::1]", "[::1]" },            .{ "[::1]:443", "[::1]" },  .{ "", "" },
+        .{ "127.0.0.1:80", "127.0.0.1" },
+    }) |t| try testing.expectEqualStrings(t[1], withoutPort(t[0]));
 }
 
 test "isHost: a name or an address, and a port" {
