@@ -708,15 +708,20 @@ const UNDECRYPTABLE_BUF_LEN = limits.undecryptable_buf_len;
 const UndecryptablePackets = struct {
     /// Allocated for the first packet held and freed once they are replayed:
     /// most connections never hold one, and none past their handshake.
-    buf: ?*[UNDECRYPTABLE_BUF_LEN]u8 = null,
-    off: [UNDECRYPTABLE_MAX_PKTS]u32 = undefined,
-    plen: [UNDECRYPTABLE_MAX_PKTS]u16 = undefined,
-    info: RecvInfo = undefined,
+    held: ?*Held = null,
     used: u32 = 0,
     count: u8 = 0,
 
+    const Held = struct {
+        buf: [UNDECRYPTABLE_BUF_LEN]u8,
+        off: [UNDECRYPTABLE_MAX_PKTS]u32,
+        plen: [UNDECRYPTABLE_MAX_PKTS]u16,
+        /// One each: nothing says yet that they came from one peer.
+        info: [UNDECRYPTABLE_MAX_PKTS]RecvInfo,
+    };
+
     fn reset(self: *UndecryptablePackets, gpa: std.mem.Allocator) void {
-        if (self.buf) |b| gpa.destroy(b);
+        if (self.held) |h| gpa.destroy(h);
         self.* = .{};
     }
 
@@ -725,12 +730,12 @@ const UndecryptablePackets = struct {
     fn push(self: *UndecryptablePackets, gpa: std.mem.Allocator, bytes: []const u8, rinfo: RecvInfo) void {
         if (self.count >= UNDECRYPTABLE_MAX_PKTS) return;
         if (self.used + bytes.len > UNDECRYPTABLE_BUF_LEN) return;
-        const buf = self.buf orelse (gpa.create([UNDECRYPTABLE_BUF_LEN]u8) catch return);
-        self.buf = buf;
-        @memcpy(buf[self.used..][0..bytes.len], bytes);
-        self.off[self.count] = self.used;
-        self.plen[self.count] = @intCast(bytes.len);
-        if (self.count == 0) self.info = rinfo;
+        const held = self.held orelse (gpa.create(Held) catch return);
+        self.held = held;
+        @memcpy(held.buf[self.used..][0..bytes.len], bytes);
+        held.off[self.count] = self.used;
+        held.plen[self.count] = @intCast(bytes.len);
+        held.info[self.count] = rinfo;
         self.used += @intCast(bytes.len);
         self.count += 1;
     }
@@ -1471,20 +1476,19 @@ pub const Connection = struct {
         const n = self.undecryptable.count;
         if (n == 0) return;
         std.log.debug("replaying {d} buffered undecryptable packet(s)", .{n});
-        // Don't re-credit received bytes on replay (anti-amplification:
-        // keeps the server conservative — RFC 9000 §8.1).
         // Taken out first: a replayed packet may finish the handshake, and
         // that resets the queue under us.
-        var held = self.undecryptable;
+        var queue = self.undecryptable;
         self.undecryptable = .{};
-        defer held.reset(self.allocator);
-        var rinfo = held.info;
-        rinfo.datagram_size = 0;
-        rinfo.now = null; // read long before
+        defer queue.reset(self.allocator);
+        const held = queue.held.?;
         self.replaying_undecryptable = true;
         defer self.replaying_undecryptable = false;
-        for (0..n) |i| {
-            var rfbs = io.fixedBufferStream(held.buf.?[held.off[i]..][0..held.plen[i]]);
+        for (held.off[0..n], held.plen[0..n], held.info[0..n]) |off, len, info| {
+            var rinfo = info;
+            rinfo.datagram_size = 0; // counted when it came
+            rinfo.now = null; // read long before
+            var rfbs = io.fixedBufferStream(held.buf[off..][0..len]);
             var h = packet.Header.parse(&rfbs, self.scid_len) catch continue;
             self.recv(&h, &rfbs, rinfo) catch continue;
         }
@@ -7249,7 +7253,7 @@ test "a packet that comes after its keys were dropped is not held" {
     var buf: [1500]u8 = undefined;
     const n = try testServerInitial(&conn, &buf, conn.version, &seal);
     conn.handleDatagram(buf[0..n], .{ .to = from, .from = from, .datagram_size = n });
-    try std.testing.expect(conn.undecryptable.buf == null);
+    try std.testing.expect(conn.undecryptable.held == null);
 }
 
 test "a peer's close reason outlives the packet it came in" {
@@ -7482,6 +7486,35 @@ test "a datagram counts for the address it came from, and only there" {
     try std.testing.expect(sockaddrEql(&other, &conn.paths[conn.active_path_idx].peer_addr));
     try std.testing.expectEqual(n, conn.paths[conn.active_path_idx].bytes_received);
     try std.testing.expectEqual(@as(u64, 0), conn.paths[1 - conn.active_path_idx].bytes_received);
+}
+
+test "a packet held for its keys keeps the address it came from" {
+    // Anyone can send to our CID during the handshake: junk held first must
+    // not make the client's own packet look as if it had moved there.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    const here = makeIpv4Addr(0, 0, 0, 0, 443);
+    const client = makeIpv4Addr(192, 0, 2, 7, 5000);
+    const other = makeIpv4Addr(203, 0, 113, 5, 6000);
+    conn.paths[0] = NetworkPath.init(here, client, true);
+    conn.path_initialized = true;
+    var buf: [1500]u8 = undefined;
+    const n = try testPingToward(&conn, &buf);
+    conn.state = .handshake;
+    var junk: [64]u8 = @splat(0xaa);
+    junk[0] = 0x40;
+    @memcpy(junk[1..][0..conn.scid_len], conn.scid[0..conn.scid_len]);
+    conn.handleDatagram(&junk, .{ .to = here, .from = other, .datagram_size = junk.len });
+    conn.handleDatagram(buf[0..n], .{ .to = here, .from = client, .datagram_size = n });
+    try std.testing.expectEqual(@as(u8, 2), conn.undecryptable.count);
+
+    // As if the client's Finished had come.
+    conn.state = .connected;
+    conn.paths[0].is_validated = true;
+    conn.pending_replay_undecryptable = true;
+    conn.drainUndecryptableIfPending();
+    try std.testing.expect(conn.pkt_handler.recv[2].largest_received != null);
+    try std.testing.expect(sockaddrEql(&client, &conn.paths[conn.active_path_idx].peer_addr));
 }
 
 test "PMTUD probes wait for the path to be validated" {

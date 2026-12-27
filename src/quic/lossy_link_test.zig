@@ -1947,7 +1947,7 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
         try p.clientSends();
         try testing.expectEqual(4 * request.len, p.client.conn_flow_ctrl.base.bytes_sent);
         const sconn = p.mgr.entries.items[0].conn;
-        try testing.expect(sconn.conn_flow_ctrl.base.highest_received == 0 and sconn.undecryptable.buf == null);
+        try testing.expect(sconn.conn_flow_ctrl.base.highest_received == 0 and sconn.undecryptable.held == null);
         sent[3].send.reset(7);
 
         var answered: usize = 0;
