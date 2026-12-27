@@ -1804,6 +1804,9 @@ pub fn Server(comptime Handler: type) type {
                 for (self.conn_mgr.entries.items) |entry| beginDrain(entry, now);
             }
             self.flush();
+            // For the handler to find `isDrained()` in: with nobody connected,
+            // nothing else brings a pass.
+            self.armWake();
         }
 
         fn offerNew(ctx: ?*anyopaque, bytes: []const u8, peer: *const posix.sockaddr.storage, local: *const posix.sockaddr.storage, ecn: u2) bool {
@@ -9705,6 +9708,18 @@ test "e2e: requestDrain() from another thread, then stop() in onPass once draine
         try testing.expectEqual(client_leaves, sh.stopped_drained);
         try testing.expectEqual(@as(u32, 1), ch.closed);
     }
+}
+
+test "e2e: a drain brings its handler a pass with nobody connected, to stop the server in" {
+    var sh = ShutdownOnPass{ .plan = .stop_once_drained, .ticking = false };
+    var server = try Server(ShutdownOnPass).init(testing.allocator, &sh, .{ .port = 29586, .tls_config = makeTestTlsConfig() });
+    defer server.deinit();
+    sh.server = &server;
+    server.start();
+    try runFor(server.eventLoop(), 50); // nothing more is due
+    server.requestDrain(.{});
+    try runUntil(server.eventLoop(), server.eventLoop(), xev.Loop.stopped, 3000);
+    try testing.expect(sh.stopped_drained);
 }
 
 test "e2e: Client.requestStop() from another thread ends Client.run(), and the server hears it go" {

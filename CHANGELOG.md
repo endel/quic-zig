@@ -415,6 +415,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   which some, quic-go's for one, may never do.
 - `TlsConfig.cert_hashes` still asks the server to prove it has the certificate's
   key when `skip_cert_verify` is set too. A copy of the certificate was enough.
+- `drain()` reaches the handler's `onPass` on a server with nobody connected.
+  An idle one that waits there for `isDrained()`, as the README shows, never
+  stopped.
 - The MoQ relay answers nothing more on a request it has finished: a
   REQUEST_UPDATE that crossed the end of its subscription, or a publisher's
   second answer to a FETCH, cost the client its connection. A subscription
