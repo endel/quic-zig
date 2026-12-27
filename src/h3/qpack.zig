@@ -924,97 +924,30 @@ pub fn encodeHeaders(headers: []const Header, buf: []u8) !usize {
     return pos;
 }
 
-/// Decode a QPACK header block into headers, resolving static-table
-/// references only. Returns the number of headers decoded.
+/// `decodeBlock` without a dynamic table: a block that refers to one is an
+/// error. Returns the number of headers decoded.
 ///
 /// Names/values are copied into `scratch` and point there; they stay valid
 /// only until the next decode using the same buffer. Size it `SCRATCH_SIZE`.
 pub fn decodeHeaders(data: []const u8, headers_buf: []Header, scratch: []u8) !usize {
-    if (data.len < 2) return error.BufferTooShort;
-
-    var pos: usize = 0;
-    var scratch_pos: usize = 0;
-
-    // Required Insert Count — accept any value (we ignore dynamic table refs)
-    _ = try decodeInteger(data, &pos, 8);
-
-    // Delta Base (sign bit + value) — accept any value
-    _ = try decodeInteger(data, &pos, 7);
-
-    var count: usize = 0;
-
-    while (pos < data.len) {
-        if (count >= headers_buf.len) return error.TooManyHeaders;
-
-        const first = data[pos];
-
-        if (first & 0xc0 == 0xc0) {
-            // Indexed field line (static): 11NNNNNN
-            const index = try decodeInteger(data, &pos, 6);
-            if (index >= static_table.len) return error.InvalidIndex;
-            headers_buf[count] = .{
-                .name = static_table[index].name,
-                .value = static_table[index].value,
-            };
-            count += 1;
-        } else if (first & 0xc0 == 0x40) {
-            // Literal Field Line with Name Reference: 01NTNNNN (RFC 9204 §4.5.4)
-            // N = never-indexed (bit 5), T = table type (bit 4): 1=static, 0=dynamic
-            const is_static = (first & 0x10) != 0;
-            const index = try decodeInteger(data, &pos, 4);
-            const value = try decodeString(data, &pos, scratch, &scratch_pos);
-            if (is_static) {
-                if (index >= static_table.len) return error.InvalidIndex;
-                headers_buf[count] = .{
-                    .name = static_table[index].name,
-                    .value = value,
-                };
-                count += 1;
-            }
-            // Dynamic refs (T=0): skip — value already consumed above
-        } else if (first & 0xe0 == 0x20) {
-            // Literal with literal name: 001NHNNN
-            // H bit (bit 3) indicates Huffman for name, 3-bit name length prefix
-            const is_name_huffman = (first & 0x08) != 0;
-            const name_len = try decodeInteger(data, &pos, 3);
-            if (name_len > data.len - pos) return error.BufferTooShort;
-            const name = try stashString(data[pos..][0..name_len], is_name_huffman, scratch, &scratch_pos);
-            pos += name_len;
-            const value = try decodeString(data, &pos, scratch, &scratch_pos);
-            headers_buf[count] = .{
-                .name = name,
-                .value = value,
-            };
-            count += 1;
-        } else if (first & 0x80 == 0x80) {
-            // Indexed field line: 1TNNNNNN
-            if (first & 0x40 == 0) {
-                // T=0: dynamic table reference — skip (consume the integer)
-                _ = try decodeInteger(data, &pos, 6);
-                continue;
-            }
-            // T=1 already handled above (0xc0 check)
-            _ = try decodeInteger(data, &pos, 6);
-        } else if (first & 0xf0 == 0x10) {
-            // Post-base indexed (dynamic): 0001NNNN — skip
-            _ = try decodeInteger(data, &pos, 4);
-        } else if (first & 0xf0 == 0x00) {
-            // Literal with post-base name ref (dynamic): 0000NNNN — skip
-            _ = try decodeInteger(data, &pos, 3);
-            _ = try decodeString(data, &pos, scratch, &scratch_pos);
-        } else {
-            // Unknown encoding pattern — skip byte
-            pos += 1;
-        }
-    }
-
-    return count;
+    return decodeBlock(null, data, headers_buf, scratch, 0);
 }
 
 // Tests
 
 // Tests run sequentially and never hold header slices across calls.
 var test_scratch: [SCRATCH_SIZE]u8 = undefined;
+
+test "decodeHeaders refuses what only a dynamic table could resolve" {
+    var headers: [4]Header = undefined;
+    for ([_][]const u8{
+        &.{ 0x02, 0x00, 0xd1 }, // a Required Insert Count
+        &.{ 0x00, 0x00, 0xd1, 0x80 }, // indexed
+        &.{ 0x00, 0x00, 0xd1, 0x40, 0x01, 'v' }, // a value for an indexed name
+        &.{ 0x00, 0x00, 0xd1, 0x10 }, // both again, past the base
+        &.{ 0x00, 0x00, 0xd1, 0x00, 0x01, 'v' },
+    }) |block| try testing.expectError(error.InvalidIndex, decodeHeaders(block, &headers, &test_scratch));
+}
 
 test "decodeInteger rejects a continuation run that overflows" {
     // 0x7f opens a 7-bit-prefix integer at its maximum; every 0x80 after it
