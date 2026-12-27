@@ -347,6 +347,19 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   request gets EXCESSIVE_LOAD or a stream STOP_SENDING; nothing is dropped
   where the peer can't see it. A group too large to cache is still
   forwarded. There is no relay-wide cache budget yet.
+- What all clients share (tracks, namespaces, a track's subscribers, and 256
+  held SUBSCRIBEs, 256 namespace subscriptions, 32 FETCHes and 32
+  TRACK_STATUSes passed on at a time) is shared by one rule: a client may
+  hold as many as are still free. One alone gets half and leaves room for the
+  next. A track counts for the client that pushes it, or for the first
+  subscribed to it where the relay asked for it; a request passed on counts
+  for its publisher too. A FETCH with no room to be passed on is answered
+  from the cache, the rest marked unknown.
+- The relay waits for a publisher 60 s at most: for one to appear, whatever
+  RENDEZVOUS_TIMEOUT a SUBSCRIBE carries (§9.20.6 allows less), and for a
+  sign of one that a FETCH or TRACK_STATUS was passed on to. The requester
+  gets TIMEOUT, or its FETCH stream is reset, and the publisher's is
+  cancelled. An upstream SUBSCRIBE has no such limit.
 - What waits for a client is every byte its connection can't send yet, and
   1 KiB for each stream's own state. With 4 MiB waiting, its FETCHes and
   SUBSCRIBE_NAMESPACEs are refused, a fill's stream is reset, and a new

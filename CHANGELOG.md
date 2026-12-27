@@ -133,6 +133,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   1 MiB behind on a group, and resets a FETCH it passes on at the same
   point. On drafts 17 and 18 it refuses a client's second subscription to a
   track with DUPLICATE_SUBSCRIPTION, as they ask.
+- One client of the MoQ relay can hold at most half of its tracks,
+  namespaces or waiting subscriptions, less as others fill them, and gets
+  EXCESSIVE_LOAD past that; so does a PUBLISH there is no room for, which got
+  no answer. The relay waits a minute at most for a publisher to appear, or
+  to answer a FETCH or TRACK_STATUS it passed on.
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.

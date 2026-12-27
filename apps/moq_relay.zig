@@ -43,8 +43,12 @@ const MAX_STREAMS_PER_CLIENT: usize = 512;
 const MAX_NAMESPACES: usize = 1024;
 const MAX_PENDING_SUBS: usize = 256;
 const MAX_NAMESPACE_SUBS: usize = 256;
-const MAX_STATUS_FWDS: usize = 16;
-const MAX_FETCH_FWDS: usize = 16;
+const MAX_STATUS_FWDS: usize = 32;
+const MAX_FETCH_FWDS: usize = 32;
+/// Longest the relay waits for a publisher: to turn up for a SUBSCRIBE held
+/// for it, whatever that asked (§9.3.4), to answer a FETCH or TRACK_STATUS
+/// passed on to it, or to send more of a FETCH it has answered.
+const PUBLISHER_WAIT_MS: u64 = 60_000;
 const DUMP_HEAD_BYTES: usize = 48; // of an undecodable message, for the log
 /// What one stream may have waiting: past this it is refused, not cut short.
 /// A control message is at most 64 KiB; a data stream waits only while its
@@ -68,11 +72,45 @@ const STREAM_COST: usize = 1024;
 /// How long a data stream naming an alias we don't know yet waits for the
 /// control message that establishes it (§11.4.2: "a brief period").
 const HELD_STREAM_MS: i128 = 2000;
-/// Datagrams waiting the same way (§11.3); the oldest goes when full.
-const MAX_HELD_DATAGRAMS: usize = 32;
+/// Datagrams waiting the same way (§11.3); past its share of them, a
+/// client's oldest goes.
+const MAX_HELD_DATAGRAMS: usize = 64;
 const HELD_DATAGRAM_SIZE: usize = 1500;
 /// How long a draining relay gives its clients to leave after GOAWAY.
 const DRAIN_MS: u64 = 5000;
+
+/// Whether a client with `own` entries of a table all clients share may take
+/// one of the `free` left. It may hold as many as are still free: one alone
+/// gets half, and leaves room for the next whatever it does.
+fn withinShare(own: usize, free: usize) bool {
+    return own < free;
+}
+
+/// A free entry for client `ci`, if that is within its share. `who` is the
+/// field that says whose an entry is.
+fn claim(table: anytype, comptime who: []const u8, ci: usize) ?*std.meta.Elem(@TypeOf(table)) {
+    var entry: ?*std.meta.Elem(@TypeOf(table)) = null;
+    var free: usize = 0;
+    var own: usize = 0;
+    for (table) |*e| {
+        if (!e.active) {
+            free += 1;
+            if (entry == null) entry = e;
+        } else if (@field(e, who) == ci) own += 1;
+    }
+    return if (withinShare(own, free)) entry else null;
+}
+
+/// As `claim`, for a request of client `down` that waits for client `up`: one
+/// that never answers can't hold them all either.
+fn claimForward(table: anytype, up: usize, down: usize) ?*std.meta.Elem(@TypeOf(table)) {
+    if (claim(table, "up_ci", up) == null) return null;
+    return claim(table, "down_ci", down);
+}
+
+fn publisherDeadline() i128 {
+    return sys.nanoTimestamp() + @as(i128, PUBLISHER_WAIT_MS) * std.time.ns_per_ms;
+}
 
 /// `upstream`: a SUBSCRIBE the relay sent a namespace's publisher, whose
 /// answer comes back on the same stream. `offer`: a PUBLISH the relay sent
@@ -405,6 +443,20 @@ const Track = struct {
         const n = @min(MAX_SUBS_PER_TRACK, @max(4, self.subs.len * 2));
         self.subs = alloc.realloc(self.subs, n) catch return false;
         return true;
+    }
+
+    /// Whether one more subscription by client `ci` is within its share.
+    fn hasShareFor(self: *const Track, ci: usize) bool {
+        var own: usize = 0;
+        for (self.subs[0..self.sub_count]) |sub| own += @intFromBool(sub.client_idx == ci);
+        return withinShare(own, MAX_SUBS_PER_TRACK - self.sub_count);
+    }
+
+    /// The client whose share the slot comes out of: who pushed the track, or
+    /// for one the relay asked for, the first still subscribed.
+    fn holder(self: *const Track) ?usize {
+        if (self.upstream_idx == null) if (self.publisher_idx) |ci| return ci;
+        return if (self.sub_count > 0) self.subs[0].client_idx else null;
     }
 
     fn removeSub(self: *Track, si: usize) void {
@@ -843,6 +895,8 @@ const FetchFwd = struct {
     down_ci: usize = 0,
     down_sid: u64 = 0,
     down_request_id: u64 = 0,
+    /// Put off by each sign of the publisher.
+    deadline_ns: i128 = 0,
     /// Our FETCH stream to the requester.
     out: ?u64 = null,
     /// FETCH_OK or REQUEST_ERROR passed down.
@@ -890,6 +944,7 @@ const StatusFwd = struct {
     up_sid: u64 = 0,
     down_ci: usize = 0,
     down_sid: u64 = 0,
+    deadline_ns: i128 = 0,
 };
 
 const HeldDatagram = struct {
@@ -1046,7 +1101,7 @@ const RelayHandler = struct {
         }
         for (&self.status_fwds) |*f| {
             if (!f.active) continue;
-            if (f.up_ci == ci) self.statusFailed(f) else if (f.down_ci == ci) f.active = false;
+            if (f.up_ci == ci) self.statusFailed(f) else if (f.down_ci == ci) self.cancelStatusFwd(f);
         }
         for (&self.fetch_fwds) |*f| {
             if (!f.active) continue;
@@ -1409,6 +1464,7 @@ const RelayHandler = struct {
         // A peer may coalesce a request with the update that follows it.
         // Looked up for each: handling one can free the slot.
         while (c.slotOf(stream_id)) |sl| {
+            if (sl.role == .answered) return sl.buf.reset(); // our half is closed
             const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
             self.handleRequest(ci, session, stream_id, parsed.env);
             c.consume(stream_id, parsed.consumed);
@@ -1645,9 +1701,10 @@ const RelayHandler = struct {
     }
 
     fn forwardStatus(self: *RelayHandler, owner: usize, ci: usize, stream_id: u64, ts: moq_msg.TrackStatus) bool {
-        const slot = for (&self.status_fwds) |*f| {
-            if (!f.active) break f;
-        } else return false;
+        const slot = claimForward(&self.status_fwds, owner, ci) orelse {
+            self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "too many requests waiting");
+            return true;
+        };
         var l = self.link(owner) orelse return false;
         var buf: [512]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
@@ -1660,7 +1717,14 @@ const RelayHandler = struct {
         l.send(sid, buf[0..fbs.seek]) catch return false;
         self.clients[owner].next_request_id += 2;
         self.clients[owner].setRole(sid, .status);
-        slot.* = .{ .active = true, .up_ci = owner, .up_sid = sid, .down_ci = ci, .down_sid = stream_id };
+        slot.* = .{
+            .active = true,
+            .up_ci = owner,
+            .up_sid = sid,
+            .down_ci = ci,
+            .down_sid = stream_id,
+            .deadline_ns = publisherDeadline(),
+        };
         std.debug.print("[relay] TRACK_STATUS client {d} → publisher client {d}\n", .{ ci, owner });
         return true;
     }
@@ -1705,6 +1769,36 @@ const RelayHandler = struct {
         self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_INTERNAL_ERROR, "publisher gave no answer");
     }
 
+    fn cancelStatusFwd(self: *RelayHandler, f: *StatusFwd) void {
+        f.active = false;
+        self.cancelRequest(f.up_ci, f.up_sid);
+    }
+
+    /// Takes back a request the relay sent client `ci`. Both halves go, or
+    /// one that is never answered keeps its stream.
+    fn cancelRequest(self: *RelayHandler, ci: usize, stream_id: u64) void {
+        var l = self.link(ci) orelse return;
+        l.reset(stream_id, moq_codes.STREAM_RESET_CANCELLED);
+        l.stopSending(stream_id, moq_codes.STREAM_RESET_CANCELLED);
+        self.ignoreRest(ci, stream_id);
+    }
+
+    /// Requests a publisher has left waiting too long are over.
+    fn expireForwards(self: *RelayHandler, now: i128) void {
+        for (&self.status_fwds) |*f| {
+            if (!f.active or now < f.deadline_ns) continue;
+            std.debug.print("[relay] TRACK_STATUS → client {d}: no answer; cancelled\n", .{f.up_ci});
+            self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_TIMEOUT, "publisher gave no answer");
+            self.cancelStatusFwd(f);
+        }
+        for (&self.fetch_fwds) |*f| {
+            if (!f.active or now < f.deadline_ns) continue;
+            std.debug.print("[relay] FETCH → client {d}: no more of it; cancelled\n", .{f.up_ci});
+            if (!f.answered and !f.fill) self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_TIMEOUT, "publisher gave no answer");
+            self.cancelFetchFwd(f, moq_codes.STREAM_RESET_DELIVERY_TIMEOUT);
+        }
+    }
+
     /// Passes a FETCH the relay can't answer from its cache to the track's
     /// publisher, as an absolute range it can't misread. A `fill` is the
     /// stream, already open, that answers the subscription on `stream_id`;
@@ -1712,9 +1806,7 @@ const RelayHandler = struct {
     fn forwardFetch(self: *RelayHandler, t: *const Track, ci: usize, stream_id: u64, request_id: u64, start: Location, end: Location, descending: bool, fill: ?u64) bool {
         const owner = t.publisher_idx orelse return false;
         if (owner == ci) return false;
-        const slot = for (&self.fetch_fwds) |*f| {
-            if (!f.active) break f;
-        } else return false;
+        const slot = claimForward(&self.fetch_fwds, owner, ci) orelse return false;
         var l = self.link(owner) orelse return false;
 
         var range = moq_msg.LocationFilter{
@@ -1751,6 +1843,7 @@ const RelayHandler = struct {
             .down_ci = ci,
             .down_sid = stream_id,
             .down_request_id = request_id,
+            .deadline_ns = publisherDeadline(),
             .out = fill,
             .fill = fill != null,
             .up_cursor = moq_obj.FetchCursor.init(self.clients[owner].draft, descending),
@@ -1784,6 +1877,7 @@ const RelayHandler = struct {
                     self.finishAnswered(f.down_ci, f.down_sid);
                 }
                 f.answered = true;
+                f.deadline_ns = publisherDeadline();
             },
             moq_codes.MSG_REQUEST_ERROR => {
                 const e = moq_msg.decodeRequestError(parsed.env.payload) catch return self.fetchFailed(f);
@@ -1825,6 +1919,7 @@ const RelayHandler = struct {
             buf.consume(fbs.seek);
             break :blk f;
         };
+        f.deadline_ns = publisherDeadline();
         var dl = self.link(f.down_ci) orelse return;
         const out = f.out.?;
         // Nothing slows the publisher down to its requester's pace.
@@ -1874,16 +1969,16 @@ const RelayHandler = struct {
         l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
     }
 
-    /// The requester went away, cancelled or can't keep up, as `code` says:
-    /// our FETCH goes with it.
+    /// The requester went away, cancelled or can't keep up, or the publisher
+    /// went silent, as `code` says: our FETCH goes with it.
     fn cancelFetchFwd(self: *RelayHandler, f: *FetchFwd, code: u64) void {
         f.active = false;
         if (f.out) |out| if (self.link(f.down_ci)) |dl_| {
             var dl = dl_;
             dl.reset(out, code);
         };
+        self.cancelRequest(f.up_ci, f.up_sid);
         var l = self.link(f.up_ci) orelse return;
-        l.reset(f.up_sid, 0x1);
         if (f.up_data) |d| l.stopSending(d, 0x1);
     }
 
@@ -1994,9 +2089,7 @@ const RelayHandler = struct {
             self.sendRequestError(session, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "too far behind");
             return;
         }
-        const slot = for (&self.ns_subs) |*n| {
-            if (!n.active) break n;
-        } else {
+        const slot = claim(&self.ns_subs, "client_idx", ci) orelse {
             self.sendRequestError(session, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "too many namespace subscriptions");
             return;
         };
@@ -2197,23 +2290,19 @@ const RelayHandler = struct {
 
     const Registered = enum { added, already_held, full };
 
-    /// One pass answers both questions the caller has: is there room, and is
+    /// Answers both questions the caller has: is there room for it, and is
     /// this namespace new here? It is new only if nobody else holds it, which
     /// is what keeps NAMESPACE to one per namespace rather than one per
     /// announcer.
     fn registerNamespace(self: *RelayHandler, ci: usize, stream_id: u64, key: []const u8, via_publish: bool) Registered {
         if (key.len > 256) return .full;
-        var free: ?*AnnouncedNamespace = null;
         var held_by_other = false;
         for (&self.namespaces) |*n| {
-            if (!n.active) {
-                if (free == null) free = n;
-            } else if (std.mem.eql(u8, n.key(), key)) {
-                if (n.client_idx == ci) return .already_held;
-                held_by_other = true;
-            }
+            if (!n.active or !std.mem.eql(u8, n.key(), key)) continue;
+            if (n.client_idx == ci) return .already_held;
+            held_by_other = true;
         }
-        const slot = free orelse return .full;
+        const slot = claim(&self.namespaces, "client_idx", ci) orelse return .full;
         @memcpy(slot.buf[0..key.len], key);
         slot.len = key.len;
         slot.client_idx = ci;
@@ -2243,20 +2332,17 @@ const RelayHandler = struct {
 
     fn holdPending(self: *RelayHandler, ci: usize, stream_id: u64, ns: []const u8, name: []const u8, wait_ms: u64, opts: SubOpts) bool {
         if (ns.len > 256 or name.len > 128) return false;
-        for (&self.pending) |*p| {
-            if (p.active) continue;
-            @memcpy(p.ns_buf[0..ns.len], ns);
-            p.ns_len = ns.len;
-            @memcpy(p.name_buf[0..name.len], name);
-            p.name_len = name.len;
-            p.client_idx = ci;
-            p.stream_id = stream_id;
-            p.deadline_ns = sys.nanoTimestamp() + @as(i128, @intCast(wait_ms)) * 1_000_000;
-            p.opts = opts;
-            p.active = true;
-            return true;
-        }
-        return false;
+        const p = claim(&self.pending, "client_idx", ci) orelse return false;
+        @memcpy(p.ns_buf[0..ns.len], ns);
+        p.ns_len = ns.len;
+        @memcpy(p.name_buf[0..name.len], name);
+        p.name_len = name.len;
+        p.client_idx = ci;
+        p.stream_id = stream_id;
+        p.deadline_ns = sys.nanoTimestamp() + @as(i128, @min(wait_ms, PUBLISHER_WAIT_MS)) * std.time.ns_per_ms;
+        p.opts = opts;
+        p.active = true;
+        return true;
     }
 
     /// Answers any held subscription this namespace now satisfies. The
@@ -2275,6 +2361,7 @@ const RelayHandler = struct {
         const now = sys.nanoTimestamp();
         self.expireHeld(now);
         self.checkDeadlines(now);
+        self.expireForwards(now);
         for (self.tracks[0..self.track_count]) |*t| {
             const p = t.done orelse continue;
             if (!t.active or now < p.by_ns) continue;
@@ -2352,6 +2439,20 @@ const RelayHandler = struct {
             if (std.mem.eql(u8, p.ns_buf[0..p.ns_len], ns) and std.mem.eql(u8, p.name_buf[0..p.name_len], name)) return true;
         }
         return false;
+    }
+
+    /// The track, given a slot if it has none and that is within client `ci`'s
+    /// share. Joining one that is here, or taking it over, costs nobody any.
+    fn findOrAddTrack(self: *RelayHandler, ci: usize, ns_key: []const u8, name: []const u8) ?usize {
+        if (self.findTrack(ns_key, name)) |ti| return ti;
+        var own: usize = 0;
+        var used: usize = 0;
+        for (self.tracks[0..self.track_count]) |*t| {
+            if (!t.active) continue;
+            used += 1;
+            if (t.holder() == ci) own += 1;
+        }
+        return if (withinShare(own, MAX_TRACKS - used)) self.allocTrack(ns_key, name) else null;
     }
 
     /// A free track slot, reusing one a finished track left behind.
@@ -2447,7 +2548,7 @@ const RelayHandler = struct {
         for (&self.status_fwds) |*f| {
             if (!f.active) continue;
             if (f.up_ci == ci and f.up_sid == stream_id) self.statusFailed(f);
-            if (f.down_ci == ci and f.down_sid == stream_id) f.active = false;
+            if (f.down_ci == ci and f.down_sid == stream_id) self.cancelStatusFwd(f);
         }
         for (&self.fetch_fwds) |*f| {
             if (!f.active) continue;
@@ -2704,8 +2805,7 @@ const RelayHandler = struct {
     /// `filter` is the subscriber's, null when it sent none; the first
     /// subscriber's goes upstream as it came (§10.2.9: absent is unfiltered).
     fn admitSubscriber(self: *RelayHandler, ci: usize, stream_id: u64, ns_key: []const u8, track_name: []const u8, opts: SubOpts) void {
-        const ti = self.findTrack(ns_key, track_name) orelse
-            self.allocTrack(ns_key, track_name) orelse {
+        const ti = self.findOrAddTrack(ci, ns_key, track_name) orelse {
             self.sendToClientError(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "track table full");
             return;
         };
@@ -2716,7 +2816,7 @@ const RelayHandler = struct {
                 if (owner != ci) _ = self.subscribeUpstream(t, owner, opts);
             }
         }
-        if (!t.reserveSub(self.alloc)) {
+        if (!t.hasShareFor(ci) or !t.reserveSub(self.alloc)) {
             self.sendToClientError(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "too many subscribers");
         } else {
             const alias = self.clients[ci].next_alias;
@@ -2985,8 +3085,8 @@ const RelayHandler = struct {
             ci, ns_key[0..ns_len], pub_msg.track_name, pub_msg.track_alias,
         });
 
-        const ti = self.findTrack(ns_key[0..ns_len], pub_msg.track_name) orelse
-            self.allocTrack(ns_key[0..ns_len], pub_msg.track_name) orelse return;
+        const ti = self.findOrAddTrack(ci, ns_key[0..ns_len], pub_msg.track_name) orelse
+            return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
         var t = &self.tracks[ti];
         t.active = true;
         @memcpy(t.namespace_buf[0..ns_len], ns_key[0..ns_len]);
@@ -3295,14 +3395,13 @@ const RelayHandler = struct {
 
         // §11.3: an alias nothing has established yet may be the publisher's
         // answer still on its way; keep the datagram briefly.
-        var slot = &self.held_dgrams[0];
-        for (&self.held_dgrams) |*d| {
-            if (!d.active) {
-                slot = d;
-                break;
+        const slot = claim(&self.held_dgrams, "client_idx", ci) orelse own: {
+            var oldest: ?*HeldDatagram = null;
+            for (&self.held_dgrams) |*d| {
+                if (d.active and d.client_idx == ci and (oldest == null or d.since_ns < oldest.?.since_ns)) oldest = d;
             }
-            if (d.since_ns < slot.since_ns) slot = d;
-        }
+            break :own oldest orelse return;
+        };
         slot.* = .{ .active = true, .client_idx = ci, .since_ns = sys.nanoTimestamp(), .len = data.len };
         @memcpy(slot.data[0..data.len], data);
     }
@@ -4101,6 +4200,219 @@ fn sendRequest(tr: *TestRelay, i: usize, sid: u64, comptime write: anytype, msg:
 
 fn setDraft(tr: *TestRelay, d: moq_version.Draft) void {
     for (tr.r.clients[0..2]) |*c| c.draft = d;
+}
+
+/// Client 1 asks for `n` of whatever `make` names, on one stream, then client
+/// 0 for one of its own: that must be answered with `answer` (null for none
+/// yet), and client 1 told that it has had its share.
+fn expectRoomAfter(n: usize, comptime write: anytype, comptime make: anytype, answer: ?u64) !void {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    _ = namedTrack(&tr);
+    try sendRequest(&tr, 0, 4, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    var name: [12]u8 = undefined;
+    for (0..n) |i| {
+        const nm = try std.fmt.bufPrint(&name, "{x}", .{i});
+        try sendRequest(&tr, 1, 8, write, make(nm, &.{nm}));
+    }
+    try sendRequest(&tr, 0, 8, write, make("live", &.{"other"}));
+    var types: [1]u64 = undefined;
+    const got = sentTypes(tr.conns[0], 8, &types);
+    try std.testing.expectEqual(answer, if (got.len > 0) got[0] else null);
+    try std.testing.expectEqual(@as(?u64, moq_codes.ERR_EXCESSIVE_LOAD), try sentError(&tr, 1, 8));
+}
+
+test "one client can't fill a table the others need room in" {
+    const Ask = struct {
+        fn publish(name: []const u8, _: []const []const u8) moq_msg.Publish {
+            return .{ .track_namespace = test_ns, .track_name = name, .track_alias = 1 };
+        }
+        /// One the relay subscribes to itself, on its behalf.
+        fn pull(name: []const u8, _: []const []const u8) moq_msg.Subscribe {
+            return .{ .track_namespace = test_ns, .track_name = name };
+        }
+        fn announce(_: []const u8, ns: []const []const u8) moq_msg.PublishNamespace {
+            return .{ .track_namespace = ns };
+        }
+        fn wait(name: []const u8, _: []const []const u8) moq_msg.Subscribe {
+            return .{ .track_namespace = &.{"nobody"}, .track_name = name, .rendezvous_timeout_ms = 500 };
+        }
+        fn watch(_: []const u8, ns: []const []const u8) moq_msg.SubscribeNamespace {
+            return .{ .track_namespace_prefix = ns };
+        }
+        fn subscribe(_: []const u8, _: []const []const u8) moq_msg.Subscribe {
+            return .{ .track_namespace = test_ns, .track_name = "t" };
+        }
+    };
+    try expectRoomAfter(MAX_TRACKS, moq_msg.writePublish, Ask.publish, moq_codes.MSG_REQUEST_OK);
+    try expectRoomAfter(MAX_TRACKS, moq_msg.writeSubscribe, Ask.pull, moq_codes.MSG_SUBSCRIBE_OK);
+    try expectRoomAfter(MAX_NAMESPACES, moq_msg.writePublishNamespace, Ask.announce, moq_codes.MSG_REQUEST_OK);
+    try expectRoomAfter(MAX_PENDING_SUBS, moq_msg.writeSubscribe, Ask.wait, null);
+    try expectRoomAfter(MAX_NAMESPACE_SUBS, moq_msg.writeSubscribeNamespace, Ask.watch, moq_codes.MSG_REQUEST_OK);
+    try expectRoomAfter(MAX_SUBS_PER_TRACK, moq_msg.writeSubscribe, Ask.subscribe, moq_codes.MSG_SUBSCRIBE_OK);
+}
+
+test "one client's unanswered requests leave another's a way to the publisher" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    const largest: Location = .{ .group = 9, .object = 4 };
+    namedTrack(&tr).upstream_largest = largest;
+    try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    try sendRequest(&tr, 1, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = &.{"other"}, .track_name = "t", .track_alias = 1, .largest = largest });
+
+    const Ask = struct {
+        fn status(ns: []const []const u8) moq_msg.TrackStatus {
+            return .{ .track_namespace = ns, .track_name = "u" };
+        }
+        fn fetch(ns: []const []const u8) moq_msg.Fetch {
+            return .{ .body = .{ .standalone = .{ .track_namespace = ns, .track_name = "t", .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 } } } };
+        }
+    };
+    for (0..MAX_FETCH_FWDS + 1) |i| {
+        try sendRequest(&tr, 1, 12 + 8 * i, moq_msg.writeTrackStatus, Ask.status(test_ns));
+        try sendRequest(&tr, 1, 16 + 8 * i, moq_msg.writeFetch, Ask.fetch(test_ns));
+    }
+    try sendRequest(&tr, 0, 12, moq_msg.writeTrackStatus, Ask.status(&.{"other"}));
+    try sendRequest(&tr, 0, 16, moq_msg.writeFetch, Ask.fetch(&.{"other"}));
+    try std.testing.expect(for (tr.r.status_fwds) |f| {
+        if (f.active and f.down_ci == 0) break true;
+    } else false);
+    try std.testing.expect(for (tr.r.fetch_fwds) |f| {
+        if (f.active and f.down_ci == 0) break true;
+    } else false);
+    // The one it had no room for, which it isn't told doesn't exist.
+    try std.testing.expectEqual(@as(?u64, moq_codes.ERR_EXCESSIVE_LOAD), try sentError(&tr, 1, 12 + 8 * MAX_STATUS_FWDS));
+}
+
+test "a publisher that never answers can't hold every request passed on" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    for (0..MAX_STATUS_FWDS) |i| {
+        try sendRequest(&tr, 1, 8 + 4 * i, moq_msg.writeTrackStatus, moq_msg.TrackStatus{ .track_namespace = test_ns, .track_name = "u" });
+        // As if another client had asked each.
+        for (&tr.r.status_fwds, 2..) |*f, ci| if (f.active) {
+            f.down_ci = ci;
+        };
+    }
+    var waiting: usize = 0;
+    for (tr.r.status_fwds) |f| waiting += @intFromBool(f.active);
+    try std.testing.expectEqual(@as(usize, MAX_STATUS_FWDS / 2), waiting);
+}
+
+test "one client's early datagrams don't push out another's" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_obj.writeDatagramObject(&fbs, .{
+        .track_alias = 77,
+        .group = 0,
+        .object = 0,
+        .publisher_priority = 128,
+        .end_of_group = false,
+        .body = .{ .payload = "early" },
+    });
+    var early = tr.session(0);
+    tr.r.onDatagram(&early, 0, buf[0..fbs.seek]);
+    var other = tr.session(1);
+    for (0..MAX_HELD_DATAGRAMS) |_| tr.r.onDatagram(&other, 0, buf[0..fbs.seek]);
+    try std.testing.expect(for (tr.r.held_dgrams) |d| {
+        if (d.active and d.client_idx == 0) break true;
+    } else false);
+}
+
+test "a SUBSCRIBE isn't held for as long as it asks" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .track_namespace = &.{"nobody"},
+        .track_name = "t",
+        .rendezvous_timeout_ms = 1 << 60,
+    });
+    var subscriber = tr.session(1);
+    sys.test_clock.? += 30 * std.time.ns_per_s; // what the demo pages ask for
+    tr.r.onPollComplete(&subscriber);
+    try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 1, 8));
+    sys.test_clock.? += 31 * std.time.ns_per_s;
+    tr.r.onPollComplete(&subscriber);
+    try std.testing.expectEqual(@as(?u64, moq_codes.ERR_TIMEOUT), try sentError(&tr, 1, 8));
+}
+
+test "a publisher that never answers a request passed on to it isn't waited for without end" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
+    namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+    try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    try sendRequest(&tr, 1, 8, moq_msg.writeTrackStatus, moq_msg.TrackStatus{ .track_namespace = test_ns, .track_name = "u" });
+    try sendRequest(&tr, 1, 12, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+    } } });
+    const asked = [_]u64{ tr.r.status_fwds[0].up_sid, tr.r.fetch_fwds[0].up_sid };
+    var publisher = tr.session(0);
+    sys.test_clock.? += 61 * std.time.ns_per_s;
+    tr.r.onPollComplete(&publisher);
+    for ([_]u64{ 8, 12 }) |sid| {
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_TIMEOUT), try sentError(&tr, 1, sid));
+    }
+    try std.testing.expect(!tr.r.status_fwds[0].active and !tr.r.fetch_fwds[0].active);
+    // Both halves of what it was asked on, or the streams stay for good.
+    for (asked) |sid| {
+        const st = tr.conns[0].streams.getStream(sid).?;
+        try std.testing.expect(st.send.reset_err != null and st.recv.stop_sending_err != null);
+    }
+}
+
+test "a FETCH passed on lasts as long as its objects keep coming" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
+    namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+    try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+    } } });
+    const f = &tr.r.fetch_fwds[0];
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writeFetchOk(&fbs, .{ .end = .{ .group = 9, .object = 4 } }, .draft_22);
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], true);
+    fbs.seek = 0;
+    try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+    tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], false);
+    for (0..6) |_| {
+        sys.test_clock.? += 20 * std.time.ns_per_s;
+        tr.r.onStreamData(&publisher, 2, "slow", false);
+        tr.r.onPollComplete(&publisher);
+        try std.testing.expect(f.active);
+    }
+    const out = f.out.?;
+    sys.test_clock.? += 61 * std.time.ns_per_s;
+    tr.r.onPollComplete(&publisher);
+    try std.testing.expect(!f.active);
+    try std.testing.expect(tr.conns[1].streams.send_streams.get(out).?.reset_err != null);
 }
 
 test "a FIN on a draft-18 PUBLISH_NAMESPACE withdraws it" {
