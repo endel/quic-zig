@@ -432,6 +432,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   answered SUBSCRIBE_OK and nothing came. One client's unanswered requests no
   longer take every stream the publisher allows, and an EXCESSIVE_LOAD error
   says to try again a second later.
+- A track that its publisher ends on the MoQ relay and publishes again at once
+  goes on for its subscribers, where it could end two seconds later.
 - When a publisher gave a long reason for ending a track or refusing one, the
   MoQ relay's subscribers weren't told. The reason is cut to 200 bytes of text.
 - The MoQ relay no longer slows down with the square of its connections: with

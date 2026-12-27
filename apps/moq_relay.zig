@@ -3306,7 +3306,8 @@ const RelayHandler = struct {
         // closes is too late: it may still be connected, and the next
         // subscriber would be replayed the previous broadcast's groups.
         if (t.publisher_idx) |prev| {
-            if (prev != ci) t.dropPublisherState(self.alloc);
+            // As stale is a publication whose end only waits for its streams.
+            if (prev != ci or t.done != null) t.dropPublisherState(self.alloc);
         }
         t.publisher_idx = ci;
         t.pub_alias = pub_msg.track_alias;
@@ -3944,6 +3945,35 @@ test "a PUBLISH_DONE whose streams never come ends when the wait does" {
     const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
     try std.testing.expectEqual(moq_codes.DONE_TRACK_ENDED, done.status_code);
     try std.testing.expectEqual(@as(u64, 1), done.stream_count);
+}
+
+test "a track published again while its last end waits goes on" {
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const t = namedTrack(&tr);
+    try testSub(tr.r, t, .{ .client_idx = 1, .alias = 9, .stream_id = 4 });
+    var publisher = tr.session(0);
+
+    // Overtakes the stream it counts, as the new PUBLISH does.
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "" });
+    tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], true);
+    try std.testing.expect(t.done != null);
+    try sendRequest(&tr, 0, 4, moq_msg.writePublish, moq_msg.Publish{
+        .request_id = 2,
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .track_alias = 5,
+    });
+
+    waitHeld(&tr);
+    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 4));
+    try tr.openGroup(6);
+    try std.testing.expect(tr.conns[1].streams.send_streams.get(3) != null);
 }
 
 test "a publisher that leaves mid-wait ends its publication as it said" {
