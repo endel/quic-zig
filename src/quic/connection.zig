@@ -3032,9 +3032,8 @@ pub const Connection = struct {
     /// Store the peer's transport parameters and apply what they set: stream
     /// and flow-control limits, DATAGRAM, the idle timeout, max_ack_delay.
     fn applyPeerParams(self: *Connection, peer_tp: transport_params.TransportParams) !void {
-        self.peer_params = peer_tp;
-
         try self.validatePeerTransportParams(&peer_tp);
+        self.peer_params = peer_tp;
 
         self.streams.setMaxStreams(
             peer_tp.initial_max_streams_bidi,
@@ -7197,6 +7196,15 @@ test "transport parameters: a min_ack_delay above the max_ack_delay is TRANSPORT
     try conn.validatePeerTransportParams(&tp);
     tp.min_ack_delay = 25_001;
     try std.testing.expectError(error.TransportParameterError, conn.validatePeerTransportParams(&tp));
+}
+
+test "the peer's transport parameters are kept only once they hold up" {
+    // An ACK shifts by ack_delay_exponent: past 63 there is no such shift.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    const tp: transport_params.TransportParams = .{ .initial_source_connection_id = .init(conn.peer_initial_scid[0..conn.peer_initial_scid_len]), .ack_delay_exponent = 64 };
+    try std.testing.expectError(error.TransportParameterError, conn.applyPeerParams(tp));
+    try std.testing.expect(conn.peer_params == null);
 }
 
 test "0-RTT: a replayed packet is processed once" {
