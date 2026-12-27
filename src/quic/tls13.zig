@@ -5730,6 +5730,9 @@ test "client: a server is named by its subjectAltName, an address by an iPAddres
         // The Common Name counts for nothing (RFC 9525 §2).
         .{ .name = "a.test", .subject = "a.test", .extensions = &.{} },
         .{ .name = "a.test", .subject = "a.test", .extensions = &.{b.ipAddress(&.{ 192, 0, 2, 7 })} },
+        // std takes an empty subjectAltName for none, and goes by the Common Name.
+        .{ .name = "a.test", .subject = "a.test", .extensions = &.{b.extension(&.{ 0x55, 0x1D, 0x11 }, false, "")} },
+        .{ .name = "a.test", .subject = "a.test", .extensions = &.{b.extension(&.{ 0x55, 0x1D, 0x11 }, false, b.tlv(0x30, &.{}))} },
         .{ .name = "a.test", .extensions = &.{old} },
         .{ .name = "a.test", .extensions = &.{ b.dnsName("b.test"), old } },
     }) |t| {

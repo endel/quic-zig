@@ -145,3 +145,6 @@ these differences:
 `cdn.moq.dev` (Cloudflare, ECDSA chain) over both raw QUIC and WebTransport
 with `ClientConfig.ca = .system`, and our own `interop/certs/ca.crt` with
 `.file`. Sept 2026.
+
+The chains 31 public sites sent on 27 Dec 2026, names included, against the
+macOS store, and QUIC handshakes with eight servers.
