@@ -345,6 +345,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   backlog to fall below `min_bytes` too, as on an HTTP/3 stream: on credit
   alone, an application that wrote by it queued without end for a slow client.
   For a stream, its `session_id` is ignored.
+- C API: events without a payload count towards the 1 MiB a client may have
+  queued too, and all clients together may have 64 MiB. A client over its limit
+  that keeps opening streams or sessions is disconnected, and with the queue full
+  new sessions get a 503. A host that takes every event after each tick sees none
+  of this.
 
 ### Fixed
 
