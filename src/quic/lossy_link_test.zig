@@ -1496,6 +1496,19 @@ test "PTO: a server's probes carry its ServerHello" {
     try testing.expect(r.elapsed_ns <= 400 * ms);
 }
 
+test "migration: a client moves to a connection ID it hasn't used" {
+    // RFC 9000 §9.5. The handshake's, which a server gives a reset token too,
+    // is not one.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const before = p.client.dcid;
+    try testing.expect(p.client.initiateClientMigration());
+    try testing.expect(!std.mem.eql(u8, &before, &p.client.dcid));
+}
+
 test "migration: a new address gets its PATH_CHALLENGE with the old path's packets still held" {
     // An IP change resets the window, and the old path's packets still
     // filled it, and the record limit sized from it: the challenge waited,
@@ -1697,9 +1710,14 @@ test "stateless reset: the server drains a connection its client reset" {
     try p.init();
     defer p.deinit();
 
-    // A token the client issued in NEW_CONNECTION_ID; the reset's DCID is random.
+    // A client's first connection ID comes without a token, so the server has
+    // to be using a later one. The reset's own DCID is random.
+    const entry = p.mgr.entries.items[0];
+    const sconn = entry.conn;
+    try testing.expect(p.client.rotateLocalCids(null));
+    while (p.exchange()) {}
     const token = for (&p.client.local_cid_pool.entries) |*e| {
-        if (e.occupied and e.seq_num > 0) break e.stateless_reset_token;
+        if (e.occupied and e.seq_num == sconn.dcid_seq) break e.stateless_reset_token;
     } else return error.TestUnexpectedResult;
     var reset: [48]u8 = undefined;
     sys.randomBytes(&reset);
@@ -1707,8 +1725,6 @@ test "stateless reset: the server drains a connection its client reset" {
     @memcpy(reset[reset.len - stateless_reset.TOKEN_LEN ..], &token);
 
     var resp: [MAX_DGRAM]u8 = undefined;
-    const entry = p.mgr.entries.items[0];
-    const sconn = entry.conn;
     // As a pass leaves it, with nothing to look at.
     entry.needs_visit = false;
     entry.needs_poll = false;

@@ -168,7 +168,7 @@ pub const ConnEntry = struct {
     /// until it learns ours. Not in LocalCidPool.
     initial_dcid: CidKey = .{},
 
-    // Keys this connection holds in `reset_token_map`, one per peer CID.
+    // Keys this connection holds in `reset_token_map`, one per peer CID in use.
     reset_keys: [8]ResetKey = undefined,
     reset_key_count: u8 = 0,
     reset_pool_gen: ?u32 = null,
@@ -668,8 +668,7 @@ pub const ConnectionManager = struct {
         entry.reset_pool_gen = pool.generation;
         self.dropResetKeys(entry);
         for (&pool.entries) |*e| {
-            if (!e.occupied) continue;
-            const key = resetKey(&self.reset_lookup_key, &e.stateless_reset_token);
+            const key = resetKey(&self.reset_lookup_key, e.resetToken() orelse continue);
             self.reset_token_map.put(self.allocator, key, entry) catch continue;
             entry.reset_keys[entry.reset_key_count] = key;
             entry.reset_key_count += 1;
@@ -1705,6 +1704,19 @@ test "preferred_address: each client gets a connection ID and reset token of its
     }
     try std.testing.expect(!std.mem.eql(u8, told[0].getCid(), told[1].getCid()));
     try std.testing.expect(!std.mem.eql(u8, &told[0].stateless_reset_token, &told[1].stateless_reset_token));
+}
+
+test "a reset token is looked for once its connection ID is in use" {
+    var mgr = testManager(std.testing.allocator);
+    defer mgr.deinit();
+    const e = try acceptTest(&mgr, 1);
+    var cid: [8]u8 = @splat(0xab);
+    try e.conn.processFrame(&.{ .new_connection_id = .{ .seq_num = 1, .retire_prior_to = 0, .conn_id = &cid, .stateless_reset_token = @splat(0xbb) } }, .application, 0);
+    mgr.syncResetTokens(e);
+    try std.testing.expectEqual(@as(u32, 0), mgr.reset_token_map.count());
+    try std.testing.expect(e.conn.initiateClientMigration());
+    mgr.syncResetTokens(e);
+    try std.testing.expectEqual(@as(u32, 1), mgr.reset_token_map.count());
 }
 
 fn acceptTest(mgr: *ConnectionManager, n: u64) !*ConnEntry {

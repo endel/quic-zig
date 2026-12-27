@@ -134,12 +134,20 @@ pub const ConnectionIdEntry = struct {
     cid_buf: [20]u8 = @splat(0),
     cid_len: u8 = 0,
     seq_num: u64 = 0,
-    stateless_reset_token: [16]u8 = @splat(0),
+    /// Null for a client's first connection ID, which comes without one.
+    stateless_reset_token: ?[16]u8 = null,
     in_use: bool = false,
     occupied: bool = false,
 
     pub fn getCid(self: *const ConnectionIdEntry) []const u8 {
         return self.cid_buf[0..self.cid_len];
+    }
+
+    /// The token a stateless reset may end in: only an ID that has been used
+    /// can draw one (RFC 9000 §10.3.1).
+    pub fn resetToken(self: *const ConnectionIdEntry) ?*const [16]u8 {
+        if (!self.occupied or !self.in_use) return null;
+        return if (self.stateless_reset_token) |*token| token else null;
     }
 };
 
@@ -147,9 +155,17 @@ pub const ConnectionIdPool = struct {
     pub const MAX_POOL_SIZE: usize = 8;
 
     entries: [MAX_POOL_SIZE]ConnectionIdEntry = @splat(ConnectionIdEntry{}),
-    /// Bumped whenever the set of entries changes, so an index of reset
+    /// Bumped whenever the entries or their use changes, so an index of reset
     /// tokens knows when to resync.
     generation: u32 = 0,
+
+    /// The handshake's, in use from the start: sequence number 0 (RFC 9000
+    /// §5.1.1). Another takes its place while the handshake settles it.
+    pub fn setInitial(self: *ConnectionIdPool, cid: []const u8) void {
+        self.generation +%= 1;
+        self.entries[0] = .{ .occupied = true, .in_use = true, .cid_len = @intCast(cid.len) };
+        @memcpy(self.entries[0].cid_buf[0..cid.len], cid);
+    }
 
     pub fn addPeerCid(self: *ConnectionIdPool, seq_num: u64, cid: []const u8, reset_token: [16]u8) void {
         self.generation +%= 1;
@@ -168,14 +184,20 @@ pub const ConnectionIdPool = struct {
         // Pool full — drop silently
     }
 
+    /// The first issued of those not used yet, in use from now on.
     pub fn consumeUnused(self: *ConnectionIdPool) ?*ConnectionIdEntry {
+        var first: ?*ConnectionIdEntry = null;
         for (&self.entries) |*entry| {
-            if (entry.occupied and !entry.in_use) {
-                entry.in_use = true;
-                return entry;
-            }
+            if (!entry.occupied or entry.in_use) continue;
+            if (first == null or entry.seq_num < first.?.seq_num) first = entry;
         }
-        return null;
+        if (first) |entry| self.markUsed(entry);
+        return first;
+    }
+
+    fn markUsed(self: *ConnectionIdPool, entry: *ConnectionIdEntry) void {
+        entry.in_use = true;
+        self.generation +%= 1;
     }
 
     pub fn retirePriorTo(self: *ConnectionIdPool, seq: u64) void {
@@ -1042,9 +1064,11 @@ pub const Connection = struct {
                 generateConnectionId(conn.scid[0..8]);
             }
             // header.scid is not decrypted yet: the first packet that is sets it.
+            conn.peer_cid_pool.setInitial(header.scid);
         } else {
             conn.dcid_len = @intCast(header.dcid.len);
             @memcpy(conn.dcid[0..header.dcid.len], header.dcid);
+            conn.peer_cid_pool.setInitial(header.dcid);
             conn.scid_len = @intCast(header.scid.len);
             @memcpy(conn.scid[0..header.scid.len], header.scid);
         }
@@ -1336,10 +1360,7 @@ pub const Connection = struct {
         }
         try self.setInitialToken(token);
 
-        // Update DCID to the Retry packet's SCID
-        self.dcid_len = @intCast(header.scid.len);
-        @memcpy(self.dcid[0..header.scid.len], header.scid);
-        self.packer.updateDcid(header.scid);
+        self.setHandshakeDcid(header.scid);
         @memcpy(self.retry_scid[0..header.scid.len], header.scid);
         self.retry_scid_len = @intCast(header.scid.len);
 
@@ -1711,9 +1732,7 @@ pub const Connection = struct {
         if (header.packet_type != .one_rtt) {
             if (!self.got_peer_conn_id) {
                 std.log.debug("recv: peer SCID={any}", .{header.scid});
-                self.dcid_len = @intCast(header.scid.len);
-                @memcpy(self.dcid[0..header.scid.len], header.scid);
-                self.packer.updateDcid(header.scid);
+                self.setHandshakeDcid(header.scid);
                 @memcpy(self.peer_initial_scid[0..header.scid.len], header.scid);
                 self.peer_initial_scid_len = @intCast(header.scid.len);
                 self.got_peer_conn_id = true;
@@ -2497,9 +2516,6 @@ pub const Connection = struct {
                 // Retire only the CIDs we actually hold: the jump itself can
                 // be as large as 2^62.
                 if (ncid.retire_prior_to > self.active_cid_seq) {
-                    if (self.active_cid_seq == 0 and !self.peer_cid_pool.contains(0)) {
-                        try self.retirePeerCid(0); // the handshake DCID, never pooled on this side
-                    }
                     for (&self.peer_cid_pool.entries) |*entry| {
                         if (entry.occupied and entry.seq_num < ncid.retire_prior_to) {
                             try self.retirePeerCid(entry.seq_num);
@@ -2516,10 +2532,8 @@ pub const Connection = struct {
                 }
 
                 // RFC 9000 §5.1.1: what is left active must fit the limit we
-                // advertised. The handshake DCID counts until it is retired.
-                const active = self.peer_cid_pool.count() +
-                    @intFromBool(self.active_cid_seq == 0 and !self.peer_cid_pool.contains(0));
-                if (active > self.local_params.active_connection_id_limit) {
+                // advertised.
+                if (self.peer_cid_pool.count() > self.local_params.active_connection_id_limit) {
                     self.closeWithTransportError(@backingInt(TransportError.connection_id_limit_error), @backingInt(FrameType.new_connection_id), "more active connection IDs than our limit");
                     return error.ProtocolViolation;
                 }
@@ -3049,12 +3063,9 @@ pub const Connection = struct {
         // Apply peer's max_ack_delay to RTT stats (RFC 9002 §5.3)
         self.pkt_handler.rtt_stats.max_ack_delay = @as(i64, @intCast(peer_tp.max_ack_delay)) * 1_000_000;
 
-        // Store peer's stateless reset token for initial CID (RFC 9000 §10.3.1)
-        // Server sends this in transport params; client stores it for detection
-        if (peer_tp.stateless_reset_token) |token| {
-            self.peer_cid_pool.addPeerCid(0, self.dcid[0..self.dcid_len], token);
-            std.log.debug("stored peer stateless reset token from transport params", .{});
-        }
+        // The server's, for the connection ID of its handshake (RFC 9000 §18.2).
+        self.peer_cid_pool.entries[0].stateless_reset_token = peer_tp.stateless_reset_token;
+        self.peer_cid_pool.generation +%= 1;
 
         std.log.debug("applied peer transport params: max_bidi={d}, max_uni={d}, max_data={d}, max_datagram={?d}", .{
             peer_tp.initial_max_streams_bidi,
@@ -4994,9 +5005,14 @@ pub const Connection = struct {
             if (best == null or e.seq_num < best.?.seq_num) best = e;
         }
         const entry = best orelse return; // replacement not here yet
-        entry.in_use = true;
+        self.peer_cid_pool.markUsed(entry);
         self.useDcid(entry);
         std.log.debug("updated DCID to seq={d}, the previous one was retired", .{entry.seq_num});
+    }
+
+    fn setHandshakeDcid(self: *Connection, cid: []const u8) void {
+        self.peer_cid_pool.setInitial(cid);
+        self.useDcid(&self.peer_cid_pool.entries[0]);
     }
 
     fn useDcid(self: *Connection, entry: *const ConnectionIdEntry) void {
@@ -5047,26 +5063,17 @@ pub const Connection = struct {
         return true;
     }
 
-    // Check if a received packet is a stateless reset (RFC 9000 §10.3).
-    // Collects all known peer reset tokens and checks the packet's last 16 bytes.
+    /// Whether `data` ends in the reset token of a peer's connection ID in use
+    /// (RFC 9000 §10.3).
     pub fn matchesStatelessReset(self: *const Connection, data: []const u8) bool {
         var tokens: [ConnectionIdPool.MAX_POOL_SIZE][stateless_reset.TOKEN_LEN]u8 = undefined;
         var count: usize = 0;
         for (&self.peer_cid_pool.entries) |*entry| {
-            if (entry.occupied) {
-                tokens[count] = entry.stateless_reset_token;
-                count += 1;
-            }
+            tokens[count] = (entry.resetToken() orelse continue).*;
+            count += 1;
         }
         if (count == 0) return false;
         return stateless_reset.isStatelessReset(data, tokens[0..count]);
-    }
-
-    fn setInitialDCID(self: *Connection, cid: []const u8) void {
-        self.dcid_len = @intCast(cid.len);
-        @memcpy(self.dcid[0..cid.len], cid);
-        // Update packer
-        self.packer.dcid = self.dcid[0..self.dcid_len];
     }
 
     fn epochToEncLevel(epoch: packet.Epoch) ack_handler.EncLevel {
@@ -5266,6 +5273,7 @@ pub fn connectInto(
     @memcpy(conn.scid[0..8], &scid);
     conn.dcid_len = 8;
     @memcpy(conn.dcid[0..8], &dcid);
+    conn.peer_cid_pool.setInitial(&dcid);
 
     // Save the initial DCID as the Original Destination CID (needed for Retry handling)
     conn.odcid_len = 8;
@@ -5891,12 +5899,15 @@ test "sockaddrLen: IPv4 vs IPv6" {
 fn testConnection(allocator: std.mem.Allocator) Connection {
     const dcid_val = "dest1234" ++ @as([12]u8, @splat(0));
     const scid_val = "src12345" ++ @as([12]u8, @splat(0));
+    var peer_cids: ConnectionIdPool = .{};
+    peer_cids.setInitial(dcid_val[0..8]);
     return Connection{
         .allocator = allocator,
         .pending_frames = .{ .allocator = allocator },
         .is_server = true,
         .dcid = dcid_val.*,
         .dcid_len = 8,
+        .peer_cid_pool = peer_cids,
         .scid = scid_val.*,
         .scid_len = 8,
         .version = protocol.SUPPORTED_VERSIONS[0],
@@ -6258,7 +6269,7 @@ test "Connection: a datagram ending in the peer's reset token drains without sen
     try conn.pkt_num_spaces[@backingInt(ack_handler.EncLevel.application)].setupInitial("dest1234", conn.version, true);
     conn.state = .connected;
     const token: [16]u8 = @splat(0xBB);
-    conn.peer_cid_pool.addPeerCid(0, conn.dcid[0..conn.dcid_len], token);
+    conn.peer_cid_pool.entries[0].stateless_reset_token = token;
     const info: RecvInfo = .{ .to = undefined, .from = undefined, .datagram_size = 40 };
 
     // Undecryptable junk that doesn't end in the token is dropped.
@@ -6290,7 +6301,7 @@ test "Connection: a retired peer CID's reset token is no longer honoured" {
     try conn.pkt_num_spaces[@backingInt(ack_handler.EncLevel.application)].setupInitial("dest1234", conn.version, true);
     conn.state = .connected;
     const token: [16]u8 = @splat(0xBB);
-    conn.peer_cid_pool.addPeerCid(0, conn.dcid[0..conn.dcid_len], token);
+    conn.peer_cid_pool.entries[0].stateless_reset_token = token;
     conn.peer_cid_pool.retirePriorTo(1);
 
     var reset: [40]u8 = undefined;
@@ -6313,16 +6324,30 @@ test "Connection: matchesStatelessReset with matching token" {
     var conn = testConnection(std.testing.allocator);
     defer conn.deinit();
 
-    // Add a peer CID with a known reset token
     const token: [16]u8 = @splat(0xBB);
-    const cid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    conn.peer_cid_pool.addPeerCid(1, &cid, token);
+    conn.peer_cid_pool.entries[0].stateless_reset_token = token;
 
     // Build a packet whose last 16 bytes are the token
     var data: [32]u8 = undefined;
     @memset(data[0..16], 0xCC); // random prefix
     @memcpy(data[16..32], &token); // token at end
     try std.testing.expect(conn.matchesStatelessReset(&data));
+}
+
+test "Connection: a reset token counts once its connection ID has been used" {
+    // RFC 9000 §10.3.1.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    const token: [16]u8 = @splat(0xBB);
+    var cid: [8]u8 = @splat(0xab);
+    try conn.processFrame(&.{ .new_connection_id = .{ .seq_num = 1, .retire_prior_to = 0, .conn_id = &cid, .stateless_reset_token = token } }, .application, 0);
+    var reset: [40]u8 = @splat(0x4c);
+    @memcpy(reset[reset.len - 16 ..], &token);
+    try std.testing.expect(!conn.matchesStatelessReset(&reset));
+
+    try std.testing.expect(conn.initiateClientMigration());
+    try std.testing.expectEqual(@as(u64, 1), conn.dcid_seq);
+    try std.testing.expect(conn.matchesStatelessReset(&reset));
 }
 
 test "Connection: openStream" {

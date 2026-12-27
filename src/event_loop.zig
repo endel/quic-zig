@@ -3789,8 +3789,7 @@ pub const ClientSocket = struct {
             m.cid_count += 1;
         }
         for (&peer.entries) |*e| {
-            if (!e.occupied) continue;
-            const key = connection_manager.resetKey(&self.reset_lookup_key, &e.stateless_reset_token);
+            const key = connection_manager.resetKey(&self.reset_lookup_key, e.resetToken() orelse continue);
             self.resets.putAssumeCapacity(key, m);
             m.tokens[m.token_count] = key;
             m.token_count += 1;
@@ -7261,7 +7260,7 @@ const OnOneSocket = struct {
         var tokens: usize = 0;
         for (self.clients[3 - self.live ..]) |*c| {
             ids += c.conn.local_cid_pool.activeCount();
-            tokens += c.conn.peer_cid_pool.count();
+            for (&c.conn.peer_cid_pool.entries) |*e| tokens += @intFromBool(e.resetToken() != null);
         }
         try testing.expectEqual(ids, self.socket.routes.count());
         try testing.expectEqual(tokens, self.socket.resets.count());
