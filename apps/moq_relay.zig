@@ -74,12 +74,15 @@ const MAX_CLIENT_BACKLOG: usize = MAX_SUB_BACKLOG + (N_CACHED_GROUPS + 1) * CACH
 /// How long a data stream naming an alias we don't know yet waits for the
 /// control message that establishes it (§11.4.2: "a brief period").
 const HELD_STREAM_MS: i128 = 2000;
-/// Something else than the time that passes decides.
-const NOT_YET: i128 = std.math.maxInt(i128);
 /// Datagrams waiting the same way (§11.3); past its share of them, a
 /// client's oldest goes.
 const MAX_HELD_DATAGRAMS: usize = 64;
 const HELD_DATAGRAM_SIZE: usize = 1500;
+/// Something else than the time that passes decides.
+const NOT_YET: i128 = std.math.maxInt(i128);
+/// How long an output under a delivery timeout may stay listed once it was all
+/// acknowledged, which nothing tells the relay.
+const ACKED_MS: i128 = 1000;
 /// How long a draining relay gives its clients to leave after GOAWAY.
 const DRAIN_MS: u64 = 5000;
 
@@ -88,10 +91,6 @@ const DRAIN_MS: u64 = 5000;
 fn claimForward(table: anytype, up: usize, down: usize) ?*std.meta.Elem(@TypeOf(table)) {
     if (claim(table, "up_ci", up) == null) return null;
     return claim(table, "down_ci", down);
-}
-
-fn publisherDeadline() i128 {
-    return sys.nanoTimestamp() + @as(i128, PUBLISHER_WAIT_MS) * std.time.ns_per_ms;
 }
 
 /// `upstream`: a SUBSCRIBE the relay sent a namespace's publisher, whose
@@ -421,7 +420,7 @@ const Track = struct {
     live: CachedGroup = .{},
     /// The stream feeding `live`. A newer group's stream takes it over; the
     /// one it displaces goes uncached rather than mixed into the newer one.
-    live_owner: ?struct { ci: usize, sid: u64 } = null,
+    live_owner: ?StreamRef = null,
     /// The publisher's PUBLISH_DONE, while data streams it counts are still
     /// on their way (`publicationDone`).
     done: ?PendingDone = null,
@@ -672,9 +671,18 @@ const Link = struct {
     }
 };
 
+/// Stream `sid` of client `ci`.
+const StreamRef = struct { ci: usize, sid: u64 };
+
+/// What feeds one of a client's streams: a publisher's data stream, for the
+/// client's subscription requested on `sub_sid`.
+const Feed = struct { from: StreamRef, sub_sid: u64 };
+
 const Client = struct {
     active: bool = false,
     entry: ?*cm.ConnEntry = null,
+    /// Tells it from whoever had the slot before.
+    serial: u64 = 0,
     /// Native QUIC (`moqt-NN` ALPN) rather than a WebTransport session.
     raw: bool = false,
     /// Negotiated on the CONNECT. A peer that offers nothing gets
@@ -691,6 +699,11 @@ const Client = struct {
     alloc: std.mem.Allocator = std.mem.Allocator.failing,
     /// The streams the relay keeps state for, up to MAX_STREAMS_PER_CLIENT.
     streams: std.AutoArrayHashMapUnmanaged(u64, *StreamSlot) = .empty,
+    /// Those of them whose header waits for its alias, by when they came.
+    held: std.DoublyLinkedList = .{},
+    /// The outputs of others' data streams it has open, by their stream:
+    /// `FwdState.outs` from this end.
+    fed: std.AutoArrayHashMapUnmanaged(u64, Feed) = .empty,
 
     fn slotOf(self: *const Client, sid: u64) ?*StreamSlot {
         return self.streams.get(sid);
@@ -702,7 +715,7 @@ const Client = struct {
         if (self.streams.get(sid)) |sl| return sl;
         if (self.streams.count() >= MAX_STREAMS_PER_CLIENT) return null;
         const sl = self.alloc.create(StreamSlot) catch return null;
-        sl.* = .{};
+        sl.* = .{ .sid = sid };
         self.streams.put(self.alloc, sid, sl) catch {
             self.alloc.destroy(sl);
             return null;
@@ -719,9 +732,6 @@ const Client = struct {
     fn buffer(self: *Client, sid: u64) ?*StreamBuf {
         return if (self.findOrAddSlot(sid)) |sl| &sl.buf else null;
     }
-    fn fwdState(self: *Client, sid: u64) ?*FwdState {
-        return if (self.findOrAddSlot(sid)) |sl| &sl.fwd else null;
-    }
     /// Drops `n` bytes from the front of a stream's buffer, unless handling
     /// them has emptied it or freed its slot.
     fn consume(self: *Client, sid: u64, n: usize) void {
@@ -729,8 +739,21 @@ const Client = struct {
     }
     fn clearSlot(self: *Client, sid: u64) void {
         const kv = self.streams.fetchSwapRemove(sid) orelse return;
+        self.letGo(kv.value);
         kv.value.deinit(self.alloc);
         self.alloc.destroy(kv.value);
+    }
+    /// Its stream waits for its alias no longer.
+    fn letGo(self: *Client, sl: *StreamSlot) void {
+        if (sl.fwd.held_since_ns == 0) return;
+        self.held.remove(&sl.held);
+        sl.fwd.held_since_ns = 0;
+    }
+    /// What still comes on the stream goes nowhere.
+    fn ignore(self: *Client, sl: *StreamSlot) void {
+        self.letGo(sl);
+        sl.buf.reset();
+        sl.role = .answered;
     }
 
     fn deinit(self: *Client) void {
@@ -739,12 +762,14 @@ const Client = struct {
             self.alloc.destroy(sl);
         }
         self.streams.deinit(self.alloc);
+        self.fed.deinit(self.alloc);
         self.* = .{};
     }
 };
 
 /// What the relay keeps for one of a client's streams.
 const StreamSlot = struct {
+    sid: u64,
     role: StreamRole = .unknown,
     buf: StreamBuf = .{},
     fwd: FwdState = .{},
@@ -756,7 +781,13 @@ const StreamSlot = struct {
     track_idx: ?usize = null,
     /// Of a request the relay passed on: the client it is for, until it is
     /// accepted or its stream has closed.
-    asker: ?usize = null,
+    asker: ?struct { ci: usize, serial: u64 } = null,
+    /// Its place in `Client.held`, while `fwd.held_since_ns` is set.
+    held: std.DoublyLinkedList.Node = .{},
+
+    fn ofHeld(node: *std.DoublyLinkedList.Node) *StreamSlot {
+        return @alignCast(@fieldParentPtr("held", node));
+    }
 
     fn deinit(self: *StreamSlot, alloc: std.mem.Allocator) void {
         self.buf.deinit(alloc);
@@ -809,16 +840,14 @@ const FwdState = struct {
     out_count: usize = 0,
     /// Set while the header names an alias nothing has established yet.
     held_since_ns: i128 = 0,
-    /// The peer finished the stream while it was held.
-    fin_seen: bool = false,
     /// The outputs still catching up, kept apart: they are few and brief,
     /// and `outs` is walked for every chunk.
     resyncs: std.ArrayListUnmanaged(Resync) = .empty,
 
-    /// `sub_sid`: the request stream of the subscription it is for.
-    /// `timeout_ms`: that one's SUBGROUP_DELIVERY_TIMEOUT. `resyncing`:
-    /// written from its entry in `resyncs`, not sent the stream's bytes.
-    const Out = struct { sid: u64, sub_ci: usize, sub_sid: u64 = 0, timeout_ms: u64 = 0, resyncing: bool = false };
+    /// `timeout_ms`: its subscription's SUBGROUP_DELIVERY_TIMEOUT.
+    /// `resyncing`: written from its entry in `resyncs`, not sent the
+    /// stream's bytes.
+    const Out = struct { sid: u64, sub_ci: usize, timeout_ms: u64 = 0, resyncing: bool = false };
 
     /// An output opened after the group's stream had begun. The bytes that
     /// follow name each object by its distance from the one before, which
@@ -849,15 +878,9 @@ const FwdState = struct {
         }
     };
 
-    fn reserveOut(self: *FwdState, alloc: std.mem.Allocator) bool {
-        if (self.out_count < self.outs.len) return true;
-        self.outs = alloc.realloc(self.outs, @max(4, self.outs.len * 2)) catch return false;
-        return true;
-    }
-
-    fn removeOut(self: *FwdState, i: usize) void {
-        self.out_count -= 1;
-        self.outs[i] = self.outs[self.out_count];
+    fn indexOf(self: *const FwdState, sub_ci: usize, sid: u64) ?usize {
+        for (self.outs[0..self.out_count], 0..) |o, i| if (o.sub_ci == sub_ci and o.sid == sid) return i;
+        return null;
     }
 };
 
@@ -996,14 +1019,12 @@ const RelayHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;
     /// Also take native-QUIC MoQT on the same port; see the header.
     pub const raw_quic = true;
-    /// Rendezvous timeouts are ours to keep, and the loop otherwise only
-    /// wakes on peer traffic.
-    pub const poll_interval_ms: u64 = 50;
 
     /// Everything that grows with traffic: stream buffers, caches,
     /// subscriber lists. Must reuse what it is given back (no arena).
     alloc: std.mem.Allocator = std.mem.Allocator.failing,
     clients: [MAX_CLIENTS]Client = @splat(.{}),
+    clients_seen: u64 = 0,
     tracks: [MAX_TRACKS]Track = @splat(.{}),
     track_count: usize = 0,
     namespaces: [MAX_NAMESPACES]AnnouncedNamespace = @splat(.{}),
@@ -1018,6 +1039,9 @@ const RelayHandler = struct {
     deadlines: std.ArrayListUnmanaged(Deadline) = .empty,
     /// Some track's SUBSCRIBE waits its turn to go upstream.
     asks_waiting: bool = false,
+    /// When the first of all that ends by a time does. A pass before then has
+    /// none of it to look at.
+    due_ns: ?i64 = null,
     /// Set by main, so a drain can send GOAWAY and stop the server.
     server: ?ServerCtl = null,
     goaway_sent: bool = false,
@@ -1031,10 +1055,53 @@ const RelayHandler = struct {
 
     pub fn onPass(self: *RelayHandler, now_ns: i64) ?i64 {
         if (self.asks_waiting) self.askWaiting();
+        if (self.due_ns) |at| if (now_ns >= at) self.endDue(now_ns);
+        const drain_ns = self.drain(now_ns) orelse return self.due_ns;
+        return @min(drain_ns, self.due_ns orelse drain_ns);
+    }
+
+    /// The time `ms` from now. A pass comes then, to end what was to be over.
+    fn dueIn(self: *RelayHandler, ms: i128) i128 {
+        const at = sys.nanoTimestamp() + ms * std.time.ns_per_ms;
+        self.dueBy(at);
+        return at;
+    }
+
+    fn dueBy(self: *RelayHandler, at_ns: i128) void {
+        const at = std.math.cast(i64, at_ns) orelse return; // in 292 years
+        self.due_ns = @min(self.due_ns orelse at, at);
+    }
+
+    /// Ends whatever has had its time. What hasn't says when it will have.
+    fn endDue(self: *RelayHandler, now: i128) void {
+        self.due_ns = null;
+        self.expireHeld(now);
+        self.checkDeadlines(now);
+        self.expireForwards(now);
         for (self.tracks[0..self.track_count]) |*t| {
-            if (t.active and t.ends_ns != null and now_ns >= t.ends_ns.?) self.endRanges(t, now_ns);
+            if (!t.active) continue;
+            if (t.done) |p| {
+                if (now >= p.by_ns) {
+                    std.debug.print("[relay] PUBLISH_DONE: {d} of {d} streams closed in time\n", .{ t.streams_closed, p.stream_count });
+                    self.endPending(t);
+                    continue;
+                }
+                self.dueBy(p.by_ns);
+            }
+            if (t.ends_ns) |at| {
+                if (now >= at) self.endRanges(t, now);
+                self.dueBy(t.ends_ns orelse continue);
+            }
         }
-        return self.drain(now_ns);
+        for (&self.pending) |*p| {
+            if (!p.active) continue;
+            if (now < p.deadline_ns) {
+                self.dueBy(p.deadline_ns);
+                continue;
+            }
+            p.active = false;
+            self.failRequest(p.client_idx, p.stream_id, moq_codes.ERR_TIMEOUT, "rendezvous timeout");
+        }
     }
 
     /// A drain (SIGTERM): GOAWAY to every client, once, on its control
@@ -1084,6 +1151,7 @@ const RelayHandler = struct {
                 _ = self.deadlines.swapRemove(i);
                 continue;
             }
+            self.dueBy(@min(d.at_ns, now + ACKED_MS * std.time.ns_per_ms));
             i += 1;
         }
     }
@@ -1161,22 +1229,10 @@ const RelayHandler = struct {
         }
         // What the relay was still to do with its streams: the slot is about
         // to be reused, and their ids would name a newcomer's.
-        for (&self.clients) |*c| {
-            if (!c.active) continue;
-            for (c.streams.values()) |sl| {
-                if (sl.asker == ci) sl.asker = null;
-                const fs = &sl.fwd;
-                var i = fs.out_count;
-                while (i > 0) {
-                    i -= 1;
-                    if (fs.outs[i].sub_ci == ci) fs.removeOut(i);
-                }
-                i = fs.resyncs.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (fs.resyncs.items[i].ci == ci) _ = fs.resyncs.swapRemove(i);
-                }
-            }
+        const fed = &self.clients[ci].fed;
+        while (fed.count() > 0) {
+            const at = self.outputOf(ci, fed.keys()[fed.count() - 1]).?;
+            self.removeOut(at.fs, at.i);
         }
         var i = self.deadlines.items.len;
         while (i > 0) {
@@ -1197,7 +1253,7 @@ const RelayHandler = struct {
                 var l = self.link(o.sub_ci) orelse continue;
                 l.cutShort(o.sid, moq_codes.STREAM_RESET_CANCELLED);
             }
-            fs.out_count = 0;
+            self.removeOuts(fs);
         }
     }
 
@@ -1207,7 +1263,8 @@ const RelayHandler = struct {
         }
         for (&self.clients, 0..) |*c, i| {
             if (!c.active) {
-                c.* = .{ .active = true, .entry = entry, .alloc = self.alloc };
+                self.clients_seen += 1;
+                c.* = .{ .active = true, .entry = entry, .serial = self.clients_seen, .alloc = self.alloc };
                 return i;
             }
         }
@@ -1372,7 +1429,9 @@ const RelayHandler = struct {
                     self.upstreamFinished(ci, stream_id);
                     c.clearSlot(stream_id);
                 },
-                .data => if (!self.holdUnrouted(ci, stream_id)) c.clearSlot(stream_id),
+                // Held, it keeps its bytes: what establishes its alias may be
+                // right behind it (§11.4.2).
+                .data => if (c.slotOf(stream_id).?.fwd.held_since_ns == 0) c.clearSlot(stream_id),
                 .unknown, .answered => c.clearSlot(stream_id),
                 .status => {
                     if (self.findStatusFwd(ci, stream_id)) |f| self.statusFailed(f);
@@ -1401,42 +1460,19 @@ const RelayHandler = struct {
         l.stopSending(stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
         // A bidi stream the peer opened has our half too.
         if (stream_id & 0x2 == 0) l.reset(stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
-        if (c.slotOf(stream_id)) |sl| {
-            sl.buf.reset();
-            sl.role = .answered;
-        }
-    }
-
-    /// A finished stream whose header names an alias nothing has established
-    /// yet keeps its bytes: the publisher's answer that does may be right
-    /// behind it (§11.4.2). Returns whether it was held.
-    fn holdUnrouted(self: *RelayHandler, ci: usize, stream_id: u64) bool {
-        const fs = self.clients[ci].fwdState(stream_id) orelse return false;
-        if (fs.header_parsed or fs.held_since_ns == 0) return false;
-        fs.fin_seen = true;
-        return true;
+        if (c.slotOf(stream_id)) |sl| c.ignore(sl);
     }
 
     /// An alias was just established for publisher `ci`: forward whatever
     /// was waiting on it.
     fn retryHeld(self: *RelayHandler, ci: usize) void {
         const c = &self.clients[ci];
-        // Clearing a slot moves the last one into its place, so `i` only
-        // advances past slots that stay.
-        var i: usize = 0;
-        while (i < c.streams.count()) {
-            const sl = c.streams.values()[i];
-            const sid = c.streams.keys()[i];
-            const fs = &sl.fwd;
-            if (sl.role == .data and !fs.header_parsed and fs.held_since_ns != 0) {
-                const fin = fs.fin_seen;
-                self.tryForwardData(ci, sid, fin);
-                if (fin and fs.header_parsed) {
-                    c.clearSlot(sid);
-                    continue;
-                }
-            }
-            i += 1;
+        var node = c.held.first;
+        while (node) |n| {
+            node = n.next;
+            const sl = StreamSlot.ofHeld(n);
+            self.tryForwardData(ci, sl.sid, sl.fin_seen);
+            if (sl.fin_seen and sl.fwd.header_parsed) c.clearSlot(sl.sid);
         }
         for (&self.held_dgrams) |*d| {
             if (!d.active or d.client_idx != ci) continue;
@@ -1445,30 +1481,25 @@ const RelayHandler = struct {
     }
 
     fn expireHeld(self: *RelayHandler, now: i128) void {
+        const held_ns = HELD_STREAM_MS * std.time.ns_per_ms;
         for (&self.held_dgrams) |*d| {
-            if (d.active and now - d.since_ns >= HELD_STREAM_MS * std.time.ns_per_ms) d.active = false;
+            if (!d.active) continue;
+            if (now - d.since_ns >= held_ns) d.active = false else self.dueBy(d.since_ns + held_ns);
         }
         for (&self.clients, 0..) |*c, ci| {
-            if (!c.active) continue;
-            var i: usize = 0;
-            while (i < c.streams.count()) {
-                const sl = c.streams.values()[i];
-                const fs = &sl.fwd;
-                const expired = sl.role == .data and !fs.header_parsed and fs.held_since_ns != 0 and
-                    now - fs.held_since_ns >= HELD_STREAM_MS * std.time.ns_per_ms;
-                if (!expired) {
-                    i += 1;
-                    continue;
+            while (c.held.first) |n| {
+                const sl = StreamSlot.ofHeld(n);
+                const until = sl.fwd.held_since_ns + held_ns;
+                if (now < until) {
+                    self.dueBy(until);
+                    break;
                 }
-                const sid = c.streams.keys()[i];
-                if (!fs.fin_seen) {
-                    if (self.link(ci)) |l_| {
-                        var l = l_;
-                        l.stopSending(sid, 0x1); // CANCELLED
-                    }
-                }
-                std.debug.print("[relay] client {d} stream {d}: alias never established; dropped\n", .{ ci, sid });
-                c.clearSlot(sid);
+                if (!sl.fin_seen) if (self.link(ci)) |l_| {
+                    var l = l_;
+                    l.stopSending(sl.sid, moq_codes.STREAM_RESET_CANCELLED);
+                };
+                std.debug.print("[relay] client {d} stream {d}: alias never established; dropped\n", .{ ci, sl.sid });
+                c.clearSlot(sl.sid);
             }
         }
     }
@@ -1823,7 +1854,7 @@ const RelayHandler = struct {
             .up_sid = sid,
             .down_ci = ci,
             .down_sid = stream_id,
-            .deadline_ns = publisherDeadline(),
+            .deadline_ns = self.dueIn(PUBLISHER_WAIT_MS),
         };
         std.debug.print("[relay] TRACK_STATUS client {d} → publisher client {d}\n", .{ ci, owner });
         return true;
@@ -1886,7 +1917,7 @@ const RelayHandler = struct {
             return null;
         };
         sl.role = role;
-        sl.asker = asker;
+        if (asker) |a| sl.asker = .{ .ci = a, .serial = self.clients[a].serial };
         c.next_request_id += 2;
         return sid;
     }
@@ -1896,7 +1927,8 @@ const RelayHandler = struct {
     fn unaccepted(self: *RelayHandler, owner: usize, but: ?StreamRole) [MAX_CLIENTS]u16 {
         var own: [MAX_CLIENTS]u16 = @splat(0);
         for (self.clients[owner].streams.values()) |sl| {
-            if (sl.role != but) own[sl.asker orelse continue] += 1;
+            const asker = sl.asker orelse continue;
+            if (sl.role != but and self.clients[asker.ci].serial == asker.serial) own[asker.ci] += 1;
         }
         return own;
     }
@@ -1928,13 +1960,21 @@ const RelayHandler = struct {
     /// Requests a publisher has left waiting too long are over.
     fn expireForwards(self: *RelayHandler, now: i128) void {
         for (&self.status_fwds) |*f| {
-            if (!f.active or now < f.deadline_ns) continue;
+            if (!f.active) continue;
+            if (now < f.deadline_ns) {
+                self.dueBy(f.deadline_ns);
+                continue;
+            }
             std.debug.print("[relay] TRACK_STATUS → client {d}: no answer; cancelled\n", .{f.up_ci});
             self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_TIMEOUT, "publisher gave no answer");
             self.cancelStatusFwd(f);
         }
         for (&self.fetch_fwds) |*f| {
-            if (!f.active or now < f.deadline_ns) continue;
+            if (!f.active) continue;
+            if (now < f.deadline_ns) {
+                self.dueBy(f.deadline_ns);
+                continue;
+            }
             std.debug.print("[relay] FETCH → client {d}: no more of it; cancelled\n", .{f.up_ci});
             if (!f.answered and !f.fill) self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_TIMEOUT, "publisher gave no answer");
             self.cancelFetchFwd(f, moq_codes.STREAM_RESET_DELIVERY_TIMEOUT);
@@ -1982,7 +2022,7 @@ const RelayHandler = struct {
             .down_ci = ci,
             .down_sid = stream_id,
             .down_request_id = request_id,
-            .deadline_ns = publisherDeadline(),
+            .deadline_ns = self.dueIn(PUBLISHER_WAIT_MS),
             .out = fill,
             .fill = fill != null,
             .up_cursor = moq_obj.FetchCursor.init(self.clients[owner].draft, descending),
@@ -2020,7 +2060,7 @@ const RelayHandler = struct {
                 const ok = try moq_msg.decodeFetchOk(env.payload, self.clients[f.up_ci].draft);
                 if (!f.fill) try moq_msg.writeFetchOk(&fbs, ok, self.clients[f.down_ci].draft);
                 f.answered = true;
-                f.deadline_ns = publisherDeadline();
+                f.deadline_ns = self.dueIn(PUBLISHER_WAIT_MS);
             },
             moq_codes.MSG_REQUEST_ERROR => {
                 if (f.fill) return error.FillRefused; // it has only its data stream to fail on
@@ -2057,7 +2097,7 @@ const RelayHandler = struct {
             buf.consume(fbs.seek);
             break :blk f;
         };
-        f.deadline_ns = publisherDeadline();
+        f.deadline_ns = self.dueIn(PUBLISHER_WAIT_MS);
         var dl = self.link(f.down_ci) orelse return;
         const out = f.out.?;
         // Nothing slows the publisher down to its requester's pace.
@@ -2452,7 +2492,7 @@ const RelayHandler = struct {
         p.name_len = name.len;
         p.client_idx = ci;
         p.stream_id = stream_id;
-        p.deadline_ns = sys.nanoTimestamp() + @as(i128, @min(wait_ms, PUBLISHER_WAIT_MS)) * std.time.ns_per_ms;
+        p.deadline_ns = self.dueIn(@min(wait_ms, PUBLISHER_WAIT_MS));
         p.opts = opts;
         p.active = true;
         return true;
@@ -2468,24 +2508,6 @@ const RelayHandler = struct {
             if (!self.isServed(p.ns_buf[0..p.ns_len], p.name_buf[0..p.name_len])) continue; // already leaving
             p.active = false;
             self.admitSubscriber(p.client_idx, p.stream_id, p.ns_buf[0..p.ns_len], p.name_buf[0..p.name_len], p.opts);
-        }
-    }
-
-    pub fn onPollComplete(self: *RelayHandler, _: *event_loop.Session) void {
-        const now = sys.nanoTimestamp();
-        self.expireHeld(now);
-        self.checkDeadlines(now);
-        self.expireForwards(now);
-        for (self.tracks[0..self.track_count]) |*t| {
-            const p = t.done orelse continue;
-            if (!t.active or now < p.by_ns) continue;
-            std.debug.print("[relay] PUBLISH_DONE: {d} of {d} streams closed in time\n", .{ t.streams_closed, p.stream_count });
-            self.endPending(t);
-        }
-        for (&self.pending) |*p| {
-            if (!p.active or now < p.deadline_ns) continue;
-            p.active = false;
-            self.failRequest(p.client_idx, p.stream_id, moq_codes.ERR_TIMEOUT, "rendezvous timeout");
         }
     }
 
@@ -2629,18 +2651,7 @@ const RelayHandler = struct {
         const ci = for (&self.clients, 0..) |*c, i| {
             if (c.active and c.entry == session.entry) break i;
         } else return;
-        for (&self.clients) |*c| {
-            if (!c.active) continue;
-            for (c.streams.values()) |sl| {
-                const fs = &sl.fwd;
-                for (fs.outs[0..fs.out_count], 0..) |o, i| {
-                    if (o.sub_ci == ci and o.sid == stream_id) {
-                        fs.removeOut(i);
-                        break;
-                    }
-                }
-            }
-        }
+        if (self.outputOf(ci, stream_id)) |at| self.removeOut(at.fs, at.i);
         self.requestCancelled(ci, stream_id);
         self.ignoreRest(ci, stream_id);
     }
@@ -2649,9 +2660,7 @@ const RelayHandler = struct {
     fn ignoreRest(self: *RelayHandler, ci: usize, stream_id: u64) void {
         const c = &self.clients[ci];
         const sl = c.slotOf(stream_id) orelse return;
-        if (sl.fin_seen) return c.clearSlot(stream_id);
-        sl.buf.reset();
-        sl.role = .answered;
+        if (sl.fin_seen) c.clearSlot(stream_id) else c.ignore(sl);
     }
 
     fn requestCancelled(self: *RelayHandler, ci: usize, stream_id: u64) void {
@@ -2675,13 +2684,7 @@ const RelayHandler = struct {
         const slot = c.slotOf(stream_id) orelse return;
         if (slot.role != .data) return;
         const fs = &slot.fwd;
-        for (fs.outs[0..fs.out_count]) |o| {
-            const out = o.sid;
-            const sub_ci = o.sub_ci;
-            var l = self.link(sub_ci) orelse continue;
-            l.reset(out, code);
-        }
-        fs.out_count = 0;
+        while (fs.out_count > 0) self.resetOut(fs, fs.out_count - 1, code);
         if (self.fwdTrack(fs)) |t| {
             if (t.ownsLive(ci, stream_id)) {
                 t.live.reset();
@@ -2708,34 +2711,25 @@ const RelayHandler = struct {
             std.debug.print("[relay] namespace \"{s}\" withdrawn by client {d}\n", .{ n.key(), ci });
             if (!self.namespaceHeld(n.key())) self.announceNamespace(n.key(), true);
         }
-        for (self.tracks[0..self.track_count]) |*t| {
-            if (!t.active) continue;
+        if (self.findSub(ci, stream_id)) |f| {
+            f.track.removeSub(f.sub - &f.track.subs[0]);
+            // §3.1.2: a cancelled subscription's open streams are reset. One
+            // that ended lets them run to their end.
+            self.resetFed(ci, stream_id, moq_codes.STREAM_RESET_CANCELLED);
+            self.releaseUpstream(f.track);
+            f.track.reapIfIdle();
+        } else for (self.tracks[0..self.track_count]) |*t| {
             // Its PUBLISH, or the publisher's answer to our SUBSCRIBE: the
             // publication is over for everyone it served.
-            if (t.pub_stream_id == stream_id and (t.publisher_idx == ci or t.upstream_idx == ci)) {
-                // After PUBLISH_DONE, closing its stream changes nothing.
-                if (t.done != null) continue;
-                if (t.upstream_pending) {
-                    self.failWaitingSubs(t, requestError(moq_codes.ERR_INTERNAL_ERROR, "publisher gone"));
-                } else {
-                    self.endPublication(t, moq_codes.DONE_TRACK_ENDED, "publisher gone");
-                }
-                continue;
+            if (!t.active or t.pub_stream_id != stream_id or (t.publisher_idx != ci and t.upstream_idx != ci)) continue;
+            // After PUBLISH_DONE, closing its stream changes nothing.
+            if (t.done != null) break;
+            if (t.upstream_pending) {
+                self.failWaitingSubs(t, requestError(moq_codes.ERR_INTERNAL_ERROR, "publisher gone"));
+            } else {
+                self.endPublication(t, moq_codes.DONE_TRACK_ENDED, "publisher gone");
             }
-            var si: usize = 0;
-            while (si < t.sub_count) {
-                if (t.subs[si].client_idx == ci and t.subs[si].stream_id == stream_id) {
-                    t.removeSub(si);
-                    // §3.1.2: a cancelled subscription's open streams are
-                    // reset. One that ended lets them run to their end.
-                    for (&self.clients) |*c| {
-                        if (!c.active) continue;
-                        for (c.streams.values()) |sl| self.resetOutputs(&sl.fwd, ci, stream_id, moq_codes.STREAM_RESET_CANCELLED);
-                    }
-                } else si += 1;
-            }
-            self.releaseUpstream(t);
-            t.reapIfIdle();
+            break;
         }
         for (&self.ns_subs) |*n| {
             if (n.active and n.client_idx == ci and n.stream_id == stream_id) n.active = false;
@@ -3026,37 +3020,73 @@ const RelayHandler = struct {
                 si += 1;
                 continue;
             }
+            self.resetFed(sub_ci, t.subs[si].stream_id, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
             self.sendDone(&t.subs[si], status, "too far behind");
             t.removeSub(si);
         }
         std.debug.print("[relay] client {d} too far behind; subscription dropped\n", .{sub_ci});
-        for (&self.clients) |*c| {
-            if (!c.active) continue;
-            for (c.streams.values()) |sl| {
-                const ti = sl.fwd.track_idx orelse continue;
-                if (&self.tracks[ti] == t) self.resetOutputs(&sl.fwd, sub_ci, null, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
-            }
-        }
         self.releaseUpstream(t);
         t.reapIfIdle();
     }
 
-    /// Resets what `fs` feeds client `sub_ci`: all of it, or what is for the
-    /// subscription on its stream `sub_sid`.
-    fn resetOutputs(self: *RelayHandler, fs: *FwdState, sub_ci: usize, sub_sid: ?u64, code: u64) void {
+    /// Where client `ci`'s stream `sid` is fed from, if it is.
+    fn outputOf(self: *RelayHandler, ci: usize, sid: u64) ?struct { fs: *FwdState, i: usize } {
+        const from = (self.clients[ci].fed.get(sid) orelse return null).from;
+        const fs = &self.clients[from.ci].slotOf(from.sid).?.fwd;
+        return .{ .fs = fs, .i = fs.indexOf(ci, sid).? };
+    }
+
+    /// Whether a stream is still being fed for client `ci`'s subscription on
+    /// `sub_sid`.
+    fn isFed(self: *RelayHandler, ci: usize, sub_sid: u64) bool {
+        for (self.clients[ci].fed.values()) |f| if (f.sub_sid == sub_sid) return true;
+        return false;
+    }
+
+    /// Resets what is being fed for client `ci`'s subscription on `sub_sid`.
+    fn resetFed(self: *RelayHandler, ci: usize, sub_sid: u64, code: u64) void {
+        const fed = &self.clients[ci].fed;
+        var k = fed.count();
+        while (k > 0) {
+            k -= 1;
+            if (fed.values()[k].sub_sid != sub_sid) continue;
+            const at = self.outputOf(ci, fed.keys()[k]).?;
+            self.resetOut(at.fs, at.i, code);
+        }
+    }
+
+    /// Resets what `fs` feeds client `sub_ci`.
+    fn resetOutputs(self: *RelayHandler, fs: *FwdState, sub_ci: usize, code: u64) void {
         var i: usize = 0;
         while (i < fs.out_count) {
-            const o = fs.outs[i];
-            if (o.sub_ci != sub_ci or (sub_sid orelse o.sub_sid) != o.sub_sid) {
-                i += 1;
-                continue;
-            }
-            if (self.link(sub_ci)) |l_| {
-                var l = l_;
-                l.reset(o.sid, code);
-            }
-            fs.removeOut(i);
+            if (fs.outs[i].sub_ci == sub_ci) self.resetOut(fs, i, code) else i += 1;
         }
+    }
+
+    fn resetOut(self: *RelayHandler, fs: *FwdState, i: usize, code: u64) void {
+        if (self.link(fs.outs[i].sub_ci)) |l_| {
+            var l = l_;
+            l.reset(fs.outs[i].sid, code);
+        }
+        self.removeOut(fs, i);
+    }
+
+    /// `fs` feeds its output `i` no more, nor does what that still had to
+    /// catch up on.
+    fn removeOut(self: *RelayHandler, fs: *FwdState, i: usize) void {
+        const o = fs.outs[i];
+        fs.out_count -= 1;
+        fs.outs[i] = fs.outs[fs.out_count];
+        _ = self.clients[o.sub_ci].fed.swapRemove(o.sid);
+        if (!o.resyncing) return;
+        for (fs.resyncs.items, 0..) |*rs, k| if (rs.ci == o.sub_ci and rs.sid == o.sid) {
+            _ = fs.resyncs.swapRemove(k);
+            break;
+        };
+    }
+
+    fn removeOuts(self: *RelayHandler, fs: *FwdState) void {
+        while (fs.out_count > 0) self.removeOut(fs, fs.out_count - 1);
     }
 
     /// What a subscriber is owed once it can take objects: its fill, the
@@ -3068,19 +3098,30 @@ const RelayHandler = struct {
         self.joinLiveGroup(t, sub);
     }
 
-    /// A stream to `sub` for the group `hdr` heads, fed from `fs`. Counted at
-    /// the open, not after the header: PUBLISH_DONE's Stream Count has to
-    /// cover every stream the subscriber sees.
-    fn openOut(self: *RelayHandler, fs: *FwdState, l: *Link, sub: *Sub, hdr: moq_obj.SubgroupHeader) ?*FwdState.Out {
-        if (!fs.reserveOut(self.alloc)) return null;
+    fn reserveOut(self: *RelayHandler, fs: *FwdState, sub_ci: usize) !void {
+        try self.clients[sub_ci].fed.ensureUnusedCapacity(self.alloc, 1);
+        if (fs.out_count == fs.outs.len) fs.outs = try self.alloc.realloc(fs.outs, @max(4, fs.outs.len * 2));
+    }
+
+    /// Room for it is there: `reserveOut`.
+    fn addOut(self: *RelayHandler, fs: *FwdState, from: StreamRef, sub_sid: u64, out: FwdState.Out) *FwdState.Out {
+        self.clients[out.sub_ci].fed.putAssumeCapacity(out.sid, .{ .from = from, .sub_sid = sub_sid });
+        fs.outs[fs.out_count] = out;
+        fs.out_count += 1;
+        return &fs.outs[fs.out_count - 1];
+    }
+
+    /// A stream to `sub` for the group `hdr` heads, fed from `from`, which has
+    /// `fs`. Counted at the open, not after the header: PUBLISH_DONE's Stream
+    /// Count has to cover every stream the subscriber sees.
+    fn openOut(self: *RelayHandler, fs: *FwdState, from: StreamRef, l: *Link, sub: *Sub, hdr: moq_obj.SubgroupHeader) ?*FwdState.Out {
+        self.reserveOut(fs, sub.client_idx) catch return null;
         const out = l.openUniOrdered(sub.sendOrder(hdr.publisher_priority, hdr.group)) catch |e| {
             std.debug.print("[relay] openUniStream failed for sub {d}: {}\n", .{ sub.client_idx, e });
             return null;
         };
         sub.streams += 1;
-        fs.outs[fs.out_count] = .{ .sid = out, .sub_ci = sub.client_idx, .sub_sid = sub.stream_id, .timeout_ms = sub.subgroup_timeout_ms };
-        fs.out_count += 1;
-        return &fs.outs[fs.out_count - 1];
+        return self.addOut(fs, from, sub.stream_id, .{ .sid = out, .sub_ci = sub.client_idx, .timeout_ms = sub.subgroup_timeout_ms });
     }
 
     /// A subscriber answered while a group arrives is fed the rest of it
@@ -3090,10 +3131,11 @@ const RelayHandler = struct {
         if (!sub.forward) return;
         const owner = t.live_owner orelse return;
         if (t.live.overflowed or !sub.wantsGroup(t.live.hdr.group)) return;
-        const fs = self.clients[owner.ci].fwdState(owner.sid) orelse return;
+        const sl = self.clients[owner.ci].slotOf(owner.sid) orelse return;
+        const fs = &sl.fwd;
         if (!fs.header_parsed) return;
         var l = self.link(sub.client_idx) orelse return;
-        const o = self.openOut(fs, &l, sub, t.live.hdr) orelse return;
+        const o = self.openOut(fs, owner, &l, sub, t.live.hdr) orelse return;
         o.resyncing = true;
         fs.resyncs.append(self.alloc, .{
             .ci = sub.client_idx,
@@ -3102,11 +3144,7 @@ const RelayHandler = struct {
             .alias = sub.alias,
             .start = sub.start,
             .end = sub.end,
-        }) catch {
-            l.reset(o.sid, moq_codes.STREAM_RESET_INTERNAL_ERROR);
-            fs.removeOut(fs.out_count - 1);
-            return;
-        };
+        }) catch return self.resetOut(fs, fs.out_count - 1, moq_codes.STREAM_RESET_INTERNAL_ERROR);
         self.feedResyncs(fs, owner.ci, owner.sid, false);
     }
 
@@ -3120,39 +3158,24 @@ const RelayHandler = struct {
         var i: usize = 0;
         while (i < fs.resyncs.items.len) {
             const rs = &fs.resyncs.items[i];
-            const oi = for (fs.outs[0..fs.out_count], 0..) |o, k| {
-                if (o.resyncing and o.sid == rs.sid and o.sub_ci == rs.ci) break k;
-            } else {
-                _ = fs.resyncs.swapRemove(i); // its subscriber went
-                continue;
-            };
+            const oi = fs.indexOf(rs.ci, rs.sid).?; // they leave together: `removeOut`
             var l = self.link(rs.ci) orelse {
                 i += 1;
                 continue;
             };
             const tr = live orelse {
-                l.reset(rs.sid, moq_codes.STREAM_RESET_INTERNAL_ERROR);
-                fs.removeOut(oi);
-                _ = fs.resyncs.swapRemove(i);
+                self.resetOut(fs, oi, moq_codes.STREAM_RESET_INTERNAL_ERROR);
                 continue;
             };
             // Its turn comes with the group's next bytes, if there are any.
             if (l.backlog() + (tr.live.bytes().len - rs.it.at.pos) > MAX_CLIENT_BACKLOG) {
-                if (!fin) {
-                    i += 1;
-                    continue;
-                }
-                l.reset(rs.sid, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
-                fs.removeOut(oi);
-                _ = fs.resyncs.swapRemove(i);
+                if (fin) self.resetOut(fs, oi, moq_codes.STREAM_RESET_TOO_FAR_BEHIND) else i += 1;
                 continue;
             }
             if (feedResync(tr, &l, rs, self.clients[rs.ci].draft, fin)) {
                 fs.outs[oi].resyncing = false;
                 _ = fs.resyncs.swapRemove(i);
-                continue;
-            }
-            i += 1;
+            } else i += 1;
         }
     }
 
@@ -3338,7 +3361,7 @@ const RelayHandler = struct {
         var p: PendingDone = .{
             .status = done.status_code,
             .stream_count = done.stream_count,
-            .by_ns = sys.nanoTimestamp() + HELD_STREAM_MS * std.time.ns_per_ms,
+            .by_ns = self.dueIn(HELD_STREAM_MS),
         };
         p.reason_len = @min(done.reason.len, p.reason_buf.len);
         @memcpy(p.reason_buf[0..p.reason_len], done.reason[0..p.reason_len]);
@@ -3387,7 +3410,7 @@ const RelayHandler = struct {
     /// been overtaken, and gets as long as a stream waiting for its alias.
     fn rangePassed(self: *RelayHandler, t: *Track, sub: *Sub) void {
         if (sub.ends_ns != null or !moq_version.Rules.of(self.clients[sub.client_idx].draft).range_ends_subscription) return;
-        const at = sys.nanoTimestamp() + HELD_STREAM_MS * std.time.ns_per_ms;
+        const at = self.dueIn(HELD_STREAM_MS);
         sub.ends_ns = at;
         t.ends_ns = @min(t.ends_ns orelse at, at);
     }
@@ -3397,13 +3420,6 @@ const RelayHandler = struct {
     /// streams have closed (§9.13), nor the relay's own subscription end,
     /// which has the publisher reset what it has open.
     fn endRanges(self: *RelayHandler, t: *Track, now: i128) void {
-        // By client: where a range ends anything, each has one subscription
-        // to a track.
-        var fed: std.bit_set.Static(MAX_CLIENTS) = .empty;
-        if (t.publisher_idx) |ci| for (self.clients[ci].streams.values()) |sl| {
-            if (sl.fwd.out_count == 0 or self.fwdTrack(&sl.fwd) != t) continue;
-            for (sl.fwd.outs[0..sl.fwd.out_count]) |o| fed.set(o.sub_ci);
-        };
         t.ends_ns = null;
         var si: usize = 0;
         while (si < t.sub_count) {
@@ -3413,7 +3429,7 @@ const RelayHandler = struct {
                 continue;
             };
             if (now >= at) {
-                if (!fed.isSet(sub.client_idx)) {
+                if (!self.isFed(sub.client_idx, sub.stream_id)) {
                     self.sendDone(sub, moq_codes.DONE_SUBSCRIPTION_ENDED, "end of range");
                     t.removeSub(si);
                     continue;
@@ -3427,8 +3443,9 @@ const RelayHandler = struct {
     }
 
     fn tryForwardData(self: *RelayHandler, ci: usize, stream_id: u64, fin: bool) void {
-        const buf = self.clients[ci].buffer(stream_id) orelse return;
-        const fs = self.clients[ci].fwdState(stream_id) orelse return;
+        const sl = self.clients[ci].slotOf(stream_id) orelse return;
+        const buf = &sl.buf;
+        const fs = &sl.fwd;
         var slow: std.bit_set.Static(MAX_CLIENTS) = .empty;
 
         // First: parse the header and open sub-streams once per input stream.
@@ -3447,13 +3464,16 @@ const RelayHandler = struct {
                 }
             }
             const ti = track_idx orelse {
-                if (fs.held_since_ns == 0) fs.held_since_ns = sys.nanoTimestamp();
+                if (fs.held_since_ns != 0) return;
+                fs.held_since_ns = sys.nanoTimestamp();
+                self.clients[ci].held.append(&sl.held);
+                _ = self.dueIn(HELD_STREAM_MS);
                 return;
             };
             // How long it waited for its alias: §5.2 checks the object
             // timeout when data goes to the transport, which is now.
             const held_ns: i128 = if (fs.held_since_ns != 0) sys.nanoTimestamp() - fs.held_since_ns else 0;
-            fs.held_since_ns = 0;
+            self.clients[ci].letGo(sl);
             const t = &self.tracks[ti];
             fs.track_idx = ti;
             fs.track_gen = t.gen;
@@ -3462,10 +3482,10 @@ const RelayHandler = struct {
             t.live.reset();
             t.live.valid = false;
             t.live.hdr = h;
-            t.live_owner = .{ .ci = ci, .sid = stream_id };
+            const from: StreamRef = .{ .ci = ci, .sid = stream_id };
+            t.live_owner = from;
 
             // Open a subscriber output stream for each subscriber, write rewritten header.
-            fs.out_count = 0;
             for (t.subs[0..t.sub_count]) |*sub| {
                 if (!sub.forward or !sub.answered) continue;
                 // Group by group: a stream already open when a subscriber
@@ -3481,8 +3501,8 @@ const RelayHandler = struct {
                     slow.set(sub.client_idx);
                     continue;
                 }
-                const o = self.openOut(fs, &l, sub, h) orelse continue;
-                if (!sendSubgroupHeader(&l, o.sid, h, sub.alias, self.clients[sub.client_idx].draft)) fs.removeOut(fs.out_count - 1);
+                const o = self.openOut(fs, from, &l, sub, h) orelse continue;
+                if (!sendSubgroupHeader(&l, o.sid, h, sub.alias, self.clients[sub.client_idx].draft)) self.removeOut(fs, fs.out_count - 1);
             }
             std.debug.print("[relay] stream from client {d} → {d} subs (group={d})\n", .{ ci, fs.out_count, h.group });
 
@@ -3516,29 +3536,28 @@ const RelayHandler = struct {
         }
         var it = slow.iterator(.{});
         while (it.next()) |sub_ci| {
-            if (self.fwdTrack(fs)) |t| self.dropSlowSubscriber(t, sub_ci) else self.resetOutputs(fs, sub_ci, null, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
+            if (self.fwdTrack(fs)) |t| self.dropSlowSubscriber(t, sub_ci) else self.resetOutputs(fs, sub_ci, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
         }
         if (fs.resyncs.items.len > 0) self.feedResyncs(fs, ci, stream_id, false);
 
         // On FIN: close all sub-streams and commit the live cache.
         if (fin) {
             const now = sys.nanoTimestamp();
-            if (fs.resyncs.items.len > 0) {
-                self.feedResyncs(fs, ci, stream_id, true);
-                fs.resyncs.clearRetainingCapacity();
-            }
+            if (fs.resyncs.items.len > 0) self.feedResyncs(fs, ci, stream_id, true);
             for (fs.outs[0..fs.out_count]) |o| {
                 var l = self.link(o.sub_ci) orelse continue;
                 l.finish(o.sid);
                 // §5.2: the subgroup is all published; it has this long to be
                 // all acknowledged.
-                if (o.timeout_ms != 0) self.deadlines.append(self.alloc, .{
+                if (o.timeout_ms == 0) continue;
+                self.deadlines.append(self.alloc, .{
                     .ci = o.sub_ci,
                     .sid = o.sid,
                     .at_ns = now + @as(i128, o.timeout_ms) * std.time.ns_per_ms,
-                }) catch {};
+                }) catch continue;
+                _ = self.dueIn(@min(o.timeout_ms, ACKED_MS));
             }
-            fs.out_count = 0;
+            self.removeOuts(fs);
             if (self.fwdTrack(fs)) |t| if (t.ownsLive(ci, stream_id)) {
                 const group = t.live.hdr.group;
                 if (t.live.overflowed) {
@@ -3581,6 +3600,7 @@ const RelayHandler = struct {
         };
         slot.* = .{ .active = true, .client_idx = ci, .since_ns = sys.nanoTimestamp(), .len = data.len };
         @memcpy(slot.data[0..data.len], data);
+        _ = self.dueIn(HELD_STREAM_MS);
     }
 
     /// Forwards one object datagram from publisher `ci`, held `held_ns`
@@ -3697,11 +3717,10 @@ test "a subscriber leaving takes its outputs with it" {
     defer r.deinit();
     var entries: [3]cm.ConnEntry = undefined;
     for (0..3) |i| r.clients[i] = .{ .active = true, .entry = &entries[i], .alloc = r.alloc };
-    const fs = r.clients[0].fwdState(3).?;
+    const fs = &r.clients[0].findOrAddSlot(3).?.fwd;
     for ([_]FwdState.Out{ .{ .sid = 7, .sub_ci = 1 }, .{ .sid = 11, .sub_ci = 2 } }) |o| {
-        try std.testing.expect(fs.reserveOut(r.alloc));
-        fs.outs[fs.out_count] = o;
-        fs.out_count += 1;
+        try r.reserveOut(fs, o.sub_ci);
+        _ = r.addOut(fs, .{ .ci = 0, .sid = 3 }, 4, o);
     }
 
     var gone: event_loop.Session = .{ .entry = &entries[1] };
@@ -3790,7 +3809,15 @@ const TestRelay = struct {
 
     fn connect(self: *TestRelay, i: usize, draft: moq_version.Draft) void {
         self.entries[i] = .{ .conn = self.conns[i], .raw_quic = true };
-        self.r.clients[i] = .{ .active = true, .entry = &self.entries[i], .raw = true, .draft = draft, .alloc = self.r.alloc };
+        self.r.clients_seen += 1;
+        self.r.clients[i] = .{
+            .active = true,
+            .entry = &self.entries[i],
+            .serial = self.r.clients_seen,
+            .raw = true,
+            .draft = draft,
+            .alloc = self.r.alloc,
+        };
     }
 
     fn session(self: *TestRelay, i: usize) event_loop.Session {
@@ -3874,6 +3901,8 @@ test "a PUBLISH_DONE that overtakes its data waits for the streams it counts" {
 }
 
 test "a PUBLISH_DONE whose streams never come ends when the wait does" {
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
     var tr: TestRelay = undefined;
     try tr.init();
     defer tr.deinit();
@@ -3887,11 +3916,10 @@ test "a PUBLISH_DONE whose streams never come ends when the wait does" {
     tr.r.onStreamData(&publisher, 2, "", true);
     // Cancelling the PUBLISH it has already ended cuts nothing short.
     tr.r.onStreamReset(&publisher, 0, 0, 0);
-    tr.r.onPollComplete(&publisher);
+    _ = tr.r.onPass(sys.nanoTimestamp());
     try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 4));
 
-    tr.r.tracks[0].done.?.by_ns -= HELD_STREAM_MS * std.time.ns_per_ms + 1;
-    tr.r.onPollComplete(&publisher);
+    waitHeld(&tr);
     const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
     try std.testing.expectEqual(moq_codes.DONE_TRACK_ENDED, done.status_code);
     try std.testing.expectEqual(@as(u64, 1), done.stream_count);
@@ -4044,6 +4072,8 @@ test "a group outliving its track caches nothing into the track that took the sl
     // A data stream kept the index it resolved at its header, so bytes sent
     // after the publication ended were cached, and replayed, as whichever
     // track reused the slot.
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
     var tr: TestRelay = undefined;
     try tr.init();
     defer tr.deinit();
@@ -4056,8 +4086,7 @@ test "a group outliving its track caches nothing into the track that took the sl
     try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "" });
     r.onStreamData(&publisher, 0, buf[0..fbs.seek], false);
     // The stream it counts isn't closed in time.
-    r.tracks[0].done.?.by_ns -= HELD_STREAM_MS * std.time.ns_per_ms + 1;
-    r.onPollComplete(&publisher);
+    waitHeld(&tr);
     try std.testing.expectEqual(@as(?usize, 0), r.allocTrack("other", "track"));
 
     r.onStreamData(&publisher, 2, "late bytes", true);
@@ -4096,7 +4125,7 @@ test "cancelling a subscription resets what it has in flight" {
     setDraft(&tr, .draft_22);
     _ = namedTrack(&tr);
     try publishGroup(&tr, 2, 1, &.{ "a", "b" }, false);
-    const fs = tr.r.clients[0].fwdState(2).?;
+    const fs = &tr.r.clients[0].slotOf(2).?.fwd;
     var subscriber = tr.session(1);
 
     for ([_]u64{ 8, 12, 16 }, [_]u64{ 3, 7, 11 }) |sid, out| {
@@ -4168,15 +4197,16 @@ test "a client behind on more outputs than a track has subscribers is dropped on
     try tr.init();
     defer tr.deinit();
     try tr.openGroup(2);
-    const fs = tr.r.clients[0].fwdState(2).?;
+    const fs = &tr.r.clients[0].slotOf(2).?.fwd;
     const chunk: [64 * 1024]u8 = @splat('x');
     var publisher = tr.session(0);
     for (1..MAX_OUT_BACKLOG / chunk.len) |_| tr.r.onStreamData(&publisher, 2, &chunk, false);
     try std.testing.expectEqual(@as(usize, 1), fs.out_count);
 
-    while (fs.out_count <= MAX_SUBS_PER_TRACK) : (fs.out_count += 1) {
-        try std.testing.expect(fs.reserveOut(tr.r.alloc));
-        fs.outs[fs.out_count] = fs.outs[0]; // one stream, or the test would queue 1 GiB
+    while (fs.out_count <= MAX_SUBS_PER_TRACK) {
+        try tr.r.reserveOut(fs, 1);
+        // `resyncing`, or the test would queue 1 GiB.
+        _ = tr.r.addOut(fs, .{ .ci = 0, .sid = 2 }, 4, .{ .sid = 7 + 4 * fs.out_count, .sub_ci = 1, .resyncing = true });
     }
     tr.r.onStreamData(&publisher, 2, &chunk, false);
     try std.testing.expectEqual(@as(usize, 0), fs.out_count);
@@ -4607,7 +4637,7 @@ test "a refused request is over, and its stream with it" {
         }
         var client = tr.session(1);
         sys.test_clock.? += std.time.ns_per_s;
-        tr.r.onPollComplete(&client);
+        _ = tr.r.onPass(sys.nanoTimestamp());
 
         try std.testing.expect((try sentError(&tr, 1, 12)) != null);
         try std.testing.expect(tr.conns[1].streams.getStream(12).?.send.fin_queued);
@@ -4902,12 +4932,11 @@ test "a SUBSCRIBE isn't held for as long as it asks" {
         .track_name = "t",
         .rendezvous_timeout_ms = 1 << 60,
     });
-    var subscriber = tr.session(1);
     sys.test_clock.? += 30 * std.time.ns_per_s; // what the demo pages ask for
-    tr.r.onPollComplete(&subscriber);
+    _ = tr.r.onPass(sys.nanoTimestamp());
     try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 1, 8));
     sys.test_clock.? += 31 * std.time.ns_per_s;
-    tr.r.onPollComplete(&subscriber);
+    _ = tr.r.onPass(sys.nanoTimestamp());
     try std.testing.expectEqual(@as(?u64, moq_codes.ERR_TIMEOUT), try sentError(&tr, 1, 8));
 }
 
@@ -4927,9 +4956,8 @@ test "a publisher that never answers a request passed on to it isn't waited for 
         .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
     } } });
     const asked = [_]u64{ tr.r.status_fwds[0].up_sid, tr.r.fetch_fwds[0].up_sid };
-    var publisher = tr.session(0);
     sys.test_clock.? += 61 * std.time.ns_per_s;
-    tr.r.onPollComplete(&publisher);
+    _ = tr.r.onPass(sys.nanoTimestamp());
     for ([_]u64{ 8, 12 }) |sid| {
         try std.testing.expectEqual(@as(?u64, moq_codes.ERR_TIMEOUT), try sentError(&tr, 1, sid));
     }
@@ -4966,12 +4994,12 @@ test "a FETCH passed on lasts as long as its objects keep coming" {
     for (0..6) |_| {
         sys.test_clock.? += 20 * std.time.ns_per_s;
         tr.r.onStreamData(&publisher, 2, "slow", false);
-        tr.r.onPollComplete(&publisher);
+        _ = tr.r.onPass(sys.nanoTimestamp());
         try std.testing.expect(f.active);
     }
     const out = f.out.?;
     sys.test_clock.? += 61 * std.time.ns_per_s;
-    tr.r.onPollComplete(&publisher);
+    _ = tr.r.onPass(sys.nanoTimestamp());
     try std.testing.expect(!f.active);
     try std.testing.expect(tr.conns[1].streams.send_streams.get(out).?.reset_err != null);
 }
@@ -5144,7 +5172,138 @@ test "a group that beats its SUBSCRIBE_OK is held, not dropped" {
     try std.testing.expect(r.clients[0].slotOf(2) == null);
 }
 
+test "a pass is asked for when something ends, and else for none" {
+    // One came every 50 ms, with something to end or nothing.
+    const held_ms: i64 = @intCast(HELD_STREAM_MS);
+    const cases = [_]struct { what: enum { nothing, stream, datagram, done, range, rendezvous, status, fetch, delivery }, in_ms: ?i64 }{
+        .{ .what = .nothing, .in_ms = null },
+        .{ .what = .stream, .in_ms = held_ms },
+        .{ .what = .datagram, .in_ms = held_ms },
+        .{ .what = .done, .in_ms = held_ms },
+        .{ .what = .range, .in_ms = held_ms },
+        .{ .what = .rendezvous, .in_ms = 700 },
+        .{ .what = .status, .in_ms = PUBLISHER_WAIT_MS },
+        .{ .what = .fetch, .in_ms = PUBLISHER_WAIT_MS },
+        .{ .what = .delivery, .in_ms = 300 },
+    };
+    for (cases) |c| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+        var publisher = tr.session(0);
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        var sub: moq_msg.Subscribe = .{ .track_namespace = test_ns, .track_name = "t" };
+        switch (c.what) {
+            .nothing => {},
+            .stream => {
+                try moq_obj.writeSubgroupHeader(&fbs, .{
+                    .track_alias = 77,
+                    .group = 0,
+                    .subgroup = 0,
+                    .publisher_priority = 128,
+                    .end_of_group = false,
+                    .per_object_properties = false,
+                }, .draft_18);
+                tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], false);
+            },
+            .datagram => {
+                try moq_obj.writeDatagramObject(&fbs, .{
+                    .track_alias = 77,
+                    .group = 0,
+                    .object = 0,
+                    .publisher_priority = 128,
+                    .end_of_group = false,
+                    .body = .{ .payload = "x" },
+                });
+                tr.r.onDatagram(&publisher, 0, buf[0..fbs.seek]);
+            },
+            .done => {
+                try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 2, .reason = "" });
+                tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], false);
+            },
+            .range => {
+                sub.filter = .{ .type = .absolute_range, .start = .{ .group = 9, .object = 0 }, .end_group_delta = 1 };
+                try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub);
+                try publishGroup(&tr, 2, 11, &.{"past"}, true);
+            },
+            .rendezvous => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+                .track_namespace = &.{"nobody"},
+                .track_name = "t",
+                .rendezvous_timeout_ms = 700,
+            }),
+            .status => try sendRequest(&tr, 1, 8, moq_msg.writeTrackStatus, moq_msg.TrackStatus{ .track_namespace = test_ns, .track_name = "u" }),
+            .fetch => try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{
+                .track_namespace = test_ns,
+                .track_name = "t",
+                .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+            } } }),
+            .delivery => {
+                sub.subgroup_timeout_ms = 300;
+                try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub);
+                try publishGroup(&tr, 2, 11, &.{"a"}, true);
+            },
+        }
+        const now = sys.nanoTimestamp();
+        const at: ?i64 = if (c.in_ms) |ms| now + ms * std.time.ns_per_ms else null;
+        try std.testing.expectEqual(at, tr.r.onPass(now));
+        sys.test_clock = (at orelse continue) - 1;
+        try std.testing.expectEqual(at, tr.r.onPass(sys.nanoTimestamp()));
+        sys.test_clock = at.?;
+        try std.testing.expectEqual(@as(?i64, null), tr.r.onPass(sys.nanoTimestamp()));
+    }
+}
+
+/// The quickest of 20 runs of what one client has the relay do, in ns.
+fn quickest(tr: *TestRelay, what: enum { pass, cancel, stop }) !u64 {
+    var best: u64 = std.math.maxInt(u64);
+    var client = tr.session(1);
+    for (0..20) |_| {
+        const sid = 4 * (2 + tr.r.clients[1].next_alias);
+        try sendRequest(tr, 1, sid, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = sid, .track_namespace = test_ns, .track_name = "t" });
+        const began = sys.nanoTimestamp();
+        switch (what) {
+            // The loop has `onPollComplete` for every connection, every pass.
+            .pass => {
+                if (@hasDecl(RelayHandler, "onPollComplete")) for (&tr.r.clients) |*c| {
+                    if (c.active) tr.r.onPollComplete(&client);
+                };
+                _ = tr.r.onPass(sys.nanoTimestamp());
+            },
+            .cancel => tr.r.onStreamReset(&client, 0, sid, 0),
+            .stop => tr.r.onStopSending(&client, 0, sid, 0),
+        }
+        best = @min(best, @as(u64, @intCast(sys.nanoTimestamp() - began)));
+        if (what == .pass) tr.r.onStreamReset(&client, 0, sid, 0);
+    }
+    return best;
+}
+
+test "neither a pass nor a cancelled request goes through what streams the others have" {
+    // Each connection's turn in a pass went through every client's streams:
+    // 35 ms a pass with 256 clients of 200 idle ones.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    _ = namedTrack(&tr);
+    const alone = [_]u64{ try quickest(&tr, .pass), try quickest(&tr, .cancel), try quickest(&tr, .stop) };
+    for (tr.r.clients[2..130]) |*c| {
+        c.* = .{ .active = true, .raw = true, .alloc = tr.r.alloc };
+        for (0..MAX_STREAMS_PER_CLIENT) |k| c.setRole(4 * k, .request);
+    }
+    const crowded = [_]u64{ try quickest(&tr, .pass), try quickest(&tr, .cancel), try quickest(&tr, .stop) };
+    for (alone, crowded) |a, c| try std.testing.expect(c < 3 * a + 100 * std.time.ns_per_us);
+}
+
 test "a held group whose alias never comes is let go" {
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
     var tr: TestRelay = undefined;
     try tr.init();
     defer tr.deinit();
@@ -5163,8 +5322,7 @@ test "a held group whose alias never comes is let go" {
     r.onStreamData(&publisher, 2, buf[0..fbs.seek], true);
     try std.testing.expect(r.clients[0].slotOf(2) != null);
 
-    r.clients[0].fwdState(2).?.held_since_ns -= HELD_STREAM_MS * std.time.ns_per_ms + 1;
-    r.onPollComplete(&publisher);
+    waitHeld(&tr);
     try std.testing.expect(r.clients[0].slotOf(2) == null);
 }
 

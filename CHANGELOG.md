@@ -429,6 +429,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   answered SUBSCRIBE_OK and nothing came. One client's unanswered requests no
   longer take every stream the publisher allows, and an EXCESSIVE_LOAD error
   says to try again a second later.
+- The MoQ relay no longer slows down with the square of its connections: with
+  256 clients of 200 open streams each, every pass of its loop took some 30 ms.
+  With nothing to do it now sleeps, instead of waking every 50 ms.
 - `moq-lite-relay` ended a broadcast for everyone when one of two clients that
   announced it stopped. It ends with the last of them, and new subscribers go
   to the one that remains.
