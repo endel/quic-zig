@@ -2135,50 +2135,35 @@ pub const Tls13Handshake = struct {
 
         pos += 1; // compression_method = 0
 
-        // Parse extensions
-        if (pos + 2 > body.len) return error.DecodeError;
-        const ext_len = readU16(body[pos..]);
-        pos += 2;
-        if (ext_len > body.len - pos) return error.DecodeError;
-
         var found_key_share = false;
-        var ext_pos: usize = 0;
-        const ext_data = body[pos..][0..ext_len];
-        while (ext_pos + 4 <= ext_data.len) {
-            const etype = readU16(ext_data[ext_pos..]);
-            ext_pos += 2;
-            const elen = readU16(ext_data[ext_pos..]);
-            ext_pos += 2;
-            if (elen > ext_data.len - ext_pos) return error.DecodeError;
-
-            if (etype == @backingInt(tls.ExtensionType.key_share)) {
+        var exts: Extensions = try .init(body[pos..]);
+        while (try exts.next()) |e| switch (e.kind) {
+            @backingInt(tls.ExtensionType.key_share) => {
                 // key_share: named_group(2) + key_exchange_length(2) + key_exchange(...)
-                if (elen < 4) return error.DecodeError;
-                const group = readU16(ext_data[ext_pos..]);
-                const kelen = readU16(ext_data[ext_pos + 2 ..]);
-                if (group == @backingInt(tls.NamedGroup.x25519) and kelen == 32 and ext_pos + 4 + 32 <= ext_data.len) {
-                    @memcpy(&self.peer_x25519_public, ext_data[ext_pos + 4 ..][0..32]);
+                if (e.data.len < 2) return error.DecodeError;
+                const key = try lengthPrefixed(e.data[2..]);
+                const group = readU16(e.data);
+                if (group == @backingInt(tls.NamedGroup.x25519) and key.len == 32) {
+                    self.peer_x25519_public = key[0..32].*;
                     self.negotiated_group = .x25519;
-                    found_key_share = true;
-                } else if (group == @backingInt(tls.NamedGroup.secp256r1) and kelen == 65 and ext_pos + 4 + 65 <= ext_data.len) {
-                    @memcpy(&self.peer_p256_public, ext_data[ext_pos + 4 ..][0..65]);
+                } else if (group == @backingInt(tls.NamedGroup.secp256r1) and key.len == 65) {
+                    self.peer_p256_public = key[0..65].*;
                     self.negotiated_group = .secp256r1;
-                    found_key_share = true;
-                } else {
-                    return error.NoKeyShare;
-                }
+                } else return error.NoKeyShare;
                 // RFC 8446 4.2.8: a group we sent a share for.
                 if (!self.sentShareFor(self.negotiated_group)) return error.IllegalParameter;
-            } else if (etype == @backingInt(tls.ExtensionType.pre_shared_key)) {
+                found_key_share = true;
+            },
+            @backingInt(tls.ExtensionType.pre_shared_key) => {
                 // RFC 8446 §4.2.11: only the one identity we offered. Resumption
                 // skips the certificate, so an unoffered PSK (all zeros) would
                 // let anyone finish the handshake.
-                if (self.config.session_ticket == null or elen != 2 or readU16(ext_data[ext_pos..]) != 0)
+                if (self.config.session_ticket == null or e.data.len != 2 or readU16(e.data) != 0)
                     return error.IllegalParameter;
                 self.using_psk = true;
-            }
-            ext_pos += elen;
-        }
+            },
+            else => {},
+        };
 
         if (!found_key_share) return error.NoKeyShare;
 
@@ -2250,33 +2235,26 @@ pub const Tls13Handshake = struct {
         const body = msg[4..];
         var pos: usize = 2 + 32;
         pos += 1 + @as(usize, body[pos]); // legacy_session_id_echo
-        if (pos + 5 > body.len) return error.DecodeError;
+        if (pos + 3 > body.len) return error.DecodeError;
         self.hrr_cipher_suite = selectCipherSuite(body[pos..][0..2], self.config.cipher_suite_only) orelse
             return error.IllegalParameter;
         pos += 3;
-        const ext_len = readU16(body[pos..]);
-        pos += 2;
-        if (ext_len > body.len - pos) return error.DecodeError;
-        const exts = body[pos..][0..ext_len];
 
         var group: ?tls.NamedGroup = null;
         var cookie: ?[]const u8 = null;
-        var i: usize = 0;
-        while (i + 4 <= exts.len) {
-            const etype = readU16(exts[i..]);
-            const elen = readU16(exts[i + 2 ..]);
-            i += 4;
-            if (elen > exts.len - i) return error.DecodeError;
-            const data = exts[i..][0..elen];
-            if (etype == @backingInt(tls.ExtensionType.key_share)) {
-                if (elen != 2) return error.DecodeError;
-                group = @fromBackingInt(@intCast(readU16(data)));
-            } else if (etype == @backingInt(tls.ExtensionType.cookie)) {
-                if (elen < 3 or readLen(data) + 2 != elen) return error.DecodeError;
-                cookie = data[2..];
-            }
-            i += elen;
-        }
+        var exts: Extensions = try .init(body[pos..]);
+        while (try exts.next()) |e| switch (e.kind) {
+            @backingInt(tls.ExtensionType.key_share) => {
+                if (e.data.len != 2) return error.DecodeError;
+                group = @fromBackingInt(@intCast(readU16(e.data)));
+            },
+            @backingInt(tls.ExtensionType.cookie) => {
+                const c = try lengthPrefixed(e.data);
+                if (c.len == 0) return error.DecodeError;
+                cookie = c;
+            },
+            else => {},
+        };
         // One of ours that we sent no share for; a retry changing nothing is illegal.
         if (group) |g| {
             if (g != .x25519 and g != .secp256r1) return error.IllegalParameter;
@@ -2427,8 +2405,8 @@ pub const Tls13Handshake = struct {
                 if (sig_algo == @backingInt(offered)) break;
             } else return error.IllegalParameter;
             const sig_len = (@as(usize, body[2]) << 8) | @as(usize, body[3]);
-            if (body.len < 4 + sig_len) return error.DecodeError;
-            const sig_bytes = body[4..][0..sig_len];
+            if (body.len != 4 + sig_len) return error.DecodeError;
+            const sig_bytes = body[4..];
 
             // Build signed content: 64 spaces + label + 0x00 + transcript_hash
             const label = "TLS 1.3, server CertificateVerify";
@@ -2580,7 +2558,7 @@ pub const Tls13Handshake = struct {
         if (pos + 2 > body.len) return error.DecodeError;
         const cs_len = readU16(body[pos..]);
         pos += 2;
-        if (cs_len > body.len - pos) return error.DecodeError;
+        if (cs_len > body.len - pos or cs_len == 0 or cs_len % 2 != 0) return error.DecodeError;
         const required: ?quic_crypto.CipherSuite = if (self.hrr_seen) self.hrr_cipher_suite else self.config.cipher_suite_only;
         self.negotiated_cipher_suite = selectCipherSuite(body[pos..][0..cs_len], required) orelse
             return if (self.hrr_seen) error.IllegalParameter else error.HandshakeFailure;
@@ -2590,12 +2568,8 @@ pub const Tls13Handshake = struct {
         if (pos >= body.len) return error.DecodeError;
         const cm_len = body[pos];
         pos += 1;
+        if (cm_len > body.len - pos) return error.DecodeError;
         pos += cm_len;
-
-        // Extensions
-        if (pos + 2 > body.len) return error.DecodeError;
-        const ext_len = readU16(body[pos..]);
-        pos += 2;
 
         var found_key_share = false;
         var key_share_count: usize = 0;
@@ -2603,68 +2577,56 @@ pub const Tls13Handshake = struct {
         var lists_p256 = false;
         var sni: ?[]const u8 = null;
         var sig_algs: ?[]const u8 = null;
-        var psk_ext_offset: ?usize = null; // offset into ext_data where PSK extension starts
-        var psk_ext_len: usize = 0;
-        var ext_pos: usize = 0;
-        const ext_data = body[pos..][0..@min(ext_len, body.len - pos)];
-        while (ext_pos + 4 <= ext_data.len) {
-            const etype = readU16(ext_data[ext_pos..]);
-            ext_pos += 2;
-            const elen = readU16(ext_data[ext_pos..]);
-            ext_pos += 2;
-
-            if (ext_pos + elen > ext_data.len) break;
-
-            if (etype == @backingInt(tls.ExtensionType.key_share)) {
+        var psk_offer: ?[]const u8 = null;
+        var exts: Extensions = try .init(body[pos..]);
+        while (try exts.next()) |e| switch (e.kind) {
+            @backingInt(tls.ExtensionType.key_share) => {
                 // client_shares_len(2) + [named_group(2) + key_len(2) + key(...)]
                 // Prefer X25519, fall back to secp256r1 (P-256)
-                if (elen >= 2) {
-                    var found_x25519 = false;
-                    var found_p256 = false;
-                    var share_pos: usize = 2; // skip client_shares_len
-                    while (share_pos + 4 <= elen) {
-                        const group = readU16(ext_data[ext_pos + share_pos ..]);
-                        const kelen = readU16(ext_data[ext_pos + share_pos + 2 ..]);
-                        share_pos += 4;
-                        key_share_count += 1;
-                        if (group == @backingInt(tls.NamedGroup.x25519) and kelen == 32 and share_pos + 32 <= elen) {
-                            @memcpy(&self.peer_x25519_public, ext_data[ext_pos + share_pos ..][0..32]);
-                            found_x25519 = true;
-                        } else if (group == @backingInt(tls.NamedGroup.secp256r1) and kelen == 65 and share_pos + 65 <= elen) {
-                            @memcpy(&self.peer_p256_public, ext_data[ext_pos + share_pos ..][0..65]);
-                            found_p256 = true;
-                        }
-                        share_pos += kelen;
-                    }
-                    if (found_x25519 or found_p256) {
-                        self.negotiated_group = if (found_x25519) .x25519 else .secp256r1;
-                        found_key_share = true;
+                var found_x25519 = false;
+                var found_p256 = false;
+                var shares = try lengthPrefixed(e.data);
+                while (shares.len > 0) {
+                    if (shares.len < 4 or readLen(shares[2..]) > shares.len - 4) return error.DecodeError;
+                    const group = readU16(shares);
+                    const key = shares[4..][0..readLen(shares[2..])];
+                    shares = shares[4 + key.len ..];
+                    if (key.len == 0) return error.DecodeError;
+                    key_share_count += 1;
+                    if (group == @backingInt(tls.NamedGroup.x25519) and key.len == 32) {
+                        self.peer_x25519_public = key[0..32].*;
+                        found_x25519 = true;
+                    } else if (group == @backingInt(tls.NamedGroup.secp256r1) and key.len == 65) {
+                        self.peer_p256_public = key[0..65].*;
+                        found_p256 = true;
                     }
                 }
-            } else if (etype == @backingInt(tls.ExtensionType.supported_groups)) {
-                var gp: usize = 2;
-                while (gp + 2 <= elen) : (gp += 2) {
-                    const g = readU16(ext_data[ext_pos + gp ..]);
-                    if (g == @backingInt(tls.NamedGroup.x25519)) lists_x25519 = true;
-                    if (g == @backingInt(tls.NamedGroup.secp256r1)) lists_p256 = true;
+                if (found_x25519 or found_p256) {
+                    self.negotiated_group = if (found_x25519) .x25519 else .secp256r1;
+                    found_key_share = true;
                 }
-            } else if (etype == @backingInt(tls.ExtensionType.quic_transport_parameters)) {
-                const tp_data = ext_data[ext_pos..][0..elen];
-                try self.recordPeerTransportParams(tp_data);
-            } else if (etype == @backingInt(tls.ExtensionType.application_layer_protocol_negotiation)) {
-                // Parse client's ALPN list and try to match with our configured ALPNs
-                if (elen < 2 or readLen(ext_data[ext_pos..]) + 2 != elen) return error.DecodeError;
-                var alpn_pos: usize = 2;
-                var matched = false;
-                while (alpn_pos < elen and !matched) {
-                    const proto_len = ext_data[ext_pos + alpn_pos];
-                    alpn_pos += 1;
-                    if (proto_len == 0 or alpn_pos + proto_len > elen) return error.DecodeError;
-                    const proto = ext_data[ext_pos + alpn_pos ..][0..proto_len];
-                    alpn_pos += proto_len;
+            },
+            @backingInt(tls.ExtensionType.supported_groups) => {
+                const groups = try u16List(e.data);
+                var i: usize = 0;
+                while (i < groups.len) : (i += 2) switch (readU16(groups[i..])) {
+                    @backingInt(tls.NamedGroup.x25519) => lists_x25519 = true,
+                    @backingInt(tls.NamedGroup.secp256r1) => lists_p256 = true,
+                    else => {},
+                };
+            },
+            @backingInt(tls.ExtensionType.quic_transport_parameters) => try self.recordPeerTransportParams(e.data),
+            @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => {
+                // The client's first that is one of ours.
+                var list = try lengthPrefixed(e.data);
+                if (list.len == 0) return error.DecodeError;
+                while (list.len > 0) {
+                    if (list[0] == 0 or list[0] > list.len - 1) return error.DecodeError;
+                    const proto = list[1..][0..list[0]];
+                    list = list[1 + proto.len ..];
+                    if (self.selected_alpn_len > 0) continue;
                     for (self.config.alpn) |our_proto| {
                         if (std.mem.eql(u8, proto, our_proto)) {
-                            matched = true;
                             const n = @min(proto.len, self.selected_alpn.len);
                             @memcpy(self.selected_alpn[0..n], proto[0..n]);
                             self.selected_alpn_len = n;
@@ -2672,20 +2634,17 @@ pub const Tls13Handshake = struct {
                         }
                     }
                 }
-            } else if (etype == @backingInt(tls.ExtensionType.pre_shared_key)) {
-                // PSK extension must be the last one (RFC 8446 §4.2.11)
-                psk_ext_offset = ext_pos;
-                psk_ext_len = elen;
-            } else if (etype == @backingInt(tls.ExtensionType.early_data)) {
+            },
+            // PSK extension must be the last one (RFC 8446 §4.2.11)
+            @backingInt(tls.ExtensionType.pre_shared_key) => psk_offer = e.data,
+            @backingInt(tls.ExtensionType.early_data) => {
+                if (e.data.len != 0) return error.DecodeError;
                 self.early_data_offered = true;
-            } else if (etype == @backingInt(tls.ExtensionType.server_name)) {
-                sni = parseServerNameExtension(ext_data[ext_pos..][0..elen]) catch return error.DecodeError;
-            } else if (etype == @backingInt(tls.ExtensionType.signature_algorithms)) {
-                if (elen < 2 or readLen(ext_data[ext_pos..]) + 2 != elen or elen % 2 != 0) return error.DecodeError;
-                sig_algs = ext_data[ext_pos + 2 ..][0 .. elen - 2];
-            }
-            ext_pos += elen;
-        }
+            },
+            @backingInt(tls.ExtensionType.server_name) => sni = try parseServerNameExtension(e.data),
+            @backingInt(tls.ExtensionType.signature_algorithms) => sig_algs = try u16List(e.data),
+            else => {},
+        };
 
         // RFC 9001 §8.1, also for a client that names none.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
@@ -2717,15 +2676,15 @@ pub const Tls13Handshake = struct {
 
         // Try to process PSK extension if present and we have a ticket key.
         // A ticket carries no client identity: with client auth, always a full handshake.
-        if (psk_ext_offset != null and self.config.ticket_key != null and self.client_auth == null) {
+        if (psk_offer) |offer| if (self.config.ticket_key != null and self.client_auth == null) {
             std.log.debug("PSK extension found, attempting PSK processing", .{});
-            self.tryProcessPsk(msg, body, pos, ext_data, psk_ext_offset.?, psk_ext_len);
+            self.tryProcessPsk(msg, offer);
             if (self.using_psk) {
                 std.log.debug("PSK accepted, using resumption", .{});
             } else {
                 std.log.debug("PSK rejected, full handshake", .{});
             }
-        }
+        };
 
         if (!self.using_psk) {
             // RFC 8446 §4.2.3: certificate authentication needs a scheme the client offered.
@@ -3169,19 +3128,11 @@ pub const Tls13Handshake = struct {
 
     // ─── Server: Try to process PSK from ClientHello ────────────────
 
-    fn tryProcessPsk(
-        self: *Tls13Handshake,
-        msg: []const u8,
-        body: []const u8,
-        ext_start_in_body: usize,
-        ext_data: []const u8,
-        psk_ext_offset: usize,
-        psk_ext_len: usize,
-    ) void {
+    fn tryProcessPsk(self: *Tls13Handshake, msg: []const u8, psk_data: []const u8) void {
         const ticket_key = self.config.ticket_key orelse return;
 
+        const psk_ext_len = psk_data.len;
         if (psk_ext_len < 6) return;
-        const psk_data = ext_data[psk_ext_offset..][0..psk_ext_len];
 
         // Parse identities list
         const identities_len = readLen(psk_data);
@@ -3230,8 +3181,6 @@ pub const Tls13Handshake = struct {
         // Partial ClientHello = up to and including identities field (RFC 8446 §4.2.11.2)
         // Exclude: binders_len_field(2) + binder_entries(binders_len)
         const partial_len = msg.len - @as(usize, binders_len) - 2;
-        _ = body;
-        _ = ext_start_in_body;
 
         // After a HelloRetryRequest the binder covers the transcript so far
         // (message_hash, the retry request) as well (RFC 8446 4.2.11.2).
@@ -3391,27 +3340,18 @@ pub const Tls13Handshake = struct {
     }
 
     fn parseEncryptedExtensions(self: *Tls13Handshake, body: []const u8) !void {
-        if (body.len < 2) return;
-        const ext_len = readU16(body[0..]);
-        var ext_pos: usize = 0;
-        const ext_data = body[2..][0..@min(ext_len, body.len - 2)];
-        while (ext_pos + 4 <= ext_data.len) {
-            const etype = readU16(ext_data[ext_pos..]);
-            ext_pos += 2;
-            const elen = readU16(ext_data[ext_pos..]);
-            ext_pos += 2;
-            if (ext_pos + elen > ext_data.len) break;
-
-            if (etype == @backingInt(tls.ExtensionType.quic_transport_parameters)) {
-                const tp_data = ext_data[ext_pos..][0..elen];
-                try self.recordPeerTransportParams(tp_data);
-            } else if (etype == @backingInt(tls.ExtensionType.early_data)) {
+        var exts: Extensions = try .init(body);
+        while (try exts.next()) |e| switch (e.kind) {
+            @backingInt(tls.ExtensionType.quic_transport_parameters) => try self.recordPeerTransportParams(e.data),
+            @backingInt(tls.ExtensionType.early_data) => {
+                if (e.data.len != 0) return error.DecodeError;
                 // Only a server that took our PSK can have taken our 0-RTT.
                 if (!self.early_data_offered or !self.using_psk) return error.UnsupportedExtension;
                 self.zero_rtt_accepted = true;
-            } else if (etype == @backingInt(tls.ExtensionType.application_layer_protocol_negotiation)) {
+            },
+            @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => {
                 // RFC 7301 §3.1: exactly one protocol, and one we offered.
-                const d = ext_data[ext_pos..][0..elen];
+                const d = e.data;
                 if (d.len < 3 or readU16(d) != d.len - 2 or @as(usize, d[2]) + 3 != d.len) return error.DecodeError;
                 const proto = d[3..];
                 for (self.config.alpn) |ours| {
@@ -3420,11 +3360,48 @@ pub const Tls13Handshake = struct {
                 if (proto.len > self.selected_alpn.len) return error.IllegalParameter;
                 @memcpy(self.selected_alpn[0..proto.len], proto);
                 self.selected_alpn_len = proto.len;
-            }
-            ext_pos += elen;
-        }
+            },
+            else => {},
+        };
     }
 };
+
+// ─── Message parts ───────────────────────────────────────────────────
+
+/// The extension block a handshake message ends in, its length first. RFC
+/// 8446 §6: one that runs past the message, stops short of its end, or ends
+/// inside an extension can't be parsed, which ends the handshake.
+const Extensions = struct {
+    rest: []const u8,
+
+    const Extension = struct { kind: u16, data: []const u8 };
+
+    fn init(block: []const u8) error{DecodeError}!Extensions {
+        return .{ .rest = try lengthPrefixed(block) };
+    }
+
+    fn next(self: *Extensions) error{DecodeError}!?Extension {
+        if (self.rest.len == 0) return null;
+        if (self.rest.len < 4 or readLen(self.rest[2..]) > self.rest.len - 4) return error.DecodeError;
+        const e: Extension = .{ .kind = readU16(self.rest), .data = self.rest[4..][0..readLen(self.rest[2..])] };
+        self.rest = self.rest[4 + e.data.len ..];
+        return e;
+    }
+};
+
+/// `data` after the 2-byte length it starts with, which has to be all of it.
+fn lengthPrefixed(data: []const u8) error{DecodeError}![]const u8 {
+    if (data.len < 2 or readLen(data) != data.len - 2) return error.DecodeError;
+    return data[2..];
+}
+
+/// A list of 2-byte values behind its length, none of which may be empty
+/// (RFC 8446 §4.2.3, §4.2.7).
+fn u16List(data: []const u8) error{DecodeError}![]const u8 {
+    const list = try lengthPrefixed(data);
+    if (list.len == 0 or list.len % 2 != 0) return error.DecodeError;
+    return list;
+}
 
 // ─── Message builders ────────────────────────────────────────────────
 
@@ -4775,6 +4752,105 @@ test "server: a ClientHello that ends inside its session ID is a DecodeError" {
     var server = Tls13Handshake.initServer(.{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} }, .{});
     server.provideData(&ch);
     try std.testing.expectError(error.DecodeError, server.step());
+}
+
+test "server: a ClientHello whose lengths don't add up is a DecodeError" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var buf: [2048]u8 = undefined;
+    const ch = try testClientHello(&buf, test_client_config);
+    var server: Tls13Handshake = undefined;
+    _ = try testServerAnswer(&server, &certs, ch); // as it is, it is taken
+
+    var out: [2048]u8 = undefined;
+    var way: usize = 0;
+    while (misfitExtensions(&out, ch, helloExtensionBlock(ch, false), way)) |bad| : (way += 1) {
+        errdefer std.debug.print("way {d}\n", .{way});
+        try std.testing.expectError(error.DecodeError, testServerAnswer(&server, &certs, bad));
+    }
+
+    // The lists in its extensions, and the key in its key share.
+    const share = helloExtension(ch, .key_share, false).?;
+    for ([_]usize{
+        share,
+        share + 2 + 2,
+        helloExtension(ch, .supported_groups, false).?,
+        helloExtension(ch, .signature_algorithms, false).?,
+    }) |at| {
+        const len = readU16(ch[at..]);
+        for ([_]u16{ 0, len - 1, len + 1, 0xffff }) |wrong| {
+            errdefer std.debug.print("{d} instead of {d} at {d}\n", .{ wrong, len, at });
+            writeU16(ch[at..], wrong);
+            try std.testing.expectError(error.DecodeError, testServerAnswer(&server, &certs, ch));
+        }
+        writeU16(ch[at..], len);
+    }
+
+    // Two and a half cipher suites.
+    const suites = 4 + 2 + 32 + 1;
+    @memcpy(out[0..ch.len], ch);
+    @memmove(out[suites + 7 ..][0 .. ch.len - suites - 6], ch[suites + 6 ..]);
+    writeU16(out[suites..], 5);
+    std.mem.writeInt(u24, out[1..4], @intCast(ch.len + 1 - 4), .big);
+    try std.testing.expectError(error.DecodeError, testServerAnswer(&server, &certs, out[0 .. ch.len + 1]));
+}
+
+test "client: a ServerHello, HelloRetryRequest or EncryptedExtensions whose lengths don't add up is a DecodeError" {
+    var sh_buf: [256]u8 = undefined;
+    var hrr_buf: [256]u8 = undefined;
+    var ee_buf: [256]u8 = undefined;
+    const sh = testServerHello(&sh_buf, &.{}, null);
+    const hrr = try buildServerHello(&hrr_buf, &tls.hello_retry_request_sequence, .x25519, &.{}, "", false, .aes_128_gcm_sha256);
+    const ee = try buildEncryptedExtensionsFromEncoded(&ee_buf, &.{"h3"}, &.{ 0x04, 0x01, 0x00 }, false);
+    const T = struct {
+        msg: []const u8,
+        block: usize,
+        shares: []const tls.NamedGroup = &.{.x25519},
+        state: HandshakeState = .client_wait_server_hello,
+
+        fn answer(t: @This(), msg: []const u8) !Action {
+            var config = test_client_config;
+            config.key_share_groups = t.shares;
+            var client = Tls13Handshake.initClient(config, .{});
+            _ = try client.step();
+            client.state = t.state;
+            client.provideData(msg);
+            return client.step();
+        }
+    };
+    for ([_]T{
+        .{ .msg = sh, .block = helloExtensionBlock(sh, true) },
+        .{ .msg = hrr, .block = helloExtensionBlock(hrr, true), .shares = &.{} },
+        .{ .msg = ee, .block = 4, .state = .client_wait_encrypted_extensions },
+    }, 0..) |t, i| {
+        _ = try t.answer(t.msg);
+        var out: [256]u8 = undefined;
+        var way: usize = 0;
+        while (misfitExtensions(&out, t.msg, t.block, way)) |bad| : (way += 1) {
+            errdefer std.debug.print("message {d}, way {d}\n", .{ i, way });
+            try std.testing.expectError(error.DecodeError, t.answer(bad));
+        }
+    }
+
+    // The key in the ServerHello's key share.
+    var out: [256]u8 = undefined;
+    @memcpy(out[0..sh.len], sh);
+    const key_len = helloExtension(sh, .key_share, true).? + 2;
+    for ([_]u16{ 31, 33, 0xffff }) |wrong| {
+        writeU16(out[key_len..], wrong);
+        const t: T = .{ .msg = sh, .block = 0 };
+        try std.testing.expectError(error.DecodeError, t.answer(out[0..sh.len]));
+    }
+}
+
+test "client: a CertificateVerify longer than its signature is a DecodeError" {
+    var client = Tls13Handshake.initClient(test_client_config, .{});
+    client.config.skip_cert_verify = false;
+    client.state = .client_wait_certificate_verify;
+    client.leaf_pub_key_len = 65;
+    client.leaf_pub_key_algo = .X9_62_id_ecPublicKey;
+    client.provideData(&.{ 0x0f, 0x00, 0x00, 0x07, 0x04, 0x03, 0x00, 0x02, 0x30, 0x00, 0x00 });
+    try std.testing.expectError(error.DecodeError, client.step());
 }
 
 test "server: an ALPN list that is not as long as its extension is a DecodeError" {
@@ -6569,17 +6645,38 @@ const test_client_config: TlsConfig = .{
     .skip_cert_verify = true, // against a self-signed test server
 };
 
+/// Where the extension block starts, with its length, in a ClientHello (with
+/// `server_hello` false) or a ServerHello.
+fn helloExtensionBlock(msg: []const u8, server_hello: bool) usize {
+    var pos: usize = 4 + 2 + 32;
+    pos += 1 + msg[pos]; // legacy_session_id
+    if (server_hello) return pos + 2 + 1; // cipher_suite, compression_method
+    pos += 2 + readU16(msg[pos..]); // cipher_suites
+    return pos + 1 + msg[pos]; // compression_methods
+}
+
+/// `msg` with the extension block at `at`, the last thing in it, not adding
+/// up in one way or another; null past the last of them.
+fn misfitExtensions(out: []u8, msg: []const u8, at: usize, way: usize) ?[]u8 {
+    const tail: []const u8, const counted: u16 = switch (way) {
+        0 => .{ "", 1 }, // the block runs past the message
+        1 => .{ "\x00", 0 }, // something follows it
+        2 => .{ "\x1a\x1a\x00", 3 }, // it ends in an extension's header
+        3 => .{ "\x1a\x1a\x00\x02\x00", 5 }, // or in its data
+        else => return null,
+    };
+    const len = msg.len + tail.len;
+    @memcpy(out[0..msg.len], msg);
+    @memcpy(out[msg.len..len], tail);
+    writeU16(out[at..], readU16(msg[at..]) + counted);
+    std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
+    return out[0..len];
+}
+
 /// Where extension `ext`'s data starts in a ClientHello (with
 /// `server_hello` false) or a ServerHello.
 fn helloExtension(msg: []const u8, ext: tls.ExtensionType, server_hello: bool) ?usize {
-    var pos: usize = 4 + 2 + 32;
-    pos += 1 + msg[pos]; // legacy_session_id
-    if (server_hello) {
-        pos += 2 + 1; // cipher_suite, compression_method
-    } else {
-        pos += 2 + readU16(msg[pos..]); // cipher_suites
-        pos += 1 + msg[pos]; // compression_methods
-    }
+    var pos = helloExtensionBlock(msg, server_hello);
     const end = pos + 2 + readU16(msg[pos..]);
     pos += 2;
     while (pos + 4 <= end) {
