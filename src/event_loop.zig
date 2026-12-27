@@ -3675,7 +3675,7 @@ pub const ClientSocket = struct {
     }
 
     pub fn isClosed(self: *ClientSocket) bool {
-        if (!self.closing) return false;
+        if (!self.closing or self.reading) return false;
         for ([_]*xev.Completion{ &self.poll_completion, &self.flush_completion, &self.cancel_completions[0], &self.cancel_completions[1] }) |c| {
             if (c.state() != .dead) return false;
         }
@@ -3803,10 +3803,11 @@ pub const ClientSocket = struct {
             }
             self.touched.clearRetainingCapacity();
             self.batch.flush();
-            if (n < reread_after) break;
+            if (n < reread_after or self.closing) break;
         }
         self.reading = false;
-        return .rearm;
+        // Closed by a pass: its cancel doesn't take inside the watch's callback.
+        return if (self.closing) .disarm else .rearm;
     }
 
     fn readAll(self: *ClientSocket) usize {
@@ -4554,7 +4555,7 @@ pub fn Client(comptime Handler: type) type {
         /// while the loop keeps running for everything else.
         pub fn isStopped(self: *Self) bool {
             if (!self.started) return true;
-            if (!self.halted) return false;
+            if (!self.halted or self.in_callback) return false;
             const pending = [_]*const xev.Completion{
                 &self.poll_completion,
                 &self.timer_completion,
@@ -7028,6 +7029,106 @@ test "ClientSocket: a datagram for nobody is passed over without a look at any c
     socket.leave(&m);
     socket.close();
     while (!socket.isClosed()) try loop.run(.no_wait);
+}
+
+/// Stops its client when the session is over.
+const StopsWhenOver = struct {
+    pub const protocol: Protocol = .webtransport;
+    /// The `Client(StopsWhenOver)`: its type can't be named in a field here.
+    client: *anyopaque = undefined,
+    over: bool = false,
+    stopped_inside: bool = false,
+
+    pub fn onSessionClosed(self: *@This(), _: *ClientSession, _: u64, _: u32, _: []const u8) void {
+        const client: *Client(StopsWhenOver) = @ptrCast(@alignCast(self.client));
+        client.stop();
+        self.over = true;
+        self.stopped_inside = client.isStopped();
+    }
+    fn isOver(self: *@This()) bool {
+        return self.over;
+    }
+};
+
+test "e2e: a client on a ClientSocket is not stopped before its last callback returns" {
+    const port = 29581;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var sh: WtEchoServer = .{};
+    var server = try Server(WtEchoServer).init(testing.allocator, &sh, .{
+        .port = port,
+        .tls_config = makeTestTlsConfig(),
+        .loop = &loop,
+        .max_idle_timeout = 300,
+    });
+    defer server.deinit();
+    server.start();
+    const socket = try ClientSocket.create(testing.allocator, &loop, "127.0.0.1", port, false, .{});
+    defer socket.destroy();
+    var h: StopsWhenOver = .{};
+    var client = try Client(StopsWhenOver).init(testing.allocator, &h, .{ .port = port, .skip_cert_verify = true, .loop = &loop, .socket = socket });
+    defer client.deinit();
+    h.client = &client;
+    client.start();
+
+    // Idle, it closes from its timer: the last it has on the loop.
+    try runUntil(&loop, &h, StopsWhenOver.isOver, 10_000);
+    try testing.expect(client.isStopped());
+    socket.close();
+    server.stop();
+    const Rest = struct {
+        server: *Server(WtEchoServer),
+        socket: *ClientSocket,
+        fn stopped(self: *const @This()) bool {
+            return self.server.isStopped() and self.socket.isClosed();
+        }
+    };
+    try runUntil(&loop, &Rest{ .server = &server, .socket = socket }, Rest.stopped, 5000);
+    try testing.expect(!h.stopped_inside); // where its owner could free it
+}
+
+/// The last client of a ClientSocket: it leaves in its callback, and closes
+/// the socket behind it.
+const LastOut = struct {
+    socket: *ClientSocket,
+    member: ClientSocket.Member = .{},
+    left: bool = false,
+    closed_inside: bool = false,
+
+    fn pass(ctx: *anyopaque) void {
+        const self: *LastOut = @ptrCast(@alignCast(ctx));
+        self.socket.leave(&self.member);
+        self.socket.close();
+        self.left = true;
+        self.closed_inside = self.socket.isClosed();
+    }
+    fn closed(self: *LastOut) bool {
+        return self.left and self.socket.isClosed();
+    }
+};
+
+test "ClientSocket: closed from a client's callback, it is off the loop once that returns" {
+    const gpa = testing.allocator;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    const server_fd = try bindUdp(try .parseIp4("127.0.0.1", 29580), .{});
+    defer sys.close(server_fd);
+    const socket = try ClientSocket.create(gpa, &loop, "127.0.0.1", 29580, false, .{});
+    defer socket.destroy();
+    const conn = try gpa.create(connection.Connection);
+    defer gpa.destroy(conn);
+    try connection.connectInto(conn, gpa, "localhost", .{}, null, null);
+    defer conn.deinit();
+    var last: LastOut = .{ .socket = socket };
+    last.member = .{ .ctx = &last, .conn = conn, .pass = LastOut.pass };
+    try socket.join(&last.member);
+
+    var pkt: [64]u8 = @splat(0x41); // a short header, to its connection ID
+    @memcpy(pkt[1..9], conn.scid[0..8]);
+    const to = try boundAddress(socket.sockfd);
+    _ = try sys.sendto(server_fd, &pkt, 0, &to.any, to.getOsSockLen());
+    try runUntil(&loop, &last, LastOut.closed, 3000);
+    try testing.expect(!last.closed_inside); // where its owner could free it
 }
 
 const DRIP_CHUNK: usize = 1000;
