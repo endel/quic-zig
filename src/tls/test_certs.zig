@@ -560,6 +560,11 @@ pub const CertBuilder = struct {
         return b.extension(&.{ 0x55, 0x1D, 0x11 }, false, b.tlv(0x30, &.{b.tlv(0x82, &.{name_})}));
     }
 
+    /// An iPAddress entry: 4 bytes or 16.
+    pub fn ipAddress(b: CertBuilder, bytes: []const u8) []const u8 {
+        return b.extension(&.{ 0x55, 0x1D, 0x11 }, false, b.tlv(0x30, &.{b.tlv(0x87, &.{bytes})}));
+    }
+
     /// Trusts `anchors`; freed with the arena.
     pub fn bundle(b: CertBuilder, anchors: []const []const u8) !std.crypto.Certificate.Bundle {
         var out: std.crypto.Certificate.Bundle = .empty;

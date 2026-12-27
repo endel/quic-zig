@@ -357,6 +357,8 @@ const X509Extensions = struct {
     /// What extendedKeyUsage lists, when there is one; anyExtendedKeyUsage
     /// is all of them.
     purposes: ?std.EnumSet(Purpose) = null,
+    /// subjectAltName, a SEQUENCE of names; `verifyServerName` reads them.
+    subject_alt_name: ?Tlv = null,
     /// The certificate can't be taken for what it says: a critical extension
     /// is none that we act on (RFC 5280 §4.2), or one that we do act on can't
     /// be read or is there twice.
@@ -646,6 +648,32 @@ fn verifyAnchored(purpose: ?Purpose, bundle: *const Certificate.Bundle, cert: Ce
     return verifyLink(cert, anchor, now_s);
 }
 
+/// Checks that a server's certificate, as `verifyPeerChain` returns it, is for
+/// `name`: a DNS name is looked for among the dNSName entries of its
+/// subjectAltName (`*.` stands for one label), an IP address among the
+/// iPAddress ones (RFC 9525 §6). Its Common Name doesn't count.
+pub fn verifyServerName(leaf: Certificate.Parsed, name: []const u8) error{CertificateHostMismatch}!void {
+    const der = leaf.certificate.buffer;
+    const san = parseX509Extensions(der).subject_alt_name orelse return error.CertificateHostMismatch;
+    var ip = std.Io.net.IpAddress.parse(name, 0) catch {
+        // std would also read the names in an obsolete extension.
+        var named = leaf;
+        named.subject_alt_name_slice = .{ .start = @intCast(san.start), .end = @intCast(san.end) };
+        return named.verifyHostName(name) catch error.CertificateHostMismatch;
+    };
+    const address: []const u8 = switch (ip) {
+        .ip4 => |*a| &a.bytes,
+        .ip6 => |*a| &a.bytes,
+    };
+    const names = readTlv(der, san.start, san.end) orelse return error.CertificateHostMismatch;
+    var pos = names.start;
+    while (readTlv(der, pos, names.end)) |entry| : (pos = entry.end) {
+        // [7] iPAddress, the raw octets (RFC 5280 §4.2.1.6).
+        if (entry.tag == 0x87 and std.mem.eql(u8, der[entry.start..entry.end], address)) return;
+    }
+    return error.CertificateHostMismatch;
+}
+
 fn inDate(cert: Certificate.Parsed, now_s: i64) bool {
     return now_s >= cert.validity.not_before and now_s <= cert.validity.not_after;
 }
@@ -749,8 +777,7 @@ fn parseX509Extensions(b: []const u8) X509Extensions {
             .basic_constraints => readBasicConstraints(b, k[n - 1], &out),
             .key_usage => readKeyUsage(b, k[n - 1], &out),
             .ext_key_usage => readPurposes(b, k[n - 1], &out),
-            // Read where a name is checked.
-            .subject_alt_name => {},
+            .subject_alt_name => out.subject_alt_name = k[n - 1],
             // We require none, so any will do.
             .certificate_policies => {},
         }) catch {
@@ -2154,7 +2181,7 @@ pub const Tls13Handshake = struct {
             // certificate with this name.
             const bundle = self.config.ca_bundle orelse return error.BadCertificate;
             const leaf = try verifyPeerChainFor(.server_auth, chain, bundle, sys.realtimeSeconds());
-            if (self.config.server_name) |name| leaf.verifyHostName(name) catch return error.BadCertificate;
+            if (self.config.server_name) |name| verifyServerName(leaf, name) catch return error.BadCertificate;
             try self.keepLeafKey(leaf);
         }
 
@@ -5683,6 +5710,37 @@ test "verifyPeerChain: a trust anchor vouches within its own dates" {
     try judgeAt(&.{ leaf, crossed }, &try b.bundle(&.{ ending, other }), mid_2048);
 }
 
+test "client: a server is named by its subjectAltName, an address by an iPAddress in it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const bundle = try b.bundle(&.{root});
+    // 2.5.29.7, subjectAltName before X.509 v3 was final; std takes it for the same.
+    const old = b.extension(&.{ 0x55, 0x1D, 0x07 }, false, b.tlv(0x30, &.{b.tlv(0x82, &.{"a.test"})}));
+    const T = struct { name: []const u8, subject: []const u8 = "leaf", extensions: []const []const u8, ok: bool = false };
+    for ([_]T{
+        .{ .name = "a.test", .extensions = &.{b.dnsName("a.test")}, .ok = true },
+        .{ .name = "A.Test", .extensions = &.{b.dnsName("*.test")}, .ok = true },
+        .{ .name = "b.a.test", .extensions = &.{b.dnsName("*.test")} },
+        .{ .name = "192.0.2.7", .extensions = &.{b.ipAddress(&.{ 192, 0, 2, 7 })}, .ok = true },
+        .{ .name = "::1", .extensions = &.{b.ipAddress(&(@as([15]u8, @splat(0)) ++ .{1}))}, .ok = true },
+        .{ .name = "192.0.2.8", .extensions = &.{b.ipAddress(&.{ 192, 0, 2, 7 })} },
+        .{ .name = "192.0.2.7", .extensions = &.{b.dnsName("192.0.2.7")} },
+        // The Common Name counts for nothing (RFC 9525 §2).
+        .{ .name = "a.test", .subject = "a.test", .extensions = &.{} },
+        .{ .name = "a.test", .subject = "a.test", .extensions = &.{b.ipAddress(&.{ 192, 0, 2, 7 })} },
+        .{ .name = "a.test", .extensions = &.{old} },
+        .{ .name = "a.test", .extensions = &.{ b.dnsName("b.test"), old } },
+    }) |t| {
+        errdefer std.debug.print("{s} against {s}\n", .{ t.name, t.subject });
+        const leaf = b.certificate(.{ .subject = t.subject, .issuer = "root", .key = 2, .signer = 1, .extensions = t.extensions });
+        var buf: [4096]u8 = undefined;
+        const verdict = judgeServer(&bundle, t.name, try buildCertificate(&buf, &.{leaf}));
+        if (t.ok) try verdict else try std.testing.expectError(error.BadCertificate, verdict);
+    }
+}
+
 test "client: a server's certificate has to be good for a server" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -5752,7 +5810,7 @@ fn walkAccepted(der: []const u8) void {
     if (!certificateWellFormed(der)) return;
     const c: Certificate = .{ .buffer = der, .index = 0 };
     const p = c.parse() catch return;
-    _ = p.verifyHostName("localhost") catch {};
+    for ([_][]const u8{ "localhost", "127.0.0.1" }) |name| verifyServerName(p, name) catch {};
     if (p.pub_key_algo == .rsaEncryption) _ = Certificate.rsa.PublicKey.parseDer(p.pubKey()) catch {};
     _ = clientLeafUsageOk(der);
     _ = issuerConstraintsOk(der, 1);

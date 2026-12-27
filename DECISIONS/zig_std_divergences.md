@@ -47,6 +47,7 @@ contributions" in `CLAUDE.md`.
 | 15 | AES-GCM in two passes | `src/quic/aes_gcm.zig` (`ctrGhash`) | CTR and GHASH in one loop; open writes before it verifies | yes: perf |
 | 16 | A UDP send's EINVAL is a "programmer bug" | `src/sys.zig` (`sendto`) | an error like any other | yes: robustness bug |
 | 17 | macOS's EINVAL for a socket option is unreachable | `src/sys.zig` (`setsockopt`) | an error like any other | yes: robustness bug |
+| 18 | A certificate's name: the Common Name, and IP addresses as DNS names | `src/quic/tls13.zig` (`verifyServerName`) | our own check, std's matching | yes: RFC 9525 |
 
 Not a std divergence, but related: std picks the AES and GHASH
 implementation at **compile time** from the target's CPU features.
@@ -634,6 +635,34 @@ end of the process" in `src/sys.zig`.
 **Upstream-shaped report:** return an error for EINVAL from `setsockopt`, and
 add the errno. Raise it as a robustness issue, without exploit details.
 
+## 18. A certificate's name: the Common Name, and IP addresses as DNS names
+
+**std 0.17.1** (`lib/std/crypto/Certificate.zig`): without a subjectAltName,
+`Parsed.verifyHostName` compares the name with the subject's Common Name,
+which RFC 9525 §2 no longer allows. With one, it compares an IP literal with
+the dNSName entries too, though addresses have an entry of their own
+(RFC 5280 §4.2.1.6). `parse` also reads 2.5.29.7, the identifier
+subjectAltName had before X.509 v3 was final, and keeps whichever of the two
+comes last.
+
+**Ours:** `tls13.verifyServerName` asks for a subjectAltName (2.5.29.17) and
+compares an IP literal with its iPAddress entries only. For a DNS name it
+hands std that extension alone, so the wildcard rules are still std's.
+
+Not a bug, but as good to know: `Parsed.verify` checks one signature and the
+subject's dates, and accepts SHA-1 and 1024-bit RSA. What makes the issuer a
+CA, critical extensions, key usages and the trust anchor's dates are left to
+the caller, here `tls13.walkChain` and `verifyLink`.
+
+**Reproduce:** the test "client: a server is named by its subjectAltName, an
+address by an iPAddress in it" in `src/quic/tls13.zig`.
+
+**Master (26 Dec 2026, f914f9f602):** unchanged.
+
+**Upstream-shaped report:** drop the Common Name fallback, and compare an IP
+literal with iPAddress entries only. Raise it as a robustness issue, without
+exploit details.
+
 ## Verifying the copies still match std
 
 - `aes_gcm.zig` is checked three ways, all run by `zig build test`:
@@ -677,7 +706,8 @@ add the errno. Raise it as a robustness issue, without exploit details.
    bounds checks. If so, drop the workaround. Diff std's
    `Signer.finalizePrehashed` and `deterministicScalar` against
    `src/quic/ecdsa_p256.zig`, and drop it if `basePoint.mul` has a
-   fixed-base table.
+   fixed-base table. If `verifyHostName` stopped reading the Common Name,
+   call it from `verifyServerName` as it is.
 3. Rerun `zig build bench-crypto -Doptimize=ReleaseFast` and
    `zig build run-bench-codec -Doptimize=ReleaseFast`, and update the numbers
    here.

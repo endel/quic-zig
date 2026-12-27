@@ -233,6 +233,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   you trust may still have a SHA-1 signature on itself.
 - A CA you trust stops vouching for others the moment it expires, not at the
   next start of a program that had already loaded it.
+- Our clients look for a server's name in its certificate's subjectAltName
+  only, and for an IP address among the iPAddress entries there. A private
+  certificate with just a Common Name, or with its address as a DNS name, has
+  to be issued again.
 - A QUIC connection needs an application protocol that both ends name, or it
   closes with `no_application_protocol` (0x178). A peer that named none was
   served as if it had picked our first. If only one of your ends sets `alpn`,

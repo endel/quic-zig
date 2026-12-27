@@ -23,7 +23,10 @@
   — its zero is the last boot, so every real certificate came back
   `CertificateNotYetValid` and nothing here could ever succeed. See
   [`../TODO.md`](../TODO.md) I2b.
-- **Hostname verification**: Leaf cert checked against SNI via `verifyHostName()` (supports wildcards, SAN)
+- **Hostname verification** (`tls13.verifyServerName`): a DNS name has to be
+  among the dNSName entries of the leaf's subjectAltName, where `*.` stands for
+  one label, and an IP literal among the iPAddress ones. The Common Name
+  doesn't count (RFC 9525 §2)
 
 #### Extension Validation (custom implementation in `tls13.zig`)
 - **Basic Constraints (§4.2.1.9)**: every issuer the peer sends must say
@@ -125,16 +128,15 @@ feed what it accepts to std's parser and our extension readers.
 ### TLS over TCP client (`quic.tls_client`)
 
 Same checks, from the same helpers (`tls13.verifyPeerChainFor`,
-`tls13.verifyCertificateVerifySignature`), with these differences:
+`tls13.verifyServerName`, `tls13.verifyCertificateVerifySignature`), with
+these differences:
 
 - Verification is all or nothing: chain, host name and CertificateVerify are
   all checked unless `Config.skip_cert_verify`, which checks none. A null
   `ca_bundle` means the platform's store (`ca_bundle.system()`), and `init`
   fails with `NoTrustAnchors` when it can't be loaded. There is no "chain
   without trust anchor" middle ground.
-- An IP literal in `server_name` is matched against iPAddress SANs
-  (`std.crypto.Certificate.verifyHostName` only knows DNS names) and is not
-  sent as SNI.
+- An IP literal in `server_name` is not sent as SNI.
 - A wrong name is an error of its own, `CertificateHostMismatch`; over QUIC it
   is `BadCertificate`.
 

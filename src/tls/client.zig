@@ -14,8 +14,8 @@
 //!   echoed).
 //! - Server authentication against a caller-supplied CA bundle: each link's
 //!   signature and validity dates, CA:TRUE / keyCertSign / pathLenConstraint
-//!   on issuers, digitalSignature / serverAuth on the server's own, the host
-//!   name (DNS SAN or CN, or an IP SAN for an IP literal), and
+//!   on issuers, digitalSignature / serverAuth on the server's own, its name
+//!   (a dNSName in subjectAltName, an iPAddress for an IP literal), and
 //!   CertificateVerify with ECDSA P-256 / P-384, Ed25519 or RSA-PSS.
 //! - SNI, ALPN, middlebox compatibility mode, KeyUpdate in both directions.
 //! - A client certificate (`Config.client_certificate`), presented when the
@@ -814,40 +814,13 @@ pub const Conn = struct {
     }
 
     fn verifyChain(self: *Conn, chain: []const []const u8, bundle: *const Certificate.Bundle) Error!void {
-        if (!tls13.certificateWellFormed(chain[0])) return error.BadCertificate;
-        const leaf_cert: Certificate = .{ .buffer = chain[0], .index = 0 };
-        const leaf = leaf_cert.parse() catch return error.BadCertificate;
-        try self.checkName(leaf);
-        _ = try tls13.verifyPeerChainFor(.server_auth, chain, bundle, sys.realtimeSeconds());
+        const leaf = try tls13.verifyPeerChainFor(.server_auth, chain, bundle, sys.realtimeSeconds());
+        try tls13.verifyServerName(leaf, self.config.server_name.?);
         const key = leaf.pubKey();
         if (key.len > self.leaf_key_buf.len) return error.BadCertificate;
         @memcpy(self.leaf_key_buf[0..key.len], key);
         self.leaf_key_len = key.len;
         self.leaf_key_algo = std.meta.activeTag(leaf.pub_key_algo);
-    }
-
-    fn checkName(self: *Conn, leaf: Certificate.Parsed) Error!void {
-        const name = self.config.server_name.?;
-        var ip = std.Io.net.IpAddress.parse(name, 0) catch {
-            leaf.verifyHostName(name) catch return error.CertificateHostMismatch;
-            return;
-        };
-        const want: []const u8 = switch (ip) {
-            .ip4 => |*a| &a.bytes,
-            .ip6 => |*a| &a.bytes,
-        };
-        // RFC 5280 §4.2.1.6: iPAddress is context tag 7, the raw octets.
-        const der = Certificate.der;
-        const san = leaf.subjectAltName();
-        if (san.len == 0) return error.CertificateHostMismatch;
-        const names = der.Element.parse(san, 0) catch return error.BadCertificate;
-        var i = names.slice.start;
-        while (i < names.slice.end) {
-            const gn = der.Element.parse(san, i) catch return error.BadCertificate;
-            i = gn.slice.end;
-            if (@backingInt(gn.identifier.tag) == 7 and mem.eql(u8, san[gn.slice.start..gn.slice.end], want)) return;
-        }
-        return error.CertificateHostMismatch;
     }
 
     fn onCertificateVerify(self: *Conn, msg: []const u8) Error!void {
@@ -1203,6 +1176,24 @@ test "a certificate for another host name is bad_certificate" {
     try expectRejected(&.{ .server_name = "other.test", .ca_bundle = &bundle }, error.CertificateHostMismatch, .bad_certificate);
     // An IP literal needs an IP SAN, which the test certificate lacks.
     try expectRejected(&.{ .server_name = "127.0.0.1", .ca_bundle = &bundle }, error.CertificateHostMismatch, .bad_certificate);
+}
+
+test "a server is named by its subjectAltName, not its Common Name" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const bundle = try b.bundle(&.{root});
+    const key = test_certs.CertBuilder.keyPair(2).secret_key.toBytes();
+    for ([_]bool{ true, false }) |has_san| {
+        const extensions: []const []const u8 = if (has_san) &.{b.dnsName("a.test")} else &.{};
+        const leaf = b.certificate(.{ .subject = "a.test", .issuer = "root", .key = 2, .signer = 1, .extensions = extensions });
+        const entries = [_]tls_server.CertEntry{.{ .server_names = &.{"a.test"}, .cert = .{ .cert_chain_der = &.{leaf}, .private_key_bytes = &key } }};
+        const server_config: tls_server.Config = .{ .certs = &entries };
+        var p = try Pair.init(&.{ .server_name = "a.test", .ca_bundle = &bundle }, &server_config);
+        defer p.deinit();
+        if (has_san) try expectRoundTrip(&p) else try testing.expectError(error.CertificateHostMismatch, p.pump());
+    }
 }
 
 test "a server's certificate has to be good for a server" {

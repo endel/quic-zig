@@ -364,7 +364,7 @@ test "fuzz: client certificate messages" {
                 if (!tls13.certificateWellFormed(der)) continue;
                 const cert: std.crypto.Certificate = .{ .buffer = der, .index = 0 };
                 const p = cert.parse() catch continue;
-                _ = p.verifyHostName("localhost") catch {};
+                for ([_][]const u8{ "localhost", "127.0.0.1" }) |name| tls13.verifyServerName(p, name) catch {};
                 _ = tls13.issuerConstraintsOk(der, 1);
                 if (p.pub_key_algo == .rsaEncryption) _ = std.crypto.Certificate.rsa.PublicKey.parseDer(p.pubKey()) catch {};
             }
