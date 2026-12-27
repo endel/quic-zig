@@ -98,6 +98,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Changed
 
+- A peer may open another unidirectional stream once one of its earlier ones
+  has been read to its end or refused, not as soon as its FIN arrives: a
+  stream you leave paused counts against `initial_max_streams_uni`. Code that
+  reads `Connection.streams.recv_streams` itself calls
+  `streams.releaseRecvStream(id)` when it is done with a stream.
 - Clients connect their UDP socket to the server, which makes each send
   cheaper: 30% more round trips a second and twice the upload rate on macOS
   loopback. A server that moves the client to its preferred address is

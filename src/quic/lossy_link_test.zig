@@ -417,6 +417,104 @@ const Pair = struct {
     }
 };
 
+/// A Pair whose datagrams take time to arrive, and may be lost.
+const Wire = struct {
+    pair: Pair,
+    c2s: Link,
+    s2c: Link,
+
+    fn init(self: *Wire, server_config: connection.ConnectionConfig, one_way_ns: i64, loss: Link.Loss) !void {
+        self.* = .{
+            .pair = undefined,
+            .c2s = .{ .delay_ns = one_way_ns, .loss = loss },
+            .s2c = .{ .delay_ns = one_way_ns, .loss = loss },
+        };
+        try self.pair.initWith(server_config, .{});
+    }
+
+    fn deinit(self: *Wire) void {
+        self.c2s.deinit();
+        self.s2c.deinit();
+        self.pair.deinit();
+    }
+
+    fn server(self: *Wire) *connection.Connection {
+        return self.pair.mgr.entries.items[0].conn;
+    }
+
+    /// Fires the timers due, sends, and takes in what has arrived. With
+    /// nothing of that left, the clock moves on to whatever comes next.
+    fn step(self: *Wire) !void {
+        const p = &self.pair;
+        const now = sys.test_clock.?;
+        const ends = [_]*connection.Connection{ p.client, self.server() };
+        const links = [_]*Link{ &self.c2s, &self.s2c };
+        var buf: [MAX_DGRAM]u8 = undefined;
+        for (ends, links) |c, link| {
+            if (c.nextTimeoutNs()) |t| if (t <= now) try c.onTimeout();
+            while (true) {
+                const n = try c.send(&buf);
+                if (n == 0) break;
+                try link.push(now, buf[0..n]);
+            }
+        }
+        var arrived = false;
+        while (self.c2s.queue.items.len > 0 and self.c2s.queue.items[0].arrive <= now) {
+            var d = self.c2s.queue.orderedRemove(0);
+            _ = p.mgr.recvDatagram(d.bytes[0..d.len], p.c_addr, p.s_addr, 0, &buf);
+            arrived = true;
+        }
+        while (self.s2c.queue.items.len > 0 and self.s2c.queue.items[0].arrive <= now) {
+            var d = self.s2c.queue.orderedRemove(0);
+            p.client.handleDatagram(d.bytes[0..d.len], .{ .to = p.c_addr, .from = p.s_addr, .datagram_size = d.len });
+            arrived = true;
+        }
+        if (arrived) return;
+        var next: i64 = std.math.maxInt(i64);
+        for (ends, links) |c, link| {
+            if (c.nextTimeoutNs()) |t| next = @min(next, t);
+            if (link.nextArrival()) |t| next = @min(next, t);
+        }
+        // A timer already due that fired without effect must not spin.
+        sys.test_clock = @max(now + std.time.ns_per_us, next);
+    }
+};
+
+test "uni streams: one a message gets through a lossy link, no more held than the window" {
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    const window = 10;
+    const total = 300;
+    var w: Wire = undefined;
+    try w.init(.{ .initial_max_streams_uni = window }, 10 * ms, .{ .periodic = .{ .period = 20, .burst = 2 } });
+    defer w.deinit();
+    const client = w.pair.client;
+    const server = w.server();
+    const deadline = sys.test_clock.? + 60 * std.time.ns_per_s;
+
+    var opened: usize = 0;
+    var read: usize = 0;
+    while (read < total) {
+        try testing.expect(sys.test_clock.? < deadline);
+        while (opened < total) : (opened += 1) {
+            const s = client.openUniStream() catch break;
+            // A few packets, so that a FIN gets ahead of what it follows.
+            try s.writeData(&@as([3000]u8, @splat('m')));
+            s.close();
+        }
+        try testing.expect(server.streams.recv_streams.count() <= window);
+        var it = server.streams.recv_streams.valueIterator();
+        while (it.next()) |rs| {
+            while (rs.*.read()) |d| testing.allocator.free(d);
+            if (!rs.*.finished) continue;
+            read += 1;
+            server.streams.releaseRecvStream(rs.*.stream_id);
+        }
+        for ([_]*connection.Connection{ client, server }) |c| c.streams.drainDisposalQueue();
+        try w.step();
+    }
+}
+
 test "datagrams: one as large as the path's packets arrives, each way" {
     sys.test_clock = 1_000 * std.time.ns_per_s;
     defer sys.test_clock = null;

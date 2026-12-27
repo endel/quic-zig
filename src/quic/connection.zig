@@ -2300,10 +2300,7 @@ pub const Connection = struct {
                     // stalls at the window even though the bytes never arrived.
                     s.handleResetStreamAt(rs.error_code, rs.final_size, rs.reliable_size) catch |err| return self.rejectResetStream(err);
                     try self.chargeConnWindow(s, rs.final_size, .reset_stream);
-                    if (!s.closed_counted) {
-                        s.closed_counted = true;
-                        self.streams.closeStream(rs.stream_id);
-                    }
+                    self.streams.disposeRecvIfSettled(s);
                 }
             },
 
@@ -2407,13 +2404,8 @@ pub const Connection = struct {
                         },
                     };
                     try self.recvStreamFrame(recv_strm, s.offset, s.data, s.fin);
-
-                    // For incoming uni streams, FIN means the stream is done.
-                    // A retransmitted FIN must not count against MAX_STREAMS twice.
-                    if (s.fin and !recv_strm.closed_counted) {
-                        recv_strm.closed_counted = true;
-                        self.streams.closeStream(s.stream_id);
-                    }
+                    // A FIN is the end of one nobody reads.
+                    self.streams.disposeRecvIfSettled(recv_strm);
                 }
             },
 
@@ -3388,7 +3380,10 @@ pub const Connection = struct {
         // STOP_SENDING for the peer's uni streams (bidi ones went above).
         {
             var recv_it = self.streams.recv_streams.valueIterator();
-            while (recv_it.next()) |rs_ptr| self.queueStopSending(rs_ptr.*);
+            while (recv_it.next()) |rs_ptr| {
+                self.queueStopSending(rs_ptr.*);
+                self.streams.disposeRecvIfSettled(rs_ptr.*); // it may have waited on that
+            }
         }
     }
 
@@ -6594,10 +6589,11 @@ test "RESET_STREAM on a peer uni stream releases connection flow control" {
     try std.testing.expectEqual(@as(u64, 100), conn.conn_flow_ctrl.base.highest_received);
     try std.testing.expectEqual(@as(u64, 100), conn.conn_flow_ctrl.base.bytes_read);
     try std.testing.expect(conn.conn_flow_ctrl.base.receive_window >= before);
-    try std.testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
 
     const rs = conn.streams.recv_streams.get(2).?;
     try std.testing.expectEqual(@as(?u64, 7), rs.reset_err);
+    conn.streams.releaseRecvStream(2);
+    try std.testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
 }
 
 test "a burst scans for control frames once; what comes due inside it waits for the next" {
@@ -6646,6 +6642,8 @@ test "a retransmitted uni FIN is counted against MAX_STREAMS only once" {
     } };
     try conn.processFrame(&fin_frame, .application, 0);
     try conn.processFrame(&fin_frame, .application, 0);
+    conn.streams.releaseRecvStream(2);
+    try conn.processFrame(&fin_frame, .application, 0);
 
     try std.testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
     try std.testing.expectEqual(@as(u64, 0), conn.streams.open_uni_streams);
@@ -6678,6 +6676,35 @@ test "a uni STREAM retransmit after reclamation is dropped, not resurrected" {
     try conn.processFrame(&fin_frame, .application, 0);
     try std.testing.expect(conn.streams.recv_streams.get(2) == null);
     try std.testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
+}
+
+test "a peer's uni stream keeps its slot until its end is known and its reader lets go" {
+    var x = "x".*;
+    // The first of two bytes never comes.
+    const ends = [_]Frame{
+        .{ .stream = .{ .stream_id = 2, .offset = 1, .length = 1, .data = &x, .fin = true } },
+        .{ .reset_stream = .{ .stream_id = 2, .error_code = 0, .final_size = 2 } },
+        .{ .reset_stream = .{ .stream_id = 2, .error_code = 0, .final_size = 2, .reliable_size = 1 } },
+    };
+    for (ends) |end| for ([_]bool{ true, false }) |end_first| {
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.streams.setMaxIncomingStreams(10, 10);
+        _ = try conn.streams.getOrCreateRecvStream(2);
+
+        if (end_first) try conn.processFrame(&end, .application, 0) else conn.streams.releaseRecvStream(2);
+        conn.streams.drainDisposalQueue();
+        try std.testing.expectEqual(@as(u32, 1), conn.streams.recv_streams.count());
+        try std.testing.expectEqual(@as(u64, 0), conn.streams.consumed_uni_streams);
+
+        if (end_first) conn.streams.releaseRecvStream(2) else try conn.processFrame(&end, .application, 0);
+        conn.streams.drainDisposalQueue();
+        try std.testing.expectEqual(@as(u32, 0), conn.streams.recv_streams.count());
+        try std.testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
+        // What nobody read of it is the connection's window again.
+        conn.queueFlowControlUpdates();
+        try std.testing.expectEqual(@as(u64, 2), conn.conn_flow_ctrl.base.bytes_read);
+    };
 }
 
 test "STREAMS_BLOCKED is answered with credit the peer does not already have" {
@@ -6739,6 +6766,7 @@ test "RESET_STREAM opens a uni stream we had not heard of" {
     try std.testing.expect(conn.streams.recv_streams.get(2) != null);
     conn.queueFlowControlUpdates();
     try std.testing.expectEqual(@as(u64, 500), conn.conn_flow_ctrl.base.bytes_read);
+    conn.streams.releaseRecvStream(2);
     try std.testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
 }
 

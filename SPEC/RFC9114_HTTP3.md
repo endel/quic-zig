@@ -286,13 +286,15 @@ Identified by their type varint prefix (`UniStreamType` in frame.zig:121):
 | Type | Purpose |
 |-----:|---------|
 | 0x00 | Control |
-| 0x01 | Push (unused, quietly ignored) |
+| 0x01 | Push (refused from a server; H3_STREAM_CREATION_ERROR from a client) |
 | 0x02 | QPACK encoder |
 | 0x03 | QPACK decoder |
 
-Other/unknown uni stream types surface `error.UnknownStreamType` to the
-caller (the WebTransport layer handles its own 0x54 prefix before H3
-sees the stream).
+A stream of any other type is refused with STOP_SENDING
+(`abandonUniStream`), and one that ends before its type is in is let go;
+either is freed once the peer has ended it (see
+[RFC9000_3.md](RFC9000_3.md#receive-only-streams)). The WebTransport layer
+takes its own 0x54 prefix before H3 sees the stream.
 
 ### §6.2.1 Control Streams — ✅ Done
 

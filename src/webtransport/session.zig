@@ -848,9 +848,7 @@ pub const WebTransportConnection = struct {
                 self.resetDataStream(send_stream, self.wt_uni_streams.get(stream_id), h3_code);
             }
         }
-        if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream| {
-            recv_stream.stopSending(h3_code);
-        }
+        self.stopUniStream(stream_id, h3_code);
     }
 
     /// Resets the send side of a data stream of `session_id`. One we opened
@@ -875,9 +873,15 @@ pub const WebTransportConnection = struct {
             stream.recv.stopSending(h3_code);
             return;
         }
-        if (self.quic.streams.recv_streams.get(stream_id)) |recv_stream| {
-            recv_stream.stopSending(h3_code);
-        }
+        self.stopUniStream(stream_id, h3_code);
+    }
+
+    /// STOP_SENDING on one of the peer's uni streams. A paused one is let go
+    /// of here: nothing reads it any more to come upon its end.
+    fn stopUniStream(self: *WebTransportConnection, stream_id: u64, h3_code: u64) void {
+        const recv_stream = self.quic.streams.recv_streams.get(stream_id) orelse return;
+        recv_stream.stopSending(h3_code);
+        if (self.paused_streams.contains(stream_id)) self.quic.streams.releaseRecvStream(stream_id);
     }
 
     fn setCloseReason(self: *WebTransportConnection, session: *Session, reason: []const u8) void {
@@ -1130,7 +1134,8 @@ pub const WebTransportConnection = struct {
     /// Stop delivering `stream_id`'s data: no `.stream_data` for it, FIN
     /// included, until `resumeStream`. Its bytes stay unread in QUIC, where
     /// MAX_STREAM_DATA only grows as they are read, so the peer stalls at one
-    /// stream window. Aborts are still reported.
+    /// stream window. Aborts are still reported. A peer's uni stream keeps
+    /// its place under MAX_STREAMS until it has been read to its end.
     ///
     /// The first read, which identified the stream, has already taken its
     /// bytes from QUIC, so the peer may get one window beyond them.
@@ -1523,6 +1528,10 @@ pub const WebTransportConnection = struct {
             if (self.h3.peer_qpack_dec_stream_id != null and self.h3.peer_qpack_dec_stream_id.? == stream_id) continue;
             // Handed to H3 and abandoned as a type neither layer takes.
             if (recv_stream.released) continue;
+            if (recv_stream.reset_err != null) { // before it said what it was
+                self.quic.streams.releaseRecvStream(stream_id);
+                continue;
+            }
 
             const session_id, const prefix_len = switch (peekPreamble(recv_stream, WT_UNI_STREAM_TYPE)) {
                 .other => continue, // H3's own, or nobody's
@@ -1531,7 +1540,10 @@ pub const WebTransportConnection = struct {
                 // take the type for one it doesn't know.
                 .short => |ours| {
                     if (!ours) continue;
-                    if (recv_stream.allReceived()) self.h3.abandonUniStream(stream_id) else try self.h3.excluded_streams.put(stream_id, {});
+                    if (recv_stream.allReceived() or recv_stream.reliablyReceived())
+                        self.h3.abandonUniStream(stream_id)
+                    else
+                        try self.h3.excluded_streams.put(stream_id, {});
                     continue;
                 },
                 .wt => |p| .{ p.session_id, p.len },
@@ -1823,6 +1835,7 @@ pub const WebTransportConnection = struct {
             const session_id = entry.value_ptr.*;
             if (self.held_streams.contains(stream_id)) continue;
             const recv_err = if (self.quic.streams.recv_streams.get(stream_id)) |r| r.reset_err else null;
+            if (recv_err != null) self.quic.streams.releaseRecvStream(stream_id);
             const send_err = if (self.quic.streams.send_streams.get(stream_id)) |sn| sn.peer_stop_sending else null;
             if (self.abortEvent(session_id, stream_id, recv_err, send_err)) |ev| return ev;
         }
@@ -4427,6 +4440,72 @@ test "WT integration: finished uni streams are reclaimed, not retained for the c
     // The per-stream bookkeeping the WT layer keeps alongside them goes too.
     try testing.expectEqual(@as(u32, 0), setup.wt.wt_uni_streams.count());
     try testing.expectEqual(@as(u32, 0), setup.wt.fin_delivered.count());
+}
+
+test "WT: a peer's uni stream is freed, however it ends" {
+    const Frame = @import("../quic/frame.zig").Frame;
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+    const conn = &setup.quic_conn;
+
+    var header: [16]u8 = @splat(0);
+    const n = buildWtUniPrefix(&header, session_id);
+    var id: u64 = 6; // 2 is the control stream
+    const S = struct {
+        fn stream(at: u64, data: []u8, fin: bool) Frame {
+            return .{ .stream = .{ .stream_id = at, .offset = 0, .length = data.len, .data = data, .fin = fin } };
+        }
+        fn reset(at: u64, reliable: u64) Frame {
+            return .{ .reset_stream = .{ .stream_id = at, .error_code = 0, .final_size = 9, .reliable_size = reliable } };
+        }
+        fn expectFreed(s: *WtTestSetup, ended: u64) !void {
+            var out: [1500]u8 = undefined;
+            _ = s.quic_conn.send(&out) catch 0; // queues the STOP_SENDINGs
+            s.wt.drainDisposalQueue();
+            s.quic_conn.streams.drainDisposalQueue();
+            try testing.expectEqual(@as(u32, 1), s.quic_conn.streams.recv_streams.count());
+            try testing.expectEqual(@as(u32, 0), s.wt.wt_uni_streams.count());
+            try testing.expectEqual(ended, s.quic_conn.streams.consumed_uni_streams);
+        }
+    };
+
+    // Reset after its header was read, or with it, or halfway through it.
+    for ([_]struct { sent: usize, reliable: u64, poll: bool }{
+        .{ .sent = n, .reliable = 0, .poll = true },
+        .{ .sent = n, .reliable = 0, .poll = false },
+        .{ .sent = 2, .reliable = 0, .poll = true },
+        .{ .sent = 2, .reliable = 2, .poll = true },
+    }) |c| {
+        try conn.processFrame(&S.stream(id, header[0..c.sent], false), .application, 0);
+        if (c.poll) _ = try pollClassified(&setup, id);
+        try conn.processFrame(&S.reset(id, c.reliable), .application, 0);
+        _ = try pollClassified(&setup, id);
+        id += 4;
+    }
+    // Finished, but paused, and then stopped by the application.
+    try conn.processFrame(&S.stream(id, header[0..n], false), .application, 0);
+    _ = try pollClassified(&setup, id);
+    try setup.wt.pauseStream(id);
+    try conn.processFrame(&S.stream(id, &header, true), .application, 0);
+    setup.wt.stopSending(id, 0);
+    id += 4;
+    try S.expectFreed(&setup, 5);
+
+    // Finished, but unread when its session closes.
+    try conn.processFrame(&S.stream(id, header[0..n], false), .application, 0);
+    _ = try pollClassified(&setup, id);
+    try conn.processFrame(&S.stream(id, &header, true), .application, 0);
+    setup.wt.closeSession(session_id);
+    id += 4;
+    // Refused with its session, then finished or reset.
+    for ([_]bool{ true, false }) |fin| {
+        try conn.processFrame(&S.stream(id, header[0..n], false), .application, 0);
+        _ = try pollClassified(&setup, id);
+        try conn.processFrame(&(if (fin) S.stream(id, &header, true) else S.reset(id, 0)), .application, 0);
+        id += 4;
+    }
+    try S.expectFreed(&setup, 8);
 }
 
 /// Send everything queued on our uni stream `id` in one packet, and have the

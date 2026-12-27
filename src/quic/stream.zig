@@ -491,18 +491,15 @@ pub const ReceiveStream = struct {
     /// Whether all data has been read.
     finished: bool = false,
 
-    /// Set once the consumer has been handed the FIN and will not read again.
-    /// Reclamation waits on this rather than on `finished`: the protocol layers
-    /// keep per-stream state keyed by ID (H3 critical streams, WT buffers) and
-    /// `finished` flips inside their own read, before they have delivered it.
+    /// Set once the consumer will not read again: it was handed the FIN or
+    /// the reset, or wants none of the stream. Reclamation waits on this rather
+    /// than on `finished`: the protocol layers keep per-stream state keyed by
+    /// ID (H3 critical streams, WT buffers) and `finished` flips inside their
+    /// own read, before they have delivered it.
     released: bool = false,
 
-    /// Already on the disposal queue — keeps releaseRecvStream() idempotent.
+    /// Already on the disposal queue, and counted against MAX_STREAMS.
     disposal_queued: bool = false,
-
-    /// FIN has been counted against the MAX_STREAMS window. A retransmitted
-    /// FIN must not count a second time.
-    closed_counted: bool = false,
 
     /// Receive-side flow control. `receive_window` is the highest offset we
     /// have allowed the peer (RFC 9000 4.1) and is enforced on every frame;
@@ -699,14 +696,14 @@ pub const ReceiveStream = struct {
         if (self.ledger) |l| l.frames_due = true;
     }
 
-    /// Nothing more will ever be delivered from this stream: the FIN has been
-    /// read out or the peer reset it. There is no send side to wait for an ACK
-    /// on, so this is the whole condition for reclaiming it.
+    /// Over: whoever reads the stream has let go of it, and the peer has said
+    /// where it ends, by a FIN or a reset. Bytes still missing then have nobody
+    /// to go to; their frames are dropped like those of any stream already
+    /// freed. A STOP_SENDING asked for goes out first.
     pub fn isDisposable(self: *const ReceiveStream) bool {
-        // `finished` only flips inside read(); a consumer that noticed the FIN
-        // via the sorter is just as done, so check the sorter too.
-        return self.released and
-            (self.finished or self.reset_err != null or self.sorter.isComplete());
+        if (!self.released) return false;
+        if (self.reset_err != null) return true;
+        return self.sorter.fin_offset != null and (self.stop_sending_err == null or self.stop_sending_sent);
     }
 };
 
@@ -1794,16 +1791,13 @@ pub const StreamsMap = struct {
         return s;
     }
 
-    /// The consumer has taken this receive stream's FIN and will not read it
-    /// again. Queues it for reclamation once it is settled. O(1) and idempotent.
+    /// The consumer has taken this receive stream's FIN or reset, or wants none
+    /// of it, and will not read it again. It is reclaimed, and its place given
+    /// back to the peer, once the peer has ended it too. O(1) and idempotent.
     pub fn releaseRecvStream(self: *StreamsMap, stream_id: u64) void {
         const rs = self.recv_streams.get(stream_id) orelse return;
         rs.released = true;
-        if (rs.disposal_queued or !rs.isDisposable()) return;
-        rs.disposal_queued = self.queueDisposal(stream_id);
-        // Nothing will call release again for this stream, so a dropped enqueue
-        // would strand it. The next drain re-scans instead.
-        if (!rs.disposal_queued) self.recv_disposal_overflow = true;
+        self.disposeRecvIfSettled(rs);
     }
 
     /// Get a stream by ID.
@@ -2087,6 +2081,15 @@ pub const StreamsMap = struct {
         if (!ss.disposal_queued) self.send_disposal_overflow = true;
     }
 
+    /// The same for one of the peer's uni streams, called wherever either end
+    /// is done with it. Counting it against MAX_STREAMS no sooner is what keeps
+    /// the streams held within the window we advertised.
+    pub fn disposeRecvIfSettled(self: *StreamsMap, rs: *ReceiveStream) void {
+        if (rs.disposal_queued or !rs.isDisposable()) return;
+        rs.disposal_queued = self.queueDisposal(rs.stream_id);
+        if (rs.disposal_queued) self.closeStream(rs.stream_id) else self.recv_disposal_overflow = true;
+    }
+
     /// Connection credit (RFC 9000 4.1) earned across all receive streams
     /// since the last call: data consumed, streams reset, streams freed.
     pub fn takeConnCredit(self: *StreamsMap) u64 {
@@ -2154,7 +2157,11 @@ pub const StreamsMap = struct {
             self.disposal_overflow = false;
             self.needs_gc_scan = true; // there was more than the queue could hold
         }
-        if (self.recv_disposal_overflow) self.recv_disposal_overflow = self.requeueSettled(&self.recv_streams);
+        if (self.recv_disposal_overflow) {
+            self.recv_disposal_overflow = false;
+            var it = self.recv_streams.valueIterator();
+            while (it.next()) |rs| self.disposeRecvIfSettled(rs.*);
+        }
         if (self.send_disposal_overflow) self.send_disposal_overflow = self.requeueSettled(&self.send_streams);
     }
 

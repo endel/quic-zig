@@ -933,12 +933,13 @@ pub const H3Connection = struct {
             // Part of its type's varint: the rest is on the way.
             var pre: [8]u8 = undefined;
             const n = recv_stream.peek(&pre);
-            if (n > 0 and n < @as(usize, 1) << @intCast(pre[0] >> 6) and !recv_stream.allReceived()) continue;
+            if (n > 0 and n < @as(usize, 1) << @intCast(pre[0] >> 6) and
+                !recv_stream.allReceived() and !recv_stream.reliablyReceived()) continue;
 
             // Try to read type byte (read() transfers ownership of heap-allocated data)
             const data = recv_stream.read() orelse {
-                // FIN with nothing to identify it by — no layer will claim it.
-                if (recv_stream.finished) self.quic_conn.streams.releaseRecvStream(stream_id);
+                // Over with nothing to identify it by: no layer will claim it.
+                if (recv_stream.finished or recv_stream.reset_err != null) self.quic_conn.streams.releaseRecvStream(stream_id);
                 continue;
             };
             defer self.allocator.free(data);
@@ -2451,6 +2452,43 @@ test "H3 integration: an unknown uni stream is abandoned, not re-read for a type
     while (try h3.poll()) |_| {}
     try testing.expectEqual(@as(u64, 2), h3.peer_control_stream_id.?);
     try testing.expectEqual(@as(?u64, @backingInt(H3Error.stream_creation_error)), rs.stop_sending_err);
+}
+
+test "H3: a peer's uni stream we have no use for is freed, however it ends" {
+    const Frame = @import("../quic/frame.zig").Frame;
+    var type_ = [_]u8{0x21}; // reserved, RFC 9114 §6.2.3
+    var half = [_]u8{0x40}; // the first of a type's two bytes
+    const fin: Frame = .{ .stream = .{ .stream_id = 2, .offset = 0, .length = 0, .data = &.{}, .fin = true } };
+    const unknown: Frame = .{ .stream = .{ .stream_id = 2, .offset = 0, .length = 1, .data = &type_, .fin = false } };
+    const unknown_fin: Frame = .{ .stream = .{ .stream_id = 2, .offset = 0, .length = 1, .data = &type_, .fin = true } };
+    const short: Frame = .{ .stream = .{ .stream_id = 2, .offset = 0, .length = 1, .data = &half, .fin = false } };
+    const late_fin: Frame = .{ .stream = .{ .stream_id = 2, .offset = 9, .length = 0, .data = &.{}, .fin = true } };
+    const reset: Frame = .{ .reset_stream = .{ .stream_id = 2, .error_code = 0, .final_size = 9 } };
+    const reset_at: Frame = .{ .reset_stream = .{ .stream_id = 2, .error_code = 0, .final_size = 9, .reliable_size = 1 } };
+    for ([_][]const Frame{
+        &.{fin},
+        &.{unknown_fin},
+        &.{ unknown, late_fin },
+        &.{reset},
+        &.{ unknown, reset },
+        &.{ short, reset },
+        &.{ short, reset_at },
+    }) |frames| {
+        var quic_conn = createTestQuicConn(true);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+        defer h3.deinit();
+        for (frames) |f| {
+            try quic_conn.processFrame(&f, .application, 0);
+            try testing.expectEqual(null, try h3.poll());
+        }
+        var out: [1500]u8 = undefined;
+        _ = quic_conn.send(&out) catch 0; // queues the STOP_SENDING
+        h3.drainDisposalQueue();
+        quic_conn.streams.drainDisposalQueue();
+        try testing.expectEqual(@as(u32, 0), quic_conn.streams.recv_streams.count());
+        try testing.expectEqual(@as(u64, 1), quic_conn.streams.consumed_uni_streams);
+    }
 }
 
 // ---- Group C: Control stream tests ----

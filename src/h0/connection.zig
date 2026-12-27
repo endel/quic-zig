@@ -163,6 +163,13 @@ pub const H0Connection = struct {
     pub fn poll(self: *H0Connection) !?H0Event {
         const streams_map = &self.quic_conn.streams;
 
+        // HTTP/0.9 has no uni streams: the peer's are refused.
+        var uni_it = streams_map.recv_streams.valueIterator();
+        while (uni_it.next()) |rs| if (!rs.*.released) {
+            rs.*.stopSending(0);
+            streams_map.releaseRecvStream(rs.*.stream_id);
+        };
+
         // Check bidi streams for data
         var it = streams_map.streams.iterator();
         while (it.next()) |kv| {
@@ -268,6 +275,27 @@ test "a request line with no end in sight is not buffered past MAX_REQUEST_LINE"
         while (try h0.poll()) |ev| try testing.expect(ev != .request);
         if (h0.stream_bufs.get(s.stream_id)) |buf| try testing.expect(buf.items.len <= MAX_REQUEST_LINE);
     }
+}
+
+test "a peer's uni streams are refused: HTTP/0.9 has none" {
+    const conn = try testing.allocator.create(quic_connection.Connection);
+    defer testing.allocator.destroy(conn);
+    _ = try testStream(conn, "");
+    defer conn.deinit();
+    conn.streams.setMaxIncomingStreams(10, 10);
+
+    var h0 = H0Connection.init(testing.allocator, conn, false);
+    defer h0.deinit();
+    const id = 3; // a server's
+    var x = "x".*;
+    try conn.processFrame(&.{ .stream = .{ .stream_id = id, .offset = 0, .length = 1, .data = &x, .fin = false } }, .application, 0);
+    try testing.expectEqual(null, try h0.poll());
+    try testing.expect(conn.streams.recv_streams.get(id).?.stop_sending_err != null);
+
+    try conn.processFrame(&.{ .reset_stream = .{ .stream_id = id, .error_code = 0, .final_size = 1 } }, .application, 0);
+    conn.streams.drainDisposalQueue();
+    try testing.expectEqual(@as(u32, 0), conn.streams.recv_streams.count());
+    try testing.expectEqual(@as(u64, 1), conn.streams.consumed_uni_streams);
 }
 
 test "serveFile answers nothing for a path outside the root or too long to build" {
