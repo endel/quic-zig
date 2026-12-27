@@ -20,6 +20,7 @@ const H3Handler = struct {
         }
 
         const body = self.alloc.print("Hello from Zig HTTP/3 server! You requested {s} {s}\n", .{ method, path }) catch return;
+        defer self.alloc.free(body); // sent as a copy
         const resp_headers = [_]qpack.Header{
             .{ .name = ":status", .value = "200" },
             .{ .name = "content-type", .value = "text/plain" },
