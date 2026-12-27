@@ -266,6 +266,14 @@ fn dealTo(seed: u64, peer: *const posix.sockaddr.storage, n: usize) usize {
     return @intCast(h.final() % n);
 }
 
+/// Bytes of each ring in a pool of `servers`: together those of one server's
+/// siblings make 4 MiB, but one holds a burst of 40 full-size datagrams
+/// however many there are, and 1 MiB is plenty however few.
+fn ringBytes(servers: usize) usize {
+    const share = (4 << 20) / @max(servers - 1, 1);
+    return std.math.clamp(std.math.floorPowerOfTwo(usize, share), 64 << 10, 1 << 20);
+}
+
 pub fn Pool(comptime Handler: type) type {
     return struct {
         const Self = @This();
@@ -301,8 +309,10 @@ pub fn Pool(comptime Handler: type) type {
             balance: Balance = .auto,
             /// Bytes a server holds for the datagrams one sibling passes it
             /// and it hasn't taken yet; past it they are dropped
-            /// (`dropped`). Allocated when a sibling first passes one.
-            ring_bytes: usize = 1 << 20,
+            /// (`dropped`). Allocated when a sibling first passes one, and
+            /// kept. Null: 4 MiB divided among its siblings, though never
+            /// more than 1 MiB nor less than 64 KiB each.
+            ring_bytes: ?usize = null,
         };
 
         const Worker = struct {
@@ -462,7 +472,7 @@ pub fn Pool(comptime Handler: type) type {
                 cfg.http1_listen = !deal_tcp or i == 0;
 
                 w.* = .{ .pool = self, .index = i, .server = undefined, .inbox = undefined, .timer = undefined };
-                w.inbox = try .init(alloc, n, opts.ring_bytes);
+                w.inbox = try .init(alloc, n, opts.ring_bytes orelse ringBytes(n));
                 errdefer w.inbox.deinit();
                 w.timer = try .init();
                 errdefer w.timer.deinit();
@@ -611,6 +621,17 @@ test "Ring: datagrams come out as they went in, across the buffer's end, and a f
     // More than it could ever hold.
     var huge: [8192]u8 = undefined;
     try std.testing.expect(!ring.push(&testDatagram(&huge, 1)));
+}
+
+test "rings: what a pool may hold grows with its servers, not with their square" {
+    for ([_]usize{ 2, 3, 5, 8, 12, 64, 256 }) |n| {
+        const ring = ringBytes(n);
+        try std.testing.expect(std.math.isPowerOfTwo(ring)); // as `Ring.create` rounds up
+        // Never less than a turn's reads from one giver, of full size.
+        try std.testing.expect(ring >= 40 * 1500 and ring <= 1 << 20);
+        if (n <= 64) try std.testing.expect((n - 1) * ring <= 4 << 20);
+    }
+    try std.testing.expectEqual(1 << 20, ringBytes(5));
 }
 
 test "dealTo: one peer, one server; many peers, every server" {
