@@ -4930,15 +4930,10 @@ pub const Connection = struct {
             bytes_received += p.bytes_received;
         }
 
-        // Stream counts: derive from StreamsMap
-        const is_server = self.is_server;
-        const bidi_base: u64 = if (is_server) 1 else 0;
-        const uni_base: u64 = if (is_server) 3 else 2;
-        const outgoing_bidi = (self.streams.next_bidi_stream_id - bidi_base) / 4;
-        const outgoing_uni = (self.streams.next_uni_stream_id - uni_base) / 4;
-        // Incoming = peer-initiated streams we've seen (open + consumed)
-        const incoming_bidi = self.streams.open_bidi_streams + self.streams.consumed_bidi_streams;
-        const incoming_uni = self.streams.open_uni_streams + self.streams.consumed_uni_streams;
+        // IDs of a kind count up by 4 from below it, so the next one tells
+        // how many there have been.
+        const outgoing = self.streams.next_bidi_stream_id / 4 + self.streams.next_uni_stream_id / 4;
+        const incoming = self.streams.next_peer_bidi_to_open / 4 + self.streams.next_peer_uni_to_open / 4;
 
         return .{
             .bytes_sent = bytes_sent,
@@ -4946,8 +4941,8 @@ pub const Connection = struct {
             .packets_sent = self.total_packets_sent,
             .packets_received = self.total_packets_received,
             .packets_lost = self.total_packets_lost,
-            .num_outgoing_streams_created = outgoing_bidi + outgoing_uni,
-            .num_incoming_streams_created = incoming_bidi + incoming_uni,
+            .num_outgoing_streams_created = outgoing,
+            .num_incoming_streams_created = incoming,
             .smoothed_rtt_ns = self.pkt_handler.rtt_stats.smoothed_rtt,
             .rtt_variation_ns = self.pkt_handler.rtt_stats.rtt_var,
             .min_rtt_ns = self.pkt_handler.rtt_stats.min_rtt,
@@ -6754,6 +6749,27 @@ test "STREAMS_BLOCKED with the control queue full keeps the credit for later" {
     conn.queueFlowControlUpdates();
     try std.testing.expectEqual(@as(u64, 7), conn.pending_frames.pop().?.max_streams_bidi);
     try std.testing.expectEqual(@as(u64, 7), conn.pending_frames.pop().?.max_streams_uni);
+}
+
+test "getStats counts every stream the peer opened, whatever was granted since" {
+    inline for (.{ true, false }) |is_server| {
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.is_server = is_server;
+        conn.streams.deinit();
+        conn.streams = .init(std.testing.allocator, is_server);
+        conn.streams.setMaxIncomingStreams(4, 4);
+        const first: u64 = if (is_server) 0 else 1;
+        try std.testing.expectEqual(@as(u64, 0), conn.getStats().num_incoming_streams_created);
+        _ = try conn.streams.getOrCreateStream(first + 8);
+        _ = try conn.streams.getOrCreateRecvStream(first + 2);
+        try std.testing.expectEqual(@as(u64, 4), conn.getStats().num_incoming_streams_created);
+
+        conn.streams.closeStream(first);
+        _ = conn.streams.flushMaxStreams(true).?;
+        try std.testing.expectEqual(@as(u64, 4), conn.getStats().num_incoming_streams_created);
+        try std.testing.expectEqual(@as(u64, 0), conn.getStats().num_outgoing_streams_created);
+    }
 }
 
 test "streams a peer opens, abandons and asks more of between two sends do not pile up" {
