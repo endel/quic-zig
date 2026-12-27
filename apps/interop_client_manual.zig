@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Open SSLKEYLOGFILE if requested
     var keylog_file: ?sys.File = null;
     if (sslkeylogfile_path) |path| {
-        keylog_file = sys.createFile(path) catch null;
+        keylog_file = sys.createPrivateFile(path) catch null;
     }
     defer if (keylog_file) |f| f.close();
 

@@ -87,7 +87,7 @@ pub fn main() !void {
 
     // Open SSLKEYLOGFILE if requested
     const keylog_file: ?sys.File = if (sslkeylogfile_path) |path|
-        sys.createFile(path) catch null
+        sys.createPrivateFile(path) catch null
     else
         null;
     defer if (keylog_file) |f| f.close();

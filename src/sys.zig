@@ -988,20 +988,27 @@ pub fn openFileRead(path: []const u8) OpenError!File {
 /// the `std.fs.cwd().createFile(path, .{})` pattern.
 pub fn createFile(path: []const u8) OpenError!File {
     if (is_windows) return .{ .fd = try windows.createFile(path) };
-    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true });
+    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+}
+
+/// `createFile` for what other users of the machine must not read, such as a
+/// TLS key log: mode 0600 on POSIX; on Windows its folder's rights apply.
+pub fn createPrivateFile(path: []const u8) OpenError!File {
+    if (is_windows) return createFile(path);
+    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
 }
 
 /// Create a file that must not exist yet: `error.PathAlreadyExists` if
 /// anything is there, a symlink included (O_EXCL does not follow one).
 pub fn createFileNew(path: []const u8) OpenError!File {
     if (is_windows) return .{ .fd = try windows.createFileNew(path) };
-    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true });
+    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
 }
 
-fn openForWrite(path: []const u8, flags: posix.O) OpenError!File {
+fn openForWrite(path: []const u8, flags: posix.O, mode: posix.mode_t) OpenError!File {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try pathZ(path, &path_buf);
-    const rc = c.open(z.ptr, flags, @as(posix.mode_t, 0o644));
+    const rc = c.open(z.ptr, flags, mode);
     switch (posix.errno(rc)) {
         .SUCCESS => return .{ .fd = @intCast(rc) },
         .ACCES, .PERM => return error.AccessDenied,
@@ -1368,4 +1375,15 @@ test "a child process inherits none of our sockets and files" {
     for ([_]fd_t{ udp, listener, client, accepted, out.fd, in.fd }) |fd| {
         try std.testing.expect(!inherited(fd));
     }
+}
+
+test "createPrivateFile: nobody else may read it" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const f = try createPrivateFile(try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/keys", .{tmp.sub_path}));
+    defer f.close();
+    const stat = try tmp.dir.statFile(std.testing.io, "keys", .{});
+    try std.testing.expectEqual(0, stat.permissions.toMode() & 0o077);
 }
