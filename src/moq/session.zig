@@ -37,7 +37,7 @@ const track = @import("track.zig");
 const version = @import("version.zig");
 
 pub const MAX_STREAMS: usize = 32;
-/// Events one read produces at most; each gets its own namespace buffer.
+/// Events one call returns at most; each gets its own namespace buffer.
 pub const MAX_EVENTS: usize = 16;
 pub const STREAM_BUF_SIZE: usize = 16 * 1024;
 
@@ -98,7 +98,9 @@ const StreamState = struct {
     /// Bytes already turned into events. Dropped at the start of the next
     /// `onStreamData`, not at once: those events still point into `buf`.
     parsed: usize = 0,
-    /// FIN seen; the slot is freed on the next call, for the same reason.
+    /// The peer's FIN, which is an event once there is none before it.
+    fin: bool = false,
+    /// Done with; the slot is freed on the next call, for the same reason.
     release_pending: bool = false,
 
     fn append(self: *StreamState, bytes: []const u8) void {
@@ -234,9 +236,11 @@ pub fn Session(comptime Transport: type) type {
         // --- receiving -----------------------------------------------
 
         /// Feeds one read into the session. `out` receives the events it
-        /// produced; the return value says how many. Events borrow from
-        /// the stream's buffer and from `self`, so consume them before the
-        /// next call.
+        /// produced; the return value says how many. A read can hold more than
+        /// `out` or MAX_EVENTS: call again for the stream, with no data and
+        /// `fin` false, until it returns 0. The stream's end comes last.
+        /// Events borrow from the stream's buffer and from `self`, so consume
+        /// them before the next call.
         pub fn onStreamData(
             self: *Self,
             stream_id: u64,
@@ -244,8 +248,9 @@ pub fn Session(comptime Transport: type) type {
             fin: bool,
             out: []Event,
         ) !usize {
-            var n: usize = 0;
             self.settle();
+            const most = @min(out.len, MAX_EVENTS);
+            const finished: Event = .{ .stream_finished = .{ .stream_id = stream_id } };
 
             if (data.len > 0) {
                 // Only a peer's stream can be new here: §15.5 cancels it, not the session.
@@ -259,24 +264,29 @@ pub fn Session(comptime Transport: type) type {
                 // A full buffer with nothing parsable is not going to
                 // improve by waiting for more bytes.
                 if (s.len == s.buf.len) return Error.StreamStalled;
+            }
+            const s = self.slot(stream_id) orelse {
+                if (!fin or most == 0) return 0;
+                out[0] = finished;
+                return 1;
+            };
+            if (fin) s.fin = true;
 
-                while (n < @min(out.len, MAX_EVENTS)) {
-                    const parsed = msg.parseEnvelope(s.buf[s.parsed..s.len]) catch break;
-                    s.parsed += parsed.consumed;
-                    const ev = self.classify(stream_id, s, parsed.env, &self.ns_bufs[n]) catch continue;
-                    if (ev) |e| {
-                        out[n] = e;
-                        n += 1;
-                    }
+            var n: usize = 0;
+            while (n < most) {
+                const parsed = msg.parseEnvelope(s.buf[s.parsed..s.len]) catch break;
+                s.parsed += parsed.consumed;
+                const ev = self.classify(stream_id, s, parsed.env, &self.ns_bufs[n]) catch continue;
+                if (ev) |e| {
+                    out[n] = e;
+                    n += 1;
                 }
             }
 
-            if (fin) {
-                if (n < out.len) {
-                    out[n] = .{ .stream_finished = .{ .stream_id = stream_id } };
-                    n += 1;
-                }
-                if (self.slot(stream_id)) |s| s.release_pending = true;
+            if (s.fin and n < most) {
+                out[n] = finished;
+                n += 1;
+                s.release_pending = true;
             }
             return n;
         }
@@ -502,6 +512,36 @@ test "coalesced messages all come out of one read" {
     try testing.expectEqual(@as(u64, 0), events[0].request_ok.stream_id);
     try testing.expectEqual(@as(u64, 7), events[1].subscribe_ok.ok.track_alias);
     try testing.expectEqualStrings("https://elsewhere/moq", events[2].goaway.goaway.new_uri);
+}
+
+test "what a read holds past one call's events comes with the next, its FIN last" {
+    // The rest waited for another read, which a finished stream doesn't get,
+    // and nobody was told that it had finished.
+    for ([_]usize{ MAX_EVENTS - 1, MAX_EVENTS, 2 * MAX_EVENTS + 3 }) |count| {
+        var t = FakeTransport{};
+        var s = TestSession.init(&t);
+        const sid = try s.sendRequest("");
+        var buf: [1024]u8 = undefined;
+        var fbs = io.fixedBufferStream(&buf);
+        for (0..count) |i| try msg.writeNamespace(&fbs, .{ .track_namespace_suffix = &.{&.{@intCast(i)}} });
+
+        var events: [MAX_EVENTS]Event = undefined;
+        var seen: usize = 0;
+        var finished = false;
+        var n = try s.onStreamData(sid, buf[0..fbs.seek], true, &events);
+        while (n > 0) : (n = try s.onStreamData(sid, "", false, &events)) {
+            for (events[0..n]) |e| {
+                try testing.expect(!finished);
+                if (e == .stream_finished) finished = true else {
+                    try testing.expectEqual(seen, e.namespace.namespace.track_namespace_suffix[0][0]);
+                    seen += 1;
+                }
+            }
+        }
+        try testing.expectEqual(count, seen);
+        try testing.expect(finished);
+        try testing.expectEqual(@as(?StreamKind, null), s.kindOf(sid));
+    }
 }
 
 test "a request opens a bidi stream and FIN releases it" {

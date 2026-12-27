@@ -122,6 +122,8 @@ const StreamState = struct {
     /// Set once a subscribe stream has produced its first response, so a
     /// later one can be told apart from the mandatory first.
     started: bool = false,
+    /// The peer's FIN, which is an event once there is none before it.
+    fin: bool = false,
 
     /// Appends what fits and returns how much that was.
     fn append(self: *StreamState, bytes: []const u8) usize {
@@ -153,11 +155,12 @@ const StreamState = struct {
         self.start = 0;
         self.len = 0;
         self.started = false;
+        self.fin = false;
     }
 };
 
-/// Events one read produces at most; each gets its own hop list.
-const MAX_EVENTS: usize = 16;
+/// Events one call returns at most; each gets its own hop list.
+pub const MAX_EVENTS: usize = 16;
 
 pub fn Session(comptime Transport: type) type {
     return struct {
@@ -370,8 +373,10 @@ pub fn Session(comptime Transport: type) type {
         }
 
         /// Feeds one read into the session, filling `out` with the events it
-        /// produced. Events borrow from the stream buffer and from `self`,
-        /// so consume them before calling again.
+        /// produced. A read can hold more than `out` or MAX_EVENTS: call again
+        /// for the stream, with no data and `fin` false, until it returns 0.
+        /// The stream's end comes last. Events borrow from the stream buffer
+        /// and from `self`, so consume them before calling again.
         pub fn onStreamData(
             self: *Self,
             stream_id: u64,
@@ -379,48 +384,47 @@ pub fn Session(comptime Transport: type) type {
             fin: bool,
             out: []Event,
         ) !usize {
+            if (data.len > 0 and self.claim(stream_id, .unknown_uni) == null) return Error.TooManyStreams;
+            const most = @min(out.len, MAX_EVENTS);
+            const s = self.slot(stream_id) orelse {
+                if (!fin or most == 0) return 0;
+                out[0] = .{ .stream_finished = .{ .stream_id = stream_id } };
+                return 1;
+            };
+            if (fin) s.fin = true;
+
             var n: usize = 0;
-
-            if (data.len > 0) {
-                const s = self.claim(stream_id, .unknown_uni) orelse return Error.TooManyStreams;
-
-                // Group payloads are forwarded, not buffered: a keyframe is
-                // larger than any control message we are willing to hold.
-                if (s.role == .group_in) {
-                    if (n < out.len) {
-                        out[n] = .{ .group_data = .{ .stream_id = stream_id, .data = data } };
-                        n += 1;
-                    }
-                } else {
-                    const took = s.append(data);
-                    n += try self.drain(stream_id, s, out[n..]);
-                    if (took < data.len) {
-                        // What did not fit: the rest of a group's first read,
-                        // forwarded as it stands once the buffered part has
-                        // been; anything else is a control message too large.
-                        if (s.role != .group_in or s.slice().len != 0 or n == out.len) return Error.MessageTooLarge;
-                        out[n] = .{ .group_data = .{ .stream_id = stream_id, .data = data[took..] } };
-                        n += 1;
-                    }
+            // Group payloads are forwarded, not buffered: a keyframe is
+            // larger than any control message we are willing to hold.
+            if (data.len > 0 and s.role == .group_in) {
+                if (most == 0) return 0;
+                out[0] = .{ .group_data = .{ .stream_id = stream_id, .data = data } };
+                n = 1;
+            } else {
+                const took = s.append(data);
+                n = try self.drain(stream_id, s, out[0..most]);
+                if (took < data.len) {
+                    // What did not fit: the rest of a group's first read,
+                    // forwarded as it stands once the buffered part has
+                    // been; anything else is a control message too large.
+                    if (s.role != .group_in or s.slice().len != 0 or n == most) return Error.MessageTooLarge;
+                    out[n] = .{ .group_data = .{ .stream_id = stream_id, .data = data[took..] } };
+                    n += 1;
                 }
             }
 
-            if (fin) {
-                const role = if (self.slot(stream_id)) |s| s.role else null;
-                if (n < out.len) {
-                    out[n] = if (role == .group_in or role == .group_in_header)
-                        .{ .group_end = .{ .stream_id = stream_id } }
-                    else
-                        .{ .stream_finished = .{ .stream_id = stream_id } };
-                    n += 1;
-                }
-                self.release(stream_id);
+            if (s.fin and n < most) {
+                out[n] = if (s.role == .group_in or s.role == .group_in_header)
+                    .{ .group_end = .{ .stream_id = stream_id } }
+                else
+                    .{ .stream_finished = .{ .stream_id = stream_id } };
+                n += 1;
+                s.reset();
             }
             return n;
         }
 
-        fn drain(self: *Self, stream_id: u64, s: *StreamState, out_all: []Event) !usize {
-            const out = out_all[0..@min(out_all.len, MAX_EVENTS)];
+        fn drain(self: *Self, stream_id: u64, s: *StreamState, out: []Event) !usize {
             var n: usize = 0;
             while (n < out.len) {
                 switch (s.role) {
@@ -805,6 +809,37 @@ test "events from one read keep their bytes for the rest of the call" {
     try testing.expectEqualSlices(u64, &.{ 1, 2 }, events[1].announce_broadcast.broadcast.hops);
     try testing.expectEqualStrings("bobby", events[2].announce_broadcast.broadcast.suffix);
     try testing.expectEqualSlices(u64, &.{3}, events[2].announce_broadcast.broadcast.hops);
+}
+
+test "what a read holds past one call's events comes with the next, its FIN last" {
+    // The rest waited for another read, which a finished stream doesn't get,
+    // and nobody was told that it had finished.
+    for ([_]usize{ MAX_EVENTS - 1, MAX_EVENTS, 2 * MAX_EVENTS + 3 }) |count| {
+        var t = FakeTransport{};
+        var s = TestSession.init(&t);
+        try s.onPeerStream(1, true);
+        var buf: [1024]u8 = undefined;
+        var fbs = io.fixedBufferStream(&buf);
+        try msg.writeStreamType(&fbs, @backingInt(msg.ControlType.probe));
+        for (0..count) |i| try msg.writeProbe(&fbs, .{ .bitrate = i });
+
+        var events: [MAX_EVENTS]Event = undefined;
+        var seen: usize = 0;
+        var finished = false;
+        var n = try s.onStreamData(1, buf[0..fbs.seek], true, &events);
+        while (n > 0) : (n = try s.onStreamData(1, "", false, &events)) {
+            for (events[0..n]) |e| {
+                try testing.expect(!finished);
+                if (e == .stream_finished) finished = true else {
+                    try testing.expectEqual(seen, e.probe.probe.bitrate);
+                    seen += 1;
+                }
+            }
+        }
+        try testing.expectEqual(count, seen);
+        try testing.expect(finished);
+        try testing.expectEqual(@as(?Role, null), s.roleOf(1));
+    }
 }
 
 test "a group's first read is forwarded whole, however large" {

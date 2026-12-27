@@ -630,12 +630,15 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                 }
             }
 
+            self.feed(stream_id, data, fin) catch |e| self.fail("session error on stream {d}: {t}", .{ stream_id, e });
+        }
+
+        fn feed(self: *Self, stream_id: u64, data: []const u8, fin: bool) !void {
             var events: [8]moq_session.Event = undefined;
-            const n = self.sess.onStreamData(stream_id, data, fin, &events) catch |e| {
-                self.fail("session error on stream {d}: {t}", .{ stream_id, e });
-                return;
-            };
-            for (events[0..n]) |ev| self.handle(ev);
+            var n = try self.sess.onStreamData(stream_id, data, fin, &events);
+            while (n > 0) : (n = try self.sess.onStreamData(stream_id, "", false, &events)) {
+                for (events[0..n]) |ev| self.handle(ev);
+            }
         }
 
         pub fn onSessionClosed(self: *Self, _: *event_loop.ClientSession, _: u64, code: u32, reason: []const u8) void {

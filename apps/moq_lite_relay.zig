@@ -283,12 +283,16 @@ const Relay = struct {
         const i = self.find(session.entry) orelse return;
         // Refused, or let go of since: the session would read it as new.
         if (self.clients[i].sess.roleOf(stream_id) == null) return;
+        self.feed(i, stream_id, data, fin) catch |e| print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
+    }
+
+    fn feed(self: *Self, i: usize, stream_id: u64, data: []const u8, fin: bool) !void {
+        const sess = &self.clients[i].sess;
         var events: [16]lite_session.Event = undefined;
-        const n = self.clients[i].sess.onStreamData(stream_id, data, fin, &events) catch |e| {
-            print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
-            return;
-        };
-        for (events[0..n]) |ev| self.handle(i, ev);
+        var n = try sess.onStreamData(stream_id, data, fin, &events);
+        while (n > 0) : (n = try sess.onStreamData(stream_id, "", false, &events)) {
+            for (events[0..n]) |ev| self.handle(i, ev);
+        }
     }
 
     /// Ends the stream like a FIN would, passing the reset on to whatever it
@@ -1175,6 +1179,28 @@ test "a subscription that is over gives its slot at the origin back" {
         try t.send(0, up, ok[0..fbs.seek], false);
         try std.testing.expectEqual(free, origin.freeStreams());
     }
+}
+
+test "a subscription ends with its stream, however much came on it at once" {
+    // The FIN was lost behind a read's 16th event, and the subscription kept
+    // its place in the table, and its stream at the origin, for good.
+    var tr: TestRelay(2) = undefined;
+    try tr.init();
+    defer tr.deinit();
+    try tr.announce(0, .active, "room");
+
+    var buf: [512]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try lite_msg.writeStreamType(&fbs, @backingInt(lite_msg.ControlType.subscribe));
+    try lite_msg.writeSubscribe(&fbs, .{ .broadcast = "room", .track = "video" });
+    try tr.send(1, 0, buf[0..fbs.seek], false);
+    try std.testing.expect(tr.r.subs[0].active);
+
+    fbs.seek = 0;
+    for (0..16) |i| try lite_msg.writeSubscribeUpdate(&fbs, .{ .priority = @intCast(i) });
+    try tr.send(1, 0, buf[0..fbs.seek], true);
+    try std.testing.expect(!tr.r.subs[0].active);
+    try std.testing.expect(tr.conns[1].streams.getStream(0).?.send.fin_queued);
 }
 
 test "a group that nobody takes gives its slot back" {

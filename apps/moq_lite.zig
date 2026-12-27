@@ -233,12 +233,15 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             self.cur = cs;
             defer self.cur = null;
 
+            self.feed(stream_id, data, fin) catch |e| print("stream {d}: {t}\n", .{ stream_id, e });
+        }
+
+        fn feed(self: *Self, stream_id: u64, data: []const u8, fin: bool) !void {
             var events: [16]lite_session.Event = undefined;
-            const n = self.sess.onStreamData(stream_id, data, fin, &events) catch |e| {
-                print("stream {d}: {t}\n", .{ stream_id, e });
-                return;
-            };
-            for (events[0..n]) |ev| self.handle(ev);
+            var n = try self.sess.onStreamData(stream_id, data, fin, &events);
+            while (n > 0) : (n = try self.sess.onStreamData(stream_id, "", false, &events)) {
+                for (events[0..n]) |ev| self.handle(ev);
+            }
         }
 
         fn handle(self: *Self, ev: lite_session.Event) void {
@@ -529,12 +532,16 @@ fn Server(comptime proto: event_loop.Protocol) type {
             // connection first announces itself.
             if (!is_wt) self.greet(i);
 
+            self.feed(i, stream_id, data, fin) catch |e| print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
+        }
+
+        fn feed(self: *Self, i: usize, stream_id: u64, data: []const u8, fin: bool) !void {
+            const sess = &self.clients[i].sess;
             var events: [16]lite_session.Event = undefined;
-            const n = self.clients[i].sess.onStreamData(stream_id, data, fin, &events) catch |e| {
-                print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
-                return;
-            };
-            for (events[0..n]) |ev| self.handle(i, ev);
+            var n = try sess.onStreamData(stream_id, data, fin, &events);
+            while (n > 0) : (n = try sess.onStreamData(stream_id, "", false, &events)) {
+                for (events[0..n]) |ev| self.handle(i, ev);
+            }
         }
 
         pub fn onSessionClosed(self: *Self, session: *event_loop.Session, _: u64, _: u32, _: []const u8) void {

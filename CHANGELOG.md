@@ -507,6 +507,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   gives them back when it leaves.
 - A request that a `moq` or `moq.lite` session can't write no longer costs it
   a stream and a slot for good.
+- What one read of a `moq` or `moq.lite` session held past 16 events was lost,
+  and with it the end of a stream that finished there. Call `onStreamData`
+  again, with no data, until it returns 0: the rest comes then.
 - `moq-lite-relay` and `moq-lite` close their side of a stream when the peer
   closes its own, as moq-lite requires. Each one left half open counted
   against the 100 a peer allows, so after 100 subscriptions on a connection
