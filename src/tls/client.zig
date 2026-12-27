@@ -268,10 +268,11 @@ pub const Conn = struct {
 
     /// Encrypts application data into the output queue, in records of at
     /// most 16 KiB. Before the handshake completes the data is held and sent
-    /// right after our Finished.
+    /// right after our Finished. Out of memory, nothing is queued.
     pub fn write(self: *Conn, data: []const u8) Error!void {
         if (self.state == .failed or self.close_sent) return error.NotConnected;
         if (self.state != .connected) return self.early_app.appendSlice(self.allocator, data);
+        try self.ensureOutput(common.sealedDataLen(self.suite, data.len));
         var records = mem.window(u8, data, max_plaintext, max_plaintext);
         while (records.next()) |record| {
             try self.maybeRotateWriteKeys();
@@ -441,13 +442,18 @@ pub const Conn = struct {
     }
 
     fn reserveOutput(self: *Conn, n: usize) Error![]u8 {
+        try self.ensureOutput(n);
+        return self.out.addManyAsSliceAssumeCapacity(n);
+    }
+
+    fn ensureOutput(self: *Conn, n: usize) Error!void {
         if (self.out_pos > 0 and self.out_pos >= self.out.items.len / 2) {
             const live = self.out.items[self.out_pos..];
             @memmove(self.out.items[0..live.len], live);
             self.out.shrinkRetainingCapacity(live.len);
             self.out_pos = 0;
         }
-        return self.out.addManyAsSlice(self.allocator, n);
+        try self.out.ensureUnusedCapacity(self.allocator, n);
     }
 
     fn queueAlert(self: *Conn, level: tls.Alert.Level, desc: tls.Alert.Description) Error!void {
@@ -1175,6 +1181,37 @@ fn expectRejected(client_config: *const Config, want: Error, alert: tls.Alert.De
     try testing.expectError(error.PeerAlert, p.server.feed(p.client.pendingOutput()));
     try testing.expectEqual(alert, p.server.peerAlert().?);
     try testing.expectError(error.ConnectionFailed, p.client.feed("x"));
+}
+
+test "a write that runs out of memory queues nothing, and goes out whole when tried again" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const server_config: tls_server.Config = .{ .certs = &certs.entries };
+    const data: [40_000]u8 = @splat('d');
+    inline for (.{ "client", "server" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        var p = try Pair.init(&.{ .server_name = "localhost", .skip_cert_verify = true }, &server_config);
+        defer p.deinit();
+        try p.pump();
+        const from = &@field(p, name);
+        from.key_update_owed = true;
+        const old = from.write_keys.?.secret;
+
+        var failed: usize = 0;
+        while (true) : (failed += 1) {
+            var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = failed, .resize_fail_index = 0 });
+            from.allocator = failing.allocator();
+            defer from.allocator = testing.allocator;
+            if (from.write(&data)) break else |err| try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), from.pendingOutput().len);
+        }
+        try testing.expect(failed > 0);
+        try testing.expect(!mem.eql(u8, &old, &from.write_keys.?.secret)); // the KeyUpdate it owed
+
+        try p.pump();
+        var buf: [data.len + 1]u8 = undefined;
+        try testing.expectEqualSlices(u8, &data, if (comptime mem.eql(u8, name, "client")) p.serverRead(&buf) else p.clientRead(&buf));
+    }
 }
 
 test "a certificate from another CA is unknown_ca" {

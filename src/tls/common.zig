@@ -228,6 +228,13 @@ pub fn sealedLen(cs: CipherSuite, content_len: usize) usize {
     };
 }
 
+/// Room for `data_len` bytes of application data in records of
+/// `max_plaintext`, with a KeyUpdate before or between them.
+pub fn sealedDataLen(cs: CipherSuite, data_len: usize) usize {
+    const records = @max(1, std.math.divCeil(usize, data_len, max_plaintext) catch unreachable);
+    return data_len + records * sealedLen(cs, 0) + sealedLen(cs, 4 + 1);
+}
+
 /// Seals `content` as one TLSCiphertext into `dst` (exactly `sealedLen`
 /// bytes), where the inner plaintext is encrypted in place.
 pub fn sealInto(cs: CipherSuite, keys: *TrafficKeys, inner: tls.ContentType, content: []const u8, dst: []u8) void {

@@ -279,9 +279,11 @@ pub const Conn = struct {
     }
 
     /// Encrypts application data into the output queue, in records of at
-    /// most 16 KiB. Only valid once `handshakeComplete()`.
+    /// most 16 KiB. Only valid once `handshakeComplete()`. Out of memory,
+    /// nothing is queued.
     pub fn write(self: *Conn, data: []const u8) Error!void {
         if (self.state != .connected or self.close_sent) return error.NotConnected;
+        try self.ensureOutput(common.sealedDataLen(self.suite, data.len));
         var records = mem.window(u8, data, max_plaintext, max_plaintext);
         while (records.next()) |record| {
             try self.maybeRotateWriteKeys();
@@ -504,13 +506,18 @@ pub const Conn = struct {
     }
 
     fn reserveOutput(self: *Conn, n: usize) Error![]u8 {
+        try self.ensureOutput(n);
+        return self.out.addManyAsSliceAssumeCapacity(n);
+    }
+
+    fn ensureOutput(self: *Conn, n: usize) Error!void {
         if (self.out_pos > 0 and self.out_pos >= self.out.items.len / 2) {
             const live = self.out.items[self.out_pos..];
             @memmove(self.out.items[0..live.len], live);
             self.out.shrinkRetainingCapacity(live.len);
             self.out_pos = 0;
         }
-        return self.out.addManyAsSlice(self.allocator, n);
+        try self.out.ensureUnusedCapacity(self.allocator, n);
     }
 
     fn queueAlert(self: *Conn, level: tls.Alert.Level, desc: tls.Alert.Description) Error!void {
