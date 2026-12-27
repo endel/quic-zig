@@ -17,7 +17,7 @@
 const std = @import("std");
 
 /// The same as HTTP/3's, so a request's headers pass between them as they are.
-pub const Header = @import("../http/exchange.zig").Header;
+pub const Header = @import("../h3/qpack.zig").Header;
 
 pub const Version = enum {
     http10,

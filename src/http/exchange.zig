@@ -90,6 +90,7 @@ pub const Exchange = struct {
     /// The whole answer, in one send where the transport can: head,
     /// `body` (left out for HEAD), finish.
     pub fn respond(self: *Exchange, status: u16, headers: []const Header, body: []const u8) void {
+        if (self.answer != .none) return;
         self.vtable.cork(self.impl, true);
         self.sendHead(status, headers, body.len) catch return;
         self.write(body) catch return;
@@ -202,4 +203,66 @@ test "a body window: kept up at the rate, or at a byte with none; the next one c
     w.got = 1000;
     try std.testing.expect(w.keptUp(2000, 0, 1000));
     try std.testing.expect(!w.keptUp(3000, 0, 1000));
+}
+
+/// A transport that notes what an exchange asks of it.
+const Noted = struct {
+    text: [1024]u8 = undefined,
+    len: usize = 0,
+    corked: bool = false,
+
+    const vtable: Exchange.VTable = .{ .peer = peer, .head = head, .body = body, .end = end, .reset = reset, .buffered = buffered, .cork = cork };
+
+    fn exchange(self: *Noted) Exchange {
+        return .{ .method = "GET", .impl = self, .vtable = &vtable };
+    }
+
+    fn note(ptr: *anyopaque, comptime fmt: []const u8, args: anytype) void {
+        const self: *Noted = @ptrCast(@alignCast(ptr));
+        self.len += (std.fmt.bufPrint(self.text[self.len..], fmt ++ ";", args) catch unreachable).len;
+    }
+
+    fn peer(_: *anyopaque) *const posix.sockaddr.storage {
+        unreachable;
+    }
+    fn head(ptr: *anyopaque, status: u16, headers: []const Header, framing: Exchange.Framing) Exchange.WriteError!void {
+        note(ptr, "{d}", .{status});
+        for (headers) |h| note(ptr, "{s}={s}", .{ h.name, h.value });
+        if (framing == .length) note(ptr, "length {d}", .{framing.length});
+    }
+    fn body(ptr: *anyopaque, data: []const u8) Exchange.WriteError!void {
+        note(ptr, "{s}", .{data});
+    }
+    fn end(ptr: *anyopaque) void {
+        note(ptr, "end", .{});
+    }
+    fn reset(ptr: *anyopaque) void {
+        note(ptr, "reset", .{});
+    }
+    fn buffered(_: *anyopaque) usize {
+        return 0;
+    }
+    fn cork(ptr: *anyopaque, on: bool) void {
+        const self: *Noted = @ptrCast(@alignCast(ptr));
+        self.corked = on;
+    }
+
+    /// What was noted since the last call; the answer is out of its cork.
+    fn expect(self: *Noted, text: []const u8) !void {
+        try std.testing.expectEqualStrings(text, self.text[0..self.len]);
+        try std.testing.expect(!self.corked);
+        self.len = 0;
+    }
+};
+
+test "a respond after the head is refused, and holds nothing back" {
+    var t: Noted = .{};
+    var ex = t.exchange();
+    try ex.sendHead(200, &.{}, null);
+    ex.respond(500, &.{}, "sorry");
+    try ex.write("rest");
+    try t.expect("200;rest;");
+    ex.finish();
+    ex.respond(500, &.{}, "sorry");
+    try t.expect("end;");
 }
