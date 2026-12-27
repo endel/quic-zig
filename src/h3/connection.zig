@@ -172,6 +172,8 @@ pub const H3Connection = struct {
 
     // Initialization state
     initialized: bool = false,
+    /// `closeWithError` was called: nothing the peer sent is looked at again.
+    failed: bool = false,
 
     /// Decoded headers, pointing into `qpack_scratch`: shared, left empty or
     /// owned the same way, and good for as long.
@@ -762,7 +764,9 @@ pub const H3Connection = struct {
 
     /// Close the connection with an H3 error code (RFC 9114 §8).
     /// Sends APPLICATION_CLOSE via QUIC with the given error code.
+    /// `poll` returns no event after this, whatever had arrived.
     pub fn closeWithError(self: *H3Connection, h3_error: H3Error, reason: []const u8) void {
+        self.failed = true;
         self.quic_conn.close(@backingInt(h3_error), reason);
     }
 
@@ -808,6 +812,7 @@ pub const H3Connection = struct {
     /// Poll for the next HTTP/3 event.
     /// Processes incoming QUIC stream data and returns H3 events.
     pub fn poll(self: *H3Connection) !?H3Event {
+        if (self.failed) return null;
         // Check for critical stream closure (RFC 9114 §6.2.1, RFC 9204 §4.2)
         if (self.checkCriticalStreams()) |err| return err;
 
@@ -3362,6 +3367,33 @@ test "H3: a request body must match its content-length" {
             try testing.expectError(error.H3MessageError, pollTags(&h3, &tags));
         }
     };
+}
+
+test "H3: an error that closed the connection is the last thing poll says" {
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3);
+
+    // A body longer than its content-length, among requests with nothing wrong.
+    var buf: [512]u8 = undefined;
+    for (0..8) |i| {
+        var pos = buildHeadersFrame(&buf, &.{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = ":authority", .value = "example.com" },
+            .{ .name = "content-length", .value = if (i == 3) "3" else "9" },
+        });
+        pos += buildDataFrame(buf[pos..], "123456789");
+        try injectBidiStreamData(&quic_conn, i * 4, buf[0..pos], true);
+    }
+
+    var tags: [32]std.meta.Tag(H3Event) = undefined;
+    try testing.expectError(error.H3MessageError, pollTags(&h3, &tags));
+    try testing.expectEqual(0, (try pollTags(&h3, &tags)).len);
 }
 
 test "H3: a response may follow 1xx responses, but not another final one" {

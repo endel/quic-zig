@@ -1164,6 +1164,16 @@ pub const WebTransportConnection = struct {
 
     /// Poll for the next WebTransport event.
     pub fn poll(self: *WebTransportConnection) !?WtEvent {
+        if (!self.h3.failed) if (try self.nextEvent()) |event| return event;
+
+        // Last, so what arrived ahead of a CONNECTION_CLOSE is delivered first.
+        switch (self.quic.state) {
+            .closing, .draining, .terminated => return self.nextLostSession(),
+            .first_flight, .handshake, .connected => return null,
+        }
+    }
+
+    fn nextEvent(self: *WebTransportConnection) !?WtEvent {
         // 0. Hand out session flow control credit. First, so a peer holding a
         //    stream back for want of it is unblocked before we look for one.
         self.flushFlowControl();
@@ -1177,9 +1187,11 @@ pub const WebTransportConnection = struct {
 
         // 3. Check for incoming WT uni streams with type prefix
         if (try self.identifyWtUniStreams()) |event| return event;
+        if (self.h3.failed) return null; // by a session ID that can't be
 
         // 4. Check for incoming WT bidi streams with type prefix
         if (try self.identifyWtBidiStreams()) |event| return event;
+        if (self.h3.failed) return null;
 
         // Streams whose session has just been accepted, before their data.
         if (self.pollHeldStreams()) |event| return event;
@@ -1201,12 +1213,7 @@ pub const WebTransportConnection = struct {
         // Credit the steps above earned the peer (a WT_*_BLOCKED answered,
         // a stream opened) goes now: null tells a server nothing is pending.
         self.flushFlowControl();
-
-        // Last, so what arrived ahead of a CONNECTION_CLOSE is delivered first.
-        switch (self.quic.state) {
-            .closing, .draining, .terminated => return self.nextLostSession(),
-            .first_flight, .handshake, .connected => return null,
-        }
+        return null;
     }
 
     /// Poll established sessions' CONNECT streams: their capsules, then
@@ -1498,6 +1505,7 @@ pub const WebTransportConnection = struct {
     /// The next QUIC DATAGRAM for an open session. One whose session is still
     /// to be accepted stays queued, and holds up no other.
     pub fn pollDatagrams(self: *WebTransportConnection) ?WtEvent {
+        if (self.h3.failed) return null;
         if (self.quic.peekDatagram() == null) return null; // drops those past their age
         while (self.quic.datagram_recv_queue.peekPast(self, datagramWaits)) |dgram| {
             // Read in place: the bytes stay put until the next datagram arrives,
@@ -4371,6 +4379,24 @@ test "WT: closeSession on a session never accepted refuses it rather than writin
     try setup.wt.closeSessionWithError(8, 7, "unused");
     try testing.expectEqualStrings("403", try expectRefusal(setup.quic_conn.streams.getStream(8).?, &status));
     try testing.expectEqual(@as(u32, 1), setup.wt.active_session_count);
+}
+
+test "WT: after an HTTP/3 error only the sessions' end is reported" {
+    var setup: WtTestSetup = undefined;
+    _ = try setup.initServer();
+    defer setup.deinit();
+
+    // A stream of a session that can't be, then one of the session there is.
+    var buf: [16]u8 = undefined;
+    const rs = try setup.quic_conn.streams.getOrCreateRecvStream(14);
+    try rs.handleStreamFrame(0, buf[0..buildWtUniPrefix(&buf, 1)], false);
+    const stream = try setup.quic_conn.streams.getOrCreateStream(4);
+    try stream.recv.handleStreamFrame(0, buf[0..buildWtBidiPrefix(&buf, 0)], false);
+    try stream.recv.handleStreamFrame(stream.recv.sorter.highestReceived(), "data", true);
+
+    const ev = (try setup.wt.poll()).?;
+    try testing.expect(ev == .session_closed and ev.session_closed.abrupt);
+    try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
 }
 
 test "WT: invalid session ID triggers H3_ID_ERROR on uni stream" {
