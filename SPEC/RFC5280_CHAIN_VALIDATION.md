@@ -26,7 +26,8 @@
 - **Hostname verification** (`tls13.verifyServerName`): a DNS name has to be
   among the dNSName entries of the leaf's subjectAltName, where `*.` stands for
   one label, and an IP literal among the iPAddress ones. The Common Name
-  doesn't count (RFC 9525 §2)
+  doesn't count (RFC 9525 §2). A client that verifies a chain with no
+  `server_name` to look for refuses it
 
 #### Extension Validation (custom implementation in `tls13.zig`)
 - **Basic Constraints (§4.2.1.9)**: every issuer the peer sends must say
@@ -68,6 +69,7 @@ const tls_config = TlsConfig{
     .cert_chain_der = cert_chain,
     .private_key_bytes = key_bytes,
     .alpn = &.{"h3"},
+    .server_name = "example.com", // Who the certificate has to be for
     .skip_cert_verify = false,    // Enable validation
     .ca_bundle = &ca_bundle,      // Trust anchor bundle
 };

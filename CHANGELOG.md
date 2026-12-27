@@ -247,6 +247,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   closes with `no_application_protocol` (0x178). A peer that named none was
   served as if it had picked our first. If only one of your ends sets `alpn`,
   set it on the other; empty on both still works.
+- A client's `TlsConfig` that verifies a chain needs a `server_name`: without one,
+  any certificate from a CA you trust would do. `connection.connect` and the event
+  loop's clients always have it.
 - 0-RTT is off, in servers and in clients, until you set `enable_early_data`: in
   `TlsConfig`, or in a server's `Config` with `cert_path`. Whoever saw 0-RTT data
   can send it to a server again. Tickets still resume without it.

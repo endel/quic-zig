@@ -1408,7 +1408,9 @@ pub const TlsConfig = struct {
     /// Client only: presented when the server asks for a certificate;
     /// without one the client answers with an empty Certificate.
     client_certificate: ?ServerCertificate = null,
-    server_name: ?[]const u8 = null, // SNI (client only)
+    /// Client only: who the server's certificate has to be for, sent as SNI.
+    /// Without it no chain passes, only `cert_hashes` or `skip_cert_verify`.
+    server_name: ?[]const u8 = null,
     /// Client only: accept any certificate, unchecked. Otherwise the server
     /// must chain to `ca_bundle` or match `cert_hashes`, and with neither the
     /// handshake fails.
@@ -2349,10 +2351,11 @@ pub const Tls13Handshake = struct {
             self.server_proof.cert_sha256 = digest;
         } else if (!self.config.skip_cert_verify) {
             // Without an anchor, a chain proves only that someone made a
-            // certificate with this name.
+            // certificate with this name; without a name, that someone has one.
             const bundle = self.config.ca_bundle orelse return error.BadCertificate;
+            const name = self.config.server_name orelse return error.BadCertificate;
             const leaf = try verifyPeerChainFor(.server_auth, chain, bundle, now_s);
-            if (self.config.server_name) |name| verifyServerName(leaf, name) catch return error.BadCertificate;
+            verifyServerName(leaf, name) catch return error.BadCertificate;
             try self.keepLeafKey(leaf);
             self.server_proof.cert_sha256 = digest;
             self.server_proof.chain_verified = true;
@@ -5232,6 +5235,26 @@ test "client: a ticket to be discarded at once, or too long to keep whole, is no
         _ = try client.step();
         try std.testing.expectEqual(t.kept_for, if (client.received_ticket) |*k| k.lifetime else null);
         if (client.received_ticket) |*k| try std.testing.expectEqual(t.len, k.ticket_len);
+    }
+}
+
+test "client: a chain is no proof without the name it should be for" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const site: TestSite = try .init(.{ .arena = arena.allocator() }, "491231235959Z");
+    const T = struct { config: *const TlsConfig, name: ?[]const u8, err: ?anyerror = null };
+    for ([_]T{
+        .{ .config = &site.by_ca, .name = "localhost" },
+        .{ .config = &site.by_ca, .name = null, .err = error.BadCertificate },
+        .{ .config = &site.by_pin, .name = null },
+        .{ .config = &site.trusting, .name = null },
+    }) |t| {
+        var config = t.config.*;
+        config.server_name = t.name;
+        var client = Tls13Handshake.initClient(config, .{});
+        var server = Tls13Handshake.initServer(site.server, .{});
+        const r = runLoopback(&client, &server);
+        if (t.err) |err| try std.testing.expectError(err, r) else _ = try r;
     }
 }
 
