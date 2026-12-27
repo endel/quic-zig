@@ -155,7 +155,10 @@ pub const ReadObject = struct { object: SubgroupObject, consumed: usize };
 pub fn readSubgroupObject(data: []const u8, prev: ?track.ObjectId, with_properties: bool) !?ReadObject {
     var fbs = io.fixedBufferStream(data);
     const delta = wire.readVarInt(&fbs) catch |e| return partial(e);
-    const id = if (prev) |p| std.math.add(u64, p, delta +| 1) catch return Error.InvalidObjectHeader else delta;
+    const id = if (prev) |p| blk: {
+        if (delta >= std.math.maxInt(u64) - p) return Error.InvalidObjectHeader;
+        break :blk p + delta + 1;
+    } else delta;
     var properties: []const u8 = &.{};
     if (with_properties) {
         const len = wire.readVarInt(&fbs) catch |e| return partial(e);
@@ -679,6 +682,15 @@ test "a subgroup object that has not all arrived reads as null" {
     const r = (try readSubgroupObject(whole, null, true)).?;
     try testing.expectEqualSlices(u8, &.{ 0x02, 0x07 }, r.object.properties);
     try testing.expectEqualStrings("xyz", r.object.payload);
+}
+
+test "a subgroup object past the largest ID is refused" {
+    // The delta counts from the ID after the one before, so its largest value
+    // fits only a stream's first object. After ID 0 it read as 2^64-1.
+    const largest: [9]u8 = @splat(0xff);
+    const data = largest ++ [_]u8{ 1, 'x' };
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), (try readSubgroupObject(&data, null, false)).?.object.id);
+    try testing.expectError(Error.InvalidObjectHeader, readSubgroupObject(&data, 0, false));
 }
 
 fn fetchRoundTrip(draft: version.Draft, descending: bool, items: []const FetchItem) !void {

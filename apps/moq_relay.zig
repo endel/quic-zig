@@ -2750,7 +2750,7 @@ const RelayHandler = struct {
             moq_obj.writeSubgroupObject(w, obj, rs.sent, hdr.per_object_properties) catch return false;
             rs.sent = obj.id;
         }
-        const next: Location = .{ .group = hdr.group, .object = if (rs.it.prev) |p| p + 1 else 0 };
+        const next: Location = .{ .group = hdr.group, .object = if (rs.it.prev) |p| p +| 1 else 0 };
         const rest_wanted = next.order(rs.start) != .lt and (if (rs.end) |e| e.group > hdr.group else true);
         if (rs.sent == rs.it.prev and rest_wanted) {
             if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.first == null);
@@ -4590,6 +4590,36 @@ test "a subscriber answered mid-group gets the rest of that group" {
     try std.testing.expectEqualSlices(u64, &.{ 0, 1, 2, 3 }, ids[0..whole.n]);
     try std.testing.expectEqualStrings("b", payloads[1]);
     for (t.subs[0..t.sub_count]) |s| try std.testing.expectEqual(@as(u64, 1), s.streams);
+}
+
+test "a live group whose last object has the largest ID there is can be joined" {
+    // The ID after it was one too many: that object, then anyone's SUBSCRIBE
+    // for the track, stopped the relay.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    _ = namedTrack(&tr);
+    const last = std.math.maxInt(u64);
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_obj.writeSubgroupHeader(&fbs, .{ .track_alias = 5, .group = 1, .subgroup = 0, .publisher_priority = null, .end_of_group = false, .per_object_properties = false }, .draft_18);
+    try moq_obj.writeSubgroupObject(&fbs, .{ .id = last, .payload = "x" }, null, false);
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], false);
+
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .request_id = 2,
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .filter = .{ .type = .absolute_start, .start = .{ .group = 1, .object = 0 } },
+    });
+    tr.r.onStreamData(&publisher, 2, "", true);
+    var ids: [2]u64 = undefined;
+    var payloads: [2][]const u8 = undefined;
+    const got = try relayedObjects(&tr, 3, &ids, &payloads);
+    try std.testing.expectEqualSlices(u64, &.{last}, ids[0..got.n]);
+    try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.fin_queued);
 }
 
 test "a native-QUIC client's STOP_SENDING reaches the peer's uni streams" {

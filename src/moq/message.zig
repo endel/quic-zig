@@ -298,7 +298,7 @@ pub const LocationFilter = struct {
             NONE => .{ .start = .{ .group = 0, .object = 0 }, .end = .{ .group = std.math.maxInt(u64), .object = 0 } },
             ABSOLUTE_START => .{ .start = start, .end = .{ .group = std.math.maxInt(u64), .object = 0 } },
             ABSOLUTE_START_GROUP_END => .{ .start = start, .end = .{ .group = end_group, .object = 0 } },
-            ABSOLUTE_RANGE => .{ .start = start, .end = .{ .group = end_group, .object = self.end_object + 1 } },
+            ABSOLUTE_RANGE => .{ .start = start, .end = exclusiveEnd(.{ .group = end_group, .object = self.end_object }) },
             // Relative to a Largest Object only the publisher knows.
             else => Error.MalformedMessage,
         };
@@ -1696,6 +1696,19 @@ test "draft-18 FETCH ends one past its last object" {
     // An End before the Start is refused.
     payload[pw.seek - 3] = 3;
     try testing.expectError(Error.ProtocolViolation, decodeFetch(payload[0..pw.seek], &ns_buf, .draft_18));
+}
+
+test "a FETCH up to the largest object ID asks drafts 17 and 18 for the whole group" {
+    // There is no "last Object plus 1" to write for it.
+    var buf: [128]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    const range: LocationFilter = .{ .type = LocationFilter.ABSOLUTE_RANGE, .start_group = 3, .end_group_delta = 2, .end_object = std.math.maxInt(u64) };
+    try writeFetch(&fbs, .{ .body = .{ .standalone = .{ .track_namespace = &.{"moq"}, .track_name = "v", .range = range } } }, .draft_18);
+    const p = try parseEnvelope(buf[0..fbs.seek]);
+    var ns_buf: NamespaceBuf = undefined;
+    const f = try decodeFetch(p.env.payload, &ns_buf, .draft_18);
+    const r = f.body.standalone.range.resolve(.{ .group = 9, .object = 0 }).?;
+    try testing.expectEqual(track.Location{ .group = 5, .object = WHOLE_GROUP }, r.end);
 }
 
 test "draft-22 FETCH carries its range in LOCATION_FILTER and has no joining form" {
