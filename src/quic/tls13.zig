@@ -1725,6 +1725,8 @@ pub const Tls13Handshake = struct {
     /// share for, and the cipher suite it fixed (RFC 8446 4.1.4).
     hrr_group: ?tls.NamedGroup = null,
     hrr_cipher_suite: quic_crypto.CipherSuite = .aes_128_gcm_sha256,
+    /// Server: `keptOnRetry` of the first ClientHello.
+    first_hello: [32]u8 = undefined,
     /// Client: the HelloRetryRequest's cookie, echoed in the second ClientHello.
     hrr_cookie: [512]u8 = undefined,
     hrr_cookie_len: u16 = 0,
@@ -2688,6 +2690,7 @@ pub const Tls13Handshake = struct {
         }
 
         if (self.hrr_seen) {
+            if (!std.mem.eql(u8, &self.first_hello, &try keptOnRetry(body))) return error.IllegalParameter;
             // RFC 8446 4.1.2: one share, in the group asked for, and no
             // early_data (4.2.10).
             if (!found_key_share or key_share_count != 1 or self.negotiated_group != self.hrr_group.?) return error.IllegalParameter;
@@ -2762,6 +2765,7 @@ pub const Tls13Handshake = struct {
     /// ask for it. The transcript goes on from a message_hash standing in for
     /// this ClientHello (4.4.1), and the next arrives in another Initial.
     fn serverSendHelloRetryRequest(self: *Tls13Handshake, client_hello: []const u8, group: tls.NamedGroup) !Action {
+        self.first_hello = try keptOnRetry(client_hello[4..]);
         var ch1_hash: [32]u8 = undefined;
         Sha256.hash(client_hello, &ch1_hash, .{});
         self.transcript = TranscriptHash.init();
@@ -3405,6 +3409,32 @@ const PskOffer = struct {
         return first orelse error.DecodeError;
     }
 };
+
+/// A hash of what a ClientHello has to say again when a HelloRetryRequest asks
+/// for another (RFC 8446 §4.1.2), as far as a server goes by it: a filter may
+/// have judged the first one. An extension unknown to us could have its own
+/// reason to differ. `body` has been parsed before.
+pub fn keptOnRetry(body: []const u8) error{ DecodeError, IllegalParameter }![32]u8 {
+    var pos: usize = 2 + 32;
+    pos += 1 + @as(usize, body[pos]); // legacy_session_id
+    pos += 2 + readLen(body[pos..]); // cipher_suites
+    pos += 1 + @as(usize, body[pos]); // legacy_compression_methods
+    var h: Sha256 = .init(.{});
+    h.update(body[0..pos]);
+    for ([_]tls.ExtensionType{
+        .server_name,        .supported_groups,       .signature_algorithms,      .application_layer_protocol_negotiation,
+        .supported_versions, .psk_key_exchange_modes, .quic_transport_parameters,
+    }) |kept| {
+        var exts: Extensions = try .init(body[pos..]);
+        while (try exts.next()) |e| if (e.kind == @backingInt(kept)) {
+            var header: [4]u8 = undefined;
+            _ = writeExtHeader(&header, 0, e.kind, e.data.len);
+            h.update(&header);
+            h.update(e.data);
+        };
+    }
+    return h.finalResult();
+}
 
 /// `data` after the 2-byte length it starts with, which has to be all of it.
 fn lengthPrefixed(data: []const u8) error{DecodeError}![]const u8 {
@@ -7440,16 +7470,14 @@ test "server: fingerprint_filter sees the first ClientHello's JA4, and can refus
     var none = test_client_config;
     none.key_share_groups = &.{};
     var buf: [2048]u8 = undefined;
+    var client = Tls13Handshake.initClient(none, .{ .initial_max_data = 1 << 20 });
     var server = Tls13Handshake.initServer(config, .{ .initial_max_data = 1 << 20 });
-    server.provideData(try testClientHello(&buf, none));
-    while (true) if (try server.step() == .send_data) break;
+    server.provideData((try client.step()).send_data.data);
+    client.provideData((try server.step()).send_data.data);
     try std.testing.expect(server.hrr_seen);
     const first = server.fp.?;
     try std.testing.expectEqualStrings("q13d", first.a[0..4]);
-    var x25519_only = test_client_config;
-    x25519_only.key_share_groups = &.{.x25519};
-    var buf2: [2048]u8 = undefined;
-    server.provideData(try testClientHello(&buf2, x25519_only));
+    server.provideData((try client.step()).send_data.data);
     while (true) if (try server.step() == .send_data) break;
     try std.testing.expectEqual(@as(u32, 1), Deny.calls);
     try std.testing.expectEqual(first, server.fp.?);
@@ -7460,19 +7488,64 @@ test "server: fingerprint_filter sees the first ClientHello's JA4, and can refus
     try std.testing.expectError(error.HandshakeFailure, refused.step());
 }
 
-test "server: a second ClientHello without the share it asked for is refused" {
+test "server: a second ClientHello is the first with the share it asked for, or is refused" {
+    // RFC 8446 §4.1.2. A fingerprint filter has seen the first one only.
     var certs: test_certs.TestCerts = undefined;
     try certs.load();
-    var none = test_client_config;
-    none.key_share_groups = &.{};
-    var buf: [2048]u8 = undefined;
-    var server: Tls13Handshake = undefined;
-    const hrr = try testServerAnswer(&server, &certs, try testClientHello(&buf, none));
-    try std.testing.expectEqualSlices(u8, &tls.hello_retry_request_sequence, hrr[6..38]);
+    var config = test_client_config;
+    config.key_share_groups = &.{};
+    config.alpn = &.{ "h3", "h4" };
+    var client = Tls13Handshake.initClient(config, .{ .initial_max_data = 1 << 20 });
+    var asked: Tls13Handshake = undefined;
+    client.provideData(try testServerAnswer(&asked, &certs, (try client.step()).send_data.data));
+    try std.testing.expect(asked.hrr_seen);
+    const second = (try client.step()).send_data.data;
 
-    var p256_only = test_client_config;
-    p256_only.key_share_groups = &.{.secp256r1};
-    var buf2: [2048]u8 = undefined;
-    server.provideData(try testClientHello(&buf2, p256_only));
-    try std.testing.expectError(error.IllegalParameter, server.step());
+    const Way = enum { whole, padded, unknown, p256_share, two_shares, random, suites, name, no_name, alpn, groups, sig_algs, versions, modes, params };
+    for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("{t}\n", .{way});
+        var buf: [2048]u8 = undefined;
+        var other: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&other);
+        @memcpy(buf[0..second.len], second);
+        var msg: []const u8 = buf[0..second.len];
+        const share = second[helloExtension(second, .key_share, false).?..][0 .. 2 + 4 + 32];
+        switch (way) {
+            .whole => {},
+            .padded, .unknown => { // 21 is padding, which may come and go (RFC 7685)
+                buf[second.len..][0..6].* = .{ if (way == .padded) 0 else 0x7a, 21, 0, 2, 0, 0 };
+                const block = helloExtensionBlock(second, false);
+                writeU16(buf[block..], readU16(second[block..]) + 6);
+                std.mem.writeInt(u24, buf[1..4], @intCast(second.len + 6 - 4), .big);
+                msg = buf[0 .. second.len + 6];
+            },
+            .p256_share => {
+                try w.writeAll(&.{ 0, 69, 0, 0x17, 0, 65 });
+                try w.writeAll(&P256.basePoint.toUncompressedSec1());
+                msg = withExtension(&buf, second, .key_share, false, w.buffered());
+            },
+            .two_shares => {
+                try w.writeAll(&.{ 0, 36 + 5 });
+                try w.writeAll(share[2..]);
+                try w.writeAll(&.{ 0x7a, 0x7a, 0, 1, 0 });
+                msg = withExtension(&buf, second, .key_share, false, w.buffered());
+            },
+            .random => buf[4 + 2] ^= 1,
+            .suites => std.mem.swap(u8, &buf[4 + 2 + 32 + 1 + 2 + 1], &buf[4 + 2 + 32 + 1 + 2 + 3]),
+            .name => buf[helloExtension(second, .server_name, false).? + 5] = 'L',
+            .no_name => msg = withExtension(&buf, second, .server_name, false, null),
+            .alpn => msg = withExtension(&buf, second, .application_layer_protocol_negotiation, false, "\x00\x03\x02h3"),
+            .groups => msg = withExtension(&buf, second, .supported_groups, false, "\x00\x02\x00\x1d"),
+            .sig_algs => msg = withExtension(&buf, second, .signature_algorithms, false, "\x00\x02\x04\x03"),
+            .versions => msg = withExtension(&buf, second, .supported_versions, false, "\x04\x7a\x7a\x03\x04"),
+            .modes => msg = withExtension(&buf, second, .psk_key_exchange_modes, false, "\x02\x01\x00"),
+            .params => msg = withExtension(&buf, second, .quic_transport_parameters, false, "\x04\x01\x07"),
+        }
+        var server = asked;
+        server.provideData(msg);
+        switch (way) {
+            .whole, .padded, .unknown => _ = try server.step(),
+            else => try std.testing.expectError(error.IllegalParameter, server.step()),
+        }
+    }
 }
