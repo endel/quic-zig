@@ -2419,7 +2419,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.max_streams_bidi), "MAX_STREAMS_BIDI exceeds 2^60");
                     return error.ProtocolViolation;
                 }
-                self.streams.setMaxStreams(max, self.streams.max_uni_streams);
+                self.streams.setMaxStreams(@max(max, self.streams.max_bidi_streams), self.streams.max_uni_streams);
             },
 
             .max_streams_uni => |max| {
@@ -2428,7 +2428,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.max_streams_uni), "MAX_STREAMS_UNI exceeds 2^60");
                     return error.ProtocolViolation;
                 }
-                self.streams.setMaxStreams(self.streams.max_bidi_streams, max);
+                self.streams.setMaxStreams(self.streams.max_bidi_streams, @max(max, self.streams.max_uni_streams));
             },
 
             .data_blocked => |limit| {
@@ -8193,6 +8193,18 @@ test "a peer uni stream keeps getting MAX_STREAM_DATA past its initial window" {
     }
     try std.testing.expectEqual(total, read_total);
     try std.testing.expect(stream_max > conn.streams.local_max_stream_data_uni);
+}
+
+test "a MAX_STREAMS below the one before it withdraws nothing" {
+    // RFC 9000 §19.11: reordering delivers an old one late.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    for ([_]u64{ 100, 1 }) |max| {
+        try conn.processFrame(&.{ .max_streams_bidi = max }, .application, 0);
+        try conn.processFrame(&.{ .max_streams_uni = max }, .application, 0);
+    }
+    try std.testing.expectEqual(@as(u64, 100), conn.streams.max_bidi_streams);
+    try std.testing.expectEqual(@as(u64, 100), conn.streams.max_uni_streams);
 }
 
 test "a closing server keeps to the amplification limit, and resends its close whole" {
