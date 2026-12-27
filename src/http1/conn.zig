@@ -500,6 +500,14 @@ pub const RawConn = struct {
         return self.full;
     }
 
+    /// Whether the peer said it has sent everything. False in `onRawEnd` when
+    /// its connection ended without TLS's close_notify: the peer broke off,
+    /// or someone on the way did, and what came may not be all it sent
+    /// (RFC 8446 §6.1). A plain connection can't tell.
+    pub fn peerClosed(self: *const RawConn) bool {
+        return if (self.constConn().tls) |t| t.peerClosed() else self.ended;
+    }
+
     pub fn peerAddress(self: *const RawConn) *const posix.sockaddr.storage {
         return &self.constConn().peer;
     }

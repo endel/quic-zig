@@ -99,6 +99,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `accepted_ticket_keys` in `TlsConfig`, `http1.Config` and
   `tls_server.Config`: tickets sealed with these keys resume too, so replacing
   `ticket_key` no longer costs every client its session.
+- `RawConn.peerClosed`: false in `onRawEnd` when a TLS connection was cut off,
+  ending without the peer's close_notify.
 
 ### Changed
 

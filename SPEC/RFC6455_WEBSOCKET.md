@@ -83,11 +83,13 @@ pub fn onRawEnd(self: *H, raw: *event_loop.RawConn) void   // optional
 - `RawConn` has `id()` (the same counter again), `write` (queues all of it),
   `close()` (sends what's queued first), `abort()` (drops it: a host's
   `destroy()`; nothing after `close()`), `pauseReading` / `resumeReading`,
-  `cork` / `uncork` (as a WebSocket's), `bufferedAmount()`, `owesDrain()`
-  and `peerAddress()`.
+  `cork` / `uncork` (as a WebSocket's), `bufferedAmount()`, `owesDrain()`,
+  `peerClosed()` and `peerAddress()`.
 - The peer's last byte (a FIN, or TLS's close_notify) reaches `onRawEnd`
   after all input before it, and the connection stays open for the
   handler's answer: HTTP/1.1 lets a client half-close after its request.
+  Over TLS a FIN with no close_notify before it says that the connection was
+  cut off, by the peer or by someone on the way: `peerClosed()` is false then.
   A handler without `onRawEnd` has the connection closed then, once what
   it queued has gone. TCP can't tell a half-close from a peer that left;
   a write to one that left fails, and `onRawClose` follows. After a reset it

@@ -1491,6 +1491,8 @@ const RawHandler = struct {
     closes: u32 = 0,
     drains: u32 = 0,
     ends: u32 = 0,
+    /// `peerClosed` at `onRawEnd`.
+    peer_closed: ?bool = null,
     /// Close on the peer's end, as Node's http.Server does by default; off,
     /// the connection stays open for a reply to a half-closed peer.
     close_on_end: bool = true,
@@ -1555,6 +1557,7 @@ const RawHandler = struct {
 
     pub fn onRawEnd(self: *RawHandler, raw: *event_loop.RawConn) void {
         self.ends += 1;
+        self.peer_closed = raw.peerClosed();
         if (self.close_on_end) raw.close();
     }
 
@@ -1758,6 +1761,29 @@ fn replyAfterHalfClose(port: u16, h1: event_loop.Http1Config, use_tls: bool) !vo
 test "http1: a raw connection's peer may half-close and still get the handler's reply" {
     try replyAfterHalfClose(29489, .{ .tls = false }, false);
     try replyAfterHalfClose(29490, .{}, true);
+}
+
+test "http1: a raw connection over TLS that ends without close_notify was cut off" {
+    for ([_]struct { port: u16, tls: bool, close_notify: bool, peer_closed: bool }{
+        .{ .port = 29760, .tls = true, .close_notify = true, .peer_closed = true },
+        .{ .port = 29761, .tls = true, .close_notify = false, .peer_closed = false },
+        .{ .port = 29762, .tls = false, .close_notify = false, .peer_closed = true },
+    }) |t| {
+        errdefer std.debug.print("{any}\n", .{t});
+        var h: RawHarness = undefined;
+        try h.init(t.port, .{ .tls = t.tls });
+        defer h.deinit();
+        defer h.handler.received.deinit(testing.allocator);
+        var c: TestClient = .{};
+        defer c.deinit();
+        try c.connect(h.port, t.tls);
+        if (t.tls) try h.handshake(&c);
+        try c.send("POST /up HTTP/1.0\r\n\r\nall of it?");
+        try h.spinUntil(&h, rawOpened);
+        if (t.close_notify) c.halfClose() else sys.shutdown(c.fd, .send);
+        try h.handlerCloses(1);
+        try testing.expectEqual(t.peer_closed, h.handler.peer_closed.?);
+    }
 }
 
 test "http1: a raw connection's abort drops what was queued, and onRawClose follows" {
