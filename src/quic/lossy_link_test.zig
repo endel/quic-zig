@@ -1806,6 +1806,49 @@ test "handshake: a ticket that comes before HANDSHAKE_DONE is kept too" {
     try testing.expectEqualStrings("T", if (p.client.session_ticket) |*t| t.getTicket() else "");
 }
 
+test "handshake: a ticket with a limit of its own for 0-RTT is a PROTOCOL_VIOLATION" {
+    // RFC 9001 §4.6.1: in QUIC, flow control is the limit.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    const T = struct { max: u32, code: ?u64 };
+    for ([_]T{
+        .{ .max = 0xffffffff, .code = null },
+        .{ .max = 16384, .code = 0x0a },
+    }) |t| {
+        var p: Pair = undefined;
+        try p.init();
+        defer p.deinit();
+        try p.mgr.entries.items[0].conn.crypto_streams.getStream(3).writeData(&newSessionTicket(t.max));
+        _ = p.exchange();
+        try testing.expectEqual(t.code, if (p.client.local_err) |e| e.code else null);
+        try testing.expectEqual(t.code == null, p.client.session_ticket != null);
+    }
+}
+
+test "handshake: 0-RTT is sent in the cipher suite of its ticket" {
+    // RFC 8446 §4.2.10: the server opens it with no other.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    for ([_]@import("crypto.zig").CipherSuite{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256 }) |suite| {
+        var server_tls = serverTls();
+        server_tls.ticket_key = @splat(7);
+        server_tls.cipher_suite_only = suite;
+        const ticket = try ticketFrom(server_tls);
+        var client_tls = clientTls();
+        client_tls.session_ticket = &ticket;
+        var p: Pair = undefined;
+        try p.start(server_tls, .{}, .{}, client_tls);
+        defer p.deinit();
+        const s = try p.client.openStream();
+        try s.send.writeData("early");
+        try p.clientSends();
+        const r = p.mgr.entries.items[0].conn.streams.getStream(s.stream_id) orelse return error.TestUnexpectedResult;
+        const d = r.recv.read() orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(d);
+        try testing.expectEqualStrings("early", d);
+    }
+}
+
 test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allows now" {
     // A restarted server has another ticket key, and may allow less than the
     // one the ticket is from, whose limits the client went by so far.

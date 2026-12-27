@@ -1111,6 +1111,7 @@ pub const SessionTicket = struct {
     alpn: [32]u8 = @splat(0), // Negotiated ALPN
     alpn_len: u8 = 0,
     quic_version: u32 = protocol.QUIC_V1,
+    cipher_suite: quic_crypto.CipherSuite = .aes_128_gcm_sha256,
     /// SHA-256 of the server's name in lower case.
     server_name: [32]u8 = @splat(0),
     proof: ServerProof = .{},
@@ -1155,6 +1156,18 @@ pub const SessionTicket = struct {
         }
         return config.skip_cert_verify or self.proof.chain_verified;
     }
+
+    /// Whether data can go with it as 0-RTT: only for the protocol it is
+    /// written for, in the cipher suite of the session (RFC 8446 §4.2.10).
+    fn allowsEarlyData(self: *const SessionTicket, config: *const TlsConfig) bool {
+        if (self.max_early_data_size != max_early_data) return false;
+        if (config.cipher_suite_only) |only| if (only != self.cipher_suite) return false;
+        if (config.alpn.len == 0) return self.alpn_len == 0;
+        for (config.alpn) |ours| {
+            if (std.mem.eql(u8, ours, self.getAlpn())) return true;
+        }
+        return false;
+    }
 };
 
 /// What a client knows of the server from the handshake it saw a certificate
@@ -1171,6 +1184,9 @@ pub const ServerProof = struct {
 
 /// As long as RFC 8446 §4.6.1 allows.
 const ticket_lifetime_s = std.time.s_per_week;
+/// The one max_early_data_size there is in QUIC (RFC 9001 §4.6.1): how much
+/// 0-RTT a client sends is for flow control to limit.
+pub const max_early_data = 0xffffffff;
 /// How far a client's word for its ticket's age may be from ours for 0-RTT:
 /// what RFC 8446 §8.3 suggests for clients on the Internet.
 const early_data_window_ms = 10 * std.time.ms_per_s;
@@ -1490,6 +1506,8 @@ pub const HandshakeError = error{
     /// `ClientAuth.mode` is `.required` and the client sent no certificate.
     CertificateRequired,
     IllegalParameter,
+    /// The server answered an extension the client hadn't sent.
+    UnsupportedExtension,
 };
 
 pub const Action = union(enum) {
@@ -1631,9 +1649,9 @@ pub const Tls13Handshake = struct {
     /// Server: with `config.fingerprint_filter`, once the ClientHello is in.
     fp: ?ja4.Ja4 = null,
 
-    /// Server: the ClientHello carried the early_data extension. RFC 8446
-    /// 4.2.10 only lets EncryptedExtensions answer an extension the client
-    /// offered, so accepting a PSK is not on its own a licence to send it.
+    /// The ClientHello in force carries early_data. RFC 8446 4.2.10 only lets
+    /// EncryptedExtensions answer an extension the client offered, so
+    /// accepting a PSK is not on its own a licence to send it.
     early_data_offered: bool = false,
     /// The one of `config.alpn` both sides named: the server's pick, which
     /// it echoes and the client reads back.
@@ -1686,10 +1704,12 @@ pub const Tls13Handshake = struct {
         self.config = config;
         self.key_schedule = KeySchedule.init();
         self.server_proof = .{};
+        self.early_data_offered = false;
         if (config.session_ticket) |ticket| {
             if (ticket.fits(&config)) {
                 self.key_schedule = KeySchedule.initWithPsk(ticket.psk);
                 self.server_proof = ticket.proof;
+                self.early_data_offered = ticket.allowsEarlyData(&config);
             } else self.config.session_ticket = null;
         }
         self.local_transport_params = local_tp;
@@ -1711,7 +1731,6 @@ pub const Tls13Handshake = struct {
         self.peer_cert = null;
         self.allocator = null;
         self.fp = null;
-        self.early_data_offered = false;
         self.selected_alpn_len = 0;
         self.zero_rtt_accepted = false;
         self.received_ticket = null;
@@ -1894,7 +1913,8 @@ pub const Tls13Handshake = struct {
         // If we need to install early (0-RTT) keys, do that first
         if (self.pending_install_early) {
             self.pending_install_early = false;
-            const cs = self.negotiated_cipher_suite;
+            // The session's suite: a client has none negotiated yet, a server that one.
+            const cs = if (self.is_server) self.negotiated_cipher_suite else self.config.session_ticket.?.cipher_suite;
             const qv = self.config.quic_version;
             return Action{ .install_keys = .{
                 .level = .early_data,
@@ -2020,8 +2040,7 @@ pub const Tls13Handshake = struct {
 
         self.transcript.update(msg);
 
-        // If we have a session ticket, derive early data secret for 0-RTT
-        if (self.config.session_ticket != null) {
+        if (self.early_data_offered) {
             const transcript_hash = self.transcript.current();
             self.key_schedule.deriveEarlyDataSecret(transcript_hash);
             self.pending_install_early = true;
@@ -2166,6 +2185,7 @@ pub const Tls13Handshake = struct {
             .server_name = self.config.server_name,
             .tp_encoded_data = self.tp_encoded[0..self.tp_encoded_len],
             .session_ticket = self.config.session_ticket,
+            .early_data = self.early_data_offered,
             .key_schedule = &self.key_schedule,
             .cipher_suite_only = self.config.cipher_suite_only,
             .cookie = if (self.hrr_cookie_len > 0) self.hrr_cookie[0..self.hrr_cookie_len] else null,
@@ -2236,6 +2256,7 @@ pub const Tls13Handshake = struct {
 
         self.hrr_seen = true;
         self.hrr_group = group;
+        self.early_data_offered = false; // never after a retry (RFC 8446 §4.2.10)
         if (group == .secp256r1) self.newP256KeyPair();
         const shares: []const tls.NamedGroup = if (self.hrr_group) |*g| g[0..1] else self.config.key_share_groups;
         var buf: [4096]u8 = undefined;
@@ -2267,6 +2288,12 @@ pub const Tls13Handshake = struct {
         }
         // RFC 9001 §8.1: a server that names no protocol may be there for another.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
+        // RFC 8446 §4.2.10: a server that goes on with another can't have read it.
+        if (self.zero_rtt_accepted) {
+            const ticket = self.config.session_ticket.?;
+            if (self.negotiated_cipher_suite != ticket.cipher_suite or
+                !std.mem.eql(u8, self.negotiatedAlpn(), ticket.getAlpn())) return error.IllegalParameter;
+        }
 
         self.transcript.update(msg);
         self.state = .client_wait_certificate;
@@ -3085,14 +3112,14 @@ pub const Tls13Handshake = struct {
         @memcpy(nst[nst_pos..][0..ticket.len], &ticket);
         nst_pos += ticket.len;
 
-        // extensions: early_data with max_early_data_size = 0xffffffff
+        // extensions: early_data
         writeU16(nst[nst_pos..], ext_data_len);
         nst_pos += 2;
         writeU16(nst[nst_pos..], @backingInt(tls.ExtensionType.early_data));
         nst_pos += 2;
         writeU16(nst[nst_pos..], 4); // extension data length
         nst_pos += 2;
-        std.mem.writeInt(u32, nst[nst_pos..][0..4], 0xffffffff, .big);
+        std.mem.writeInt(u32, nst[nst_pos..][0..4], max_early_data, .big);
         nst_pos += 4;
 
         @memcpy(self.out_buf[0..nst_pos], nst[0..nst_pos]);
@@ -3238,7 +3265,7 @@ pub const Tls13Handshake = struct {
         pos += ticket_len;
 
         // Parse extensions
-        var max_early_data: u32 = 0;
+        var early_data_size: u32 = 0;
         if (pos + 2 <= body.len) {
             const ext_len = readU16(body[pos..]);
             pos += 2;
@@ -3252,7 +3279,7 @@ pub const Tls13Handshake = struct {
                 ext_pos += 2;
                 if (ext_pos + elen > ext_buf.len) break;
                 if (etype == @backingInt(tls.ExtensionType.early_data) and elen >= 4) {
-                    max_early_data = std.mem.readInt(u32, ext_buf[ext_pos..][0..4], .big);
+                    early_data_size = std.mem.readInt(u32, ext_buf[ext_pos..][0..4], .big);
                 }
                 ext_pos += elen;
             }
@@ -3273,8 +3300,9 @@ pub const Tls13Handshake = struct {
         ticket.lifetime = @min(lifetime, ticket_lifetime_s);
         ticket.ticket_age_add = ticket_age_add;
         ticket.creation_time = sys.realtimeSeconds();
-        ticket.max_early_data_size = max_early_data;
+        ticket.max_early_data_size = early_data_size;
         ticket.quic_version = self.config.quic_version;
+        ticket.cipher_suite = self.negotiated_cipher_suite;
         ticket.server_name = hashServerName(self.config.server_name orelse "");
         ticket.proof = self.server_proof;
 
@@ -3342,7 +3370,8 @@ pub const Tls13Handshake = struct {
                 const tp_data = ext_data[ext_pos..][0..elen];
                 try self.recordPeerTransportParams(tp_data);
             } else if (etype == @backingInt(tls.ExtensionType.early_data)) {
-                // Server accepted early data (0-RTT)
+                // Only a server that took our PSK can have taken our 0-RTT.
+                if (!self.early_data_offered or !self.using_psk) return error.UnsupportedExtension;
                 self.zero_rtt_accepted = true;
             } else if (etype == @backingInt(tls.ExtensionType.application_layer_protocol_negotiation)) {
                 // RFC 7301 §3.1: exactly one protocol, and one we offered.
@@ -3373,13 +3402,14 @@ const ClientHelloParams = struct {
     server_name: ?[]const u8,
     tp_encoded_data: []const u8,
     session_ticket: ?*const SessionTicket,
+    early_data: bool = false,
     key_schedule: *const KeySchedule,
     cipher_suite_only: ?quic_crypto.CipherSuite,
     /// Second ClientHello: the HelloRetryRequest's cookie, if it had one.
     cookie: ?[]const u8 = null,
     /// Second ClientHello: the transcript before it (message_hash and the
     /// HelloRetryRequest), which its PSK binder covers too (RFC 8446
-    /// 4.2.11.2). Its presence also drops early_data (4.2.10).
+    /// 4.2.11.2).
     retry_transcript: ?*const TranscriptHash = null,
 };
 
@@ -3536,8 +3566,8 @@ fn buildClientHello(buf: []u8, params: ClientHelloParams) ![]const u8 {
     // PSK extensions (must be last, per RFC 8446 §4.2.11)
     if (session_ticket) |ticket| {
         // early_data extension (RFC 8446 §4.2.10) — empty payload in ClientHello
-        // Tells the server we intend to send 0-RTT data; never after a retry.
-        if (params.retry_transcript == null) {
+        // Tells the server we intend to send 0-RTT data.
+        if (params.early_data) {
             pos = writeExtHeader(buf, pos, @backingInt(tls.ExtensionType.early_data), 0);
         }
 
@@ -5023,6 +5053,107 @@ test "client: a ticket goes only to the server it is from, while what was checke
         const hello = try testClientHello(&buf, config);
         try std.testing.expectEqual(t.offered, helloExtension(hello, .pre_shared_key, false) != null);
         if (!t.offered) try std.testing.expect(helloExtension(hello, .early_data, false) == null);
+    }
+}
+
+test "client: 0-RTT goes only where its ticket allows it, in that session's cipher suite" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const T = struct {
+        suite: quic_crypto.CipherSuite = .aes_128_gcm_sha256,
+        max_early_data: u32 = 0xffffffff,
+        offers_only: ?quic_crypto.CipherSuite = null,
+        alpn: []const u8 = "h3",
+        sent: bool,
+    };
+    for ([_]T{
+        .{ .sent = true },
+        .{ .suite = .chacha20_poly1305_sha256, .sent = true },
+        .{ .max_early_data = 0, .sent = false },
+        .{ .offers_only = .chacha20_poly1305_sha256, .sent = false },
+        .{ .alpn = "moqt-22", .sent = false },
+    }) |t| {
+        var ticket = try issueTicket(.{
+            .cert_chain_der = ec.cert_chain_der,
+            .private_key_bytes = ec.private_key_bytes,
+            .private_key_algorithm = ec.private_key_algorithm,
+            .alpn = &.{"h3"},
+            .ticket_key = @splat(7),
+            .cipher_suite_only = t.suite,
+        });
+        ticket.max_early_data_size = t.max_early_data;
+        var config = test_client_config;
+        config.session_ticket = &ticket;
+        config.cipher_suite_only = t.offers_only;
+        config.alpn = &.{t.alpn};
+        var client = Tls13Handshake.initClient(config, .{});
+        const hello = (try client.step()).send_data.data;
+        try std.testing.expect(helloExtension(hello, .pre_shared_key, false) != null);
+        try std.testing.expectEqual(t.sent, helloExtension(hello, .early_data, false) != null);
+        const keys_for: ?quic_crypto.CipherSuite = switch (try client.step()) {
+            .install_keys => |ik| ik.seal.cipher_suite,
+            else => null,
+        };
+        try std.testing.expectEqual(if (t.sent) t.suite else null, keys_for);
+    }
+}
+
+test "client: early_data in EncryptedExtensions is for a server that took our PSK, and only as we sent it" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const given = try issueTicket(.{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+        .cipher_suite_only = .aes_128_gcm_sha256,
+    });
+    const T = struct {
+        ticket: bool = true,
+        max_early_data: u32 = 0xffffffff,
+        retried: bool = false,
+        psk_taken: bool = true,
+        suite: quic_crypto.CipherSuite = .aes_128_gcm_sha256,
+        alpn: []const u8 = "h3",
+        err: ?anyerror = null,
+    };
+    for ([_]T{
+        .{},
+        .{ .ticket = false, .psk_taken = false, .err = error.UnsupportedExtension },
+        .{ .max_early_data = 0, .err = error.UnsupportedExtension },
+        .{ .retried = true, .err = error.UnsupportedExtension },
+        .{ .psk_taken = false, .err = error.UnsupportedExtension },
+        .{ .suite = .chacha20_poly1305_sha256, .err = error.IllegalParameter },
+        .{ .alpn = "moqt-22", .err = error.IllegalParameter },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var ticket = given;
+        ticket.max_early_data_size = t.max_early_data;
+        var config = test_client_config;
+        config.alpn = &.{ "h3", "moqt-22" };
+        if (t.ticket) config.session_ticket = &ticket;
+        if (t.retried) config.key_share_groups = &.{};
+        var client = Tls13Handshake.initClient(config, .{});
+        var buf: [256]u8 = undefined;
+        _ = try client.step();
+        _ = try client.step(); // 0-RTT keys, if any
+        if (t.retried) {
+            client.provideData(try buildServerHello(&buf, &tls.hello_retry_request_sequence, .x25519, &.{}, "", false, .aes_128_gcm_sha256));
+            _ = (try client.step()).send_data;
+        }
+        client.using_psk = t.psk_taken;
+        client.negotiated_cipher_suite = t.suite;
+        client.state = .client_wait_encrypted_extensions;
+        client.provideData(try buildEncryptedExtensionsFromEncoded(&buf, &.{t.alpn}, client.tp_encoded[0..client.tp_encoded_len], true));
+        if (t.err) |err| {
+            try std.testing.expectError(err, client.step());
+        } else {
+            _ = try client.step();
+            try std.testing.expect(client.zero_rtt_accepted);
+        }
     }
 }
 

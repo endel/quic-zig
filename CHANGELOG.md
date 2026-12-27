@@ -376,6 +376,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   memory.
 - A client keeps a session ticket that comes before the server confirms the
   handshake, as BoringSSL's servers send it after 0-RTT. It was dropped.
+- 0-RTT works with a server that uses ChaCha20. The client encrypted it with
+  AES-128 all the same, so it had to be sent again as 1-RTT.
 
 ## 0.6.0
 

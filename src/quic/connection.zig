@@ -900,7 +900,7 @@ pub const Connection = struct {
     // Session ticket received from server (readable by application)
     session_ticket: ?tls13.SessionTicket = null,
 
-    // RFC 9000 §7.4.1: remembered transport params from session ticket (for 0-RTT validation)
+    // Client: the ticket 0-RTT was sent with, for the limits it goes by (RFC 9000 §7.4.1)
     remembered_params: ?tls13.SessionTicket = null,
 
     // NEW_TOKEN received from server (client stores for reuse in future connections)
@@ -2661,6 +2661,10 @@ pub const Connection = struct {
     /// Takes over the session ticket TLS has read, if any.
     fn keepTicket(self: *Connection, hs: *const tls13.Tls13Handshake) void {
         const ticket = hs.received_ticket orelse return;
+        if (ticket.max_early_data_size != 0 and ticket.max_early_data_size != tls13.max_early_data) {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.crypto), "invalid max_early_data_size");
+            return;
+        }
         self.session_ticket = ticket;
         std.log.debug("stored session ticket (lifetime={d}s)", .{ticket.lifetime});
     }
@@ -2740,6 +2744,7 @@ pub const Connection = struct {
                     error.CertificateExpired => tls.Alert.Description.certificate_expired,
                     error.CertificateRequired => tls.Alert.Description.certificate_required,
                     error.IllegalParameter => tls.Alert.Description.illegal_parameter,
+                    error.UnsupportedExtension => tls.Alert.Description.unsupported_extension,
                     else => tls.Alert.Description.internal_error,
                 });
                 self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "TLS handshake failure");
@@ -2790,21 +2795,18 @@ pub const Connection = struct {
                             } else {
                                 self.early_data_seal = ik.seal;
                                 // RFC 9000 §7.4.1: restore remembered transport params for 0-RTT
-                                if (self.remembered_params) |rp| {
-                                    self.streams.setMaxStreams(rp.initial_max_streams_bidi, rp.initial_max_streams_uni);
-                                    self.streams.setPeerInitialMaxStreamData(
-                                        rp.initial_max_stream_data_bidi_local,
-                                        rp.initial_max_stream_data_bidi_remote,
-                                        rp.initial_max_stream_data_uni,
-                                    );
-                                    self.conn_flow_ctrl.base.send_window = rp.initial_max_data;
-                                    std.log.debug("installed 0-RTT keys (client), restored remembered params: max_bidi={d}, max_uni={d}, max_data={d}", .{
-                                        rp.initial_max_streams_bidi, rp.initial_max_streams_uni, rp.initial_max_data,
-                                    });
-                                } else {
-                                    self.streams.setMaxStreams(100, 100);
-                                    std.log.debug("installed 0-RTT encrypt keys (client), default stream limits", .{});
-                                }
+                                const rp = hs.config.session_ticket.?;
+                                self.remembered_params = rp.*;
+                                self.streams.setMaxStreams(rp.initial_max_streams_bidi, rp.initial_max_streams_uni);
+                                self.streams.setPeerInitialMaxStreamData(
+                                    rp.initial_max_stream_data_bidi_local,
+                                    rp.initial_max_stream_data_bidi_remote,
+                                    rp.initial_max_stream_data_uni,
+                                );
+                                self.conn_flow_ctrl.base.send_window = rp.initial_max_data;
+                                std.log.debug("installed 0-RTT keys (client), restored remembered params: max_bidi={d}, max_uni={d}, max_data={d}", .{
+                                    rp.initial_max_streams_bidi, rp.initial_max_streams_uni, rp.initial_max_data,
+                                });
                             }
                             if (self.qlog_writer) |*ql| {
                                 const now_ql: i64 = @intCast(sys.nanoTimestamp());
@@ -5324,11 +5326,6 @@ pub fn connectInto(
         var tc_with_sni = tc;
         tc_with_sni.server_name = server_name;
         tc_with_sni.quic_version = conn.version;
-
-        // RFC 9000 §7.4.1: remember transport params from session ticket for 0-RTT
-        if (tc.session_ticket) |ticket| {
-            conn.remembered_params = ticket.*;
-        }
 
         const hs = try allocator.create(tls13.Tls13Handshake);
         tls13.Tls13Handshake.initClientInto(hs, tc_with_sni, local_params);
