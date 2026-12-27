@@ -5,6 +5,7 @@
 // Client: write "GET /path\r\n" to bidi stream, read response, save to file.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("../sys.zig");
 const io = @import("../io_compat.zig");
 const fs = std.fs;
@@ -39,13 +40,18 @@ pub const H0Event = union(enum) {
 };
 
 /// Joins `root_dir` and a request path into `out`: null for a path with a
-/// `..` segment or a NUL, or one that does not fit. Leading slashes are
-/// dropped and an empty path names `index.html`. Symlinks under the root
-/// are still followed.
+/// `..` segment or a NUL, or one that does not fit. On Windows, for one with
+/// a `\` or a `:` too, which separate segments and name drives there. Leading
+/// slashes are dropped and an empty path names `index.html`. Symlinks under
+/// the root are still followed.
 pub fn resolvePath(out: []u8, root_dir: []const u8, request_path: []const u8) ?[]const u8 {
+    return resolvePathOn(builtin.target.os.tag, out, root_dir, request_path);
+}
+
+fn resolvePathOn(os: std.Target.Os.Tag, out: []u8, root_dir: []const u8, request_path: []const u8) ?[]const u8 {
     var rel = mem.trimStart(u8, request_path, "/");
     if (rel.len == 0) rel = "index.html";
-    if (mem.indexOfScalar(u8, rel, 0) != null) return null;
+    if (mem.indexOfAny(u8, rel, if (os == .windows) "\x00\\:" else "\x00") != null) return null;
     var parts = mem.splitScalar(u8, rel, '/');
     while (parts.next()) |part| {
         if (mem.eql(u8, part, "..")) return null;
@@ -323,4 +329,13 @@ test "resolvePath joins paths under the root and refuses the rest" {
     try testing.expectEqual(null, resolvePath(&buf, "/www", "/.."));
     try testing.expectEqual(null, resolvePath(&buf, "/www", "/a\x00b"));
     try testing.expectEqual(null, resolvePath(&buf, "/www", "/" ++ &@as([64]u8, @splat('a'))));
+}
+
+test "resolvePath on Windows: no backslash or drive leads out of the root" {
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "/..\\..\\secret", "/a\\..\\..\\secret", "/a\\b.txt", "/C:/secret", "/file.txt::$DATA" }) |path| {
+        try testing.expectEqual(null, resolvePathOn(.windows, &buf, "C:/www", path));
+        try testing.expect(resolvePathOn(.linux, &buf, "/www", path) != null);
+    }
+    try testing.expectEqualStrings("C:/www/a/b.txt", resolvePathOn(.windows, &buf, "C:/www", "/a/b.txt").?);
 }
