@@ -328,7 +328,10 @@ pub const Config = struct {
     /// at the one that has the connection, with nothing passed between
     /// threads: what macOS, which gives a port's datagrams to the socket
     /// bound last, needs to serve a port from every core. Binds the shared
-    /// socket under SO_REUSEPORT. Null is off, and `Pool`'s to choose.
+    /// socket under SO_REUSEPORT, so several servers could start on the port
+    /// without `reuse_port`; set it on each, or with one `static_reset_key`
+    /// they reset each other's connections. Null is off, and `Pool`'s to
+    /// choose.
     ///
     /// One file descriptor a connection, so the process's limit
     /// (`ulimit -n`) has to cover `max_connections` and whatever else the
