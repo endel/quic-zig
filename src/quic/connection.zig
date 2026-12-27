@@ -1159,12 +1159,6 @@ pub const Connection = struct {
         conn.applyAckConfig(config);
         conn.enable_v2 = config.enable_v2;
         conn.disable_pmtud = config.disable_pmtud;
-
-        // Compute keep-alive interval: clamp to idle_timeout/2
-        if (config.keep_alive_period > 0) {
-            const ka_ns: i64 = @intCast(config.keep_alive_period * 1_000_000);
-            conn.keep_alive_interval_ns = @min(ka_ns, @divTrunc(conn.idle_timeout_ns, 2));
-        }
         conn.close_when_idle = config.close_when_idle;
 
         // Initialize TLS 1.3 handshake if config provided
@@ -1230,6 +1224,7 @@ pub const Connection = struct {
         if (config.max_idle_timeout > 0) {
             conn.idle_timeout_ns = idleTimeoutNs(config.max_idle_timeout);
         }
+        conn.keep_alive_interval_ns = @min(msToNs(config.keep_alive_period), @divTrunc(conn.idle_timeout_ns, 2));
         conn.handshake_timeout_ns = idleTimeoutNs(config.handshake_timeout);
 
         // Resize datagram queues if configured larger than default
@@ -5250,12 +5245,6 @@ pub fn connectInto(
     @memcpy(conn.initial_dcid_buf[0..8], &dcid);
     conn.enable_v2 = config.enable_v2;
     conn.disable_pmtud = config.disable_pmtud;
-
-    // Compute keep-alive interval: clamp to idle_timeout/2
-    if (config.keep_alive_period > 0) {
-        const ka_ns: i64 = @intCast(config.keep_alive_period * 1_000_000);
-        conn.keep_alive_interval_ns = @min(ka_ns, @divTrunc(conn.idle_timeout_ns, 2));
-    }
     conn.close_when_idle = config.close_when_idle;
 
     // Initialize QLOG if configured
@@ -5308,6 +5297,7 @@ pub fn connectInto(
     if (config.max_idle_timeout > 0) {
         conn.idle_timeout_ns = idleTimeoutNs(config.max_idle_timeout);
     }
+    conn.keep_alive_interval_ns = @min(msToNs(config.keep_alive_period), @divTrunc(conn.idle_timeout_ns, 2));
     conn.handshake_timeout_ns = idleTimeoutNs(config.handshake_timeout);
 
     // Initialize TLS 1.3 handshake and generate ClientHello
@@ -6508,6 +6498,16 @@ test "keep_alive_period capped at idle_timeout/2" {
     }, null, null);
     defer conn.deinit();
     try std.testing.expectEqual(@as(i64, 15_000_000_000), conn.keep_alive_interval_ns);
+}
+
+test "keep_alive_period is held to half the configured idle timeout, not the default one" {
+    const config: ConnectionConfig = .{ .keep_alive_period = 40_000, .max_idle_timeout = 100_000 };
+    var client = try connect(std.testing.allocator, "example.com", config, null, null);
+    defer client.deinit();
+    const addr = std.mem.zeroes(posix.sockaddr.storage);
+    var server = try Connection.accept(std.testing.allocator, .{ .packet_type = .initial, .version = protocol.QUIC_V1, .dcid = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .scid = &.{ 9, 10, 11, 12 } }, addr, addr, true, config, null, null, null);
+    defer server.deinit();
+    for ([_]*Connection{ &client, &server }) |conn| try std.testing.expectEqual(40 * std.time.ns_per_s, conn.keep_alive_interval_ns);
 }
 
 test "sendKeepAlive queues PING when connected" {

@@ -624,6 +624,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A client that closes right after connecting is heard. Closed before the
   server's HANDSHAKE_DONE had reached it, it left its connection on the server
   until the idle timeout.
+- `keep_alive_period` longer than 15 s works with a `max_idle_timeout` longer
+  than 30 s: it was held to 15 s whatever that was.
 
 ## 0.6.0
 
