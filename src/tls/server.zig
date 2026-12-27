@@ -411,21 +411,14 @@ pub const Conn = struct {
             },
             ct_app_data => {
                 if (self.read_keys == null) {
-                    // 0-RTT after a HelloRetryRequest: skip it.
-                    if (self.state == .wait_client_hello_retry and payload.len <= self.early_data_skip) {
-                        self.early_data_skip -= payload.len;
-                        return;
-                    }
+                    if (self.state == .wait_client_hello_retry and self.skipEarlyData(record)) return;
                     return error.UnexpectedMessage;
                 }
                 const plain = self.openRecord(record) catch |err| {
-                    // 0-RTT sealed with keys we never derived: skip it.
-                    if (err == error.BadRecordMac and self.state == .wait_finished and payload.len <= self.early_data_skip) {
-                        self.early_data_skip -= payload.len;
-                        return;
-                    }
+                    if (err == error.BadRecordMac and self.skipEarlyData(record)) return;
                     return err;
                 };
+                self.early_data_skip = 0;
                 var end = plain.len;
                 while (end > 0 and plain[end - 1] == 0) end -= 1;
                 if (end == 0) return error.UnexpectedMessage;
@@ -446,6 +439,14 @@ pub const Conn = struct {
             },
             else => return error.UnexpectedMessage,
         }
+    }
+
+    /// Whether `record` can be 0-RTT, sealed with keys we never derived, which
+    /// is to be ignored up to the first record that opens (RFC 8446 §4.2.10).
+    fn skipEarlyData(self: *Conn, record: []const u8) bool {
+        if (record.len > self.early_data_skip) return false;
+        self.early_data_skip -= record.len;
+        return true;
     }
 
     /// Room for `n` bytes after what `app_in` holds, compacted first where
@@ -830,7 +831,6 @@ pub const Conn = struct {
         self.read_keys = .derive(self.suite, self.client_app_secret);
         crypto.secureZero(u8, &self.client_hs_secret);
         crypto.secureZero(u8, &self.client_app_secret);
-        self.early_data_skip = 0;
         self.state = .connected;
 
         // Nothing may follow our close_notify.
@@ -2490,6 +2490,62 @@ test "0-RTT the client sends anyway is skipped, before and after HelloRetryReque
 
         // Once the handshake is done, the same record is an error.
         try testing.expectError(error.BadRecordMac, conn.feed(&junk));
+    }
+}
+
+test "0-RTT is skipped where a client certificate is wanted too" {
+    var certs: TestCerts = undefined;
+    try certs.load();
+    var clients: test_certs.ClientCerts = undefined;
+    try clients.load(testing.allocator);
+    defer clients.deinit(testing.allocator);
+    const auth: tls13.ClientAuth = .{ .ca_bundle = &clients.bundle };
+    certs.entries[0].client_auth = &auth;
+    const config: Config = .{ .certs = &certs.entries };
+    var conn = Conn.init(testing.allocator, &config);
+    defer conn.deinit();
+    var client: MiniClient = .{ .gpa = testing.allocator, .early_data = true };
+    defer client.deinit();
+    client.generateKeys();
+    try client.clientHello(&client.ch1, null);
+    try client.sendPlain(&conn, ct_handshake, client.ch1.items);
+    try conn.feed(&([_]u8{ ct_app_data, 3, 3, 0, 32 } ++ @as([32]u8, @splat(0x5a))));
+}
+
+test "0-RTT ends at the first record that opens" {
+    // RFC 8446 §4.2.10.
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries };
+    var conn = Conn.init(testing.allocator, &config);
+    defer conn.deinit();
+    var client: MiniClient = .{ .gpa = testing.allocator, .early_data = true };
+    defer client.deinit();
+    client.generateKeys();
+    try client.clientHello(&client.ch1, null);
+    try client.sendPlain(&conn, ct_handshake, client.ch1.items);
+
+    client.write_keys = conn.read_keys;
+    try client.sendProtected(&conn, .handshake, &.{ hs_finished, 0 }); // the start of one
+    const damaged = [_]u8{ ct_app_data, 3, 3, 0, 32 } ++ @as([32]u8, @splat(0x5a));
+    try testing.expectError(error.BadRecordMac, conn.feed(&damaged));
+}
+
+test "no record is skipped as 0-RTT that wasn't offered, not even an empty one" {
+    var certs: TestCerts = undefined;
+    try certs.load();
+    for ([_]Group{ .x25519, .secp256r1 }) |group| {
+        errdefer std.debug.print("{t}\n", .{group});
+        const config: Config = .{ .certs = &certs.entries, .groups = &.{group} };
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator };
+        defer client.deinit();
+        client.generateKeys();
+        try client.clientHello(&client.ch1, null);
+        try client.sendPlain(&conn, ct_handshake, client.ch1.items);
+        const wanted: Error = if (group == .x25519) error.BadRecordMac else error.UnexpectedMessage; // before any keys
+        try testing.expectError(wanted, conn.feed(&.{ ct_app_data, 3, 3, 0, 0 }));
     }
 }
 
