@@ -2353,10 +2353,7 @@ pub const Tls13Handshake = struct {
         if (msg[0] != @backingInt(tls.HandshakeType.encrypted_extensions)) return error.UnexpectedMessage;
 
         // Parse EncryptedExtensions to extract transport params + ALPN + early_data
-        self.parseEncryptedExtensions(msg[4..]) catch |e| switch (e) {
-            error.TransportParameterError => {}, // reported as missing below
-            else => return e,
-        };
+        try self.parseEncryptedExtensions(msg[4..]);
 
         // RFC 9001 §8.2: quic_transport_parameters extension MUST be present
         if (self.peer_transport_params == null) {
@@ -7284,6 +7281,24 @@ fn testServerAnswer(server: *Tls13Handshake, certs: *const test_certs.TestCerts,
         .send_data => |sd| return sd.data,
         else => {},
     };
+}
+
+test "transport parameters that can't be read are a TransportParameterError at either end" {
+    // RFC 9000 §7.4.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    for ([_]bool{ false, true }) |from_server| {
+        errdefer std.debug.print("from the server: {}\n", .{from_server});
+        var client = Tls13Handshake.initClient(test_client_config, .{});
+        var server = Tls13Handshake.initServer(.{
+            .cert_chain_der = &certs.chains[0],
+            .private_key_bytes = certs.entries[0].cert.private_key_bytes,
+            .alpn = test_client_config.alpn,
+        }, .{});
+        const end = if (from_server) &server else &client;
+        try end.setRawTransportParams(&.{ 0x04, 0x08, 0x00 }); // ends in initial_max_data
+        try std.testing.expectError(error.TransportParameterError, driveLoopback(&client, &server));
+    }
 }
 
 test "a key share that is no point, or makes a secret of zeros, is an IllegalParameter" {
