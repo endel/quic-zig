@@ -1198,6 +1198,9 @@ pub const max_early_data = 0xffffffff;
 /// what RFC 8446 §8.3 suggests for clients on the Internet.
 const early_data_window_ms = 10 * std.time.ms_per_s;
 
+/// The longest cookie of a HelloRetryRequest we send back.
+const max_retry_cookie = 512;
+
 /// What a server gives a client to keep: the session's PSK, and what has to
 /// be the same for the session, or its 0-RTT, to go on.
 const SealedSession = extern struct {
@@ -1732,7 +1735,7 @@ pub const Tls13Handshake = struct {
     /// Server: `keptOnRetry` of the first ClientHello.
     first_hello: [32]u8 = undefined,
     /// Client: the HelloRetryRequest's cookie, echoed in the second ClientHello.
-    hrr_cookie: [512]u8 = undefined,
+    hrr_cookie: [max_retry_cookie]u8 = undefined,
     hrr_cookie_len: u16 = 0,
 
     /// The protocol agreed on; "" until then, and when neither side has any.
@@ -2120,9 +2123,10 @@ pub const Tls13Handshake = struct {
     // ─── Client states ───────────────────────────────────────────────
 
     fn clientBuildHello(self: *Tls13Handshake) !Action {
+        checkOffer(self.config.server_name, self.config.alpn) catch return error.InternalError;
         sys.randomBytes(&self.client_random);
 
-        var buf: [4096]u8 = undefined;
+        var buf: [client_hello_len]u8 = undefined;
         const msg = buildClientHello(&buf, self.clientHelloParams(self.config.key_share_groups, null)) catch
             return error.InternalError;
 
@@ -2325,7 +2329,7 @@ pub const Tls13Handshake = struct {
         self.early_data_offered = false; // never after a retry (RFC 8446 §4.2.10)
         if (group == .secp256r1) self.newP256KeyPair();
         const shares: []const tls.NamedGroup = if (self.hrr_group) |*g| g[0..1] else self.config.key_share_groups;
-        var buf: [4096]u8 = undefined;
+        var buf: [client_hello_len]u8 = undefined;
         const ch2 = buildClientHello(&buf, self.clientHelloParams(shares, &self.transcript)) catch
             return error.InternalError;
         self.transcript.update(ch2);
@@ -3498,6 +3502,28 @@ fn requireTls13(chosen: ?u16) error{ UnsupportedVersion, IllegalParameter }!void
 
 // ─── Message builders ────────────────────────────────────────────────
 
+/// All of a client's protocols together, each with its length.
+const max_alpn_list = 2048;
+/// DNS has names of up to 253 bytes.
+const max_server_name = 255;
+/// Room for a ClientHello with the most of all that varies in one, and for the
+/// rest of it.
+const client_hello_len = max_alpn_list + max_server_name + Tls13Handshake.max_encoded_transport_params +
+    max_retry_cookie + SessionTicket.max_len + 512;
+
+/// Refuses what a client can't ask for in a ClientHello: a server name longer
+/// than any there is, a protocol that isn't 1 to 255 bytes long (RFC 7301
+/// §3.1), or more than 2 KB of protocols.
+pub fn checkOffer(server_name: ?[]const u8, alpn: []const []const u8) error{ InvalidServerName, InvalidAlpn }!void {
+    if (server_name) |name| if (name.len > max_server_name) return error.InvalidServerName;
+    var total: usize = 0;
+    for (alpn) |proto| {
+        if (proto.len == 0 or proto.len > 255) return error.InvalidAlpn;
+        total += 1 + proto.len;
+    }
+    if (total > max_alpn_list) return error.InvalidAlpn;
+}
+
 const ClientHelloParams = struct {
     client_random: *const [32]u8,
     x25519_pub: *const [32]u8,
@@ -3519,6 +3545,7 @@ const ClientHelloParams = struct {
     retry_transcript: ?*const TranscriptHash = null,
 };
 
+/// `buf` has `client_hello_len` bytes, enough for what `checkOffer` allows.
 fn buildClientHello(buf: []u8, params: ClientHelloParams) ![]const u8 {
     const client_random = params.client_random;
     const alpn_list = params.alpn_list;
@@ -7506,6 +7533,45 @@ test "loopback handshake: a client whose ticket is declined gets a full one, thr
             try std.testing.expect(!client.using_psk and !server.using_psk);
             try std.testing.expect(!client.zero_rtt_accepted and !r.server_early);
         }
+    }
+}
+
+test "client: the longest name and protocols it may ask for fit its ClientHello, longer ones are refused" {
+    // RFC 7301 §3.1: a protocol has 1 to 255 bytes. DNS has names up to 253.
+    const long: [256]u8 = @splat('a');
+    const most: [8][]const u8 = @splat(long[0..255]);
+    const T = struct { name: []const u8 = "localhost", alpn: []const []const u8 = &.{"h3"}, err: ?anyerror = null };
+    for ([_]T{
+        .{ .name = long[0..255], .alpn = &most },
+        .{ .name = &long, .err = error.InvalidServerName },
+        .{ .alpn = &.{ "h3", &long }, .err = error.InvalidAlpn },
+        .{ .alpn = &.{ "h3", "" }, .err = error.InvalidAlpn },
+        .{ .alpn = &(most ++ .{"h3"}), .err = error.InvalidAlpn },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        if (t.err) |err| {
+            try std.testing.expectError(err, checkOffer(t.name, t.alpn));
+        } else try checkOffer(t.name, t.alpn);
+
+        // With the most of everything else: a ticket, 0-RTT, and what a retry adds.
+        var ticket = madeUpTicket(SessionTicket.max_len);
+        ticket.server_name = hashServerName(t.name);
+        var config = test_client_config;
+        config.server_name = t.name;
+        config.alpn = t.alpn;
+        config.key_share_groups = &.{ .x25519, .secp256r1 };
+        config.session_ticket = &ticket;
+        var client = Tls13Handshake.initClient(config, .{});
+        if (t.err != null) {
+            try std.testing.expectError(error.InternalError, client.step());
+            continue;
+        }
+        client.tp_encoded_len = client.tp_encoded.len;
+        client.hrr_cookie_len = client.hrr_cookie.len;
+        client.early_data_offered = true;
+        const hello = (try client.step()).send_data.data;
+        try std.testing.expect(helloExtension(hello, .cookie, false) != null and helloExtension(hello, .early_data, false) != null);
+        try std.testing.expect(hello.len <= client_hello_len);
     }
 }
 

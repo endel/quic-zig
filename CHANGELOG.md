@@ -318,6 +318,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   lifetime, and where the way that server's certificate was checked would do; after
   7 days it wants to see the certificate again. If you store tickets, store the
   new fields too, or they aren't offered.
+- A QUIC client fails to connect with `InvalidServerName` if the server's name is
+  over 255 bytes, and with `InvalidAlpn` if a protocol is empty or over 255 bytes, or
+  all of them together over 2 KB. `tls13.checkOffer` is that check.
 
 ### Fixed
 

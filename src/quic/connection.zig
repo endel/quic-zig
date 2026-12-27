@@ -5378,6 +5378,7 @@ pub fn connectInto(
 
     // Initialize TLS 1.3 handshake and generate ClientHello
     if (tls_config) |tc| {
+        try tls13.checkOffer(server_name, tc.alpn);
         var tc_with_sni = tc;
         tc_with_sni.server_name = server_name;
         tc_with_sni.quic_version = conn.version;
@@ -8009,6 +8010,17 @@ test "session tickets that come faster than TLS has room for are all read" {
     try conn.advanceHandshake();
     try std.testing.expectEqual(null, conn.local_err);
     try std.testing.expectEqual(40, conn.session_ticket.?.lifetime);
+}
+
+test "connecting under a name or protocol that can't be asked for is an error" {
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    const long: [256]u8 = @splat('a');
+    const config: tls13.TlsConfig = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} };
+    try std.testing.expectError(error.InvalidServerName, connectInto(conn, std.testing.allocator, &long, .{}, config, null));
+    var no_protocol = config;
+    no_protocol.alpn = &.{""};
+    try std.testing.expectError(error.InvalidAlpn, connectInto(conn, std.testing.allocator, "localhost", .{}, no_protocol, null));
 }
 
 test "deinit leaves none of a connection's keys in memory" {
