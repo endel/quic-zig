@@ -1759,6 +1759,7 @@ const RelayHandler = struct {
             const next: Location = if (largest) |l| .{ .group = l.group, .object = l.object +| 1 } else sub.start;
             self.joinLiveGroup(t, sub, if (next.order(sub.start) == .gt) next else sub.start);
         }
+        if (largest) |l| if (sub.pastEnd(l.group)) self.rangePassed(t, sub);
         self.resumeIfWanted(t);
     }
 
@@ -3276,6 +3277,7 @@ const RelayHandler = struct {
         if (sub.fill) |f| self.openFill(t, sub, f, sub.request_id, sub.joined_at);
         self.replayCachedGroups(t, sub);
         self.joinLiveGroup(t, sub, sub.start);
+        if (t.largest()) |l| if (sub.pastEnd(l.group)) self.rangePassed(t, sub);
     }
 
     fn reserveOut(self: *RelayHandler, fs: *FwdState, sub_ci: usize) !void {
@@ -5831,6 +5833,33 @@ test "a draft-22 subscription outlives its range" {
     try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_SUBSCRIBE_OK}, sentTypes(tr.conns[1], 8, &types));
     try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
     try std.testing.expectEqual(@as(usize, 1), tr.r.tracks[0].sub_count);
+}
+
+test "a subscription whose range is over when it is made, or moved there, ends by itself" {
+    // It waited for one more group past its range, which may never come.
+    for ([_]bool{ false, true }) |moved| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        _ = namedTrack(&tr);
+        for (0..3) |g| try publishGroup(&tr, 4 * g + 2, g, &.{"a"}, true);
+        const over: moq_msg.Filter = .{ .type = .absolute_range, .start = .{ .group = 1, .object = 0 }, .end_group_delta = 0 };
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+            .request_id = 8,
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .filter = if (moved) null else over,
+        });
+        if (moved) try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .filter = over });
+        waitHeld(&tr);
+        const done = (try sentPublishDone(&tr, 8)) orelse return error.NoPublishDone;
+        try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
+        // The groups the relay held: of its range, or as the subscription began.
+        try std.testing.expectEqual(@as(u64, if (moved) 2 else 1), done.stream_count);
+    }
 }
 
 test "a range ends once its last group is there, and the relay's own subscription not before" {
