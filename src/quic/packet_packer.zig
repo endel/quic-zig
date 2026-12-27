@@ -1908,6 +1908,15 @@ test "PacketPacker: streams are walked only while one may have something to send
     w.send.queueRetransmit(0, 3, false);
     try testing.expect(try rig.pack(&out, 1000) > 0);
     try testing.expect(!w.send.hasRetransmitData());
+
+    // Bytes past the peer's window don't keep it up; a wider one raises it.
+    w.send.send_window = 3;
+    try w.send.writeData("def");
+    _ = try rig.pack(&out, 1000);
+    try testing.expect(!ledger.send_due);
+    w.send.updateSendWindow(6);
+    try testing.expect(try rig.pack(&out, 1000) > 0);
+    try testing.expectEqual(@as(u64, 6), w.send.send_offset);
 }
 
 test "PacketPacker: a more urgent unidirectional stream goes ahead of requests" {

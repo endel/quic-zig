@@ -745,8 +745,9 @@ pub const SendLedger = struct {
     /// down, that send doesn't walk every stream looking for it.
     frames_due: bool = false,
     credit_due: bool = false,
-    /// A stream may have bytes or a FIN to pack: raised on a write, a close
-    /// or a loss, lowered by a packer walk that finds nothing to send.
+    /// A stream may have bytes or a FIN to pack: raised on a write, a close,
+    /// a loss or a wider window, lowered by a packer walk that finds nothing
+    /// to send.
     send_due: bool = false,
     /// Send buffers that streams drained or finished with, for the next one
     /// to grow past `SPARE_MIN`. Most allocators hand out a buffer that size
@@ -1155,6 +1156,7 @@ pub const SendStream = struct {
         if (new_max > self.send_window) {
             self.send_window = new_max;
             self.blocked_at = null;
+            if (self.ledger) |l| l.send_due = true;
         }
     }
 
@@ -1261,6 +1263,15 @@ pub const SendStream = struct {
             self.fin_lost or
             self.send_offset < self.write_offset or
             (self.fin_queued and !self.fin_sent);
+    }
+
+    /// Whether a packet could carry some of it now: `hasData`, less the bytes
+    /// past the peer's window.
+    pub fn canSend(self: *const SendStream) bool {
+        if (self.reset_err != null) return false;
+        if (self.hasRetransmitData()) return true;
+        if (self.send_offset < self.write_offset) return self.send_offset < self.send_window;
+        return self.fin_queued and !self.fin_sent;
     }
 
     /// Check if the next send is retransmission-only data. Retransmitted bytes
@@ -1941,9 +1952,9 @@ pub const StreamsMap = struct {
             // closed_for_gc signals "FIN sent + peer FIN received", but FIN-sent
             // does not imply FIN-acked. Under loss, PTO resets send_offset to
             // ack_offset to retransmit unACKed data — making hasData() true even
-            // though retransmit_count stays 0. So the hasData() check is the
+            // though retransmit_count stays 0. So the canSend() check is the
             // authoritative signal; closed_for_gc alone must not suppress it.
-            if (!s.send.hasData()) continue;
+            if (!s.send.canSend()) continue;
             if (s.send.send_order != null) {
                 if (ordered_count >= MAX_SCHEDULABLE) continue;
                 out[ordered_count] = s;
@@ -2041,7 +2052,7 @@ pub const StreamsMap = struct {
         var it = self.send_streams.valueIterator();
         while (it.next()) |s_ptr| {
             const s = s_ptr.*;
-            if (!s.hasData()) continue;
+            if (!s.canSend()) continue;
             if (s.send_order != null) {
                 if (ordered_count < MAX_SCHEDULABLE) {
                     out[ordered_count] = s;
@@ -3311,6 +3322,40 @@ test "StreamsMap: getScheduledStreams skips streams without data" {
     const count = sm.getScheduledStreams(&out);
     try testing.expectEqual(@as(usize, 1), count);
     try testing.expectEqual(@as(u64, 0), out[0].stream_id);
+}
+
+test "StreamsMap: a stream the peer gives no room takes nobody's turn" {
+    // Four stalled downloads held every other response up, and one alone all
+    // those of a lower priority.
+    for ([_]usize{ 1, 4 }, [_]u3{ 0, 3 }) |stalled, urgency| {
+        var sm = StreamsMap.init(testing.allocator, true);
+        defer sm.deinit();
+        sm.setMaxStreams(10, 10);
+        for (0..stalled) |_| {
+            const s = try sm.openBidiStream();
+            s.send.urgency = urgency;
+            s.send.send_window = 2;
+            try s.send.writeData("data");
+            s.send.send_offset = 2;
+        }
+        const s = try sm.openBidiStream();
+        try s.send.writeData("data");
+        var out: [StreamsMap.MAX_SCHEDULABLE]*Stream = undefined;
+        try testing.expectEqual(@as(usize, 1), sm.getScheduledStreams(&out));
+        try testing.expectEqual(s, out[0]);
+    }
+
+    // Uni streams, which WebTransport's datagram-like messages come by.
+    var sm = StreamsMap.init(testing.allocator, true);
+    defer sm.deinit();
+    sm.setMaxStreams(10, StreamsMap.MAX_SCHEDULABLE + 1);
+    for (0..StreamsMap.MAX_SCHEDULABLE + 1) |i| {
+        const ss = try sm.openUniStream();
+        if (i < StreamsMap.MAX_SCHEDULABLE) ss.send_window = 0;
+        try ss.writeData("data");
+    }
+    var uni: [StreamsMap.MAX_SCHEDULABLE]*SendStream = undefined;
+    try testing.expectEqual(@as(usize, 1), sm.getScheduledUniStreams(&uni));
 }
 
 test "StreamsMap: getScheduledStreams returns empty when no data" {
