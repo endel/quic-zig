@@ -3599,7 +3599,7 @@ pub const OwnedTlsMaterial = struct {
         const cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
         errdefer alloc.free(cert_pem);
         const key_pem = try sys.readFileAlloc(alloc, key_path, 8192);
-        errdefer alloc.free(key_pem);
+        errdefer freeSecret(alloc, key_pem);
 
         // A chain too: Let's Encrypt's fullchain.pem, say.
         const cert_chain = try tls13.parsePemCertChain(alloc, cert_pem);
@@ -3609,10 +3609,11 @@ pub const OwnedTlsMaterial = struct {
         }
 
         var key_der_buf: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_der_buf);
         const key_der = try tls13.parsePemPrivateKey(key_pem, &key_der_buf);
         const key = try tls13.extractPrivateKey(key_der);
         const private_key = try alloc.dupe(u8, key.bytes);
-        errdefer alloc.free(private_key);
+        errdefer freeSecret(alloc, private_key);
 
         const default_alpn = [_][]const u8{"h3"};
         const alpn = try alloc.dupe([]const u8, config.alpn orelse &default_alpn);
@@ -3638,11 +3639,16 @@ pub const OwnedTlsMaterial = struct {
 
     pub fn deinit(self: *OwnedTlsMaterial, alloc: std.mem.Allocator) void {
         alloc.free(self.cert_pem);
-        alloc.free(self.key_pem);
+        freeSecret(alloc, self.key_pem);
         for (self.cert_chain) |der| alloc.free(der); // each DER is its own alloc
         alloc.free(self.cert_chain);
-        alloc.free(self.private_key);
+        freeSecret(alloc, self.private_key);
         alloc.free(self.alpn);
+    }
+
+    fn freeSecret(alloc: std.mem.Allocator, secret: []u8) void {
+        std.crypto.secureZero(u8, secret);
+        alloc.free(secret);
     }
 };
 
