@@ -971,7 +971,7 @@ pub const PacketHandler = struct {
 
         // Use per-space PTO count for independent backoff per encryption level
         const shift: u6 = @intCast(@min(tracker.pto_count, 30));
-        pto_duration = pto_duration << shift;
+        pto_duration = pto_duration <<| shift;
         const max_pto = if (idx == @backingInt(EncLevel.application)) MAX_PTO else MAX_HANDSHAKE_PTO;
         pto_duration = @min(pto_duration, max_pto);
 
@@ -1292,6 +1292,25 @@ test "PacketHandler: a client keeps its PTO backoff through Initial ACKs" {
             try testing.expectEqual(@as(u32, if (kept) 3 else 0), handler.sent[@backingInt(level)].pto_count);
         }
     }
+}
+
+test "PacketHandler: a PTO that has backed off to its ceiling stays there" {
+    // From a PTO of 8.6 s, 30 doublings overflowed and the deadline was in
+    // the past: a silent peer drew two probes on every pass.
+    var handler = PacketHandler.init(testing.allocator);
+    defer handler.deinit();
+    handler.rtt_stats.max_ack_delay = 16383 * std.time.ns_per_ms; // the most a peer may advertise
+    handler.rtt_stats.updateRtt(20 * std.time.ns_per_ms, 0, true);
+    const sent_at: i64 = 1_000_000_000;
+    try handler.onPacketSent(.{ .pn = handler.nextPacketNumber(.application), .time_sent = sent_at, .size = 100, .ack_eliciting = true, .in_flight = true, .enc_level = .application });
+    var wait: i64 = 0;
+    for (0..40) |count| {
+        handler.sent[@backingInt(EncLevel.application)].pto_count = @intCast(count);
+        const next = handler.getPtoTimeout(true).? - sent_at;
+        try testing.expect(next >= wait);
+        wait = next;
+    }
+    try testing.expectEqual(MAX_PTO, wait);
 }
 
 test "ReceivedPacketTracker: ECN counters and ACK_ECN generation" {
