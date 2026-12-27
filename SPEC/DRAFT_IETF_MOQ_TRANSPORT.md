@@ -393,6 +393,10 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   the publisher is reset, since nothing slows the publisher down to its
   requester's pace; and a namespace subscription is reset (§4.2.2). A client
   that goes on asking without reading the answers loses its session.
+- A WebTransport session with its own data limit (WT_MAX_DATA) refuses what it
+  has no credit for, where QUIC would queue it. The relay resets the stream
+  that was for, a group's or a FETCH's, and the subscription goes on with the
+  next group; it holds nothing back for when there is credit again.
 - The relay's FETCH is served from a cache of two finished groups and the
   one arriving. Within a range it holds the start of, a gap it can't vouch
   for is sent as End of Unknown Range, never left for a FIN to call absent;

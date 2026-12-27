@@ -901,13 +901,14 @@ const FwdState = struct {
 
         /// The live group's header, naming its subgroup outright unless the
         /// stream starts at the subgroup's first object.
-        fn sendHeader(self: *Resync, l: *Link, live: moq_obj.SubgroupHeader, draft: moq_version.Draft, from_start: bool) void {
+        fn sendHeader(self: *Resync, l: *Link, live: moq_obj.SubgroupHeader, draft: moq_version.Draft, from_start: bool) !void {
             var h = live;
             if (!from_start) {
                 h.subgroup = self.it.subgroup();
                 h.first_object = false;
             }
-            self.hdr_sent = sendSubgroupHeader(l, self.sid, h, self.alias, draft);
+            try sendSubgroupHeader(l, self.sid, h, self.alias, draft);
+            self.hdr_sent = true;
         }
     };
 
@@ -2153,19 +2154,18 @@ const RelayHandler = struct {
         // Nothing slows the publisher down to its requester's pace.
         if (dl.backlog() + buf.len() > MAX_CLIENT_BACKLOG) {
             std.debug.print("[relay] FETCH client {d}: too far behind; cut off\n", .{f.down_ci});
-            return self.cutFetch(f, moq_codes.ERR_EXCESSIVE_LOAD, moq_codes.STREAM_RESET_EXCESSIVE_LOAD, "too far behind");
+            return self.cutFetch(f, moq_codes.STREAM_RESET_EXCESSIVE_LOAD);
         }
         var w: LinkWriter = .{ .l = &dl, .sid = out };
         var pos: usize = 0;
         if (f.up_cursor.deltas == f.down_cursor.deltas) {
-            dl.send(out, buf.slice()) catch {};
+            w.writeAll(buf.slice()) catch return self.cutFetch(f, moq_codes.STREAM_RESET_INTERNAL_ERROR);
             pos = buf.len();
         } else while (moq_obj.readFetchItem(buf.slice()[pos..], &f.up_cursor) catch return self.fetchGarbled(f)) |r| {
-            moq_obj.writeFetchItem(&w, r.item, &f.down_cursor) catch |e| if (unsentCode(r.item, e)) |code|
-                return self.cutFetch(f, moq_codes.ERR_INTERNAL_ERROR, code, "what comes next can't be passed on");
+            moq_obj.writeFetchItem(&w, r.item, &f.down_cursor) catch |e| if (unsentCode(r.item, e)) |code| return self.cutFetch(f, code);
             pos += r.consumed;
         }
-        w.flush() catch return self.cutFetch(f, moq_codes.ERR_INTERNAL_ERROR, moq_codes.STREAM_RESET_INTERNAL_ERROR, "what comes next can't be passed on");
+        w.flush() catch return self.cutFetch(f, moq_codes.STREAM_RESET_INTERNAL_ERROR);
         buf.consume(pos);
         if (fin) {
             if (buf.len() > 0) return self.fetchGarbled(f); // §11.3: cut short in an object
@@ -2186,8 +2186,13 @@ const RelayHandler = struct {
     /// The rest of the publisher's answer can't be passed on: the requester
     /// hears so on each of its streams that is still open, and the publisher
     /// is asked for no more.
-    fn cutFetch(self: *RelayHandler, f: *FetchFwd, err: u64, reset_code: u64, why: []const u8) void {
-        if (!f.answered and !f.fill) self.failRequest(f.down_ci, f.down_sid, err, why);
+    fn cutFetch(self: *RelayHandler, f: *FetchFwd, reset_code: u64) void {
+        if (!f.answered and !f.fill) {
+            if (reset_code == moq_codes.STREAM_RESET_EXCESSIVE_LOAD)
+                self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_EXCESSIVE_LOAD, "too far behind")
+            else
+                self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_INTERNAL_ERROR, "what comes next can't be passed on");
+        }
         self.cancelFetchFwd(f, reset_code);
         self.refuseFetchStream(f.up_ci, f.up_data.?);
     }
@@ -3245,7 +3250,11 @@ const RelayHandler = struct {
                 if (fin) self.resetOut(fs, oi, moq_codes.STREAM_RESET_TOO_FAR_BEHIND) else i += 1;
                 continue;
             }
-            if (feedResync(tr, &l, rs, self.clients[rs.ci].draft, fin)) {
+            const caught_up = feedResync(tr, &l, rs, self.clients[rs.ci].draft, fin) catch {
+                self.resetOut(fs, oi, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+                continue;
+            };
+            if (caught_up) {
                 fs.outs[oi].resyncing = false;
                 _ = fs.resyncs.swapRemove(i);
             } else i += 1;
@@ -3256,23 +3265,23 @@ const RelayHandler = struct {
     /// cache has completed. True once it has caught up, its last object the
     /// stream's last whole one: the bytes from there on name objects from
     /// it, so the output can take them as they come.
-    fn feedResync(t: *const Track, l: *Link, rs: *FwdState.Resync, draft: moq_version.Draft, fin: bool) bool {
+    fn feedResync(t: *const Track, l: *Link, rs: *FwdState.Resync, draft: moq_version.Draft, fin: bool) !bool {
         const hdr = t.live.hdr;
         var w: LinkWriter = .{ .l = l, .sid = rs.sid };
         while (rs.it.nextWithin(rs.start, rs.end)) |obj| {
-            if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, obj.id == rs.it.at.first);
-            moq_obj.writeSubgroupObject(&w, obj, rs.sent, hdr.per_object_properties) catch return false;
+            if (!rs.hdr_sent) try rs.sendHeader(l, hdr, draft, obj.id == rs.it.at.first);
+            try moq_obj.writeSubgroupObject(&w, obj, rs.sent, hdr.per_object_properties);
             rs.sent = obj.id;
         }
-        w.flush() catch return false;
+        try w.flush();
         const next: Location = .{ .group = hdr.group, .object = if (rs.it.at.prev) |p| p +| 1 else 0 };
         const rest_wanted = next.order(rs.start) != .lt and (if (rs.end) |e| e.group > hdr.group else true);
         if (rs.sent == rs.it.at.prev and rest_wanted) {
-            if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.at.first == null);
-            l.send(rs.sid, t.live.bytes()[rs.it.at.pos..]) catch {};
+            if (!rs.hdr_sent) try rs.sendHeader(l, hdr, draft, rs.it.at.first == null);
+            try l.send(rs.sid, t.live.bytes()[rs.it.at.pos..]);
             return true;
         }
-        if (fin and !rs.hdr_sent) rs.sendHeader(l, hdr, draft, rs.it.at.first == null);
+        if (fin and !rs.hdr_sent) try rs.sendHeader(l, hdr, draft, rs.it.at.first == null);
         return false;
     }
 
@@ -3305,22 +3314,27 @@ const RelayHandler = struct {
                 out_hdr.subgroup = objs.subgroup();
                 out_hdr.first_object = false;
             }
-            if (!sendSubgroupHeader(&l, out, out_hdr, sub.alias, self.clients[sub_ci].draft)) continue;
-            if (whole) {
-                l.send(out, cg.bytes()) catch {};
-            } else {
-                var w: LinkWriter = .{ .l = &l, .sid = out };
-                var prev: ?u64 = null;
-                var next: ?moq_obj.SubgroupObject = head;
-                while (next) |o| : (next = objs.nextWithin(sub.start, sub.end)) {
-                    moq_obj.writeSubgroupObject(&w, o, prev, cg.hdr.per_object_properties) catch break;
-                    prev = o.id;
-                }
-                w.flush() catch {};
-            }
+            sendSubgroupHeader(&l, out, out_hdr, sub.alias, self.clients[sub_ci].draft) catch continue;
+            (if (whole) l.send(out, cg.bytes()) else replayFrom(&l, out, head, &objs, sub)) catch {
+                l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+                continue;
+            };
             l.finish(out);
         }
         if (replayed > 0) std.debug.print("[relay] Replayed {d} cached groups to client {d}\n", .{ replayed, sub_ci });
+    }
+
+    /// The objects of a cached group that `sub` wants, from `head` on, which
+    /// has been read from `objs`.
+    fn replayFrom(l: *Link, out: u64, head: moq_obj.SubgroupObject, objs: *CachedObjects, sub: *const Sub) !void {
+        var w: LinkWriter = .{ .l = l, .sid = out };
+        var prev: ?u64 = null;
+        var next: ?moq_obj.SubgroupObject = head;
+        while (next) |o| : (next = objs.nextWithin(sub.start, sub.end)) {
+            try moq_obj.writeSubgroupObject(&w, o, prev, objs.g.hdr.per_object_properties);
+            prev = o.id;
+        }
+        try w.flush();
     }
 
     fn handlePublish(self: *RelayHandler, ci: usize, stream_id: u64, payload: []const u8) void {
@@ -3579,7 +3593,7 @@ const RelayHandler = struct {
                     continue;
                 }
                 const o = self.openOut(fs, from, &l, sub, h) orelse continue;
-                if (!sendSubgroupHeader(&l, o.sid, h, sub.alias, self.clients[sub.client_idx].draft)) self.removeOut(fs, fs.out_count - 1);
+                sendSubgroupHeader(&l, o.sid, h, sub.alias, self.clients[sub.client_idx].draft) catch self.removeOut(fs, fs.out_count - 1);
             }
             std.debug.print("[relay] stream from client {d} → {d} subs (group={d})\n", .{ ci, fs.out_count, h.group });
 
@@ -3594,8 +3608,11 @@ const RelayHandler = struct {
             if (self.fwdTrack(fs)) |t| if (t.ownsLive(ci, stream_id)) {
                 t.live.append(self.alloc, chunk);
             };
-            // Forward to currently-attached subscribers.
-            for (0..fs.out_count) |i| {
+            // Forward to currently-attached subscribers, last to first: one
+            // reset on the way gives its place to one already dealt with.
+            var i = fs.out_count;
+            while (i > 0) {
+                i -= 1;
                 const sub_ci = fs.outs[i].sub_ci;
                 var l = self.link(sub_ci) orelse continue;
                 if ((l.s.streamBufferedBytes(fs.outs[i].sid) orelse 0) + chunk.len > MAX_OUT_BACKLOG or
@@ -3606,7 +3623,8 @@ const RelayHandler = struct {
                 }
                 if (fs.outs[i].resyncing) continue;
                 l.send(fs.outs[i].sid, chunk) catch |e| {
-                    std.debug.print("[relay] fwd chunk to sub {d}: {}\n", .{ sub_ci, e });
+                    std.debug.print("[relay] group cut off for client {d}: {t}\n", .{ sub_ci, e });
+                    self.resetOut(fs, i, moq_codes.STREAM_RESET_INTERNAL_ERROR);
                 };
             }
             fs.forwarded_pos = buf.len();
@@ -3814,14 +3832,13 @@ fn within(start: Location, end: ?Location, at: Location) bool {
 }
 
 /// `hdr` on a subscriber's stream, under its alias.
-fn sendSubgroupHeader(l: *Link, sid: u64, hdr: moq_obj.SubgroupHeader, alias: u64, draft: moq_version.Draft) bool {
+fn sendSubgroupHeader(l: *Link, sid: u64, hdr: moq_obj.SubgroupHeader, alias: u64, draft: moq_version.Draft) !void {
     var h = hdr;
     h.track_alias = alias;
     var buf: [128]u8 = undefined;
     var fbs = io_compat.fixedBufferStream(&buf);
-    moq_obj.writeSubgroupHeader(&fbs, h, draft) catch return false;
-    l.begin(sid, buf[0..fbs.seek]) catch return false;
-    return true;
+    try moq_obj.writeSubgroupHeader(&fbs, h, draft);
+    try l.begin(sid, buf[0..fbs.seek]);
 }
 
 /// The Location just before `at`, when nothing sent so far on a FETCH
@@ -6519,7 +6536,7 @@ test "a FETCH from the cache ends with a reset when it can't all be sent" {
     var wt_client: NoCredit = undefined;
     wt_client.init(&tr, 1);
     defer wt_client.deinit();
-    wt_client.wtc.sessions[0].fc.raiseSendDataLimit(4); // the header fits
+    wt_client.grant(4); // the header fits
 
     var l = tr.r.link(1).?;
     const out = RelayHandler.openFetchStream(&l, 8).?;
@@ -7372,9 +7389,14 @@ const NoCredit = struct {
         s.occupied = true;
         s.session_id = 0;
         s.state = .active;
-        s.fc.raiseSendDataLimit(0);
+        self.grant(0);
         tr.entries[i].wt_conn = &self.wtc;
         tr.r.clients[i].raw = false;
+    }
+
+    /// Its session takes `n` bytes in all.
+    fn grant(self: *NoCredit, n: u64) void {
+        self.wtc.sessions[0].fc.raiseSendDataLimit(n);
     }
 
     fn deinit(self: *NoCredit) void {
@@ -7397,6 +7419,72 @@ fn openedAndReset(tr: *TestRelay, i: usize) !usize {
     var uni = streams.send_streams.valueIterator();
     while (uni.next()) |ss| : (n += 1) try std.testing.expect(ss.*.reset_err != null);
     return n;
+}
+
+test "a group or FETCH that can't be sent whole is reset, not carried on past the gap" {
+    // What WebTransport had no credit for was left out. What came next went
+    // out behind it, or a FIN, as if the group had ended there.
+    const Case = enum { forwarded, joined, cached, cached_from, fetched };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        const t = &tr.r.tracks[0];
+        const sub = &t.subs[0];
+        var publisher = tr.session(0);
+        if (case == .fetched) {
+            namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+            try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = 8, .body = .{ .standalone = .{
+                .track_namespace = test_ns,
+                .track_name = "t",
+                .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+            } } });
+        }
+        var wt_client: NoCredit = undefined;
+        wt_client.init(&tr, 1);
+        defer wt_client.deinit();
+        switch (case) {
+            .forwarded => {
+                tr.connect(2, .draft_18);
+                requestOn(tr.r, 2, 4);
+                try testSub(tr.r, t, .{ .client_idx = 2, .alias = 9, .stream_id = 4 });
+                wt_client.grant(20);
+                try publishGroup(&tr, 2, 1, &.{"a"}, false);
+                const b = [_]u8{ 0, 100 } ++ @as([100]u8, @splat('b')); // more than is left
+                tr.r.onStreamData(&publisher, 2, &b, false);
+                const c = [_]u8{ 0, 1, 'c' };
+                tr.r.onStreamData(&publisher, 2, &c, false);
+                // The other subscriber gets it all.
+                const other = tr.conns[2].streams.send_streams.get(3).?;
+                try std.testing.expect(std.mem.endsWith(u8, other.write_buffer.items, "a" ++ b ++ c));
+                try std.testing.expectEqual(@as(?u64, null), other.reset_err);
+            },
+            .joined => {
+                sub.forward = false;
+                try publishGroup(&tr, 2, 1, &.{ "a", "b" }, false);
+                sub.forward = true;
+                wt_client.grant(6);
+                tr.r.joinLiveGroup(t, sub);
+            },
+            .cached, .cached_from => {
+                sub.forward = false;
+                try publishGroup(&tr, 2, 1, &.{ "a", "b", "c" }, true);
+                sub.forward = true;
+                if (case == .cached_from) sub.start = .{ .group = 1, .object = 1 };
+                wt_client.grant(6);
+                tr.r.replayCachedGroups(t, sub);
+            },
+            .fetched => {
+                wt_client.grant(3);
+                try answerFetch(&tr, &tr.r.fetch_fwds[0], &.{.{ .object = .{ .group = 2, .id = 0, .payload = "x" } }});
+                try std.testing.expect(tr.conns[0].streams.getStream(tr.r.fetch_fwds[0].up_sid).?.send.reset_err != null);
+            },
+        }
+        try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 1));
+        try std.testing.expectEqual(@as(usize, 0), tr.r.clients[1].fed.count());
+    }
 }
 
 test "a stream that can't have its first bytes isn't left open" {

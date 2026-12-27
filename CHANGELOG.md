@@ -486,6 +486,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   and between drafts what came after it couldn't be read.
 - A FETCH that the publisher has no objects for ends at once at the MoQ relay,
   where it took a minute.
+- A subscriber of the MoQ relay whose WebTransport session ran out of credit
+  got groups with a piece missing. Such a group's stream is reset now.
 - The MoQ relay no longer slows down with the square of its connections: with
   256 clients of 200 open streams each, every pass of its loop took some 30 ms.
   With nothing to do it now sleeps, instead of waking every 50 ms.
