@@ -5,7 +5,9 @@
 // against moq-rs.
 //
 // Usage:
-//   zig-out/bin/moq-client --addr localhost:4443 --ns moq-clock --track seconds
+//   zig-out/bin/moq-client --addr 127.0.0.1:4443 --ns moq-clock --track seconds
+//
+// --addr takes a name too, and connects to the first address it has.
 
 const std = @import("std");
 const quic = @import("quic");
@@ -18,6 +20,8 @@ const moq_msg = quic.moq.message;
 const moq_codes = quic.moq.message_codes;
 const moq_obj = quic.moq.object;
 const moq_version = quic.moq.version;
+const moq_url = quic.moq.url;
+const resolve = @import("resolve.zig").resolve;
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -423,8 +427,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         handler.track_count += 1;
     }
 
+    const addr = resolve(moq_url.bareHost(address), port) catch |e| {
+        std.debug.print("cannot resolve {s}: {t}\n", .{ address, e });
+        return e;
+    };
     var client = try event_loop.Client(MoqClientHandler).init(alloc, &handler, .{
-        .address = address,
+        .address = addr.text(),
+        .ipv6 = addr.ipv6,
         .port = port,
         .server_name = server_name,
         .alpn = draft.alpn(),
