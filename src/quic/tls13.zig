@@ -204,11 +204,17 @@ pub fn certificateWellFormed(b: []const u8) bool {
     for (validity[0..2]) |t| if (t.tag != 0x17 and t.tag != 0x18) return false;
     if (!nameOk(b, f[i + 4])) return false; // subject
     if (!subjectPublicKeyInfoOk(b, f[i + 5])) return false;
-    for (f[i + 6 .. n]) |t| switch (t.tag) {
-        0x81, 0xa1, 0x82, 0xa2 => {}, // unique identifiers
-        0xa3 => if (!extensionsOk(b, t)) return false,
-        else => return false,
-    };
+    var last: u8 = 0;
+    for (f[i + 6 .. n]) |t| {
+        // Each once, in order: of two lists of extensions, one would go unread.
+        if (t.tag & 0x1f <= last) return false;
+        last = t.tag & 0x1f;
+        switch (t.tag) {
+            0x81, 0xa1, 0x82, 0xa2 => {}, // unique identifiers
+            0xa3 => if (!extensionsOk(b, t)) return false,
+            else => return false,
+        }
+    }
     return true;
 }
 
@@ -351,19 +357,15 @@ const X509Extensions = struct {
     /// What extendedKeyUsage lists, when there is one; anyExtendedKeyUsage
     /// is all of them.
     purposes: ?std.EnumSet(Purpose) = null,
-    /// There is a critical extension that nothing here acts on, so the
-    /// certificate can't be taken for what it says (RFC 5280 §4.2).
-    unhandled_critical: bool = false,
+    /// The certificate can't be taken for what it says: a critical extension
+    /// is none that we act on (RFC 5280 §4.2), or one that we do act on can't
+    /// be read or is there twice.
+    unusable: bool = false,
 
-    /// Check if the keyCertSign bit is set.
-    /// RFC 5280: keyCertSign is bit 5 in the KeyUsage BIT STRING.
-    /// In DER encoding: byte[1] bit 2 = 0x04, stored as ku = byte[1]<<8 | byte[2].
+    /// Whether the key may sign certificates: keyCertSign, bit 5, where
+    /// there is a keyUsage.
     fn hasKeyCertSign(self: X509Extensions) bool {
-        if (self.key_usage) |ku| {
-            return (ku & 0x0400) != 0;
-        }
-        // If keyUsage extension is absent, no restriction applies
-        return true;
+        return if (self.key_usage) |ku| ku & 0x0400 != 0 else true;
     }
 
     /// Whether a leaf's key may sign a handshake (RFC 8446 §4.4.2.2), and
@@ -390,7 +392,7 @@ const X509Extensions = struct {
 /// critical we don't act on may not be used (§4.2).
 pub fn issuerConstraintsOk(issuer_der: []const u8, depth: usize) bool {
     const exts = parseX509Extensions(issuer_der);
-    return !exts.unhandled_critical and exts.is_ca == true and exts.mayIssueAt(depth);
+    return !exts.unusable and exts.is_ca == true and exts.mayIssueAt(depth);
 }
 
 // ─── Client certificates (RFC 8446 §4.3.2, §4.4.2) ───────────────────
@@ -586,7 +588,7 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
             if (!issuerConstraintsOk(der, i)) return error.BadCertificate;
         } else {
             const exts = parseX509Extensions(der);
-            if (exts.unhandled_critical) return error.BadCertificate;
+            if (exts.unusable) return error.BadCertificate;
             if (purpose) |p| if (!exts.leafMayServe(p)) return error.BadCertificate;
         }
         verifyAnchored(bundle, cert.*, i, now_s) catch |err| {
@@ -626,7 +628,7 @@ fn verifyAnchored(bundle: *const Certificate.Bundle, cert: Certificate.Parsed, d
     const exts = parseX509Extensions(der);
     // X.509 v1 can't say it is a CA; whoever trusts one here has said so.
     const is_ca = exts.is_ca orelse (anchor.version != .v3);
-    if (exts.unhandled_critical or !is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
+    if (exts.unusable or !is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
     cert.verify(anchor, now_s) catch return error.BadCertificate;
 }
 
@@ -643,7 +645,9 @@ pub fn chainError(err: anyerror) ChainError {
 /// extendedKeyUsage, each when the extension is present (RFC 5280 §4.2.1.3,
 /// §4.2.1.12). Keeps a server certificate from the same CA out.
 pub fn clientLeafUsageOk(leaf_der: []const u8) bool {
-    return certificateWellFormed(leaf_der) and parseX509Extensions(leaf_der).leafMayServe(.client_auth);
+    if (!certificateWellFormed(leaf_der)) return false;
+    const exts = parseX509Extensions(leaf_der);
+    return !exts.unusable and exts.leafMayServe(.client_auth);
 }
 
 /// The leaf of a Certificate message body (RFC 8446 §4.4.2) and up to
@@ -676,179 +680,114 @@ pub fn parseCertificateList(body: []const u8, out: [][]const u8) error{ DecodeEr
 /// Longest chain we walk, a client's or a server's, leaf included.
 pub const max_client_chain = 10;
 
-/// Parse X.509 v3 extensions from a DER certificate buffer.
-/// Uses the same DER walking approach as std.crypto.Certificate.parse().
-fn parseX509Extensions(cert_der: []const u8) X509Extensions {
-    const der = Certificate.der;
-    var result = X509Extensions{};
+/// The extensions we act on, each by its number under id-ce (2.5.29).
+const KnownExtension = enum(u8) {
+    key_usage = 15,
+    subject_alt_name = 17,
+    basic_constraints = 19,
+    certificate_policies = 32,
+    ext_key_usage = 37,
+};
 
-    // Parse top-level Certificate SEQUENCE
-    const cert_seq = der.Element.parse(cert_der, 0) catch return result;
-
-    // Parse TBSCertificate SEQUENCE
-    const tbs = der.Element.parse(cert_der, cert_seq.slice.start) catch return result;
-
-    // Walk TBSCertificate fields to find extensions
-    // version [0] EXPLICIT INTEGER
-    var pos: u32 = tbs.slice.start;
-    const version_outer = der.Element.parse(cert_der, pos) catch return result;
-
-    // Check if this is an explicit tag [0] (context-specific, constructed)
-    if (version_outer.identifier.class == .context_specific) {
-        pos = version_outer.slice.end;
+/// What a certificate that `certificateWellFormed` accepts says about its use.
+fn parseX509Extensions(b: []const u8) X509Extensions {
+    var out: X509Extensions = .{};
+    const list = extensionList(b) orelse return out;
+    var seen: std.EnumSet(KnownExtension) = .empty;
+    var pos = list.start;
+    while (readTlv(b, pos, list.end)) |ext| {
+        pos = ext.end;
+        // extnID, critical DEFAULT FALSE, extnValue
+        var k: [3]Tlv = undefined;
+        const n = tlvChildren(b, ext, &k);
+        if (n < 2 or n > 3) break;
+        const oid = b[k[0].start..k[0].end];
+        const known = if (oid.len == 3 and oid[0] == 0x55 and oid[1] == 0x1D) std.enums.fromInt(KnownExtension, oid[2]) else null;
+        const id = known orelse {
+            if (n == 3 and b[k[1].start] != 0) out.unusable = true;
+            continue;
+        };
+        if (seen.contains(id)) out.unusable = true;
+        seen.insert(id);
+        (switch (id) {
+            .basic_constraints => readBasicConstraints(b, k[n - 1], &out),
+            .key_usage => readKeyUsage(b, k[n - 1], &out),
+            .ext_key_usage => readPurposes(b, k[n - 1], &out),
+            // Read where a name is checked.
+            .subject_alt_name => {},
+            // We require none, so any will do.
+            .certificate_policies => {},
+        }) catch {
+            out.unusable = true;
+        };
     }
-    // Otherwise v1 cert, no version field — pos stays
-
-    // serialNumber INTEGER
-    const serial = der.Element.parse(cert_der, pos) catch return result;
-    pos = serial.slice.end;
-
-    // signature AlgorithmIdentifier
-    const sig_algo = der.Element.parse(cert_der, pos) catch return result;
-    pos = sig_algo.slice.end;
-
-    // issuer Name
-    const issuer = der.Element.parse(cert_der, pos) catch return result;
-    pos = issuer.slice.end;
-
-    // validity Validity
-    const validity = der.Element.parse(cert_der, pos) catch return result;
-    pos = validity.slice.end;
-
-    // subject Name
-    const subject = der.Element.parse(cert_der, pos) catch return result;
-    pos = subject.slice.end;
-
-    // subjectPublicKeyInfo
-    const pub_key_info = der.Element.parse(cert_der, pos) catch return result;
-    pos = pub_key_info.slice.end;
-
-    // Extensions are [3] EXPLICIT SEQUENCE, after optional issuerUniqueID [1] and subjectUniqueID [2]
-    while (pos < tbs.slice.end) {
-        const elem = der.Element.parse(cert_der, pos) catch return result;
-        pos = elem.slice.end;
-
-        if (elem.identifier.class == .context_specific) {
-            if (@backingInt(elem.identifier.tag) == 3) {
-                // Extensions SEQUENCE
-                const extensions = der.Element.parse(cert_der, elem.slice.start) catch return result;
-                var ext_i = extensions.slice.start;
-                while (ext_i < extensions.slice.end) {
-                    const extension = der.Element.parse(cert_der, ext_i) catch return result;
-                    ext_i = extension.slice.end;
-
-                    const oid_elem = der.Element.parse(cert_der, extension.slice.start) catch continue;
-                    if (oid_elem.identifier.tag != .object_identifier) continue;
-
-                    const next_elem = der.Element.parse(cert_der, oid_elem.slice.end) catch continue;
-                    const critical = next_elem.identifier.tag == .boolean and cert_der[next_elem.slice.start] != 0;
-                    const value_elem = if (next_elem.identifier.tag == .boolean)
-                        der.Element.parse(cert_der, next_elem.slice.end) catch continue
-                    else
-                        next_elem;
-
-                    // value_elem should be OCTET STRING wrapping the extension value
-                    if (value_elem.identifier.tag != .octetstring) continue;
-
-                    const oid_bytes = cert_der[oid_elem.slice.start..oid_elem.slice.end];
-
-                    if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x13 })) {
-                        parseBasicConstraints(cert_der, value_elem, &result);
-                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x0F })) {
-                        parseKeyUsage(cert_der, value_elem, &result);
-                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x25 })) {
-                        parseExtendedKeyUsage(cert_der, value_elem, &result);
-                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x11 })) {
-                        // subjectAltName: read where a name is checked.
-                    } else if (std.mem.eql(u8, oid_bytes, &.{ 0x55, 0x1D, 0x20 })) {
-                        // certificatePolicies: we require none, so any will do.
-                    } else if (critical) {
-                        result.unhandled_critical = true;
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    return result;
+    if (pos != list.end) out.unusable = true;
+    return out;
 }
 
-fn parseBasicConstraints(cert_der: []const u8, octet_elem: Certificate.der.Element, result: *X509Extensions) void {
-    const der = Certificate.der;
-    // OCTET STRING contains: SEQUENCE { BOOLEAN (cA), INTEGER (pathLen) OPTIONAL }
-    const seq = der.Element.parse(cert_der, octet_elem.slice.start) catch return;
-    if (seq.identifier.tag != .sequence) return;
-
-    if (seq.slice.start >= seq.slice.end) {
-        // Empty sequence means CA:FALSE (default)
-        result.is_ca = false;
-        return;
+/// A well-formed certificate's SEQUENCE of extensions, if it has any.
+fn extensionList(b: []const u8) ?Tlv {
+    const cert = readTlv(b, 0, b.len) orelse return null;
+    const tbs = readTlv(b, cert.start, cert.end) orelse return null;
+    var pos = tbs.start;
+    while (readTlv(b, pos, tbs.end)) |field| : (pos = field.end) {
+        if (field.tag == 0xa3) return readTlv(b, field.start, field.end);
     }
-
-    const ca_elem = der.Element.parse(cert_der, seq.slice.start) catch return;
-    if (ca_elem.identifier.tag == .boolean) {
-        result.is_ca = cert_der[ca_elem.slice.start] != 0;
-
-        // Optional pathLenConstraint INTEGER
-        if (ca_elem.slice.end < seq.slice.end) {
-            const path_len_elem = der.Element.parse(cert_der, ca_elem.slice.end) catch return;
-            if (path_len_elem.identifier.tag == .integer) {
-                const len = path_len_elem.slice.end - path_len_elem.slice.start;
-                if (len == 1) {
-                    result.path_len_constraint = cert_der[path_len_elem.slice.start];
-                }
-            }
-        }
-    } else {
-        // No BOOLEAN means CA:FALSE (default is FALSE per RFC 5280)
-        result.is_ca = false;
-    }
+    return null;
 }
 
-fn parseExtendedKeyUsage(cert_der: []const u8, octet_elem: Certificate.der.Element, result: *X509Extensions) void {
-    const der = Certificate.der;
+/// SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER (0..MAX) OPTIONAL }
+fn readBasicConstraints(b: []const u8, value: Tlv, out: *X509Extensions) error{Malformed}!void {
+    const seq = readTlv(b, value.start, value.end) orelse return error.Malformed;
+    var k: [2]Tlv = undefined;
+    const n = tlvChildren(b, seq, &k);
+    if (n > k.len) return error.Malformed;
+    var fields = k[0..n];
+    out.is_ca = false;
+    if (fields.len > 0 and fields[0].tag == 0x01) {
+        if (fields[0].end - fields[0].start != 1) return error.Malformed;
+        out.is_ca = b[fields[0].start] != 0;
+        fields = fields[1..];
+    }
+    if (fields.len > 0 and fields[0].tag == 0x02) {
+        const v = b[fields[0].start..fields[0].end];
+        if (v.len == 0 or v[0] & 0x80 != 0) return error.Malformed;
+        if (v.len > 1 and v[0] == 0 and v[1] & 0x80 == 0) return error.Malformed; // not in its shortest form
+        out.path_len_constraint = if (v.len > 4) std.math.maxInt(u32) else std.mem.readVarInt(u32, v, .big);
+        fields = fields[1..];
+    }
+    if (fields.len > 0) return error.Malformed;
+}
+
+/// BIT STRING, its first bit digitalSignature; at least one is set.
+fn readKeyUsage(b: []const u8, value: Tlv, out: *X509Extensions) error{Malformed}!void {
+    const bits = readTlv(b, value.start, value.end) orelse return error.Malformed;
+    if (bits.tag != 0x03 or bits.end != value.end or bits.end - bits.start < 2) return error.Malformed;
+    const unused = b[bits.start];
+    if (unused > 7 or @ctz(b[bits.end - 1]) < unused) return error.Malformed;
+    const octets = b[bits.start + 1 .. bits.end];
+    const usage = @as(u16, octets[0]) << 8 | if (octets.len > 1) octets[1] else 0;
+    if (usage == 0) return error.Malformed;
+    out.key_usage = usage;
+}
+
+/// SEQUENCE OF KeyPurposeId, at least one.
+fn readPurposes(b: []const u8, value: Tlv, out: *X509Extensions) error{Malformed}!void {
+    const seq = readTlv(b, value.start, value.end) orelse return error.Malformed;
+    if (seq.start == seq.end) return error.Malformed;
     var listed: std.EnumSet(Purpose) = .empty;
-    defer result.purposes = listed;
-    const seq = der.Element.parse(cert_der, octet_elem.slice.start) catch return;
-    if (seq.identifier.tag != .sequence) return;
-    var i = seq.slice.start;
-    while (i < seq.slice.end) {
-        const oid = der.Element.parse(cert_der, i) catch return;
-        i = oid.slice.end;
-        if (oid.identifier.tag != .object_identifier) continue;
-        const b = cert_der[oid.slice.start..oid.slice.end];
+    var pos = seq.start;
+    while (pos < seq.end) {
+        const purpose = readTlv(b, pos, seq.end) orelse return error.Malformed;
+        pos = purpose.end;
+        if (purpose.tag != 0x06) return error.Malformed;
+        const oid = b[purpose.start..purpose.end];
         const id_kp = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03 }; // 1.3.6.1.5.5.7.3
-        if (std.mem.eql(u8, b, &(id_kp ++ .{1}))) listed.insert(.server_auth);
-        if (std.mem.eql(u8, b, &(id_kp ++ .{2}))) listed.insert(.client_auth);
-        if (std.mem.eql(u8, b, &.{ 0x55, 0x1D, 0x25, 0x00 })) listed = .full; // anyExtendedKeyUsage
+        if (std.mem.eql(u8, oid, &(id_kp ++ .{1}))) listed.insert(.server_auth);
+        if (std.mem.eql(u8, oid, &(id_kp ++ .{2}))) listed.insert(.client_auth);
+        if (std.mem.eql(u8, oid, &.{ 0x55, 0x1D, 0x25, 0x00 })) listed = .full; // anyExtendedKeyUsage
     }
-}
-
-fn parseKeyUsage(cert_der: []const u8, octet_elem: Certificate.der.Element, result: *X509Extensions) void {
-    const der = Certificate.der;
-    // OCTET STRING contains: BIT STRING with key usage bits
-    const bit_str = der.Element.parse(cert_der, octet_elem.slice.start) catch return;
-    if (bit_str.identifier.tag != .bitstring) return;
-
-    const content = cert_der[bit_str.slice.start..bit_str.slice.end];
-    if (content.len < 2) return;
-
-    // First byte is number of unused bits in last byte
-    // Second byte has the key usage bits (MSB first):
-    //   bit 0: digitalSignature
-    //   bit 1: contentCommitment (nonRepudiation)
-    //   bit 2: keyEncipherment
-    //   bit 3: dataEncipherment
-    //   bit 4: keyAgreement
-    //   bit 5: keyCertSign
-    //   bit 6: cRLSign
-    //   bit 7: encipherOnly
-    var ku: u16 = @as(u16, content[1]) << 8;
-    if (content.len >= 3) {
-        ku |= content[2];
-    }
-    result.key_usage = ku;
+    out.purposes = listed;
 }
 
 /// Load system root CA certificates into a Certificate.Bundle.
@@ -5555,6 +5494,19 @@ test "verifyPeerChain: a trust anchor's own limits hold" {
     try std.testing.expectError(error.UnknownCa, judge(&.{below_root}, &no_issuer_bundle));
 }
 
+/// Judges root <- ca <- leaf three times over, `extensions` on each in turn.
+fn judgeEach(b: test_certs.CertBuilder, extensions: []const []const u8, ok: bool) !void {
+    for (0..3) |at| {
+        const plain: []const []const u8 = &.{b.isCa()};
+        const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = if (at == 0) extensions else plain });
+        const ca = b.certificate(.{ .subject = "ca", .issuer = "root", .key = 2, .signer = 1, .extensions = if (at == 1) extensions else plain });
+        const leaf = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 3, .signer = 2, .extensions = if (at == 2) extensions else &.{} });
+        const bundle = try b.bundle(&.{root});
+        const verdict = judge(&.{ leaf, ca }, &bundle);
+        if (ok) try verdict else try std.testing.expectError(if (at == 0) error.UnknownCa else error.BadCertificate, verdict);
+    }
+}
+
 test "verifyPeerChain: a critical extension we don't act on refuses the certificate" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -5568,15 +5520,47 @@ test "verifyPeerChain: a critical extension we don't act on refuses the certific
         .{ .oid = &.{ 0x55, 0x1D, 0x11 }, .critical = true, .ok = true }, // subjectAltName: whoever wants a name reads it
     }) |t| {
         const it = b.extension(t.oid, t.critical, b.tlv(0x30, &.{b.tlv(0xa0, &.{b.tlv(0x30, &.{b.tlv(0x82, &.{"corp.test"})})})}));
-        for (0..3) |at| {
-            const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = if (at == 0) &.{ b.isCa(), it } else &.{b.isCa()} });
-            const ca = b.certificate(.{ .subject = "ca", .issuer = "root", .key = 2, .signer = 1, .extensions = if (at == 1) &.{ b.isCa(), it } else &.{b.isCa()} });
-            const leaf = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 3, .signer = 2, .extensions = if (at == 2) &.{it} else &.{} });
-            const bundle = try b.bundle(&.{root});
-            const verdict = judge(&.{ leaf, ca }, &bundle);
-            if (t.ok) try verdict else try std.testing.expectError(if (at == 0) error.UnknownCa else error.BadCertificate, verdict);
-        }
+        try judgeEach(b, &.{ b.isCa(), it }, t.ok);
     }
+}
+
+test "verifyPeerChain: a limit that can't be read refuses the certificate" {
+    // Taken for absent, it lifts what it was there to limit.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const T = struct { id: u8, value: []const u8, ok: bool = false };
+    for ([_]T{
+        // basicConstraints
+        .{ .id = 0x13, .value = &.{ 0x30, 6, 0x01, 1, 0xff, 0x02, 1, 1 }, .ok = true }, // pathLen 1
+        .{ .id = 0x13, .value = &.{ 0x30, 7, 0x01, 1, 0xff, 0x02, 2, 0, 0x80 }, .ok = true }, // 128
+        .{ .id = 0x13, .value = &.{ 0x30, 6, 0x01, 1, 0xff, 0x02, 1, 0xff } }, // -1
+        .{ .id = 0x13, .value = &.{ 0x30, 7, 0x01, 1, 0xff, 0x02, 2, 0, 0 } }, // 0 in two bytes
+        .{ .id = 0x13, .value = &.{ 0x30, 5, 0x01, 1, 0xff, 0x02, 0 } },
+        .{ .id = 0x13, .value = &.{ 0x30, 6, 0x01, 1, 0xff, 0x04, 1, 0 } }, // no INTEGER
+        .{ .id = 0x13, .value = &.{ 0x30, 9, 0x01, 1, 0xff, 0x02, 1, 5, 0x02, 1, 0 } }, // two of them
+        .{ .id = 0x13, .value = &.{ 0x30, 4, 0x01, 2, 0xff, 0xff } },
+        // keyUsage
+        .{ .id = 0x0F, .value = &.{ 0x03, 2, 2, 0x04 }, .ok = true }, // keyCertSign
+        .{ .id = 0x0F, .value = &.{ 0x03, 3, 7, 0x04, 0x80 }, .ok = true }, // and decipherOnly
+        .{ .id = 0x0F, .value = &.{ 0x03, 1, 0 } }, // no bit, where RFC 5280 §4.2.1.3 wants one
+        .{ .id = 0x0F, .value = &.{ 0x03, 2, 3, 0x04 } }, // a bit said to be unused
+        .{ .id = 0x0F, .value = &.{ 0x03, 2, 8, 0x04 } },
+        .{ .id = 0x0F, .value = &.{ 0x04, 2, 2, 0x04 } }, // no BIT STRING
+        // extendedKeyUsage: serverAuth, and an INTEGER
+        .{ .id = 0x25, .value = &.{ 0x30, 13, 0x06, 8, 0x2B, 6, 1, 5, 5, 7, 3, 1, 0x02, 1, 1 } },
+    }) |t| {
+        errdefer std.debug.print("{x} {x}\n", .{ t.id, t.value });
+        const it = b.extension(&.{ 0x55, 0x1D, t.id }, true, t.value);
+        try judgeEach(b, if (t.id == 0x13) &.{it} else &.{ b.isCa(), it }, t.ok);
+    }
+    // Twice (RFC 5280 §4.2): which one holds is anyone's guess.
+    for ([_][]const []const u8{
+        &.{ b.isCa(), b.isCa() },
+        &.{ b.isCa(), b.keyUsage(0x80), b.keyUsage(0x04) },
+        &.{ b.isCa(), b.extendedKeyUsage(false, &.{2}), b.extendedKeyUsage(false, &.{1}) },
+        &.{ b.isCa(), b.dnsName("a.test"), b.dnsName("b.test") },
+    }) |extensions| try judgeEach(b, extensions, false);
 }
 
 test "client: a server's certificate has to be good for a server" {
@@ -5686,6 +5670,19 @@ test "certificateWellFormed: real certificates pass, every truncation and a lyin
             walkAccepted(copy[0..der.len]);
         }
     }
+}
+
+test "certificateWellFormed: a certificate has one list of extensions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const der = b.certificate(.{ .subject = "ca", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{b.isCa()} });
+    const cert = readTlv(der, 0, der.len).?;
+    const tbs = readTlv(der, cert.start, cert.end).?;
+    const more = b.tlv(0xa3, &.{b.tlv(0x30, &.{b.keyUsage(0x80)})});
+    const twice = b.tlv(0x30, &.{ b.tlv(0x30, &.{ der[tbs.start..tbs.end], more }), der[tbs.end..cert.end] });
+    try std.testing.expect(certificateWellFormed(der));
+    try std.testing.expect(!certificateWellFormed(twice));
 }
 
 test "certificateWellFormed: an extension that is read as a SEQUENCE has to be one" {

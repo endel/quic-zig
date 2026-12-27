@@ -34,6 +34,8 @@
   is refused, wherever in the chain it is. Acted on: those above and
   subjectAltName. A critical certificatePolicies passes, since no policy is
   asked for
+- **Malformed or repeated extensions**: so is one where any of those can't be
+  read or is there twice. Taken for absent, it would lift the limit it set
 - **Trust anchors** are held to the rules for issuers, as Go's crypto/x509 and
   OpenSSL do, with one allowance: a v1 root, which has no extension to say
   `CA:TRUE` with, is a CA because you trust it. A v3 certificate in the bundle

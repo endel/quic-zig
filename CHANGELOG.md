@@ -222,8 +222,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   extension. In a CA bundle, a certificate without it is trusted for itself
   alone, unless it is an X.509 v1 root.
 - A certificate with a critical extension this library doesn't act on is
-  refused, name constraints among them. So is a server's certificate, by our
-  clients, if its `keyUsage` leaves out digitalSignature or its
+  refused, name constraints among them, and one whose basicConstraints,
+  keyUsage or extendedKeyUsage is malformed. So is a server's certificate, by
+  our clients, if its `keyUsage` leaves out digitalSignature or its
   `extendedKeyUsage` serverAuth: some private CAs issue those.
 - A QUIC connection needs an application protocol that both ends name, or it
   closes with `no_application_protocol` (0x178). A peer that named none was
