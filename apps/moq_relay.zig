@@ -3506,7 +3506,7 @@ const RelayHandler = struct {
             !moq_version.Rules.of(self.clients[ci].draft).publish_ok_sets_forward;
         // A PUBLISH means this namespace exists here, so a later SUBSCRIBE
         // under it is legitimate even if the publisher never announced.
-        _ = self.registerNamespace(ci, stream_id, ns_key[0..ns_len], true);
+        if (self.registerNamespace(ci, stream_id, ns_key[0..ns_len], true) == .added) self.announceNamespace(ns_key[0..ns_len], false);
 
         var buf: [256]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
@@ -5926,6 +5926,23 @@ test "withdrawing a namespace under someone else's prefix still ends it" {
     try std.testing.expectEqualSlices(u64, &.{
         moq_codes.MSG_REQUEST_OK, moq_codes.MSG_NAMESPACE, moq_codes.MSG_NAMESPACE, moq_codes.MSG_NAMESPACE_DONE,
     }, sentTypes(tr.conns[1], 8, &types));
+}
+
+test "a watcher hears of a namespace a PUBLISH brings before it hears that it is gone" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = &.{"a"}, .options = .namespace });
+        try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = &.{ "a", "b" }, .track_name = "one", .track_alias = 1 });
+        var publisher = tr.session(0);
+        tr.r.onStreamReset(&publisher, 0, 8, 0);
+        var types: [6]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{
+            moq_codes.MSG_REQUEST_OK, moq_codes.MSG_NAMESPACE, moq_codes.MSG_NAMESPACE_DONE,
+        }, sentTypes(tr.conns[1], 8, &types));
+    }
 }
 
 test "two groups in flight at once don't share a cache entry" {

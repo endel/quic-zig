@@ -559,6 +559,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   goes on for its subscribers, where it could end two seconds later.
 - When a publisher gave a long reason for ending a track or refusing one, the
   MoQ relay's subscribers weren't told. The reason is cut to 200 bytes of text.
+- The MoQ relay told those subscribed to namespaces that one only a PUBLISH had
+  brought was gone, though never that it was there, and for that a client has to
+  close its session. It says both now.
 - A FETCH at the MoQ relay lost an object with more than 1 KiB of properties,
   and between drafts what came after it couldn't be read.
 - A FETCH that the publisher has no objects for ends at once at the MoQ relay,
