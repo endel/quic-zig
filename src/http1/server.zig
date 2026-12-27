@@ -96,14 +96,16 @@ pub const Config = struct {
     ticket_key: ?[16]u8 = null,
     /// Time for the TLS handshake and the first request head.
     handshake_timeout_ms: u32 = 10_000,
-    /// How long an idle connection waits for its next request.
+    /// How long an idle connection waits for its next request, from when
+    /// its last answer has left.
     keepalive_timeout_ms: u32 = 15_000,
     /// Bytes per second, over each `stall_timeout_ms`, a request body still
     /// arriving must keep up, or its connection is cut off. Zero takes any
     /// byte, for clients that upload slower than this.
     min_body_rate: u32 = 500,
-    /// The window `min_body_rate` is held over, and the longest a file or a
-    /// streamed answer waits for its client to make room for more.
+    /// The window `min_body_rate` is held over, and how long an answer waits
+    /// for a client that takes none of it. Whatever it takes starts the
+    /// wait over.
     stall_timeout_ms: u32 = 30_000,
     websocket: WebSocketConfig = .{},
 };
@@ -569,8 +571,8 @@ pub const Server = struct {
         }
     }
 
-    /// True once no HTTP request is in flight and no WebSocket or raw
-    /// connection is open.
+    /// True once no HTTP request is in flight, every answer has left, and
+    /// no WebSocket or raw connection is open.
     pub fn isDrained(self: *const Server) bool {
         // One given and not yet taken in brings a request with it.
         if (self.arrivals) |*a| if (a.head.load(.acquire) != null) return false;

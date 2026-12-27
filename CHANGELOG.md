@@ -207,6 +207,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A slow client of the HTTP/1.1 listener gets its whole answer. It was cut off
+  after `keepalive_timeout_ms`, or 5 s with `Connection: close`; now only one
+  that takes nothing for `stall_timeout_ms` is. `drain()` waits for these
+  answers too, and a WebSocket that only listens stays open while it reads a
+  backlog.
 - A WebTransport stream paused with `pauseStream` keeps all that had arrived,
   its end included, when the application's own half was already finished: it
   was dropped, and the end never reported. A client's `H3Connection.pauseBody`

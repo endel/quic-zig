@@ -17,6 +17,8 @@ const http1 = @import("server.zig");
 const websocket = @import("websocket.zig");
 const parser = @import("parser.zig");
 const socket = @import("socket.zig");
+const timers = @import("timers.zig");
+const Conn = @import("conn.zig").Conn;
 
 const xev = event_loop.Xev;
 const WsConn = event_loop.WsConn;
@@ -197,6 +199,13 @@ fn HarnessFor(comptime H: type) type {
 
         fn stopped(self: *Self) bool {
             return self.server.isStopped();
+        }
+
+        /// So that the kernel can't take a long answer whole: the listener's
+        /// send buffer carries to the sockets it accepts.
+        fn smallBuffers(self: *Self) !void {
+            const size: c_int = 32 * 1024;
+            try sys.setsockopt(self.server.http1_server.?.listen_fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&size));
         }
 
         fn step(self: *Self) !void {
@@ -928,6 +937,65 @@ test "ws: send refuses to queue past max_send_buffer for a peer that isn't readi
     try h.spinUntil(&h, W.done);
     try testing.expectEqual(@as(?event_loop.WsSendError, error.SendBufferFull), h.handler.flood_result);
     try testing.expect(h.handler.ws.?.bufferedAmount() <= 256 * 1024);
+}
+
+fn flooded(h: *Harness) bool {
+    return h.handler.flood_result != null;
+}
+
+test "ws: close() waits for the peer's Close once ours has left, behind what it still reads" {
+    var h: Harness = undefined;
+    try h.init(29729, .{ .tls = false, .websocket = .{ .max_send_buffer = 512 * 1024 } });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try h.upgrade(&c, "/", false);
+    try c.sendFrame(.binary, true, "flood");
+    try h.spinUntil(&h, flooded);
+    h.handler.ws.?.close(1000, "");
+    {
+        const conn = h.server.http1_server.?.conns.?;
+        sys.test_clock = sys.nanoTimestamp();
+        defer sys.test_clock = null;
+        try takeSlowly(&h, &c, conn, 4);
+        try testing.expectEqual(@as(i64, 5_000), conn.deadline.at_ms - timers.nowMs());
+    }
+    for (0..h.handler.flood_sent) |_| try testing.expectEqual(websocket.Opcode.binary, (try h.frame(&c)).opcode);
+    try testing.expectEqual(@as(?u16, 1000), (try h.frame(&c)).closeCode());
+    var p: [125]u8 = undefined;
+    try c.sendFrame(.close, true, websocket.closePayload(&p, 1000, ""));
+    try h.handlerCloses(1);
+    try testing.expectEqual(@as(u16, 1000), h.handler.close_code);
+}
+
+test "ws: a client that only listens is kept while it reads a backlog, and dropped when it doesn't" {
+    var h: Harness = undefined;
+    try h.init(29730, .{ .tls = false, .websocket = .{ .ping_interval_ms = 100, .max_send_buffer = 16 << 20 } });
+    defer h.deinit();
+    var clients: [2]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try h.upgrade(c, "/", false);
+        h.handler.flood_result = null;
+        try c.sendFrame(.binary, true, "flood");
+        try h.spinUntil(&h, flooded);
+    }
+    // The first takes 4 MB a second of its 16, over four of the timers'
+    // ticks, half a second each: two without a sign of life drop a client.
+    const start = sys.nanoTimestamp();
+    var taken: usize = 0;
+    while (true) {
+        const ms: usize = @intCast(@divTrunc(sys.nanoTimestamp() - start, std.time.ns_per_ms));
+        if (ms > 2_200 and h.handler.closes > 0) break;
+        if (ms > 10_000) return error.Timeout;
+        var some: [16 * 1024]u8 = undefined;
+        if (taken < ms * 4096) taken += @intCast(@max(0, std.c.recv(clients[0].fd, &some, some.len, 0)));
+        try h.step();
+    }
+    try testing.expectEqual(@as(u32, 1), h.handler.closes);
+    try testing.expectEqual(@as(u16, 1006), h.handler.close_code);
+    for (&clients) |*c| c.poll();
+    try testing.expect(!clients[0].eof and clients[1].eof);
 }
 
 test "http1: a client that sends but never reads cannot grow the send queue without end" {
@@ -2030,6 +2098,8 @@ test "http1: an exchange waiting behind an answer that can't be sent is gone" {
     try testing.expect(h.handler.pending == null);
 }
 
+const long_answer: [1 << 20]u8 = @splat('l');
+
 /// Takes requests at their head (`onHttpHead`), each body streamed in.
 const HeadHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;
@@ -2048,8 +2118,9 @@ const HeadHandler = struct {
     pub fn onHttpHead(self: *HeadHandler, ex: *event_loop.Exchange) void {
         self.heads += 1;
         self.body.clearRetainingCapacity();
-        if (std.mem.eql(u8, ex.target, "/pass")) return ex.pass();
+        if (std.mem.eql(u8, ex.target, "/pass") or std.mem.endsWith(u8, ex.target, ".zig")) return ex.pass();
         if (std.mem.eql(u8, ex.target, "/early")) return ex.respond(413, &.{}, "too big\n");
+        if (std.mem.eql(u8, ex.target, "/long")) return ex.respond(200, &.{}, &long_answer);
         self.mode = if (std.mem.eql(u8, ex.target, "/stream")) .stream else if (std.mem.eql(u8, ex.target, "/later")) .later else .echo;
     }
 
@@ -2418,6 +2489,106 @@ test "http1: a streamed answer its client stops reading is cut off after stall_t
     try testing.expect(h.handler.sent < HeadHandler.stream_total);
 }
 
+/// `c` asks for `target`, and has read none of the answer or only its start.
+fn askLong(h: *HeadHarness, c: *TestClient, use_tls: bool, target: []const u8, keep: bool) !*Conn {
+    try c.connectWith(h.port, use_tls, 16 * 1024);
+    if (use_tls) try h.handshake(c);
+    h.handler.sent = 0;
+    const heads = h.handler.heads;
+    var buf: [128]u8 = undefined;
+    try c.send(try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\nHost: x\r\n{s}\r\n", .{ target, if (keep) "" else "Connection: close\r\n" }));
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (h.handler.heads == heads) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        try h.step();
+    }
+    const conn = h.server.http1_server.?.conns.?; // the newest
+    try testing.expect(conn.sock.buffered() > 0);
+    return conn;
+}
+
+/// Has `c` read what waits for it a piece at a time, `seconds` apart on
+/// `sys.test_clock`, until all of it has left: at no time may its connection
+/// have come due.
+fn takeSlowly(h: anytype, c: *TestClient, conn: *Conn, seconds: i64) !void {
+    while (conn.sock.buffered() > 0) {
+        sys.test_clock.? += seconds * std.time.ns_per_s;
+        if (conn.deadline.armed()) try testing.expect(conn.deadline.at_ms > timers.nowMs());
+        const before = conn.sock.drained;
+        var turns: u32 = 0;
+        while (conn.sock.drained == before) : (turns += 1) {
+            if (turns == 100_000) return error.Timeout;
+            c.poll();
+            try h.step();
+        }
+    }
+}
+
+/// Reads on until `c` has a whole answer, sized or chunked.
+fn wholeAnswer(h: anytype, c: *TestClient) !void {
+    const deadline = sys.nanoTimestamp() + 20 * std.time.ns_per_s;
+    while (true) {
+        c.poll();
+        const in = c.in.items;
+        if (std.mem.indexOf(u8, in, "\r\n\r\n")) |end| {
+            const head = in[0 .. end + 4];
+            if (std.mem.indexOf(u8, head, "chunked") != null) {
+                if (std.mem.endsWith(u8, in, "\r\n0\r\n\r\n")) return;
+            } else if (in.len == head.len + try contentLength(head)) return;
+        }
+        if (c.eof) return error.EndOfStream;
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        try h.step();
+    }
+}
+
+fn keptWhileRead(port: u16, use_tls: bool) !void {
+    var h: HeadHarness = undefined;
+    try h.init(port, .{ .tls = use_tls, .static_dir = "src" });
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+    try h.smallBuffers();
+    // In one go, streamed, and a file.
+    for ([_][]const u8{ "/long", "/stream", "/event_loop.zig" }) |target| for ([_]bool{ true, false }) |keep| {
+        var c: TestClient = .{};
+        defer c.deinit();
+        const conn = try askLong(&h, &c, use_tls, target, keep);
+        {
+            sys.test_clock = sys.nanoTimestamp();
+            defer sys.test_clock = null;
+            // One that takes nothing has 30 s.
+            try takeSlowly(&h, &c, conn, 29);
+            // Idle from here on, or waited for to close its end.
+            try testing.expectEqual(@as(i64, if (keep) 15_000 else 5_000), conn.deadline.at_ms - timers.nowMs());
+        }
+        try wholeAnswer(&h, &c);
+        if (!keep) try h.eof(&c);
+    };
+}
+
+test "http1: a client that goes on reading its answer gets all of it, however slowly, plain and over TLS" {
+    try keptWhileRead(29731, false);
+    try keptWhileRead(29732, true);
+}
+
+test "http1: drain waits for the answers still being read" {
+    var h: HeadHarness = undefined;
+    try h.init(29733, .{ .tls = false });
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+    try h.smallBuffers();
+    var clients: [2]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients, [_]bool{ true, false }) |*c, keep| _ = try askLong(&h, c, false, "/long", keep);
+
+    h.server.drain(.{});
+    for (&clients) |*c| {
+        try testing.expect(!h.server.isDrained());
+        try wholeAnswer(&h, c);
+    }
+    try testing.expect(h.server.isDrained());
+}
+
 // ─── Pool ────────────────────────────────────────────────────────────
 
 /// Answers with its server's number.
@@ -2690,6 +2861,7 @@ const QueueHandler = struct {
         _ = self.stats.heads[self.index].fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, ex.target, "/pass")) return ex.pass();
         if (std.mem.eql(u8, ex.target, "/who")) return ex.respond(200, &.{}, names[self.index]);
+        if (std.mem.eql(u8, ex.target, "/long")) return ex.respond(200, &.{}, &long_answer);
         if (std.mem.eql(u8, ex.target, "/block")) {
             // A handler that keeps its thread.
             sys.sleepNs(80 * std.time.ns_per_ms);
@@ -2812,8 +2984,8 @@ const Answer = struct { head: []const u8, body: []const u8 };
 /// The next whole answer on `c`, its body by Content-Length; good until
 /// `c` is polled again.
 fn nextAnswer(c: *TestClient) !Answer {
-    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
-    while (true) {
+    // 10 s of turns: `sys.test_clock` may stand still.
+    for (0..200_000) |_| {
         c.poll();
         const rest = c.in.items[c.pos..];
         if (std.mem.indexOf(u8, rest, "\r\n\r\n")) |end| {
@@ -2825,9 +2997,9 @@ fn nextAnswer(c: *TestClient) !Answer {
             }
         }
         if (c.eof) return error.EndOfStream;
-        if (sys.nanoTimestamp() > deadline) return error.Timeout;
         sys.sleepNs(50 * std.time.ns_per_us);
     }
+    return error.Timeout;
 }
 
 fn contentLength(head: []const u8) !usize {
@@ -2940,6 +3112,57 @@ test "shared: a long answer waits for a client that reads slowly" {
     // And the connection is good for another.
     try sendPost(&c, "/echo", "after");
     try testing.expectEqualStrings("after", (try nextAnswer(&c)).body);
+}
+
+/// Two clients that ask for a long answer, the second's connection to close
+/// after it, and have read only its start: the rest is queued by then.
+fn askQueueLong(h: *QueueHarness(QueueHandler), clients: *[2]TestClient) !void {
+    const size: c_int = 32 * 1024;
+    try sys.setsockopt(h.pool.shared.?.listen_fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&size));
+    for (clients, [_][]const u8{ "", "Connection: close\r\n" }) |*c, extra| {
+        try c.connectWith(h.pool.port(), false, 16 * 1024);
+        var buf: [128]u8 = undefined;
+        try c.send(try std.fmt.bufPrint(&buf, "GET /long HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{extra}));
+        for (0..200_000) |_| {
+            c.poll();
+            if (c.in.items.len > 0) break;
+            sys.sleepNs(50 * std.time.ns_per_us);
+        } else return error.Timeout;
+    }
+}
+
+test "shared: an answer its client reads late arrives whole" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    // Set before a thread reads it, and only moved from then on.
+    sys.test_clock = sys.nanoTimestamp();
+    defer sys.test_clock = null;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    var clients: [2]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    try askQueueLong(&h, &clients);
+
+    // Longer than a connection may be idle, or wait for its client's end;
+    // deadlines are swept twice a second.
+    sys.test_clock.? += 20 * std.time.ns_per_s;
+    sys.sleepNs(1_200 * std.time.ns_per_ms);
+    for (&clients) |*c| try testing.expectEqual(long_answer.len, (try nextAnswer(c)).body.len);
+}
+
+test "shared: drain waits for the answers still being read" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    var clients: [2]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    try askQueueLong(&h, &clients);
+
+    const t = try std.Thread.spawn(.{}, http1.Pool.drain, .{ h.pool, 10_000 });
+    defer t.join();
+    sys.sleepNs(50 * std.time.ns_per_ms);
+    for (&clients) |*c| try testing.expectEqual(long_answer.len, (try nextAnswer(c)).body.len);
 }
 
 test "shared: a body of many reads is taken whole, its worker shared meanwhile" {

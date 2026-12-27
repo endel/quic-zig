@@ -57,7 +57,7 @@ pub fn onWsClose(self: *H, ws: *event_loop.WsConn, code: u16, reason: []const u8
   - with the peer's code, or 1005 when its Close carried none;
   - with 1006 when there was no Close frame at all (a TCP reset, a TLS
     failure, a silent peer), or when the peer didn't answer our Close
-    within 5 s;
+    within 5 s, which start over while it reads what was queued before it;
   - with 1001 on `Server.stop()`;
   - with 1002 / 1007 / 1009 when the peer broke the protocol.
 - `onWsClose` never fires from inside a `WsConn` method.
@@ -148,7 +148,7 @@ config table.
 | 5.6 | Data frames | ✅ | Text must be UTF-8 (otherwise 1007). Surrogates are rejected |
 | 8.1 | Invalid UTF-8, fail fast | ✅ | Checked as bytes arrive, across fragments and inside a frame still coming in: the first byte no valid text can continue with fails the connection |
 | 5.8 | Extensibility | ✅ | An RSV bit or a reserved opcode gets 1002 |
-| 7 | Closing the connection | ✅ | Close handshake in both directions. Our `close()` waits 5 s for the peer's Close. A peer that goes quiet is pinged after `ping_interval_ms` and dropped after twice that (1006). Mid-message, or with its output unread, quiet means under `min_receive_rate` (500 B/s) |
+| 7 | Closing the connection | ✅ | Close handshake in both directions. Our `close()` waits 5 s for the peer's Close, from the last of our output the peer took. A peer that goes quiet is pinged after `ping_interval_ms` and dropped after twice that (1006); one that reads a backlog isn't quiet, as our ping waits behind it. Mid-message, or with its output unread, quiet means under `min_receive_rate` (500 B/s) |
 | 7.4 | Status codes | ✅ | Received codes are checked: 1000–1003, 1007–1014 and 3000–4999 are accepted, anything else gets 1002. `close()` sends 1000 in place of a code the peer may not receive |
 | 9 / RFC 7692 | Extensions, permessage-deflate | ❌ | Not implemented. Browsers offer it and carry on without it |
 | RFC 8441 / 9220 | WebSockets over HTTP/2 or HTTP/3 | ❌ | Not implemented. Browsers use HTTP/1.1 for `wss://` when a server offers nothing else |
@@ -171,6 +171,13 @@ config table.
 - **A peer that doesn't read stops being read.** Past 256 KiB of queued
   output, a connection stops reading and answering (pipelined requests,
   pings) until the queue drains below 64 KiB.
+- **A slow reader keeps its answer.** An HTTP client has `stall_timeout_ms`
+  to take more of what is queued for it, over again whenever it does. Only
+  once all of it has left does the time to the next request
+  (`keepalive_timeout_ms`) or to the client's end (5 s, after
+  `Connection: close`) begin, and does `isDrained()` count the connection as
+  idle. What was taken shows as the kernel makes room, on Windows once a
+  whole write is done.
 - **Origin isn't checked.** `onWsUpgrade` can read it with
   `req.header("origin")`. A server that authenticates by cookie must check
   it (RFC 6455 §10.2).

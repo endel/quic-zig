@@ -11,6 +11,8 @@
 //!   - `onSocketEof(owner)`: the peer finished sending, or the connection
 //!     failed. The owner usually aborts.
 //!   - `onSocketWritable(owner)`: output drained below `low_water`.
+//!   - `onSocketSent(owner)`: the kernel took some of what was queued, the
+//!     last of it perhaps. Not for a write it took at once.
 //!   - `onSocketClosed(owner)`: the fd is closed and no callback will follow;
 //!     the owner may free itself. Always called from a deferred callback,
 //!     never from inside `write` or `abort`.
@@ -359,6 +361,7 @@ pub fn Socket(comptime Owner: type) type {
             // Owners that stopped above low water wait for onSocketWritable,
             // which otherwise only a write completion gives them.
             const was_full = self.buffered() >= low_water;
+            const before = self.drained;
             if (!self.writing and !self.held() and self.active_off >= self.active.items.len and self.pending.items.len > 0) {
                 const rc = sys.send(self.tcp.fd, self.pending.items, send_flags);
                 // An error (not EAGAIN) resurfaces on the queued write below.
@@ -371,6 +374,7 @@ pub fn Socket(comptime Owner: type) type {
                 }
             }
             self.kickWrite();
+            if (self.drained != before) Owner.onSocketSent(self.owner);
             if (was_full and self.state == .open and self.buffered() < low_water) self.timers.defer_(&self.writable_cb);
         }
 
@@ -450,6 +454,7 @@ pub fn Socket(comptime Owner: type) type {
                 self.active_off = 0;
             }
             self.kickWrite();
+            Owner.onSocketSent(self.owner);
             if (self.state == .open and self.buffered() < low_water) Owner.onSocketWritable(self.owner);
             self.maybeParked();
         }

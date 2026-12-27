@@ -545,6 +545,9 @@ pub const Conn = struct {
     deadline: timers.Deadline = .{ .callback = onDeadline },
     /// The request body on its way in, against `Config.min_body_rate`.
     body_window: ?http.BodyWindow = null,
+    /// Answered, some of it still queued: the deadline is the client's to
+    /// take it, not yet to send its next request.
+    answer_queued: bool = false,
     processing: bool = false,
     /// Inside the handler's `onWsMessage`.
     in_message: bool = false,
@@ -742,6 +745,21 @@ pub const Conn = struct {
         }
     }
 
+    /// The client took some of what waits for it: its time to do so starts
+    /// over, or what comes after it does, that being the last.
+    pub fn onSocketSent(self: *Conn) void {
+        switch (self.phase) {
+            .head => if (self.answer_queued) self.armIdle(),
+            .static_body => self.armStall(),
+            // All gone, `onSocketWritable` follows and disarms it.
+            .stream => if (self.stream.full and self.sock.buffered() > 0) self.armStream(),
+            .ws_closing => self.server.timers.set(&self.deadline, close_timeout_ms),
+            .closing => self.armLinger(),
+            // `onPingTimer` looks at what went; the others have no deadline.
+            .ws_open, .raw, .exchange, .moving => {},
+        }
+    }
+
     /// Reading stopped while output drained: answer what was left buffered,
     /// then read on.
     fn readAgain(self: *Conn) void {
@@ -856,13 +874,33 @@ pub const Conn = struct {
                     self.flushTls();
                 }
                 self.sock.closeAfterFlush();
-                self.server.timers.set(&self.deadline, linger_ms);
+                self.armLinger();
             },
             .abort => {
                 self.server.timers.clear(&self.deadline);
                 self.sock.abort();
             },
         }
+    }
+
+    // The deadlines of a connection with output queued. A client that takes
+    // some of it starts them over (`onSocketSent`): it is cut off for taking
+    // nothing, not for being slow, and what it owes next (a request, its
+    // end) is waited for once all of it has left.
+
+    fn armStall(self: *Conn) void {
+        self.server.timers.set(&self.deadline, self.server.config.stall_timeout_ms);
+    }
+
+    fn armIdle(self: *Conn) void {
+        self.answer_queued = self.sock.buffered() > 0;
+        if (self.answer_queued) return self.armStall();
+        self.server.timers.set(&self.deadline, self.server.config.keepalive_timeout_ms);
+    }
+
+    fn armLinger(self: *Conn) void {
+        if (self.sock.state == .flushing) return self.armStall();
+        self.server.timers.set(&self.deadline, linger_ms);
     }
 
     fn notifyClose(self: *Conn, code: u16, reason: []const u8) void {
@@ -972,6 +1010,7 @@ pub const Conn = struct {
             return null;
         } orelse return null;
         self.server.timers.clear(&self.deadline);
+        self.answer_queued = false;
         const head = &parsed.head;
         self.keep_alive = head.keep_alive and !self.server.draining;
         self.http10 = head.version == .http10;
@@ -1218,7 +1257,7 @@ pub const Conn = struct {
     /// unless the client stops making room for the answer.
     fn armStream(self: *Conn) void {
         if (!self.stream.body.done) return; // its window's
-        if (self.stream.full) return self.server.timers.set(&self.deadline, self.server.config.stall_timeout_ms);
+        if (self.stream.full) return self.armStall();
         self.server.timers.clear(&self.deadline);
     }
 
@@ -1382,11 +1421,12 @@ pub const Conn = struct {
     /// alive. Idle, any byte will do; holding a partial message, or leaving
     /// our output unread, it must keep up `min_receive_rate`.
     fn wsProgressed(self: *Conn, interval_ms: u32) bool {
+        const drained = self.sock.drained - self.ws.drained_mark;
         // Paused, we read nothing: the peer's reading is what moves.
-        const drained = if (self.sock.read_paused) self.sock.drained - self.ws.drained_mark else 0;
-        const moved = self.ws.rx_bytes +| drained;
+        const moved = self.ws.rx_bytes +| if (self.sock.read_paused) drained else 0;
         const holding = self.unreadLen() > 0 or self.ws.decoder.fragment_kind != null or self.sock.read_paused;
-        if (!holding) return moved > 0;
+        // A backlog it reads is all it can show: our ping is queued behind it.
+        if (!holding) return moved > 0 or (drained > 0 and self.sock.buffered() > 0);
         const floor = @as(u64, self.server.config.websocket.min_receive_rate) * interval_ms / 1000;
         return moved >= @max(floor, 1);
     }
@@ -1469,12 +1509,14 @@ pub const Conn = struct {
         self.finish(websocket.CloseCode.going_away, .abort);
     }
 
-    /// For `Server.drain`: whether the connection holds no request in flight.
+    /// For `Server.drain`: whether the connection holds no request in flight,
+    /// nor an answer its client is still taking.
     pub fn isIdle(self: *Conn) bool {
         return switch (self.phase) {
-            .head => self.unreadLen() == 0,
+            .head => self.unreadLen() == 0 and self.sock.buffered() == 0,
+            .closing => self.sock.state != .flushing,
             .static_body, .exchange, .stream => false,
-            .ws_open, .ws_closing, .raw, .closing, .moving => true,
+            .ws_open, .ws_closing, .raw, .moving => true,
         };
     }
 
@@ -1580,10 +1622,7 @@ pub const Conn = struct {
             self.file_remaining -= n;
         }
         if (!self.sock.isOpen()) return;
-        if (self.file_remaining > 0) {
-            self.server.timers.set(&self.deadline, self.server.config.stall_timeout_ms);
-            return;
-        }
+        if (self.file_remaining > 0) return self.armStall();
         self.closeFile();
         self.responseDone();
     }
@@ -1599,7 +1638,7 @@ pub const Conn = struct {
         if (self.phase == .closing) return;
         if (!self.keep_alive or self.server.stopping) return self.enterClosing(.graceful);
         self.phase = .head;
-        self.server.timers.set(&self.deadline, self.server.config.keepalive_timeout_ms);
+        self.armIdle();
         self.takeInput(); // what was pipelined behind it
     }
 };

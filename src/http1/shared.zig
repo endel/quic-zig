@@ -314,8 +314,8 @@ pub const Shared = struct {
         self.kickAll(want.drain);
     }
 
-    /// Any thread: whether no request is in flight. It waits for each
-    /// connection's callback to return.
+    /// Any thread: whether no request is in flight, and every answer has
+    /// left. It waits for each connection's callback to return.
     pub fn isDrained(self: *Shared) bool {
         for (self.seats[0..self.seat_count.load(.seq_cst)]) |seat| {
             seat.cell.lock.lock();
