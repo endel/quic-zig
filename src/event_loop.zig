@@ -1605,8 +1605,10 @@ pub fn Server(comptime Handler: type) type {
             return connection.sockaddrPort(&self.local_addr);
         }
 
-        /// Register watchers and start the event loop. Call once before tick().
+        /// Registers the watchers, once: on a server already started it does
+        /// nothing. `run` and `tick` call it themselves.
         pub fn start(self: *Self) void {
+            if (self.started) return;
             if (!std.crypto.core.aes.has_hardware_support and sys.cpuHasAes()) {
                 log.warn("built without the AES instructions this CPU has, so TLS uses ChaCha20 in software: build with -Dcpu=native, or a CPU model that has AES", .{});
             }
@@ -1637,13 +1639,13 @@ pub fn Server(comptime Handler: type) type {
             self.started = true;
         }
 
-        /// Blocking run: registers watchers, unless `start` has, and runs
-        /// the event loop until `stop()` completes, the handler's
-        /// `onLoopTurn` between its turns (`xev_backend.Turn`). Only for a
-        /// server that owns its loop; on a shared one, run the loop yourself.
+        /// Blocking run: starts the server and runs the event loop until
+        /// `stop()` completes, the handler's `onLoopTurn` between its turns
+        /// (`xev_backend.Turn`). Only for a server that owns its loop; on a
+        /// shared one, run the loop yourself.
         pub fn run(self: *Self) !void {
             std.debug.assert(self.shared_loop == null);
-            if (!self.started) self.start();
+            self.start();
             const turn = xev_backend.Turn.of(Handler, self.handler) orelse return self.own_loop.run(.until_done);
             self.turns = .turning;
             turn.call();
@@ -1654,11 +1656,11 @@ pub fn Server(comptime Handler: type) type {
             self.own_loop.stop();
         }
 
-        /// Non-blocking tick: process all pending events and return immediately.
-        /// Call start() once before the first tick(). On a shared loop this
-        /// drives everything else on it too.
+        /// Non-blocking tick: process all pending events and return
+        /// immediately. On a shared loop this drives everything else on it
+        /// too.
         pub fn tick(self: *Self) !void {
-            if (!self.started) self.start();
+            self.start();
             try self.eventLoop().run(.no_wait);
         }
 
@@ -4661,7 +4663,10 @@ pub fn Client(comptime Handler: type) type {
             return self.shared_loop orelse &self.own_loop;
         }
 
+        /// Registers the watchers, once: on a client already started it does
+        /// nothing. `run` and `tick` call it themselves.
         pub fn start(self: *Self) void {
+            if (self.started) return;
             const loop = self.eventLoop();
             if (self.socket) |shared| {
                 self.member = .{ .ctx = self, .conn = self.conn, .pass = onSharedPass };
@@ -4684,7 +4689,7 @@ pub fn Client(comptime Handler: type) type {
         }
 
         pub fn tick(self: *Self) !void {
-            if (!self.started) self.start();
+            self.start();
             try self.eventLoop().run(.no_wait);
         }
 
@@ -5693,6 +5698,34 @@ test "Client QUIC: start, tick, stop lifecycle" {
 
     client.stop();
     try testing.expect(client.stopping);
+}
+
+test "start: a second one, or run after it, adds nothing to the loop" {
+    var server_handler = TestH3Handler{};
+    var server = try Server(TestH3Handler).init(testing.allocator, &server_handler, .{
+        .port = 0,
+        .tls_config = makeTestTlsConfig(),
+    });
+    defer server.deinit();
+    try server.tick();
+    const newest = server.own_loop.submissions.tail;
+    server.start();
+    try testing.expectEqual(newest, server.own_loop.submissions.tail);
+    server.stop();
+    try server.run();
+
+    var handler = struct {
+        pub const protocol: Protocol = .quic;
+        pub fn onStreamData(_: *@This(), _: *ClientSession, _: u64, _: []const u8, _: bool) void {}
+    }{};
+    var client = try Client(@TypeOf(handler)).init(testing.allocator, &handler, .{ .port = 29826, .skip_cert_verify = true });
+    defer client.deinit();
+    try client.tick();
+    const last = client.own_loop.submissions.tail;
+    client.start();
+    try testing.expectEqual(last, client.own_loop.submissions.tail);
+    client.stop();
+    try client.run();
 }
 
 test "stop() leaves nothing queued for the peer" {
