@@ -1961,6 +1961,42 @@ pub const Connection = struct {
         }
     }
 
+    /// What packets declared lost carried is sent again, and the window
+    /// answers for all of them but MTU probes.
+    fn onPacketsLost(self: *Connection, result: *const ack_handler.AckResult, now: i64) void {
+        var earliest: ?i64 = null;
+        for (result.lost.constSlice()) |pkt| {
+            if (self.resendLost(pkt, now) == .mtu_probe) continue;
+            earliest = @min(earliest orelse pkt.time_sent, pkt.time_sent);
+        }
+        const sent_at = earliest orelse return;
+        if (!result.persistent_congestion) return self.cc.onCongestionEvent(sent_at, now);
+        // Once per recovery epoch: after a blackhole its packets are declared
+        // lost a few at a time, over many ACKs.
+        if (self.cc.inCongestionRecovery(sent_at)) return;
+        self.cc.onPersistentCongestion(now);
+        std.log.info("persistent congestion detected, window reduced to minimum", .{});
+    }
+
+    /// Queue what a lost packet carried and the peer still needs.
+    fn resendLost(self: *Connection, pkt: *const ack_handler.SentPacket, now: i64) enum { mtu_probe, other } {
+        self.total_packets_lost += 1;
+        if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
+        if (self.qlog_writer) |*ql| {
+            const packet_type: []const u8 = switch (pkt.enc_level) {
+                .initial => "initial",
+                .handshake => "handshake",
+                .application => "1RTT",
+            };
+            ql.packetLost(now, packet_type, pkt.pn, "time_threshold");
+        }
+        self.queueStreamRetransmissions(pkt);
+        self.requeueLostControlFrames(pkt);
+        if (pkt.has_crypto_data) self.queueCryptoRetransmission(pkt.enc_level);
+        if (pkt.has_handshake_done and self.handshake_done_pending) self.packer.send_handshake_done = true;
+        return if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) .mtu_probe else .other;
+    }
+
     /// Process a single frame.
     pub fn processFrame(self: *Connection, frame: *const Frame, epoch: packet.Epoch, now: i64) !void {
         switch (frame.*) { // see app_frames
@@ -2000,8 +2036,6 @@ pub const Connection = struct {
                 const result = &self.ack_result;
 
                 // Notify congestion controller, track key update ACKs, and PMTUD
-                var has_non_probe_loss = false;
-                var earliest_lost_sent_time: ?i64 = null;
                 for (result.acked.constSlice()) |pkt| {
                     // Check if this is an MTU probe ACK
                     if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
@@ -2049,61 +2083,7 @@ pub const Connection = struct {
                     }
                 }
 
-                for (result.lost.constSlice()) |pkt| {
-                    self.total_packets_lost += 1;
-                    if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
-
-                    // Check if this is an MTU probe loss — don't trigger CC
-                    if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {
-                        std.log.debug("PMTUD: probe lost pn={d}", .{pkt.pn});
-                    } else {
-                        has_non_probe_loss = true;
-                        if (earliest_lost_sent_time == null or pkt.time_sent < earliest_lost_sent_time.?) {
-                            earliest_lost_sent_time = pkt.time_sent;
-                        }
-                    }
-
-                    // QLOG: packet_lost
-                    if (self.qlog_writer) |*ql| {
-                        const lost_type: []const u8 = switch (pkt.enc_level) {
-                            .initial => "initial",
-                            .handshake => "handshake",
-                            .application => "1RTT",
-                        };
-                        ql.packetLost(now, lost_type, pkt.pn, "time_threshold");
-                    }
-
-                    // Queue stream data retransmission for lost packets
-                    self.queueStreamRetransmissions(pkt);
-                    self.requeueLostControlFrames(pkt);
-
-                    // Queue CRYPTO frame retransmission for lost packets (RFC 9002 §6.2)
-                    if (pkt.has_crypto_data) {
-                        self.queueCryptoRetransmission(pkt.enc_level);
-                    }
-
-                    // Re-arm HANDSHAKE_DONE if the lost packet carried it
-                    if (pkt.has_handshake_done and self.handshake_done_pending) {
-                        self.packer.send_handshake_done = true;
-                    }
-                }
-
-                if (has_non_probe_loss) {
-                    if (result.persistent_congestion) {
-                        // Only trigger persistent congestion if the lost packets
-                        // are from outside the current recovery epoch. This prevents
-                        // repeated resets when old packets are gradually declared lost
-                        // across multiple ACK events after a blackhole.
-                        if (earliest_lost_sent_time) |lost_time| {
-                            if (!self.cc.inCongestionRecovery(lost_time)) {
-                                self.cc.onPersistentCongestion(now);
-                                std.log.info("persistent congestion detected, window reduced to minimum", .{});
-                            }
-                        }
-                    } else if (earliest_lost_sent_time) |lost_time| {
-                        self.cc.onCongestionEvent(lost_time, now);
-                    }
-                }
+                self.onPacketsLost(result, now);
 
                 // QLOG: metrics_updated after ACK processing
                 if (self.qlog_writer) |*ql| {
@@ -2145,8 +2125,6 @@ pub const Connection = struct {
                 const result = &self.ack_result;
 
                 // Notify congestion controller, track key update ACKs, and PMTUD
-                var has_non_probe_loss = false;
-                var earliest_lost_sent_time_ecn: ?i64 = null;
                 for (result.acked.constSlice()) |pkt| {
                     if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
                         const new_mtu = self.mtu_discoverer.current_mtu;
@@ -2196,56 +2174,7 @@ pub const Connection = struct {
                     }
                 }
 
-                for (result.lost.constSlice()) |pkt| {
-                    self.total_packets_lost += 1;
-                    if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
-
-                    if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {
-                        std.log.debug("PMTUD: probe lost pn={d}", .{pkt.pn});
-                    } else {
-                        has_non_probe_loss = true;
-                        if (earliest_lost_sent_time_ecn == null or pkt.time_sent < earliest_lost_sent_time_ecn.?) {
-                            earliest_lost_sent_time_ecn = pkt.time_sent;
-                        }
-                    }
-
-                    // QLOG: packet_lost
-                    if (self.qlog_writer) |*ql| {
-                        const lost_type: []const u8 = switch (pkt.enc_level) {
-                            .initial => "initial",
-                            .handshake => "handshake",
-                            .application => "1RTT",
-                        };
-                        ql.packetLost(now, lost_type, pkt.pn, "time_threshold");
-                    }
-
-                    // Queue stream data retransmission for lost packets
-                    self.queueStreamRetransmissions(pkt);
-                    self.requeueLostControlFrames(pkt);
-
-                    // Queue CRYPTO frame retransmission for lost packets (RFC 9002 §6.2)
-                    if (pkt.has_crypto_data) {
-                        self.queueCryptoRetransmission(pkt.enc_level);
-                    }
-
-                    // Re-arm HANDSHAKE_DONE if the lost packet carried it
-                    if (pkt.has_handshake_done and self.handshake_done_pending) {
-                        self.packer.send_handshake_done = true;
-                    }
-                }
-
-                if (has_non_probe_loss) {
-                    if (result.persistent_congestion) {
-                        if (earliest_lost_sent_time_ecn) |lost_time| {
-                            if (!self.cc.inCongestionRecovery(lost_time)) {
-                                self.cc.onPersistentCongestion(now);
-                                std.log.info("persistent congestion detected, window reduced to minimum", .{});
-                            }
-                        }
-                    } else if (earliest_lost_sent_time_ecn) |lost_time| {
-                        self.cc.onCongestionEvent(lost_time, now);
-                    }
-                }
+                self.onPacketsLost(result, now);
 
                 // QLOG: metrics_updated after ACK_ECN processing
                 if (self.qlog_writer) |*ql| {
@@ -4100,39 +4029,7 @@ pub const Connection = struct {
             var loss_result: ack_handler.AckResult = .{};
             defer loss_result.deinit(self.allocator);
             try self.pkt_handler.detectLossesForSpace(loss_level, now, &loss_result);
-            var has_non_probe_loss_lt = false;
-            var earliest_lost_sent_time_lt: ?i64 = null;
-            for (loss_result.lost.constSlice()) |pkt| {
-                self.total_packets_lost += 1;
-                if (pkt.has_datagram) self.datagrams_lost_outgoing += 1;
-
-                if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) {} else {
-                    has_non_probe_loss_lt = true;
-                    if (earliest_lost_sent_time_lt == null or pkt.time_sent < earliest_lost_sent_time_lt.?) {
-                        earliest_lost_sent_time_lt = pkt.time_sent;
-                    }
-                }
-                self.queueStreamRetransmissions(pkt);
-                self.requeueLostControlFrames(pkt);
-                if (pkt.has_crypto_data) {
-                    self.queueCryptoRetransmission(pkt.enc_level);
-                }
-                if (pkt.has_handshake_done and self.handshake_done_pending) {
-                    self.packer.send_handshake_done = true;
-                }
-            }
-            if (has_non_probe_loss_lt) {
-                if (loss_result.persistent_congestion) {
-                    if (earliest_lost_sent_time_lt) |lost_time| {
-                        if (!self.cc.inCongestionRecovery(lost_time)) {
-                            self.cc.onPersistentCongestion(now);
-                            std.log.info("persistent congestion detected (loss timer), window reduced to minimum", .{});
-                        }
-                    }
-                } else if (earliest_lost_sent_time_lt) |lost_time| {
-                    self.cc.onCongestionEvent(lost_time, now);
-                }
-            }
+            self.onPacketsLost(&loss_result, now);
             self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
         }
 
