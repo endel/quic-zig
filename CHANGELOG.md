@@ -152,6 +152,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   only for one 1 MiB behind on a group, and lets a client hold at most half
   of its broadcasts, subscriptions and announce streams. An announce stream
   it has no room for is reset; it was answered and then heard nothing more.
+- `moq.lite.session.Session` follows 64 streams, not 32, and `freeStreams`
+  says how many more it can.
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.
@@ -405,6 +407,12 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq-lite-relay` ended a broadcast for everyone when one of two clients that
   announced it stopped. It ends with the last of them, and new subscribers go
   to the one that remains.
+- Viewers of a publisher on `moq-lite-relay` could use up the streams the
+  relay follows for it, one of them alone or many just by coming and going,
+  and its groups then reached nobody. A viewer gets at most half of them, and
+  gives them back when it leaves.
+- A request that a `moq` or `moq.lite` session can't write no longer costs it
+  a stream and a slot for good.
 
 ## 0.6.0
 

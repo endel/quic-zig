@@ -588,6 +588,21 @@ const Link = struct {
     fn openBidi(self: *Link) !u64 {
         return if (self.raw) self.s.openStream() else self.s.openBidiStream(self.wt_session_id, null);
     }
+    /// A request of the relay's own, on a stream opened for it.
+    fn request(self: *Link, message: []const u8) !u64 {
+        const sid = try self.openBidi();
+        try self.begin(sid, message);
+        return sid;
+    }
+    /// The first bytes on a stream just opened. One that can't have them is
+    /// reset, as nothing later would end it.
+    fn begin(self: *Link, stream_id: u64, bytes: []const u8) !void {
+        self.send(stream_id, bytes) catch |e| {
+            self.reset(stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+            self.stopSending(stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+            return e;
+        };
+    }
     fn finish(self: *Link, stream_id: u64) void {
         if (self.raw) self.s.closeQuicStream(stream_id) else self.s.closeStream(stream_id);
     }
@@ -1589,7 +1604,7 @@ const RelayHandler = struct {
         var hdr: [16]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&hdr);
         moq_obj.writeFetchStreamHeader(&fbs, request_id) catch {};
-        l.send(out, hdr[0..fbs.seek]) catch {};
+        l.begin(out, hdr[0..fbs.seek]) catch return null;
         return out;
     }
 
@@ -1687,8 +1702,7 @@ const RelayHandler = struct {
             .track_namespace = ts.track_namespace,
             .track_name = ts.track_name,
         }, self.clients[owner].draft) catch return false;
-        const sid = l.openBidi() catch return false;
-        l.send(sid, buf[0..fbs.seek]) catch return false;
+        const sid = l.request(buf[0..fbs.seek]) catch return false;
         self.clients[owner].next_request_id += 2;
         self.clients[owner].setRole(sid, .status);
         slot.* = .{
@@ -1805,8 +1819,7 @@ const RelayHandler = struct {
             } },
             .group_order = if (descending) .descending else null,
         }, self.clients[owner].draft) catch return false;
-        const sid = l.openBidi() catch return false;
-        l.send(sid, buf[0..fbs.seek]) catch return false;
+        const sid = l.request(buf[0..fbs.seek]) catch return false;
         self.clients[owner].next_request_id += 2;
         self.clients[owner].setRole(sid, .fetch_up);
         slot.* = .{
@@ -2133,8 +2146,7 @@ const RelayHandler = struct {
             .track_alias = alias,
             .forward = if (w.forward) null else false,
         }, c.draft) catch return;
-        const sid = l.openBidi() catch return;
-        l.send(sid, buf[0..fbs.seek]) catch return;
+        const sid = l.request(buf[0..fbs.seek]) catch return;
         c.next_request_id += 2;
         c.next_alias += 1;
         c.setRole(sid, .offer);
@@ -2625,8 +2637,7 @@ const RelayHandler = struct {
             .filter = opts.filter,
             .new_group_request = opts.new_group_request,
         }, self.clients[owner].draft) catch return false;
-        const sid = l.openBidi() catch return false;
-        l.send(sid, buf[0..fbs.seek]) catch return false;
+        const sid = l.request(buf[0..fbs.seek]) catch return false;
         self.clients[owner].next_request_id += 2;
         self.clients[owner].setRole(sid, .upstream);
         t.upstream_idx = owner;
@@ -3520,7 +3531,7 @@ fn sendSubgroupHeader(l: *Link, sid: u64, hdr: moq_obj.SubgroupHeader, alias: u6
     var buf: [128]u8 = undefined;
     var fbs = io_compat.fixedBufferStream(&buf);
     moq_obj.writeSubgroupHeader(&fbs, h, draft) catch return false;
-    l.send(sid, buf[0..fbs.seek]) catch return false;
+    l.begin(sid, buf[0..fbs.seek]) catch return false;
     return true;
 }
 
@@ -5713,4 +5724,103 @@ test "a draining relay sends each client GOAWAY once, then stops when they are g
     fake.drained = true;
     try std.testing.expectEqual(@as(?i64, null), tr.r.onPass(now + 2));
     try std.testing.expectEqual(@as(u32, 1), fake.stopped);
+}
+
+/// Makes a client a WebTransport one that grants no data: a stream opens to
+/// it, and then nothing can be written on it.
+const NoCredit = struct {
+    h3c: quic.h3.H3Connection,
+    wtc: wt.WebTransportConnection,
+
+    fn init(self: *NoCredit, tr: *TestRelay, i: usize) void {
+        const alloc = std.testing.allocator;
+        self.h3c = quic.h3.H3Connection.init(alloc, tr.conns[i], true);
+        self.h3c.local_settings.wt_max_sessions_v13 = 2;
+        self.h3c.peer_settings.wt_max_sessions_v13 = 2;
+        self.wtc = wt.WebTransportConnection.init(alloc, &self.h3c, tr.conns[i], true);
+        const s = &self.wtc.sessions[0];
+        s.occupied = true;
+        s.session_id = 0;
+        s.state = .active;
+        s.fc.raiseSendDataLimit(0);
+        tr.entries[i].wt_conn = &self.wtc;
+        tr.r.clients[i].raw = false;
+    }
+
+    fn deinit(self: *NoCredit) void {
+        self.wtc.deinit();
+        self.h3c.deinit();
+    }
+};
+
+/// How many streams the relay opened to client `i`, all of which it must
+/// have reset.
+fn openedAndReset(tr: *TestRelay, i: usize) !usize {
+    const streams = &tr.conns[i].streams;
+    var n: usize = 0;
+    var bidi = streams.streams.valueIterator();
+    while (bidi.next()) |st| {
+        if (st.*.send.stream_id & 1 == 0) continue; // the client's own
+        try std.testing.expect(st.*.send.reset_err != null and st.*.recv.stop_sending_err != null);
+        n += 1;
+    }
+    var uni = streams.send_streams.valueIterator();
+    while (uni.next()) |ss| : (n += 1) try std.testing.expect(ss.*.reset_err != null);
+    return n;
+}
+
+test "a stream that can't have its first bytes isn't left open" {
+    // Each took one of the streams the client allows, for good.
+    {
+        // The requests passed on to a publisher, or a track offered to it.
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+        try sendRequest(&tr, 0, 12, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .request_id = 12, .track_namespace_prefix = &.{"other"} });
+        var wt_client: NoCredit = undefined;
+        wt_client.init(&tr, 0);
+        defer wt_client.deinit();
+
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "u" });
+        try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 0));
+        try sendRequest(&tr, 1, 12, moq_msg.writeTrackStatus, moq_msg.TrackStatus{ .request_id = 12, .track_namespace = test_ns, .track_name = "v" });
+        try std.testing.expectEqual(@as(usize, 2), try openedAndReset(&tr, 0));
+        try sendRequest(&tr, 1, 16, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = 16, .body = .{ .standalone = .{
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+        } } });
+        try std.testing.expectEqual(@as(usize, 3), try openedAndReset(&tr, 0));
+        try sendRequest(&tr, 1, 20, moq_msg.writePublish, moq_msg.Publish{ .request_id = 20, .track_namespace = &.{"other"}, .track_name = "t", .track_alias = 7 });
+        try std.testing.expectEqual(@as(usize, 4), try openedAndReset(&tr, 0));
+    }
+    {
+        // What a subscriber is sent: a group as it arrives, one from the
+        // cache, a FETCH.
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        var wt_client: NoCredit = undefined;
+        wt_client.init(&tr, 1);
+        defer wt_client.deinit();
+
+        try publishGroup(&tr, 2, 1, &.{"object"}, true);
+        try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 1));
+        const t = &tr.r.tracks[0];
+        tr.r.replayCachedGroups(t, &t.subs[0]);
+        try std.testing.expectEqual(@as(usize, 2), try openedAndReset(&tr, 1));
+        var l = tr.r.link(1).?;
+        try std.testing.expectEqual(@as(?u64, null), RelayHandler.openFetchStream(&l, 8));
+        try std.testing.expectEqual(@as(usize, 3), try openedAndReset(&tr, 1));
+
+        // On native QUIC a reset is of one half only.
+        var raw = tr.r.link(0).?;
+        const sid = try raw.openBidi();
+        tr.conns[0].streams.getStream(sid).?.send.allocator = std.testing.failing_allocator;
+        try std.testing.expectError(error.OutOfMemory, raw.begin(sid, "x"));
+        try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 0));
+    }
 }

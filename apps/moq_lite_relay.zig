@@ -255,12 +255,14 @@ const Relay = struct {
 
     pub fn onBidiStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
         const i = self.find(session.entry) orelse return;
-        self.clients[i].sess.onPeerStream(stream_id, true) catch {};
+        const sess = &self.clients[i].sess;
+        sess.onPeerStream(stream_id, true) catch sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
     }
 
     pub fn onUniStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
         const i = self.find(session.entry) orelse return;
-        self.clients[i].sess.onPeerStream(stream_id, false) catch {};
+        const sess = &self.clients[i].sess;
+        sess.onPeerStream(stream_id, false) catch sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
     }
 
     pub fn onStreamData(
@@ -271,6 +273,8 @@ const Relay = struct {
         fin: bool,
     ) void {
         const i = self.find(session.entry) orelse return;
+        // Refused, or let go of since: the session would read it as new.
+        if (self.clients[i].sess.roleOf(stream_id) == null) return;
         var events: [16]lite_session.Event = undefined;
         const n = self.clients[i].sess.onStreamData(stream_id, data, fin, &events) catch |e| {
             print("client {d} stream {d}: {t}\n", .{ i, stream_id, e });
@@ -440,7 +444,7 @@ const Relay = struct {
             return;
         }
 
-        const slot = claim(&self.subs, "down_ci", ci) orelse {
+        const slot = (if (self.hasRoomAt(origin, ci)) claim(&self.subs, "down_ci", ci) else null) orelse {
             self.clients[ci].sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
             return;
         };
@@ -474,6 +478,16 @@ const Relay = struct {
         });
     }
 
+    /// Whether subscriber `ci` may have another slot in the session with
+    /// `origin`. Each of its subscriptions takes one there, and so does each
+    /// of their groups, from what is left for everyone else's.
+    fn hasRoomAt(self: *Self, origin: usize, ci: usize) bool {
+        var own: usize = 0;
+        for (&self.subs) |*s| own += @intFromBool(s.active and s.up_ci == origin and s.down_ci == ci);
+        for (&self.flows) |*f| own += @intFromBool(f.active and f.in_ci == origin and f.out_ci == ci);
+        return limits.withinShare(own, self.clients[origin].sess.freeStreams());
+    }
+
     fn subByUpstream(self: *Self, up_ci: usize, up_stream: u64) ?*Subscription {
         for (&self.subs) |*s| {
             if (s.active and s.up_ci == up_ci and s.up_stream == up_stream) return s;
@@ -500,16 +514,20 @@ const Relay = struct {
     }
 
     fn startFlow(self: *Self, ci: usize, stream_id: u64, g: lite_msg.Group) void {
-        const s = self.subByUpstreamId(ci, g.subscribe_id) orelse return;
-        const out = self.clients[s.down_ci].sess.openGroup(.{
+        const in = &self.clients[ci].sess;
+        const s = self.subByUpstreamId(ci, g.subscribe_id) orelse return in.release(stream_id);
+        const down = &self.clients[s.down_ci].sess;
+        const out = down.openGroup(.{
             .subscribe_id = s.down_id,
             .sequence = g.sequence,
-        }) catch return;
+        }) catch return in.release(stream_id);
 
         // No slot: better to reset the outbound stream than to leave a
         // subscriber waiting on a group that will never arrive.
-        const f = claim(&self.flows, "out_ci", s.down_ci) orelse
-            return self.clients[s.down_ci].sess.resetStream(out, lite_session.ResetCode.INTERNAL);
+        const f = (if (self.hasRoomAt(ci, s.down_ci)) claim(&self.flows, "out_ci", s.down_ci) else null) orelse {
+            in.release(stream_id);
+            return down.resetStream(out, lite_session.ResetCode.INTERNAL);
+        };
         f.* = .{
             .active = true,
             .in_ci = ci,
@@ -535,7 +553,13 @@ const Relay = struct {
             if (out.ref.write(f.out_stream, data)) return else |_| {}
         }
         out.sess.resetStream(f.out_stream, lite_session.ResetCode.CANCEL);
+        self.dropFlow(f);
+    }
+
+    /// Nobody takes the rest of the group.
+    fn dropFlow(self: *Self, f: *Flow) void {
         f.active = false;
+        self.clients[f.in_ci].sess.release(f.in_stream);
     }
 
     fn endFlow(self: *Self, ci: usize, stream_id: u64) void {
@@ -572,9 +596,13 @@ const Relay = struct {
         }
     }
 
+    /// The other side of a subscription that is over. Its slot is free
+    /// whether or not that peer closes its half, as it must (§4.3).
     fn endPartner(self: *Self, ci: usize, stream_id: u64, reset: ?u64) void {
         const sess = &self.clients[ci].sess;
-        if (reset) |code| sess.resetStream(stream_id, code) else sess.finishStream(stream_id);
+        if (reset) |code| return sess.resetStream(stream_id, code);
+        sess.finishStream(stream_id);
+        sess.release(stream_id);
     }
 
     fn releaseClient(self: *Self, ci: usize) void {
@@ -586,7 +614,7 @@ const Relay = struct {
         for (&self.subs) |*s| {
             if (!s.active) continue;
             if (s.down_ci == ci) {
-                if (self.clients[s.up_ci].active) self.clients[s.up_ci].sess.finishStream(s.up_stream);
+                if (self.clients[s.up_ci].active) self.endPartner(s.up_ci, s.up_stream, null);
                 s.active = false;
             } else if (s.up_ci == ci) {
                 // The origin left: end the subscription rather than leave
@@ -599,7 +627,7 @@ const Relay = struct {
             }
         }
         for (&self.flows) |*f| {
-            if (f.active and (f.in_ci == ci or f.out_ci == ci)) f.active = false;
+            if (f.active and (f.in_ci == ci or f.out_ci == ci)) self.dropFlow(f);
         }
         for (&self.watches) |*w| {
             if (w.active and w.ci == ci) w.active = false;
@@ -785,15 +813,20 @@ fn TestRelay(comptime n: usize) type {
             return .{ .entry = &self.entries[i] };
         }
 
-        /// Client `i` sends `bytes` on its stream `sid`, opening it if new.
+        /// Client `i` sends `bytes` on stream `sid`: one of the relay's, or
+        /// its own, which it opens if new.
         fn send(self: *Self, i: usize, sid: u64, bytes: []const u8, fin: bool) !void {
             var s = self.session(i);
-            if (self.r.clients[i].sess.roleOf(sid) == null) {
+            const streams = &self.conns[i].streams;
+            if (sid & 1 == 0 and streams.getRecvStream(sid) == null) {
                 if (sid & 2 == 0) {
-                    _ = try self.conns[i].streams.getOrCreateStream(sid);
+                    _ = try streams.getOrCreateStream(sid);
                     try self.wts[i].wt_bidi_streams.put(sid, 0);
                     self.r.onBidiStream(&s, 0, sid);
-                } else self.r.onUniStream(&s, 0, sid);
+                } else {
+                    _ = try streams.getOrCreateRecvStream(sid);
+                    self.r.onUniStream(&s, 0, sid);
+                }
             }
             self.r.onStreamData(&s, sid, bytes, fin);
         }
@@ -827,7 +860,8 @@ fn TestRelay(comptime n: usize) type {
             return self.ask(i, sid, .subscribe, lite_msg.writeSubscribe, lite_msg.Subscribe{ .broadcast = broadcast, .track = track });
         }
 
-        /// Client `i` publishes a whole group for the relay's subscription `sub`.
+        /// Client `i` publishes a group for the relay's subscription `sub`:
+        /// a whole one, or with no size its start.
         fn group(self: *Self, i: usize, sid: u64, sub: u64, seq: u64, size: usize) !void {
             var buf: [64]u8 = undefined;
             var fbs = io_compat.fixedBufferStream(&buf);
@@ -840,6 +874,16 @@ fn TestRelay(comptime n: usize) type {
                 const k = @min(left, chunk.len);
                 left -= k;
                 try self.send(i, sid, chunk[0..k], left == 0);
+            }
+        }
+
+        /// Origin `i` starts a group on each of the subscriptions `down` has,
+        /// or on the one of its stream `only`; `sid` is its next uni stream.
+        fn groupOnEach(self: *Self, i: usize, sid: *u64, down: usize, only: ?u64) !void {
+            for (self.r.subs) |sub| {
+                if (!sub.active or sub.down_ci != down or sub.down_stream != only orelse sub.down_stream) continue;
+                try self.group(i, sid.*, sub.up_id, 0, 0);
+                sid.* += 4;
             }
         }
 
@@ -1008,4 +1052,124 @@ test "a broadcast that two origins carry ends when the last of them ends it" {
         try std.testing.expectEqualStrings("+alice-alice", try t.told(2, 4, &buf));
         try std.testing.expectEqual(@as(?usize, null), t.r.originOf("alice"));
     }
+}
+
+test "one subscriber can't take the slots that others' groups come through" {
+    // Each of its subscriptions had one in the relay's session with their
+    // origin, and each of their groups another, until no group found any.
+    const Order = enum { group_with_each, groups_last };
+    for (std.enums.values(Order)) |order| {
+        var t: TestRelay(4) = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.announce(0, .active, "alice");
+        try t.subscribe(1, 4, "alice", "video");
+        const up_id = t.r.subs[0].up_id;
+        var sid: u64 = 2; // the origin's next uni stream
+        for ([_]usize{ 2, 3 }) |greedy| {
+            for (0..lite_session.MAX_STREAMS) |i| {
+                try t.subscribe(greedy, 4 + 4 * i, "alice", "x");
+                if (order == .group_with_each) try t.groupOnEach(0, &sid, greedy, 4 + 4 * i);
+            }
+            if (order == .groups_last) for (0..2) |_| try t.groupOnEach(0, &sid, greedy, null);
+
+            var live: usize = 0;
+            for (t.r.flows) |f| live += @intFromBool(f.active and f.out_ci == greedy);
+            // No fewer than one alone could have before there was a limit.
+            if (order == .group_with_each and greedy == 2) try std.testing.expect(live >= 15);
+
+            const before = t.conns[1].sendBufferedBytes();
+            try t.group(0, sid, up_id, greedy, 100);
+            sid += 4;
+            try std.testing.expect(t.conns[1].sendBufferedBytes() >= before + 100);
+        }
+    }
+}
+
+test "a subscription that is over gives its slot at the origin back" {
+    // It waited for the origin to close its side as well, or, one the relay
+    // couldn't pass on, for the origin to leave.
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.announce(0, .active, "alice");
+    const origin = &t.r.clients[0].sess;
+    const free = origin.freeStreams();
+    var ok: [16]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&ok);
+    try lite_msg.writeSubscribeResponse(&fbs, .{ .ok = .{ .group = 0 } });
+    const How = enum { fin, reset, too_long, leaves };
+    for (std.enums.values(How), 1..) |how, i| {
+        const down = 4 * i;
+        // An id of two bytes makes the longest name that reaches the relay
+        // too long to pass on.
+        if (how == .too_long) origin.next_subscribe_id = 64;
+        const name: [2048 - 2 - 1 - 6 - 2 - 5]u8 = @splat('t');
+        try t.subscribe(1, down, "alice", if (how == .too_long) &name else "video");
+        const up = t.r.subs[0].up_stream;
+        var viewer = t.session(1);
+        switch (how) {
+            .fin => try t.send(1, down, "", true),
+            .reset => t.r.onStreamReset(&viewer, 0, down, 0),
+            .too_long => try std.testing.expect(t.refused(1, down)),
+            .leaves => t.r.onSessionClosed(&viewer, 0, 0, ""),
+        }
+        try std.testing.expect(!t.r.subs[0].active);
+        try std.testing.expectEqual(free, origin.freeStreams());
+        // Nor does an answer that was on its way take another.
+        try t.send(0, up, ok[0..fbs.seek], false);
+        try std.testing.expectEqual(free, origin.freeStreams());
+    }
+}
+
+test "a group that nobody takes gives its slot back" {
+    // It was held for as long as the origin made the group last.
+    const Why = enum { over, too_far_behind, behind, left };
+    for (std.enums.values(Why)) |why| {
+        var t: TestRelay(2) = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.announce(0, .active, "alice");
+        try t.subscribe(1, 4, "alice", "video");
+        const origin = &t.r.clients[0].sess;
+        const up_id = t.r.subs[0].up_id;
+        var viewer = t.session(1);
+        switch (why) {
+            .over => try t.send(1, 4, "", true),
+            .too_far_behind => _ = try t.leaveUnsent(1, MAX_CONTROL_BACKLOG),
+            .behind, .left => try t.group(0, 2, up_id, 0, 0),
+        }
+        const subscribed = why == .behind or why == .too_far_behind;
+        const free = lite_session.MAX_STREAMS - 1 - @as(usize, @intFromBool(subscribed));
+        switch (why) {
+            .over, .too_far_behind => try t.group(0, 2, up_id, 0, 0),
+            .behind => {
+                _ = try t.leaveUnsent(1, MAX_CLIENT_BACKLOG);
+                try t.send(0, 2, "frame", false);
+            },
+            .left => t.r.onSessionClosed(&viewer, 0, 0, ""),
+        }
+        try std.testing.expectEqual(free, origin.freeStreams());
+        // The rest of it isn't taken for a stream that starts there.
+        try t.send(0, 2, "\x00\x02\x00\x01", false);
+        try std.testing.expectEqual(free, origin.freeStreams());
+        for (t.r.flows) |f| try std.testing.expect(!f.active);
+    }
+}
+
+test "a stream past the table is refused, not ignored" {
+    // Its sender was never told, and waited or sent on.
+    var t: TestRelay(1) = undefined;
+    try t.init();
+    defer t.deinit();
+    var sid: u64 = 2;
+    while (t.r.clients[0].sess.freeStreams() > 0) : (sid += 4) try t.send(0, sid, "", false);
+    try t.send(0, sid, "\x00", false);
+    try std.testing.expect(t.conns[0].streams.getRecvStream(sid).?.stop_sending_err != null);
+    try t.send(0, 4, "\x01", false);
+    try std.testing.expect(t.refused(0, 4));
+    // What still comes on it isn't read once there is a slot again.
+    try t.send(0, 2, "", true);
+    try t.send(0, sid, "\x00", false);
+    try std.testing.expectEqual(@as(usize, 1), t.r.clients[0].sess.freeStreams());
 }

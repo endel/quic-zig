@@ -173,10 +173,6 @@ pub fn Session(comptime Transport: type) type {
         /// Opens our control stream and puts SETUP on it. §3.3 lets both
         /// sides do this immediately; neither waits for the other.
         pub fn sendSetup(self: *Self) !void {
-            const sid = try self.transport.openUni();
-            _ = self.claim(sid, .control_out) orelse return Error.TooManyStreams;
-            self.control_out = sid;
-
             var buf: [512]u8 = undefined;
             var fbs = io.fixedBufferStream(&buf);
             try msg.writeSetup(&fbs, .{
@@ -184,7 +180,7 @@ pub fn Session(comptime Transport: type) type {
                 .path = self.path,
                 .authority = self.authority,
             });
-            try self.transport.write(sid, buf[0..fbs.seek]);
+            self.control_out = try self.open(.control_out, buf[0..fbs.seek]);
             self.setup_sent = true;
         }
 
@@ -192,9 +188,21 @@ pub fn Session(comptime Transport: type) type {
         /// control message) as its first message. Returns the stream id,
         /// which is how the caller correlates the response.
         pub fn sendRequest(self: *Self, payload: []const u8) !u64 {
-            const sid = try self.transport.openBidi();
-            _ = self.claim(sid, .request) orelse return Error.TooManyStreams;
-            try self.transport.write(sid, payload);
+            return self.open(.request, payload);
+        }
+
+        /// Opens a stream of ours with `first` on it, or leaves neither the
+        /// stream nor a slot behind.
+        fn open(self: *Self, kind: StreamKind, first: []const u8) !u64 {
+            if (self.slot(NO_STREAM) == null) return Error.TooManyStreams;
+            const sid = if (kind == .request) try self.transport.openBidi() else try self.transport.openUni();
+            const s = self.claim(sid, kind).?;
+            errdefer {
+                s.* = .{}; // at once: no event borrows from it yet
+                self.transport.reset(sid, ResetCode.INTERNAL_ERROR);
+                if (kind == .request) self.transport.stopSending(sid, ResetCode.INTERNAL_ERROR);
+            }
+            try self.transport.write(sid, first);
             return sid;
         }
 
@@ -360,6 +368,7 @@ const FakeTransport = struct {
     last_stop_sending: ?struct { id: u64, code: u64 } = null,
     finished: [64]u64 = undefined,
     finished_len: usize = 0,
+    refuses_writes: bool = false,
 
     fn openUni(self: *FakeTransport) !u64 {
         defer self.next_uni += 4;
@@ -370,6 +379,7 @@ const FakeTransport = struct {
         return self.next_bidi;
     }
     fn write(self: *FakeTransport, _: u64, data: []const u8) !void {
+        if (self.refuses_writes) return error.NoCredit;
         @memcpy(self.written[self.written_len..][0..data.len], data);
         self.written_len += data.len;
     }
@@ -647,4 +657,35 @@ test "refusing a peer's requests answers each and frees its slot" {
     try testing.expectEqual(codes.ERR_UNINTERESTED, (try msg.decodeRequestError(parsed.env.payload)).error_code);
 
     _ = try s.sendRequest("");
+}
+
+test "a stream that can't have its first message leaves nothing behind" {
+    // Its slot was kept, and the stream left open: 32 of those and the
+    // session took no other request.
+    var t = FakeTransport{ .refuses_writes = true };
+    var s = TestSession.init(&t);
+    for (0..MAX_STREAMS + 1) |i| {
+        try testing.expectError(error.NoCredit, s.sendRequest(""));
+        try testing.expectEqual(i * 4, t.last_reset.?.id);
+        try testing.expectEqual(i * 4, t.last_stop_sending.?.id);
+        try testing.expectError(error.NoCredit, s.sendSetup());
+        try testing.expectEqual(i * 4 + 2, t.last_reset.?.id);
+    }
+    try testing.expectEqual(@as(?u64, null), s.control_out);
+
+    // An AUTHORITY too long for a SETUP is known before the stream is opened.
+    const long: [512]u8 = @splat('a');
+    s.authority = &long;
+    const opened = t.next_uni;
+    try testing.expectError(error.NoSpaceLeft, s.sendSetup());
+    try testing.expectEqual(opened, t.next_uni);
+    s.authority = null;
+
+    t.refuses_writes = false;
+    try s.sendSetup();
+    for (0..MAX_STREAMS - 1) |_| _ = try s.sendRequest("");
+    // Nor is one opened that there is no slot for.
+    const requests = t.next_bidi;
+    try testing.expectError(Error.TooManyStreams, s.sendRequest(""));
+    try testing.expectEqual(requests, t.next_bidi);
 }

@@ -171,7 +171,7 @@ Gone entirely: `MAX_SUBSCRIBE_ID`, `REQUESTS_BLOCKED`, `SUBSCRIBE_ERROR`,
 | Wire primitives (`src/moq/lite/wire.zig`) | done — QUIC varint, zigzag, paths, optional groups |
 | Messages (`src/moq/lite/message.zig`) | done — every message above, pinned to the golden vector |
 | Versions (`src/moq/lite/version.zig`) | done — lite-03/04/05 ALPN offer |
-| Session (`src/moq/lite/session.zig`) | done — stream dispatch, setup, announce/subscribe/track/probe/goaway, group framing |
+| Session (`src/moq/lite/session.zig`) | done — stream dispatch, setup, announce/subscribe/track/probe/goaway, group framing. Follows 64 streams; a message that can't be written leaves neither its stream nor a place among them behind |
 | `moq-lite` client | `publish`, `subscribe`, `announce` over QUIC and WebTransport |
 | Relay (`moq-lite-relay`) | done — broadcast registry, announce fanout, upstream subscriptions, group forwarding with subscribe-id rewriting |
 | Datagram delivery | codec done; no runtime path |
@@ -214,6 +214,12 @@ so these also cross a version boundary inside the relay.
   announce streams and groups in flight, of which a client may hold as many
   as are still free: one alone gets half. A broadcast there is no room for is
   only logged, since an origin can't be told; the rest is a stream reset.
+- In its session with an origin the relay follows 64 streams: one for each
+  subscription it passed on, and one for each group in flight. A subscriber
+  may have as many of them as are still free. Past that a subscription is
+  reset, and so is the group's stream to the subscriber. They are free again
+  once the subscription or the group is over, or nobody takes it any more,
+  whatever the origin does with its side. A stream past the 64 is reset.
 - What waits for a client is every byte its connection can't send yet, and
   1 KiB for each stream's own state. Past 1 MiB on one group or 8 MiB in all
   that group is reset and the subscription goes on. Past 9 MiB whatever else

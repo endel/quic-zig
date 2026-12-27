@@ -28,7 +28,7 @@ const wire = @import("wire.zig");
 const msg = @import("message.zig");
 const version = @import("version.zig");
 
-pub const MAX_STREAMS: usize = 32;
+pub const MAX_STREAMS: usize = 64;
 /// Enough for any control message we exchange — they carry paths and track
 /// names, not media. Group payloads never pass through it, so this bounds
 /// a session at MAX_STREAMS * CONTROL_BUF_SIZE, which a server multiplies
@@ -206,6 +206,13 @@ pub fn Session(comptime Transport: type) type {
             if (self.slot(id)) |s| s.reset();
         }
 
+        /// How many more streams the session can keep track of.
+        pub fn freeStreams(self: *const Self) usize {
+            var n: usize = 0;
+            for (&self.streams) |*s| n += @intFromBool(s.id == NO_STREAM);
+            return n;
+        }
+
         pub fn roleOf(self: *Self, id: u64) ?Role {
             if (self.slot(id)) |s| return s.role;
             return null;
@@ -216,22 +223,36 @@ pub fn Session(comptime Transport: type) type {
         /// §6.3.1: both endpoints open a Setup Stream immediately and FIN
         /// it. Neither waits for the other, so this never blocks.
         pub fn sendSetup(self: *Self) !void {
-            const sid = try self.transport.openUni();
             var buf: [512]u8 = undefined;
             var fbs = io.fixedBufferStream(&buf);
             try msg.writeStreamType(&fbs, @backingInt(msg.DataType.setup));
             try msg.writeSetup(&fbs, .{ .probe = self.probe_level, .path = self.path });
-            try self.transport.write(sid, buf[0..fbs.seek]);
-            self.transport.finish(sid);
+            self.transport.finish(try self.openData(buf[0..fbs.seek]));
             self.setup_sent = true;
         }
 
-        fn openControl(self: *Self, kind: msg.ControlType, role: Role) !u64 {
-            const sid = try self.transport.openBidi();
-            _ = self.claim(sid, role) orelse return Error.TooManyStreams;
-            var buf: [8]u8 = undefined;
+        /// Opens a uni stream with `first` on it, or leaves nothing behind.
+        fn openData(self: *Self, first: []const u8) !u64 {
+            const sid = try self.transport.openUni();
+            errdefer self.transport.reset(sid, ResetCode.INTERNAL);
+            try self.transport.write(sid, first);
+            return sid;
+        }
+
+        /// Opens a control stream with its type and first message on it, or
+        /// leaves neither the stream nor a slot behind. What can be known to
+        /// fail is found out before it is opened. `W` writes `value`; both
+        /// are void for a stream that starts with its type alone.
+        fn openControl(self: *Self, kind: msg.ControlType, role: Role, comptime W: anytype, value: anytype) !u64 {
+            var buf: [CONTROL_BUF_SIZE]u8 = undefined;
             var fbs = io.fixedBufferStream(&buf);
             try msg.writeStreamType(&fbs, @backingInt(kind));
+            if (@TypeOf(W) != void) try W(&fbs, value);
+            if (self.freeStreams() == 0) return Error.TooManyStreams;
+
+            const sid = try self.transport.openBidi();
+            _ = self.claim(sid, role).?;
+            errdefer self.resetStream(sid, ResetCode.INTERNAL);
             try self.transport.write(sid, buf[0..fbs.seek]);
             return sid;
         }
@@ -245,9 +266,7 @@ pub fn Session(comptime Transport: type) type {
 
         /// Asks the peer to announce broadcasts under `prefix`.
         pub fn openAnnounce(self: *Self, request: msg.AnnounceRequest) !u64 {
-            const sid = try self.openControl(.announce, .announce_out);
-            try self.writeMessage(sid, msg.writeAnnounceRequest, request);
-            return sid;
+            return self.openControl(.announce, .announce_out, msg.writeAnnounceRequest, request);
         }
 
         /// Subscribes to a track. The returned stream is the subscription:
@@ -255,9 +274,8 @@ pub fn Session(comptime Transport: type) type {
         pub fn openSubscribe(self: *Self, subscribe: msg.Subscribe) !struct { stream_id: u64, id: u64 } {
             var s = subscribe;
             s.id = self.next_subscribe_id;
+            const sid = try self.openControl(.subscribe, .subscribe_out, msg.writeSubscribe, s);
             self.next_subscribe_id += 1;
-            const sid = try self.openControl(.subscribe, .subscribe_out);
-            try self.writeMessage(sid, msg.writeSubscribe, s);
             return .{ .stream_id = sid, .id = s.id };
         }
 
@@ -267,25 +285,19 @@ pub fn Session(comptime Transport: type) type {
 
         /// Asks for a track's metadata (§5.1.6).
         pub fn openTrack(self: *Self, track: msg.Track) !u64 {
-            const sid = try self.openControl(.track, .track_out);
-            try self.writeMessage(sid, msg.writeTrack, track);
-            return sid;
+            return self.openControl(.track, .track_out, msg.writeTrack, track);
         }
 
         pub fn openFetch(self: *Self, fetch: msg.Fetch) !u64 {
-            const sid = try self.openControl(.fetch, .fetch_out);
-            try self.writeMessage(sid, msg.writeFetch, fetch);
-            return sid;
+            return self.openControl(.fetch, .fetch_out, msg.writeFetch, fetch);
         }
 
         pub fn openProbe(self: *Self) !u64 {
-            return self.openControl(.probe, .probe_out);
+            return self.openControl(.probe, .probe_out, {}, {});
         }
 
         pub fn openGoaway(self: *Self, goaway: msg.Goaway) !u64 {
-            const sid = try self.openControl(.goaway, .goaway_out);
-            try self.writeMessage(sid, msg.writeGoaway, goaway);
-            return sid;
+            return self.openControl(.goaway, .goaway_out, msg.writeGoaway, goaway);
         }
 
         // --- publisher replies ---------------------------------------
@@ -316,13 +328,11 @@ pub fn Session(comptime Transport: type) type {
         /// Opens a data stream for one group. Frames follow via sendFrame;
         /// FIN with finishGroup, or reset to abandon it.
         pub fn openGroup(self: *Self, group: msg.Group) !u64 {
-            const sid = try self.transport.openUni();
             var buf: [64]u8 = undefined;
             var fbs = io.fixedBufferStream(&buf);
             try msg.writeStreamType(&fbs, @backingInt(msg.DataType.group));
             try msg.writeGroup(&fbs, group);
-            try self.transport.write(sid, buf[0..fbs.seek]);
-            return sid;
+            return self.openData(buf[0..fbs.seek]);
         }
 
         /// Writes a frame header, then the payload. Splitting the two lets
@@ -622,6 +632,7 @@ const FakeTransport = struct {
     finished: [32]u64 = undefined,
     finished_len: usize = 0,
     last_reset: ?struct { id: u64, code: u64 } = null,
+    refuses_writes: bool = false,
 
     fn openUni(self: *FakeTransport) !u64 {
         defer self.next_uni += 4;
@@ -632,6 +643,7 @@ const FakeTransport = struct {
         return self.next_bidi;
     }
     fn write(self: *FakeTransport, _: u64, data: []const u8) !void {
+        if (self.refuses_writes) return error.NoCredit;
         @memcpy(self.written[self.written_len..][0..data.len], data);
         self.written_len += data.len;
     }
@@ -1022,4 +1034,56 @@ test "the stream table refuses to overflow" {
     var s = TestSession.init(&t);
     for (0..MAX_STREAMS) |i| try s.onPeerStream(@intCast(i), false);
     try testing.expectError(Error.TooManyStreams, s.onPeerStream(9999, false));
+}
+
+test "a stream that can't have its first message leaves nothing behind" {
+    // Its slot was kept, and the stream left open: 32 of those and the
+    // session could neither ask for anything nor take a group.
+    const Kind = enum {
+        announce,
+        subscribe,
+        track,
+        fetch,
+        probe,
+        goaway,
+        group,
+        setup,
+
+        fn open(kind: @This(), s: *TestSession, name: []const u8) !void {
+            switch (kind) {
+                .announce => _ = try s.openAnnounce(.{ .prefix = name }),
+                .subscribe => _ = try s.openSubscribe(.{ .broadcast = name, .track = "t" }),
+                .track => _ = try s.openTrack(.{ .broadcast = name, .track = "t" }),
+                .fetch => _ = try s.openFetch(.{ .broadcast = name, .track = "t" }),
+                .probe => _ = try s.openProbe(),
+                .goaway => _ = try s.openGoaway(.{ .uri = name }),
+                .group => _ = try s.openGroup(.{}),
+                .setup => try s.sendSetup(),
+            }
+        }
+    };
+    const long: [CONTROL_BUF_SIZE]u8 = @splat('n');
+    for (std.enums.values(Kind)) |kind| {
+        const uni = kind == .group or kind == .setup;
+        var t = FakeTransport{};
+        var s = TestSession.init(&t);
+        if (!uni and kind != .probe) {
+            try testing.expectError(error.NoSpaceLeft, kind.open(&s, &long));
+            try testing.expectEqual(@as(u64, 0), t.next_bidi); // known before it is opened
+        }
+        t.refuses_writes = true;
+        for (0..MAX_STREAMS + 1) |i| {
+            try testing.expectError(error.NoCredit, kind.open(&s, "n"));
+            try testing.expectEqual(i * 4 + @as(u64, if (uni) 2 else 0), t.last_reset.?.id);
+        }
+        t.refuses_writes = false;
+        try kind.open(&s, "n");
+    }
+
+    // Nor is one opened that there is no slot for.
+    var t = FakeTransport{};
+    var s = TestSession.init(&t);
+    for (0..MAX_STREAMS) |i| try s.onPeerStream(i * 4 + 1, true);
+    try testing.expectError(Error.TooManyStreams, s.openProbe());
+    try testing.expectEqual(@as(u64, 0), t.next_bidi);
 }
