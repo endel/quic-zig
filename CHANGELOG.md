@@ -167,6 +167,14 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `Config.cert_path` and `key_path` have no default: a server given neither
   them nor `tls_config` fails with `error.NoCertificate`. They named the test
   certificate, whose key is in this repo for anyone to read.
+- A server's UDP port is its own. On Linux and Windows a second one could start
+  on the same port and got what was meant for the first; now it fails with
+  `error.AddressInUse`, unless both set `reuse_port`.
+  `sys.UdpSocketOptions.reuse_addr` is gone.
+- Only the addresses and ports of `ConnectionConfig.preferred_address` count:
+  each client gets a connection ID and a stateless reset token of its own.
+- If you drive an `H3Connection` or a `WebTransportConnection` yourself: once an
+  error has closed the connection, `poll()` reports no more requests or data.
 - `onH0Finished` is gone. A server called it only for streams that ended
   without a request, which it closes itself now; `onRequestEnd` and
   `onRequestCancelled` no longer fire for those either.
@@ -634,6 +642,70 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   changes keys faster than it may is closed with `KEY_UPDATE_ERROR`.
 - `keep_alive_period` longer than 15 s works with a `max_idle_timeout` longer
   than 30 s: it was held to 15 s whatever that was.
+
+### Security
+
+The fixes from a second security audit, of the whole library and its programs.
+Upgrade any server that others can reach: one packet was enough to stop it. What
+is described under Changed and Fixed isn't repeated.
+
+- Anyone could stop a process with one packet: any QUIC server, with a
+  ClientHello whose session ID, ALPN list or PSK identities gave a wrong length,
+  and on Linux a server with a send loop of its own, with a datagram from UDP
+  port 0. On macOS a connection reset before it was accepted did the same to an
+  HTTP/1.1 listener.
+- A server could crash our clients, QUIC and TLS over TCP, with a wrong length
+  in its CertificateRequest, its Certificate message or a certificate. The last
+  also reached servers with `client_auth`.
+- TLS: a certificate that doesn't say whether it is a CA was taken for one, so
+  its holder could issue for any name. A ticket was good at any age, and for
+  another protocol than its own. A client whose ticket a server declined, after a
+  restart say, couldn't connect. A P-256 key exchange took a time that depended
+  on its secret, and keys stayed in memory after use.
+- QUIC, what one client could make a server hold or do: streams reset early or
+  refused were kept for the life of the connection, and finished ones piled up
+  faster than they were freed; replacements for connection IDs it retired queued
+  without bound; a silent peer was kept for hours, by its own timing, and after
+  half an hour was sent some 2,000 packets a second.
+- QUIC, addresses: a server could be made to send 27 times what it got to an
+  address nobody had proven, with a NEW_TOKEN for it. With a `preferred_address`,
+  all clients knew the reset token that ends any other's connection.
+- A QUIC client given a token from an earlier connection sent up to 256 bytes of
+  its own memory in its place, for anyone on the path to read. A token can now be
+  1000 bytes long.
+- QUIC, out of memory: data was lost, or body bytes read as frames. It closes the
+  connection now. A closed connection could come back within the same packet.
+- HTTP/3: a CONNECT's body wasn't held to its content-length, and through a proxy
+  the rest could pass for a request the proxy never saw. More than 10 extra
+  headers on a CONNECT, or 14 on its answer, crashed the sender. Every event cost
+  a look at each stream the client had open, and what waited on our QPACK decoder
+  stream had no limit.
+- WebTransport: a stream left over from a closed session could write into another
+  one. One stream that never sent its header made every pass walk all the streams
+  there had been. A refused session's streams went on reaching the handler, and
+  each flow control capsule a client sent queued another in answer.
+- HTTP/1.1 and WebSocket: what a client sent on while its answer was pending, or
+  while its connection closed, was kept without bound, and a request sent byte by
+  byte was parsed from its start for each. A client's reset could leave a raw
+  connection open for good, so 4,096 of them shut everyone out.
+- HTTP/0.9 (`hq-interop`): on Windows a path with backslashes left the served
+  folder; files were held whole in memory, and requests left something behind.
+- On Linux with libc, a failed `getrandom` went unnoticed and left keys unset.
+- Child processes no longer inherit UDP sockets and files, TLS key logs are
+  readable by their owner only, and a server's qlog begins once the client has
+  proven its address, not with every packet that claims to be a new client.
+- `moq-relay` and `wt-browser-server` served their own private key, in the folder
+  the pages come from. If you ran one in public, replace its certificate. The
+  WebTransport interop programs read and wrote files outside their folder.
+- The echo servers queued without end for a client that doesn't read. `quic-lb`
+  ended at one datagram with a long connection ID, and gave one client's answers
+  to another. `wpt-server` could be aborted, and made to allocate without end,
+  and the samples with a loop of their own never freed a connection.
+- `moq-relay` and `moq-lite-relay`: one client could take every place in the
+  tables that all share, have megabytes queued for it, and end or redirect the
+  streams and broadcasts of others.
+- The images are built and published in separate jobs, by actions pinned to a
+  commit, so none of them sees credentials it has no use for.
 
 ## 0.6.0
 
