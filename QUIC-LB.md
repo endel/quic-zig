@@ -12,7 +12,8 @@ Client ──── UDP ────► QUIC-LB (port 443) ──── UDP ─�
 
 1. Each backend server encodes its **server_id** into every Connection ID it generates
 2. The load balancer decrypts the CID to extract the server_id and routes to the correct backend
-3. Connection migration works automatically — the CID always identifies the server
+3. Each client address has a UDP socket of its own towards the backends, and what comes back on it goes to that client. CIDs wouldn't tell the clients apart: browsers use an empty one, and those issued after the handshake are encrypted
+4. Connection migration works automatically — the CID always identifies the server, which sees the client's new address as another port of the LB and validates it
 
 ## Quick Start
 
@@ -200,8 +201,9 @@ unsent output included.
 
 - Initial packets from new clients have random DCIDs (not QUIC-LB encoded) — the LB uses round-robin for these
 - Retry tokens are disabled when QUIC-LB is active (Retry changes the DCID)
-- The LB tracks client↔backend mappings for return traffic (not fully stateless)
-- Single-socket LB — adequate for moderate traffic; production deployments may want kernel-level routing
+- The LB is not stateless: it keeps a socket per client address, for 4096 of them or as many as the limit on open files allows. With no room for another, the client that has been silent longest loses its socket, and what its backend sends it, until it sends something itself
+- Backends see the LB's IP address for every client, on a port of the client's own. They have to accept packets from any port of the LB and answer from the address in its config. What they tie to an IP address covers all clients together: the limit `max_handshakes_per_source`, and NEW_TOKEN tokens, where one client's is good for another's address
+- One thread polls all the sockets — adequate for moderate traffic; production deployments may want kernel-level routing
 
 ## CID Format
 

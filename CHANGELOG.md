@@ -103,6 +103,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   stream you leave paused counts against `initial_max_streams_uni`. Code that
   reads `Connection.streams.recv_streams` itself calls
   `streams.releaseRecvStream(id)` when it is done with a stream.
+- `quic-lb` opens a UDP socket towards the backends for each client address,
+  up to 4096, so answers reach the right client whatever connection IDs it
+  uses: two browsers on one backend used to break each other. Backends must
+  accept packets from any of its ports.
 - The browser demos' certificate is in `interop/certs/browser`, out of the
   folder `moq-relay` and `wt-browser-server` serve. `generate-cert.sh` puts
   it there; move an existing pair from `interop/browser/certs`.
