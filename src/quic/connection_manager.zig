@@ -64,8 +64,9 @@ fn sourceKey(addr: *const posix.sockaddr.storage) SourceKey {
     return key;
 }
 
-/// Asked whether a datagram's source may open a connection; see
-/// `ConnectionManager.source_filter`.
+/// Asked whether a source may open a connection; see
+/// `event_loop.Config.source_filter`. By every server it is given to, on
+/// that server's thread.
 pub const SourceFilter = struct {
     ctx: ?*anyopaque = null,
     func: *const fn (ctx: ?*anyopaque, peer: *const posix.sockaddr.storage) bool,

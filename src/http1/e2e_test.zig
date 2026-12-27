@@ -178,6 +178,7 @@ fn HarnessFor(comptime H: type) type {
 
         const TlsOptions = struct {
             filter: ?ja4.Filter = null,
+            sources: ?event_loop.SourceFilter = null,
             /// What *.example.com asks of its clients; the others ask nothing.
             client_auth: ?*const tls13.ClientAuth = null,
         };
@@ -200,6 +201,7 @@ fn HarnessFor(comptime H: type) type {
                 },
                 .loop = &self.loop,
                 .http1 = h1,
+                .source_filter = tls.sources,
             });
             self.server.start();
         }
@@ -648,7 +650,8 @@ test "unix socket: a WebSocket and a request, and stop() removes the file" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const path = "/tmp/quic-zig-e2e-29620.sock";
     var h: Harness = undefined;
-    try h.init(29620, .{ .tls = false, .unix_path = path });
+    var nobody: Denylist = .{};
+    try h.initTls(29620, .{ .tls = false, .unix_path = path }, .{ .sources = nobody.filter() });
     var stopped = false;
     defer if (!stopped) h.deinit();
     try testing.expectEqual(@as(u16, 0), h.server.http1_server.?.port());
@@ -674,6 +677,7 @@ test "unix socket: a WebSocket and a request, and stop() removes the file" {
     h.deinit();
     stopped = true;
     try testing.expect(!pathExists(path));
+    try testing.expect(!nobody.nameless.load(.monotonic));
 }
 
 test "unix socket: replaces a dead server's file, not a live server's or a regular file" {
@@ -1248,6 +1252,77 @@ test "http1: a client the QUIC server's fingerprint_filter refuses is refused ov
     try testing.expectError(error.EndOfStream, h.handshake(&c));
     try testing.expectEqual(.handshake_failure, c.tls.?.peerAlert().?);
     try testing.expectEqual('t', filter.asked.?.text()[0]);
+}
+
+/// Turns every address away while `denied`.
+const Denylist = struct {
+    denied: std.atomic.Value(bool) = .init(true),
+    /// Asked about a peer without an address.
+    nameless: std.atomic.Value(bool) = .init(false),
+
+    fn filter(self: *Denylist) event_loop.SourceFilter {
+        return .{ .ctx = self, .func = admits };
+    }
+
+    fn admits(ctx: ?*anyopaque, peer: *const posix.sockaddr.storage) bool {
+        const self: *Denylist = @ptrCast(@alignCast(ctx.?));
+        if (peer.family == posix.AF.INET) return !self.denied.load(.monotonic);
+        self.nameless.store(true, .monotonic);
+        return true;
+    }
+};
+
+test "http1: an address the QUIC server's source_filter refuses is refused over TCP too" {
+    var list: Denylist = .{};
+    var h: Harness = undefined;
+    try h.initTls(29819, .{ .tls = false }, .{ .sources = list.filter() });
+    defer h.deinit();
+    var denied: TestClient = .{};
+    defer denied.deinit();
+    try denied.connect(h.port, false);
+    try h.eof(&denied);
+    try testing.expectEqual(@as(usize, 0), h.server.http1_server.?.conn_count);
+
+    // One that has reset already may have left its request, but no address.
+    var gone: TestClient = .{};
+    defer gone.deinit();
+    try gone.connect(h.port, false);
+    try gone.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    gone.reset();
+    sys.sleepNs(20 * std.time.ns_per_ms); // before the server looks
+    for (0..100) |_| try h.step();
+    try testing.expect(!list.nameless.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), h.server.http1_server.?.conn_count);
+
+    list.denied.store(false, .monotonic);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    try c.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 200"));
+}
+
+test "shared: an address source_filter refuses is closed on as it connects" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var list: Denylist = .{};
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0, .source_filter = list.filter() }, 2, 0);
+    defer h.pool.destroy();
+    var denied: TestClient = .{};
+    defer denied.deinit();
+    try denied.connect(h.pool.port(), false);
+    for (0..100_000) |_| {
+        denied.poll();
+        if (denied.eof) break;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    } else return error.Timeout;
+
+    list.denied.store(false, .monotonic);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.pool.port(), false);
+    try c.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    _ = try nextAnswer(&c);
 }
 
 test "http1: listeners given one ticket key seal tickets with it; others draw their own" {

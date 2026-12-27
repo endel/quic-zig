@@ -36,6 +36,7 @@ const builtin = @import("builtin");
 const sys = @import("../sys.zig");
 const net = @import("../sockaddr.zig");
 const tls13 = @import("../quic/tls13.zig");
+const SourceFilter = @import("../quic/connection_manager.zig").SourceFilter;
 const ja4 = @import("../tls/ja4.zig");
 const tls_server = @import("../tls/server.zig");
 const xev_backend = @import("../xev_backend.zig");
@@ -147,6 +148,9 @@ pub const ListenOptions = struct {
     /// Certificates for TLS; required unless `Config.tls` is false. The
     /// slices must outlive the listener.
     certs: ?Certs = null,
+    /// Asked for each connection as it is accepted, except on a Unix socket,
+    /// whose peers have no address: false closes it at once.
+    source_filter: ?SourceFilter = null,
 };
 
 pub const Certs = struct {
@@ -387,6 +391,7 @@ pub const Server = struct {
     tls_conf: tls_server.Config = undefined,
 
     certs: ?Certs,
+    source_filter: ?SourceFilter,
     single_entry: [1]tls13.CertEntry = undefined,
     ticket_key: [16]u8,
     own_next_id: u64 = 1,
@@ -444,6 +449,7 @@ pub const Server = struct {
             .inbox = if (opts.listen) null else .{ .wake = try xev.Async.init() },
             .listening = opts.listen,
             .certs = if (config.tls) opts.certs else null,
+            .source_filter = if (config.unix_path == null) opts.source_filter else null,
             // Our own key: a QUIC ticket must not resume a TCP session.
             .ticket_key = config.ticket_key orelse undefined,
         };
@@ -466,6 +472,7 @@ pub const Server = struct {
             .mailbox = .initHooked(.{ .ctx = shared, .wake = Shared.noWake }),
             .listening = false,
             .certs = if (config.tls) opts.certs else null,
+            .source_filter = if (config.unix_path == null) opts.source_filter else null,
             .ticket_key = config.ticket_key orelse return error.Http1SharedNeedsTicketKey,
             .shared = shared,
         };

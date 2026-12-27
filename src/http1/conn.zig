@@ -603,6 +603,14 @@ pub const Conn = struct {
 
     /// `cell` names it to a shared queue, which then says when to read.
     pub fn create(server: *Server, fd: posix.socket_t, cell: ?*queue.Cell) !*Conn {
+        var peer: posix.sockaddr.storage = undefined;
+        var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+        sys.getpeername(fd, @ptrCast(&peer), &len) catch {
+            // Reset already, which can leave its request to be read.
+            if (server.source_filter != null) return error.Refused;
+            peer = std.mem.zeroes(posix.sockaddr.storage);
+        };
+        if (server.source_filter) |f| if (!f.func(f.ctx, &peer)) return error.Refused;
         const gpa = server.alloc;
         const tls = if (server.tlsConfig()) |tc| blk: {
             const t = try gpa.create(tls_server.Conn);
@@ -616,11 +624,7 @@ pub const Conn = struct {
             .server = server,
             .sock = undefined,
             .tls = tls,
-            .peer = undefined,
-        };
-        var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-        sys.getpeername(fd, @ptrCast(&self.peer), &len) catch {
-            self.peer = std.mem.zeroes(posix.sockaddr.storage);
+            .peer = peer,
         };
         if (cell) |q| {
             self.sock.initQueued(self, q, &server.timers, gpa, fd);

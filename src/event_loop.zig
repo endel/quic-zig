@@ -298,8 +298,10 @@ pub const Config = struct {
     max_handshakes_per_source: ?usize = null,
 
     /// Asked for each Initial that would open a connection, before Retry or
-    /// any decryption: false drops it without a reply. For a denylist of
-    /// the embedder's own; established connections are not affected.
+    /// any decryption: false drops it without a reply. The `http1` listener
+    /// asks it as it accepts one, unless it is on a Unix socket: false
+    /// closes it. For a denylist of the embedder's own; established
+    /// connections are not affected.
     source_filter: ?SourceFilter = null,
 
     /// Server-wide cap, per second, on each kind of reply sent without
@@ -1508,6 +1510,7 @@ pub fn Server(comptime Handler: type) type {
                         .client_auth = tls_config.client_auth,
                         .fingerprint_filter = tls_config.fingerprint_filter,
                     },
+                    .source_filter = config.source_filter,
                 })
             else
                 null;
