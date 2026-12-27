@@ -4,6 +4,7 @@ const event_loop = quic.event_loop;
 const qpack = quic.qpack;
 const sys = quic.sys;
 const wt_protocol = quic.webtransport_protocol;
+const Echo = @import("echo.zig").Echo;
 
 // Advertised in server preference order; the first one the client also
 // offered wins. "echo" exists so the negotiation has something to agree on
@@ -71,6 +72,7 @@ const EchoHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;
     pub const poll_interval_ms: u64 = 250; // race snapshots tick even when no packet arrives
 
+    echo: Echo,
     racers: [race.MAX_RACERS]?race.Racer = @splat(null),
     last_tick_ns: i64 = 0,
 
@@ -154,14 +156,16 @@ const EchoHandler = struct {
             if (fin) session.closeStream(stream_id);
             return;
         }
-        if (data.len > 0) {
-            var echo_buf: [1024]u8 = undefined;
-            const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{data}) catch return;
-            session.sendStreamData(stream_id, echo_msg) catch return;
-        }
-        if (fin) {
-            session.closeStream(stream_id);
-        }
+        self.echo.send(session, stream_id, stream_id, "Echo: ", data, fin);
+    }
+
+    pub fn onPass(self: *EchoHandler, _: i64) ?i64 {
+        self.echo.onPass();
+        return null;
+    }
+
+    pub fn onConnectionClosed(self: *EchoHandler, session: *event_loop.Session) void {
+        self.echo.onConnectionClosed(session);
     }
 
     pub fn onDatagram(self: *EchoHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -251,7 +255,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.log.info("cert: {s}", .{cert_path});
     std.log.info("key:  {s}", .{key_path});
 
-    var handler = EchoHandler{};
+    var handler: EchoHandler = .{ .echo = .{ .allocator = alloc } };
+    defer handler.echo.deinit();
     var server = try event_loop.Server(EchoHandler).init(alloc, &handler, .{
         .address = "0.0.0.0",
         .port = port,

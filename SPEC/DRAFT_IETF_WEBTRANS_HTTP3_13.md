@@ -88,6 +88,13 @@ two by accident: both slide by half a window, but the session's slides on
 streams *opened* where QUIC's waits for them to close. A session limit that
 binds before QUIC's would be a new way for an application to stall.
 
+There is one all the same. A capsule is stream data and needs connection
+credit, so a client that has spent all of its own on streams the server has
+paused cannot send the WT_MAX_DATA that would let the server write, and resume
+them. Our client gets there by sending some 30 MB over four streams before it
+reads any of the echo. A sender would have to keep credit back for its
+capsules; ours does not yet.
+
 `WT_STREAMS_BLOCKED` from the peer naming a limit below the one we granted
 re-sends the grant rather than waiting for the window to slide — the grant was
 lost or crossed in flight.

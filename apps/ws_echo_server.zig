@@ -13,6 +13,7 @@ const std = @import("std");
 const quic = @import("quic");
 const event_loop = quic.event_loop;
 const browser_files = @import("browser_files.zig");
+const Echo = @import("echo.zig").Echo;
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -20,6 +21,8 @@ pub const std_options: std.Options = .{
 
 const EchoHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;
+
+    echo: Echo,
 
     pub fn onWsUpgrade(_: *EchoHandler, req: *event_loop.WsRequest, _: []const u8) void {
         _ = req.accept(.{}) catch return;
@@ -38,9 +41,17 @@ const EchoHandler = struct {
         session.acceptSession(session_id) catch return;
     }
 
-    pub fn onStreamData(_: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
-        if (data.len > 0) session.sendStreamData(stream_id, data) catch return;
-        if (fin) session.closeStream(stream_id);
+    pub fn onStreamData(self: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
+        self.echo.send(session, stream_id, stream_id, "", data, fin);
+    }
+
+    pub fn onPass(self: *EchoHandler, _: i64) ?i64 {
+        self.echo.onPass();
+        return null;
+    }
+
+    pub fn onConnectionClosed(self: *EchoHandler, session: *event_loop.Session) void {
+        self.echo.onConnectionClosed(session);
     }
 
     pub fn onDatagram(_: *EchoHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -77,7 +88,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     browser_files.hintIfMissing(cert_path);
-    var handler = EchoHandler{};
+    var handler: EchoHandler = .{ .echo = .{ .allocator = alloc } };
+    defer handler.echo.deinit();
     var server = try event_loop.Server(EchoHandler).init(alloc, &handler, .{
         .address = address,
         .port = port,

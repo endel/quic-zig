@@ -6,6 +6,7 @@ const tls13 = quic.tls13;
 const wt_session = quic.webtransport;
 const wt_protocol = quic.webtransport_protocol;
 const browser_files = @import("browser_files.zig");
+const Echo = @import("echo.zig").Echo;
 
 // Server preference order; the first one the client also offered wins.
 const SUPPORTED_PROTOCOLS = [_][]const u8{ "echo", "moqt-18" };
@@ -30,6 +31,7 @@ const WptHandler = struct {
     session_state: std.AutoHashMap(StateKey, SessionInfo),
     stash: std.StringHashMap([]const u8),
     uni_echo_streams: std.AutoHashMap(StateKey, u64),
+    echo: Echo,
 
     /// Session ids restart at 0 on every connection, so a session id alone is
     /// not a name. Connections linger after a client walks away — the browser
@@ -140,12 +142,14 @@ const WptHandler = struct {
             .session_state = std.AutoHashMap(StateKey, SessionInfo).init(allocator),
             .stash = std.StringHashMap([]const u8).init(allocator),
             .uni_echo_streams = std.AutoHashMap(StateKey, u64).init(allocator),
+            .echo = .{ .allocator = allocator },
         };
     }
 
     fn deinit(self: *WptHandler) void {
         self.session_state.deinit();
         self.uni_echo_streams.deinit();
+        self.echo.deinit();
         // Free stash values
         var it = self.stash.iterator();
         while (it.next()) |entry| {
@@ -584,18 +588,12 @@ const WptHandler = struct {
                         break :blk new_id;
                     };
                     if (out_id) |oid| {
-                        session.sendStreamData(oid, data) catch {};
-                        if (fin) {
-                            session.closeStream(oid);
-                            _ = self.uni_echo_streams.remove(keyFor(session, stream_id));
-                        }
+                        self.echo.send(session, stream_id, oid, "", data, fin);
+                        if (fin) _ = self.uni_echo_streams.remove(keyFor(session, stream_id));
                     }
                 } else {
                     // Bidirectional: echo back on same stream
-                    session.sendStreamData(stream_id, data) catch {};
-                    if (fin) {
-                        session.closeStream(stream_id);
-                    }
+                    self.echo.send(session, stream_id, stream_id, "", data, fin);
                 }
             },
             .server_read_then_close => {
@@ -622,6 +620,11 @@ const WptHandler = struct {
             },
             else => {},
         }
+    }
+
+    pub fn onPass(self: *WptHandler, _: i64) ?i64 {
+        self.echo.onPass();
+        return null;
     }
 
     pub fn onDatagram(self: *WptHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -712,6 +715,7 @@ const WptHandler = struct {
     /// same address: nothing keyed by it may outlive it.
     pub fn onConnectionClosed(self: *WptHandler, session: *event_loop.Session) void {
         std.log.info("[wpt] connection {d} closed", .{session.id()});
+        self.echo.onConnectionClosed(session);
         const conn = @intFromPtr(session.entry);
         inline for (.{ &self.session_state, &self.uni_echo_streams }) |map| {
             var it = map.keyIterator();

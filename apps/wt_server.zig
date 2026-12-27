@@ -1,9 +1,12 @@
 const std = @import("std");
 const quic = @import("quic");
 const event_loop = quic.event_loop;
+const Echo = @import("echo.zig").Echo;
 
 const EchoHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;
+
+    echo: Echo,
 
     pub fn onConnectRequest(_: *EchoHandler, session: *event_loop.Session, session_id: u64, path: []const u8) void {
         std.debug.print("WT session request (session_id={d}, path={s})\n", .{ session_id, path });
@@ -18,18 +21,18 @@ const EchoHandler = struct {
         std.debug.print("WT: session {d} ready\n", .{sid});
     }
 
-    pub fn onStreamData(_: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
-        if (data.len > 0) {
-            std.debug.print("WT: stream {d} data: {s}\n", .{ stream_id, data });
-            var echo_buf: [1024]u8 = undefined;
-            const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{data}) catch return;
-            session.sendStreamData(stream_id, echo_msg) catch |err| {
-                std.log.err("WT sendStreamData error: {any}", .{err});
-            };
-        }
-        if (fin) {
-            session.closeStream(stream_id);
-        }
+    pub fn onStreamData(self: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
+        if (data.len > 0) std.debug.print("WT: stream {d} data: {s}\n", .{ stream_id, data });
+        self.echo.send(session, stream_id, stream_id, "Echo: ", data, fin);
+    }
+
+    pub fn onPass(self: *EchoHandler, _: i64) ?i64 {
+        self.echo.onPass();
+        return null;
+    }
+
+    pub fn onConnectionClosed(self: *EchoHandler, session: *event_loop.Session) void {
+        self.echo.onConnectionClosed(session);
     }
 
     pub fn onDatagram(_: *EchoHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -63,7 +66,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
-    var handler = EchoHandler{};
+    var handler: EchoHandler = .{ .echo = .{ .allocator = alloc } };
+    defer handler.echo.deinit();
     var server = try event_loop.Server(EchoHandler).init(alloc, &handler, .{
         .port = port,
         .cert_path = "interop/certs/server.crt",

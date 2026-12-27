@@ -93,10 +93,22 @@ const MyHandler = struct {
     }
 
     pub fn onStreamData(_: *MyHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
-        if (data.len > 0) {
-            session.sendStreamData(stream_id, data) catch {}; // echo
-        }
-        if (fin) session.closeStream(stream_id);
+        session.sendStreamData(stream_id, data) catch return session.resetStream(stream_id, 0); // echo
+        if (fin) return session.closeStream(stream_id);
+        // A client may send and never read. With this much waiting to go back
+        // to it, take nothing more from it until that has gone.
+        if ((session.streamBufferedBytes(stream_id) orelse 0) < 64 * 1024) return;
+        session.pauseStream(stream_id) catch return session.resetStream(stream_id, 0);
+        // HTTP/3's waits for the stream to empty, `session.notifyWritable` for credit alone.
+        session.entry.h3_conn.?.notifyWritable(stream_id, 1) catch session.resetStream(stream_id, 0);
+    }
+
+    pub fn onWritable(_: *MyHandler, session: *event_loop.Session, _: u64, stream_id: ?u64) void {
+        session.resumeStream(stream_id.?);
+    }
+
+    pub fn onStopSending(_: *MyHandler, session: *event_loop.Session, _: u64, stream_id: u64, _: u32) void {
+        session.resumeStream(stream_id); // nothing goes back to it now, so no onWritable comes
     }
 
     pub fn onDatagram(_: *MyHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -108,14 +120,16 @@ const MyHandler = struct {
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const alloc = gpa.allocator();
+    const alloc = std.heap.smp_allocator;
 
     var handler = MyHandler{};
     var server = try event_loop.Server(MyHandler).init(alloc, &handler, .{
         .port = 4433,
         .cert_path = "cert.pem",
         .key_path = "key.pem",
+        // Per connection. With more, a session has a limit of its own, past
+        // which `sendStreamData` fails: apps/echo.zig waits for that too.
+        .webtransport_max_sessions = 1,
     });
     defer server.deinit();
     try server.run();
@@ -400,11 +414,14 @@ Handler callbacks (all optional):
 | `onPollComplete(session)` | Called each poll cycle |
 | `onLoopTurn()` | On the loop's thread, before its first turn and after each, outside every callback: where a scheduler of your own resumes its tasks. Only where the library runs the loop: a server's `run()`, the pools |
 
-Writes are never refused for want of the peer's credit: `sendStreamData`
-buffers. Check `sendCapacity(session_id)` or `streamSendCapacity(stream_id)`
-before writing much, and call `notifyWritable(session_id, stream_id, n)` to
-hear when `n` bytes fit — the session form (`stream_id = null`) is for opening
-a stream per message.
+Writes are not refused for want of QUIC credit: `sendStreamData` buffers, so a
+handler that writes what it reads has to stop reading as well, as the server
+example does. Check `sendCapacity(session_id)` or
+`streamSendCapacity(stream_id)` before writing much, and call
+`notifyWritable(session_id, stream_id, n)` to hear when `n` bytes fit — the
+session form (`stream_id = null`) is for opening a stream per message. Where
+both ends allow several sessions on a connection, each has a limit of its own
+(WT_MAX_DATA), and a write past that fails with `error.WtDataLimitReached`.
 
 ### Low-level API (direct connection control)
 

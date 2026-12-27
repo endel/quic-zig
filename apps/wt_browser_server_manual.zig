@@ -22,6 +22,8 @@ const h3 = lib.h3;
 const qpack = lib.qpack;
 const wt = lib.webtransport;
 const browser_files = @import("browser_files.zig");
+const Echo = @import("echo.zig").Echo;
+const Session = lib.event_loop.Session;
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
 
@@ -130,6 +132,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         static_reset_key,
     );
     defer conn_mgr.deinit();
+    var echo: Echo = .{ .allocator = alloc };
+    defer echo.deinit();
 
     std.debug.print("Listening on https://0.0.0.0:{d} (QUIC/WebTransport) [manual mode]\n\n", .{port});
 
@@ -168,6 +172,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .dropped, .foreign => {},
             }
         }
+
+        echo.onPass();
 
         // Per-connection processing
         var i: usize = 0;
@@ -240,18 +246,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                             std.debug.print("WT session {d} ready\n", .{sr.session_id});
                         },
                         .stream_data => |sd| {
-                            if (sd.data.len > 0) {
-                                std.debug.print("WT stream {d} data: {s}\n", .{ sd.stream_id, sd.data });
-                                var echo_buf: [1024]u8 = undefined;
-                                const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{sd.data}) catch continue;
-                                wtc.sendStreamData(sd.stream_id, echo_msg) catch |err| {
-                                    std.log.err("sendStreamData error: {any}", .{err});
-                                    continue;
-                                };
-                            }
-                            if (sd.fin) {
-                                wtc.closeStream(sd.stream_id);
-                            }
+                            defer if (sd.data.len > 0) alloc.free(sd.data);
+                            if (sd.data.len > 0) std.debug.print("WT stream {d} data: {s}\n", .{ sd.stream_id, sd.data });
+                            var session: Session = .{ .entry = entry };
+                            echo.send(&session, sd.stream_id, sd.stream_id, "Echo: ", sd.data, sd.fin);
                         },
                         .datagram => |dg| {
                             std.debug.print("WT datagram (poll) from session {d}: {s}\n", .{ dg.session_id, dg.data });
@@ -293,6 +291,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             // Timeouts + close check
             if (!conn_mgr.tickEntry(entry)) {
+                var gone: Session = .{ .entry = entry };
+                echo.onConnectionClosed(&gone);
                 continue; // entry was removed, don't increment
             }
 

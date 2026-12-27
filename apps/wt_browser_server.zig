@@ -8,6 +8,7 @@ const tls13 = quic.tls13;
 const connection = quic.connection;
 const quic_lb = quic.quic_lb;
 const browser_files = @import("browser_files.zig");
+const Echo = @import("echo.zig").Echo;
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -18,6 +19,8 @@ const EchoHandler = struct {
     // Advertised in server preference order. "echo" is here so a browser
     // that is not a MoQ client still has something to agree on.
     const SUPPORTED_PROTOCOLS = [_][]const u8{ "moqt-18", "moqt-17", "echo" };
+
+    echo: Echo,
 
     pub fn onConnectRequest(
         _: *EchoHandler,
@@ -44,15 +47,17 @@ const EchoHandler = struct {
         session.acceptSession(session_id) catch return;
     }
 
-    pub fn onStreamData(_: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
-        if (data.len == 0) {
-            if (fin) session.closeStream(stream_id);
-            return;
-        }
-        var echo_buf: [1024]u8 = undefined;
-        const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{data}) catch return;
-        session.sendStreamData(stream_id, echo_msg) catch return;
-        if (fin) session.closeStream(stream_id);
+    pub fn onStreamData(self: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
+        self.echo.send(session, stream_id, stream_id, "Echo: ", data, fin);
+    }
+
+    pub fn onPass(self: *EchoHandler, _: i64) ?i64 {
+        self.echo.onPass();
+        return null;
+    }
+
+    pub fn onConnectionClosed(self: *EchoHandler, session: *event_loop.Session) void {
+        self.echo.onConnectionClosed(session);
     }
 
     pub fn onDatagram(_: *EchoHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -155,7 +160,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     std.debug.print("])\n\n", .{});
 
-    var handler = EchoHandler{};
+    var handler: EchoHandler = .{ .echo = .{ .allocator = alloc } };
+    defer handler.echo.deinit();
     var server = try event_loop.Server(EchoHandler).init(alloc, &handler, .{
         .address = "0.0.0.0",
         .port = port,
