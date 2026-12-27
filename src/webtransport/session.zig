@@ -460,8 +460,8 @@ pub const WebTransportConnection = struct {
     /// by answering its CONNECT with `status` — any final status outside
     /// 2xx, from 300 to 599 — and ending the stream. The peer sees the
     /// session rejected (a browser's `ready` rejects); every other session
-    /// on the connection carries on. Streams the peer opened for it are
-    /// refused with WEBTRANSPORT_SESSION_GONE on the next poll.
+    /// on the connection carries on. Streams either side opened for it are
+    /// reset with WEBTRANSPORT_SESSION_GONE.
     ///
     /// This is how a server says no. A session never accepted has no
     /// response for a close capsule to follow, and a capsule before the
@@ -929,7 +929,6 @@ pub const WebTransportConnection = struct {
     /// `h3_code` rather than finished, so the peer reads no clean close.
     fn abortSession(self: *WebTransportConnection, session: *Session, h3_code: u64) WtEvent {
         self.abortConnectStream(session.session_id, h3_code);
-        self.cleanupSessionStreams(session.session_id);
         session.close_error_code = 0;
         self.setCloseReason(session, "");
         return self.sessionClosed(session, true);
@@ -944,6 +943,7 @@ pub const WebTransportConnection = struct {
             .connecting => {
                 if (self.is_server) return null;
                 const sid = session.session_id;
+                self.abortConnectStream(sid, @backingInt(h3_conn.H3Error.request_cancelled));
                 self.finalizeSession(session);
                 return .{ .session_rejected = .{ .session_id = sid, .status = "" } };
             },
@@ -966,7 +966,6 @@ pub const WebTransportConnection = struct {
     pub fn nextLostSession(self: *WebTransportConnection) ?WtEvent {
         for (&self.sessions) |*session| {
             if (!session.occupied) continue;
-            self.cleanupSessionStreams(session.session_id);
             switch (session.state) {
                 .draining => return self.sessionClosed(session, false),
                 .active => return self.lostSession(session),
@@ -1044,8 +1043,10 @@ pub const WebTransportConnection = struct {
         return false;
     }
 
-    /// Mark a session as fully closed and release its slot.
+    /// Mark a session as fully closed, one never established too: its
+    /// streams end and its slot is free.
     fn finalizeSession(self: *WebTransportConnection, session: *Session) void {
+        self.cleanupSessionStreams(session.session_id);
         if (self.capsule_bufs.fetchRemove(session.session_id)) |kv| {
             var buf = kv.value;
             buf.deinit(self.allocator);
@@ -1305,7 +1306,6 @@ pub const WebTransportConnection = struct {
         }
         // WT_CLOSE_SESSION(0, ""), in effect: answered with our FIN.
         if (stream.send.reset_err == null) stream.send.close();
-        self.cleanupSessionStreams(session.session_id);
         session.close_error_code = 0;
         self.setCloseReason(session, "");
         return self.sessionClosed(session, false);
@@ -1439,7 +1439,7 @@ pub const WebTransportConnection = struct {
     fn abortConnectStream(self: *WebTransportConnection, session_id: u64, h3_code: u64) void {
         const s = self.quic.streams.getStream(session_id) orelse return;
         if (s.send.reset_err == null and !s.send.fin_acked) s.send.reset(h3_code);
-        if (s.recv.reset_err == null and !s.recv.allReceived()) s.recv.stopSending(h3_code);
+        if (s.recv.reset_err == null and s.recv.stop_sending_err == null and !s.recv.allReceived()) s.recv.stopSending(h3_code);
     }
 
     fn drainEvent(_: *WebTransportConnection, session: *Session) ?WtEvent {
@@ -1976,6 +1976,8 @@ pub const WebTransportConnection = struct {
                                     self.adoptConnectStream(hdr.stream_id);
                                     return .{ .session_ready = .{ .session_id = hdr.stream_id, .headers = hdr.headers } };
                                 } else {
+                                    // An ordinary request, now answered: this ends it.
+                                    if (self.quic.streams.getStream(hdr.stream_id)) |s| s.send.close();
                                     self.finalizeSession(session);
                                     return .{ .session_rejected = .{
                                         .session_id = hdr.stream_id,
@@ -3677,6 +3679,77 @@ test "WT integration: a CONNECT the server resets unanswered is rejected" {
     try testing.expectEqual(session_id, ev.session_rejected.session_id);
     try testing.expectEqualStrings("", ev.session_rejected.status);
     try testing.expect(wt.getSession(session_id) == null);
+}
+
+test "WT: a refused session's streams are reset, and no more is heard of them" {
+    for ([_]enum { status, reset, rejectSession, closeSession }{ .status, .reset, .rejectSession, .closeSession }) |how| {
+        errdefer std.debug.print("refused by {t}\n", .{how});
+        const server = how == .rejectSession or how == .closeSession;
+        var setup: WtTestSetup = undefined;
+        const other = if (server) try setup.initServer() else try setup.initClient();
+        defer setup.deinit();
+        const sid: u64 = 4;
+        if (server) try injectConnect(&setup, sid) else try testing.expectEqual(sid, try setup.wt.connect("example.com", "/wt"));
+
+        // Opened ahead of the answer, as §4 lets both sides.
+        const bidi = try setup.wt.openBidiStream(sid, null);
+        const uni = try setup.wt.openUniStream(sid, null);
+        const kept = try setup.wt.openUniStream(other, null);
+        var answer: [64]u8 = undefined;
+        switch (how) {
+            .status => _ = try peerSends(&setup, sid, answer[0..buildStatusResponse(&answer, "403")], true),
+            .reset => try setup.quic_conn.streams.getStream(sid).?.recv.handleResetStream(@backingInt(h3_conn.H3Error.request_rejected), 0),
+            .rejectSession => try setup.wt.rejectSession(sid, 409),
+            .closeSession => setup.wt.closeSession(sid),
+        }
+        if (!server) try testing.expectEqual(sid, (try pollFor(&setup.wt, .session_rejected)).session_rejected.session_id);
+
+        const streams = &setup.quic_conn.streams;
+        const gone: ?u64 = WEBTRANSPORT_SESSION_GONE;
+        const stream = streams.getStream(bidi).?;
+        try testing.expectEqual(gone, stream.send.reset_err);
+        try testing.expectEqual(gone, stream.recv.stop_sending_err);
+        try testing.expectEqual(gone, streams.getSendStream(uni).?.reset_err);
+        try testing.expectError(error.SessionGone, setup.wt.sendStreamData(bidi, "late"));
+
+        // On its way when the peer heard: more on that stream, and a new one.
+        try stream.recv.handleStreamFrame(0, "late", false);
+        var prefix: [16]u8 = undefined;
+        const late = try streams.getOrCreateRecvStream(if (server) 14 else 15);
+        try late.handleStreamFrame(0, prefix[0..buildWtUniPrefix(&prefix, sid)], false);
+        try testing.expectEqual(null, try setup.wt.poll());
+        try testing.expectEqual(gone, late.stop_sending_err);
+
+        try testing.expectEqual(SessionState.active, setup.wt.getSession(other).?.state);
+        try testing.expectEqual(null, streams.getSendStream(kept).?.reset_err);
+    }
+}
+
+test "WT client: a refused CONNECT is over on our side too" {
+    for ([_]enum { status, reset, malformed }{ .status, .reset, .malformed }) |how| {
+        var setup: WtTestSetup = undefined;
+        _ = try setup.initClient();
+        defer setup.deinit();
+        const sid = try setup.wt.connect("example.com", "/wt");
+        const stream = setup.quic_conn.streams.getStream(sid).?;
+        var answer: [64]u8 = undefined;
+        // From servers that send no STOP_SENDING, whose answer would end it.
+        switch (how) {
+            .status => _ = try peerSends(&setup, sid, answer[0..buildStatusResponse(&answer, "403")], true),
+            .reset => try stream.recv.handleResetStream(@backingInt(h3_conn.H3Error.request_rejected), 0),
+            .malformed => _ = try peerSends(&setup, sid, answer[0..buildStatusResponse(&answer, "abc")], false),
+        }
+        _ = try pollFor(&setup.wt, .session_rejected);
+        const H3Error = h3_conn.H3Error;
+        try testing.expectEqual(how == .status, stream.send.fin_queued);
+        try testing.expectEqual(switch (how) {
+            .status => null,
+            .reset => @as(?u64, @backingInt(H3Error.request_cancelled)),
+            .malformed => @backingInt(H3Error.message_error),
+        }, stream.send.reset_err);
+        if (how == .malformed) try testing.expectEqual(@backingInt(H3Error.message_error), stream.recv.stop_sending_err.?);
+        try testing.expect(!setup.h3.hasOpenRequests()); // `closeIfUnused` asks
+    }
 }
 
 test "WT integration: session cleanup resets associated streams" {

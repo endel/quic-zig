@@ -380,6 +380,11 @@ H3_FRAME_UNEXPECTED: the peer would close the whole connection. So
 past the session slots is reset with H3_REQUEST_REJECTED before the
 application sees it.
 
+A refused session's streams go the way of any ended one's: those either side
+opened ahead of the answer are reset with `WT_SESSION_GONE`, as are those that
+arrive after it. Our client then ends its half of the CONNECT stream itself,
+since a server need not send the STOP_SENDING that would.
+
 **A capsule may not straddle a DATA frame.** RFC 9297 §3.2 puts the capsule
 stream in the HTTP message content, so in HTTP/3 capsules travel inside DATA
 frames; we unwrap a DATA frame by dropping its header and reading the capsules
