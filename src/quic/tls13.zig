@@ -1546,6 +1546,8 @@ pub const HandshakeError = error{
     CertificateRequired,
     /// The client offers a ticket of ours without having its key.
     BadPskBinder,
+    /// More handshake data than there is room for (RFC 9000 §7.5).
+    CryptoBufferExceeded,
     IllegalParameter,
     /// The server answered an extension the client hadn't sent.
     UnsupportedExtension,
@@ -1645,6 +1647,8 @@ pub const Tls13Handshake = struct {
     in_buf: [limits.tls_handshake_in]u8 = undefined,
     in_len: usize = 0,
     in_offset: usize = 0,
+    /// What came didn't fit, so the rest of it means nothing any more.
+    in_overflow: bool = false,
 
     // Client random for ServerHello matching
     client_random: [32]u8 = undefined,
@@ -1764,6 +1768,7 @@ pub const Tls13Handshake = struct {
         self.out_len = 0;
         self.in_len = 0;
         self.in_offset = 0;
+        self.in_overflow = false;
         self.pending_install_handshake = false;
         self.pending_install_app = false;
         self.pending_install_early = null;
@@ -1854,6 +1859,7 @@ pub const Tls13Handshake = struct {
         self.out_len = 0;
         self.in_len = 0;
         self.in_offset = 0;
+        self.in_overflow = false;
         self.pending_install_handshake = false;
         self.pending_install_app = false;
         self.pending_install_early = null;
@@ -1924,7 +1930,6 @@ pub const Tls13Handshake = struct {
         return sink[0..self.peer_tp_raw_len];
     }
 
-    // Provide incoming crypto stream data to the handshake.
     /// The CRYPTO stream (0 Initial, 2 Handshake, 3 application) whose data
     /// the current state reads: RFC 9001 §4.1.3 ties each message to one.
     pub fn readLevel(self: *const Tls13Handshake) u8 {
@@ -1940,6 +1945,15 @@ pub const Tls13Handshake = struct {
         return self.in_len > self.in_offset;
     }
 
+    /// How much `provideData` has room for until `step` has read some of what
+    /// it has.
+    pub fn inputRoom(self: *const Tls13Handshake) usize {
+        return self.in_buf.len - (self.in_len - self.in_offset);
+    }
+
+    /// Takes in what comes next on the CRYPTO stream of `readLevel`. With more
+    /// than `inputRoom`, or a message that could never fit, the next `step`
+    /// fails with `CryptoBufferExceeded`.
     pub fn provideData(self: *Tls13Handshake, data: []const u8) void {
         // Compact buffer if we've consumed some data and need space
         if (self.in_offset > 0 and self.in_len - self.in_offset + data.len > self.in_buf.len - self.in_offset) {
@@ -1950,15 +1964,29 @@ pub const Tls13Handshake = struct {
             self.in_len = remaining;
             self.in_offset = 0;
         }
-        const available = self.in_buf.len - self.in_len;
-        const copy_len = @min(data.len, available);
-        @memcpy(self.in_buf[self.in_len..][0..copy_len], data[0..copy_len]);
-        self.in_len += copy_len;
+        if (data.len > self.inputRoom()) {
+            self.in_overflow = true;
+            return;
+        }
+        @memcpy(self.in_buf[self.in_len..][0..data.len], data);
+        self.in_len += data.len;
+        if (self.nextMsgLen()) |len| if (len > self.in_buf.len) {
+            self.in_overflow = true;
+        };
+    }
+
+    /// The length of the next message, header included, once that is in.
+    fn nextMsgLen(self: *const Tls13Handshake) ?usize {
+        const unread = self.in_buf[self.in_offset..self.in_len];
+        if (unread.len < 4) return null;
+        return 4 + @as(usize, std.mem.readInt(u24, unread[1..4], .big));
     }
 
     // Step the handshake state machine. Returns an action for the caller.
     // Call repeatedly until you get wait_for_data or complete.
     pub fn step(self: *Tls13Handshake) !Action {
+        if (self.in_overflow) return error.CryptoBufferExceeded;
+
         // If we need to install early (0-RTT) keys, do that first
         if (self.pending_install_early) |qv| {
             self.pending_install_early = null;
@@ -3294,15 +3322,8 @@ pub const Tls13Handshake = struct {
     // Try to read a complete handshake message from the input buffer.
     // Returns the full message (type + 3-byte length + body) or null.
     fn readHandshakeMsg(self: *Tls13Handshake) ?[]const u8 {
-        const available = self.in_len - self.in_offset;
-        if (available < 4) return null;
-
-        const msg_len = (@as(usize, self.in_buf[self.in_offset + 1]) << 16) |
-            (@as(usize, self.in_buf[self.in_offset + 2]) << 8) |
-            @as(usize, self.in_buf[self.in_offset + 3]);
-
-        const total_len = 4 + msg_len;
-        if (available < total_len) return null;
+        const total_len = self.nextMsgLen() orelse return null;
+        if (self.in_len - self.in_offset < total_len) return null;
 
         const msg = self.in_buf[self.in_offset..][0..total_len];
         self.in_offset += total_len;
@@ -4813,6 +4834,36 @@ test "server: a PSK identity longer than any ticket we issue falls back to a ful
     server.provideData(hello);
     _ = try server.step();
     try std.testing.expect(!server.using_psk);
+}
+
+test "handshake data there is no room for ends the handshake" {
+    const room = limits.tls_handshake_in;
+    const config: TlsConfig = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} };
+    const chunk: [1200]u8 = @splat(0);
+
+    // A message as long as the buffer is read; what it says is another matter.
+    var server = Tls13Handshake.initServer(config, .{});
+    server.provideData(&.{ 1, 0, (room - 4) >> 8, (room - 4) & 0xff });
+    var sent: usize = 4;
+    while (sent < room) {
+        try std.testing.expectEqual(.wait_for_data, try server.step());
+        const n = @min(chunk.len, room - sent);
+        server.provideData(chunk[0..n]);
+        sent += n;
+    }
+    try std.testing.expectError(error.DecodeError, server.step());
+
+    // One byte longer, it never can be.
+    var longer = Tls13Handshake.initServer(config, .{});
+    longer.provideData(&.{ 1, 0, (room - 3) >> 8, (room - 3) & 0xff });
+    try std.testing.expectError(error.CryptoBufferExceeded, longer.step());
+
+    // Many messages at once: the ones that didn't fit were lost.
+    var many = try connectedClient();
+    var buf: [256]u8 = undefined;
+    const nst = testNewSessionTicket(&buf, 60, 200);
+    for (0..room / nst.len + 1) |_| many.provideData(nst);
+    try std.testing.expectError(error.CryptoBufferExceeded, many.step());
 }
 
 test "server: a ClientHello that ends inside its session ID is a DecodeError" {

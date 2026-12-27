@@ -2623,17 +2623,18 @@ pub const Connection = struct {
         }
     }
 
-    /// Hands TLS what CRYPTO stream `level` has contiguous; whether it had any.
-    fn feedCrypto(self: *Connection, hs: *tls13.Tls13Handshake, level: u8) error{OutOfMemory}!bool {
+    /// Hands TLS what CRYPTO stream `level` has contiguous, as much as it has
+    /// room for before it reads some; whether there was any.
+    fn feedCrypto(self: *Connection, hs: *tls13.Tls13Handshake, level: u8) bool {
         const cs = self.crypto_streams.getStream(level);
         var fed = false;
-        while (cs.read()) |data| {
-            defer self.allocator.free(data);
-            hs.provideData(data);
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const n = cs.read(buf[0..@min(buf.len, hs.inputRoom())]);
+            if (n == 0) return fed;
+            hs.provideData(buf[0..n]);
             fed = true;
         }
-        if (cs.hasReadable()) return error.OutOfMemory;
-        return fed;
     }
 
     /// Takes over the session ticket TLS has read, if any.
@@ -2665,8 +2666,9 @@ pub const Connection = struct {
             error.IllegalParameter => .illegal_parameter,
             error.UnsupportedExtension => .unsupported_extension,
             error.InternalError, error.KeyScheduleError => .internal_error,
-            // The transport's own, not one of TLS (RFC 9000 §7.4).
+            // The transport's own, not TLS's (RFC 9000 §7.4, §7.5).
             error.TransportParameterError => return @backingInt(TransportError.transport_parameter_error),
+            error.CryptoBufferExceeded => return @backingInt(TransportError.crypto_buffer_exceeded),
         };
         return TransportError.cryptoError(@backingInt(alert));
     }
@@ -2678,22 +2680,15 @@ pub const Connection = struct {
 
         // If handshake is confirmed, only feed application-level crypto data for NST
         if (self.handshake_confirmed) {
-            if (try self.feedCrypto(hs, 3)) {
-                var nst_iters: usize = 0;
-                while (nst_iters < 10) : (nst_iters += 1) {
+            while (self.feedCrypto(hs, 3)) {
+                while (true) {
                     const action = hs.step() catch |err| {
                         self.closeWithTransportError(tlsErrorCode(err), @backingInt(FrameType.crypto), "post-handshake TLS error");
                         return;
                     };
-                    switch (action) {
-                        .complete => {
-                            self.keepTicket(hs);
-                            break;
-                        },
-                        ._continue => continue,
-                        else => break,
-                    }
+                    if (action != ._continue) break;
                 }
+                self.keepTicket(hs);
             }
             return;
         }
@@ -2705,7 +2700,7 @@ pub const Connection = struct {
         // RFC 9001 §4.1.3: TLS reads each level's CRYPTO data only while it
         // is at that level; the rest waits in its own stream.
         var level = hs.readLevel();
-        _ = try self.feedCrypto(hs, level);
+        _ = self.feedCrypto(hs, level);
 
         // Drive the state machine until it needs more data or completes
         var iterations: usize = 0;
@@ -2727,7 +2722,7 @@ pub const Connection = struct {
                     return;
                 }
                 level = next_level;
-                _ = try self.feedCrypto(hs, level);
+                _ = self.feedCrypto(hs, level);
             }
 
             switch (action) {
@@ -2815,11 +2810,12 @@ pub const Connection = struct {
                         else => {},
                     }
                 },
-                .wait_for_data => if (!try self.feedCrypto(hs, level)) break,
+                .wait_for_data => if (!self.feedCrypto(hs, level)) break,
                 .complete => {
                     // Skip if already connected (duplicate .complete from post-handshake messages)
                     if (self.state == .connected) {
                         self.keepTicket(hs);
+                        if (self.feedCrypto(hs, level)) continue;
                         break;
                     }
 
@@ -7948,21 +7944,62 @@ test "a ClientHello that doesn't offer TLS 1.3 is answered with protocol_version
     try std.testing.expectEqual(0x0100 + 70, conn.local_err.?.code);
 }
 
-test "a NewSessionTicket that can't be parsed is answered with decode_error" {
+test "a NewSessionTicket that can't be parsed, or is too long to be, closes the connection" {
+    const T = struct { nst: []const u8, code: u64 };
+    for ([_]T{
+        .{ .nst = &.{ 4, 0, 0, 3, 0, 0, 0 }, .code = 0x0100 + 50 }, // decode_error
+        .{ .nst = &.{ 4, 1, 0, 0 }, .code = 0x0d }, // CRYPTO_BUFFER_EXCEEDED
+    }) |t| {
+        const conn = try std.testing.allocator.create(Connection);
+        defer std.testing.allocator.destroy(conn);
+        try connectInto(conn, std.testing.allocator, "localhost", .{}, .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} }, null);
+        defer conn.deinit();
+        conn.tls13_hs.?.state = .connected;
+        conn.state = .connected;
+        conn.handshake_confirmed = true;
+        try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = @constCast(t.nst) } }, .application, 0);
+        try conn.advanceHandshake();
+        try std.testing.expectEqual(t.code, if (conn.local_err) |e| e.code else 0);
+    }
+}
+
+test "session tickets that come faster than TLS has room for are all read" {
     const conn = try std.testing.allocator.create(Connection);
     defer std.testing.allocator.destroy(conn);
     try connectInto(conn, std.testing.allocator, "localhost", .{}, .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} }, null);
     defer conn.deinit();
     conn.tls13_hs.?.state = .connected;
+    conn.tls13_hs.?.key_schedule.computed_app = true;
     conn.state = .connected;
     conn.handshake_confirmed = true;
-    var nst = [_]u8{ 4, 0, 0, 3, 0, 0, 0 };
-    try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = &nst } }, .application, 0);
+
+    // Forty of 500 bytes: header, lifetime, age_add, no nonce, the ticket, no
+    // extensions. Each lives a second longer than the one before.
+    const len = 500;
+    var tickets: [40 * len]u8 = @splat(0xaa);
+    for (0..40) |i| {
+        const nst = tickets[i * len ..][0..len];
+        std.mem.writeInt(u32, nst[0..4], 4 << 24 | (len - 4), .big);
+        std.mem.writeInt(u32, nst[4..8], @intCast(1 + i), .big);
+        @memset(nst[8..13], 0);
+        std.mem.writeInt(u16, nst[13..15], len - 4 - 9 - 2 - 2, .big);
+        @memset(nst[len - 2 ..], 0);
+    }
+    const first = len - 1; // all but a byte of one
+    try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = tickets[0..first] } }, .application, 0);
     try conn.advanceHandshake();
-    try std.testing.expectEqual(0x0100 + 50, conn.local_err.?.code);
+    // The rest with its beginning last, so that all of it can be read at once.
+    const room = limits.max_crypto_stream_offset;
+    try conn.processFrame(&.{ .crypto = .{ .offset = first + 1, .data = tickets[first + 1 ..][0 .. room - 1] } }, .application, 0);
+    try conn.processFrame(&.{ .crypto = .{ .offset = first, .data = tickets[first..][0..1] } }, .application, 0);
+    try conn.advanceHandshake();
+    try conn.processFrame(&.{ .crypto = .{ .offset = first + room, .data = tickets[first + room ..] } }, .application, 0);
+    try conn.advanceHandshake();
+    try std.testing.expectEqual(null, conn.local_err);
+    try std.testing.expectEqual(40, conn.session_ticket.?.lifetime);
 }
 
-test "CRYPTO data TLS can't be handed for want of memory ends the handshake" {
+test "handing CRYPTO data to TLS takes no memory" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const addr = makeIpv4Addr(192, 0, 2, 7, 5000);
     const odcid: [8]u8 = @splat(0x0d);
@@ -7975,13 +8012,16 @@ test "CRYPTO data TLS can't be handed for want of memory ends the handshake" {
     }, null, null);
     defer conn.deinit();
 
-    // Two pieces in one buffer, larger than both.
+    // Two pieces of a ClientHello of 4 KB, in one buffer larger than both.
     var hello: [600]u8 = @splat(0x01);
+    hello[1..4].* = .{ 0, 0x10, 0 };
     try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = hello[0..400] } }, .initial, 0);
     try conn.processFrame(&.{ .crypto = .{ .offset = 400, .data = hello[400..] } }, .initial, 0);
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
-    try std.testing.expectError(error.OutOfMemory, conn.advanceHandshake());
+    try conn.advanceHandshake();
+    const hs = conn.tls13_hs.?;
+    try std.testing.expectEqualSlices(u8, &hello, hs.in_buf[hs.in_offset..hs.in_len]);
 }
 
 test "frames the RFCs rule out: an empty NEW_TOKEN, an unadvertised DATAGRAM, a reset of a stream never opened" {

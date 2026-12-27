@@ -59,10 +59,12 @@ pub const CryptoStream = struct {
         try self.recv_sorter.push(offset, data, false);
     }
 
-    /// Read contiguous TLS handshake data from the receive buffer.
-    /// Returns null if no complete data is available.
-    pub fn read(self: *CryptoStream) ?[]const u8 {
-        return self.recv_sorter.pop();
+    /// Moves contiguous TLS handshake data into `buf`, as much as there is
+    /// room for. Returns how much that was.
+    pub fn read(self: *CryptoStream, buf: []u8) usize {
+        const n = self.recv_sorter.peek(buf);
+        self.recv_sorter.consume(n);
+        return n;
     }
 
     /// Whether contiguous received data is waiting to be read.
@@ -176,7 +178,8 @@ test "CryptoStream: the ceiling moves with what TLS has consumed" {
     while (off < cap) : (off += chunk.len) try cs.handleCryptoFrame(off, &chunk);
     // Full: nothing past the window until the TLS stack reads.
     try testing.expectError(error.CryptoBufferExceeded, cs.handleCryptoFrame(cap, "x"));
-    while (cs.read()) |d| testing.allocator.free(d);
+    var buf: [chunk.len]u8 = undefined;
+    while (cs.read(&buf) > 0) {}
     try cs.handleCryptoFrame(cap, &chunk);
     // Still bounded ahead of the read position.
     try testing.expectError(error.CryptoBufferExceeded, cs.handleCryptoFrame(2 * cap, "x"));
@@ -208,10 +211,11 @@ test "CryptoStream: receive and read" {
 
     try cs.handleCryptoFrame(0, "ServerHello");
 
-    const data = cs.read();
-    try testing.expect(data != null);
-    try testing.expectEqualStrings("ServerHello", data.?);
-    testing.allocator.free(data.?);
+    var buf: [6]u8 = undefined;
+    try testing.expectEqualStrings("Server", buf[0..cs.read(&buf)]);
+    try testing.expect(cs.hasReadable());
+    try testing.expectEqualStrings("Hello", buf[0..cs.read(&buf)]);
+    try testing.expect(!cs.hasReadable());
 }
 
 test "CryptoStream: out-of-order receive" {
@@ -219,16 +223,14 @@ test "CryptoStream: out-of-order receive" {
     defer cs.deinit();
 
     // Receive second part first
+    var buf: [32]u8 = undefined;
     try cs.handleCryptoFrame(5, "World");
-    try testing.expect(cs.read() == null);
+    try testing.expectEqual(0, cs.read(&buf));
 
     // Receive first part: it joins the run already buffered after it.
     try cs.handleCryptoFrame(0, "Hello");
-    const data = cs.read();
-    try testing.expect(data != null);
-    try testing.expectEqualStrings("HelloWorld", data.?);
-    testing.allocator.free(data.?);
-    try testing.expect(cs.read() == null);
+    try testing.expectEqualStrings("HelloWorld", buf[0..cs.read(&buf)]);
+    try testing.expectEqual(0, cs.read(&buf));
 }
 
 test "CryptoStreamManager: route to correct stream" {
@@ -239,18 +241,8 @@ test "CryptoStreamManager: route to correct stream" {
     try csm.handleCryptoFrame(2, 0, "Handshake");
     try csm.handleCryptoFrame(3, 0, "OneRTT");
 
-    const d1 = csm.initial.read();
-    try testing.expect(d1 != null);
-    try testing.expectEqualStrings("Initial", d1.?);
-    testing.allocator.free(d1.?);
-
-    const d2 = csm.handshake.read();
-    try testing.expect(d2 != null);
-    try testing.expectEqualStrings("Handshake", d2.?);
-    testing.allocator.free(d2.?);
-
-    const d3 = csm.one_rtt.read();
-    try testing.expect(d3 != null);
-    try testing.expectEqualStrings("OneRTT", d3.?);
-    testing.allocator.free(d3.?);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("Initial", buf[0..csm.initial.read(&buf)]);
+    try testing.expectEqualStrings("Handshake", buf[0..csm.handshake.read(&buf)]);
+    try testing.expectEqualStrings("OneRTT", buf[0..csm.one_rtt.read(&buf)]);
 }
