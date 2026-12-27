@@ -307,6 +307,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- An `Exchange`'s headers have a `host` over HTTP/3 too, where a browser names it
+  in `:authority` only. A handler checking it against `Origin`, or against the
+  names it serves, found none.
 - A client whose packets somebody sends on from another address keeps its
   connection: the first copy to arrive before the original took it away.
 - A client goes to a server's `preferred_address` once that has answered, and

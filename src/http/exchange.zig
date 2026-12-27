@@ -27,6 +27,7 @@ pub const Exchange = struct {
     /// A path from `/` with its query, `*` in an OPTIONS, or over HTTP/1.1 the
     /// host and port of a CONNECT.
     target: []const u8 = "",
+    /// With a `host`, made from `:authority` when an HTTP/3 request has none.
     headers: []const Header = &.{},
     /// Null when the body's length is not known up front (chunked, or an
     /// HTTP/3 request without content-length).

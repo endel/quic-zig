@@ -2878,6 +2878,7 @@ pub fn Server(comptime Handler: type) type {
             var method: []const u8 = "";
             var scheme: []const u8 = "";
             var path: []const u8 = "";
+            var authority: []const u8 = "";
             // Pseudo-headers come first: what follows them is the request's own.
             var first: usize = 0;
             for (headers, 0..) |h, i| {
@@ -2885,6 +2886,7 @@ pub fn Server(comptime Handler: type) type {
                 if (std.mem.eql(u8, h.name, ":method")) method = h.value;
                 if (std.mem.eql(u8, h.name, ":scheme")) scheme = h.value;
                 if (std.mem.eql(u8, h.name, ":path")) path = h.value;
+                if (std.mem.eql(u8, h.name, ":authority")) authority = h.value;
                 first = i + 1;
             }
             // RFC 9110 §7.4: exchanges serve http and https; a target in any
@@ -2895,6 +2897,15 @@ pub fn Server(comptime Handler: type) type {
                 return;
             }
             if (method.len == 0 or path.len == 0) return session.resetRequest(stream_id, @backingInt(h3.H3Error.message_error));
+            // A browser names the host in :authority alone. A handler that checks
+            // Host would find none here, and may let that pass.
+            var own = headers[first..];
+            var fields: [h3.MAX_HEADERS]qpack.Header = undefined;
+            if (authority.len > 0 and http1.parser.getHeader(own, "host") == null) {
+                fields[0] = .{ .name = "host", .value = authority };
+                @memcpy(fields[1..][0..own.len], own);
+                own = fields[0 .. 1 + own.len];
+            }
             const st = self.allocator.create(H3Stream) catch return session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
             st.* = .{
                 .server = self,
@@ -2904,7 +2915,7 @@ pub fn Server(comptime Handler: type) type {
                 .ex = .{
                     .method = method,
                     .target = path,
-                    .headers = headers[first..],
+                    .headers = own,
                     .content_length = h3.H3Connection.contentLength(headers) catch null,
                     .head_only = std.mem.eql(u8, method, "HEAD"),
                     .mailbox = &self.mailbox,
@@ -6704,6 +6715,42 @@ test "e2e: over HTTP/3, an answer from onHttpHead and a pass are 413 and 404" {
         try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
         try testing.expectEqualStrings(status, &client_handler.status);
         try testing.expectEqual(@as(u32, 1), server_handler.heads);
+    }
+}
+
+/// Answers with the host a request names, looked for as over HTTP/1.1.
+const HostServer = struct {
+    pub const protocol: Protocol = .h3;
+
+    pub fn onHttpHead(_: *@This(), ex: *Exchange) void {
+        var hosts: u16 = 0;
+        var host: []const u8 = "";
+        for (ex.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+            hosts += 1;
+            host = h.value;
+        };
+        ex.respond(if (hosts == 1) 200 else 400, &.{}, host);
+    }
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(_: *@This(), _: *Exchange) void {}
+};
+
+test "e2e: over HTTP/3, an exchange's Host is the authority, as over HTTP/1.1" {
+    const named = requestTo("GET", "/");
+    const host: qpack.Header = .{ .name = "host", .value = "localhost" };
+    const both = named ++ .{host};
+    const by_host = [_]qpack.Header{ named[0], named[1], named[3], host };
+    for ([_][]const qpack.Header{ &named, &both, &by_host }, [_]u16{ 29756, 29757, 29758 }) |request, port| {
+        var client_handler = CheckingClient{ .request = request };
+        var server_handler = HostServer{};
+        var e2e: E2e(HostServer, CheckingClient) = undefined;
+        try e2e.init(port, &server_handler, &client_handler);
+        defer e2e.deinit();
+
+        try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
+        try testing.expectEqualStrings("200", &client_handler.status);
+        try testing.expectEqualStrings("localhost", client_handler.body[0..client_handler.received]);
     }
 }
 
