@@ -4696,6 +4696,9 @@ pub const Connection = struct {
         return self.state == .draining;
     }
 
+    /// The handshake is complete and neither end has closed. Until a server's
+    /// is, what its streams and datagrams hold came as 0-RTT, which anyone who
+    /// saw it can send again: don't act on it before (RFC 8446 §8).
     pub fn isEstablished(self: *const Connection) bool {
         return self.state == .connected;
     }

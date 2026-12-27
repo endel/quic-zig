@@ -188,6 +188,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `Server.stop()`, `Client.stop()` and `ClientSession.closeConnection()` wait
   3 s at most for QUIC connections to finish closing. A peer that acknowledged
   late could stretch that to hours.
+- A native-QUIC server's handler gets a client's 0-RTT data once its handshake
+  is complete, as an HTTP/3 one does, not as it arrives: until then it may be
+  a recording of another client's, sent again. Datagrams wait in the receive
+  queue, 32 of them by default (`datagram_queue_capacity`).
 
 ### Fixed
 

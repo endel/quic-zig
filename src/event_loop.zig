@@ -857,7 +857,11 @@ pub const Session = struct {
         }
     }
 
+    /// What has come on a bidi stream and wasn't read yet, for the caller to
+    /// free with the server's allocator, or null. 0-RTT data waits for the
+    /// client's handshake to complete: until then it may be a replay.
     pub fn readStream(self: *Session, stream_id: u64) ?[]const u8 {
+        if (!self.entry.conn.handshake_confirmed) return null;
         const stream = self.entry.conn.streams.getStream(stream_id) orelse return null;
         // The read frees flow-control credit to announce, and may take the
         // FIN, which a poll reports.
@@ -3065,6 +3069,10 @@ pub fn Server(comptime Handler: type) type {
             if (@hasDecl(Handler, "onPollComplete")) {
                 self.handler.onPollComplete(&session);
             }
+
+            // 0-RTT data may be a replay until the client's Finished is in (RFC
+            // 9001 §9.2). Not `isEstablished`: it may have closed since.
+            if (!conn.handshake_confirmed) return;
 
             // Those that came before `takeDatagrams`, or during a handover.
             if (@hasDecl(Handler, "onDatagram")) {
@@ -7646,6 +7654,169 @@ test "e2e: a WebTransport server's SETTINGS leave with its handshake" {
     try testing.expect(got.len >= 2);
     try testing.expectEqual(@backingInt(h3_frame.UniStreamType.control), got[0]);
     try testing.expectEqual(@backingInt(h3_frame.H3FrameType.settings), got[1]);
+}
+
+/// A client connection on its own socket, which sends and reads only when the
+/// test has it do so.
+const HandClient = struct {
+    conn: connection.Connection,
+    sock: posix.socket_t,
+    server: net.Address,
+
+    /// In place: the connection keeps pointers into itself.
+    fn init(self: *HandClient, port: u16, ticket: ?*const tls13.SessionTicket) !void {
+        self.server = try net.Address.parseIp4("127.0.0.1", port);
+        self.sock = try bindUdp(try net.Address.parseIp4("127.0.0.1", 0), .{});
+        errdefer sys.close(self.sock);
+        try connection.connectInto(&self.conn, testing.allocator, "localhost", .{}, .{
+            .cert_chain_der = &.{},
+            .private_key_bytes = &.{},
+            .alpn = &.{"h3"},
+            .server_name = "localhost",
+            .skip_cert_verify = true,
+            .session_ticket = ticket,
+        }, null);
+        self.conn.paths[0].peer_addr = connection.sockaddrToStorage(&self.server.any);
+        self.conn.paths[0].local_addr = connection.sockaddrToStorage(&(try boundAddress(self.sock)).any);
+    }
+
+    fn deinit(self: *HandClient) void {
+        self.conn.deinit();
+        sys.close(self.sock);
+    }
+
+    fn send(self: *HandClient) !void {
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const n = try self.conn.send(&buf);
+            if (n == 0) return;
+            _ = try sys.sendto(self.sock, buf[0..n], 0, &self.server.any, self.server.getOsSockLen());
+        }
+    }
+
+    fn receive(self: *HandClient) void {
+        var buf: [2048]u8 = undefined;
+        const path = self.conn.paths[0];
+        while (sys.recvfrom(self.sock, &buf, 0, null, null)) |n| {
+            self.conn.handleDatagram(buf[0..n], .{ .to = path.local_addr, .from = path.peer_addr, .datagram_size = n });
+        } else |_| {}
+    }
+
+    fn connected(self: *HandClient) bool {
+        self.receive();
+        return self.conn.isEstablished();
+    }
+};
+
+/// Keeps what it hears, and what it can read before a handshake is done.
+const EarlySink = struct {
+    pub const protocol: Protocol = .quic;
+    heard: [32]u8 = undefined,
+    len: usize = 0,
+    fins: usize = 0,
+    datagrams: usize = 0,
+    read_early: usize = 0,
+
+    pub fn onStreamData(self: *@This(), _: *Session, _: u64, data: []const u8, fin: bool) void {
+        @memcpy(self.heard[self.len..][0..data.len], data);
+        self.len += data.len;
+        self.fins += @intFromBool(fin);
+    }
+
+    pub fn onDatagram(self: *@This(), _: *Session, _: u64, _: []const u8) void {
+        self.datagrams += 1;
+    }
+
+    pub fn onPollComplete(self: *@This(), session: *Session) void {
+        if (session.entry.conn.handshake_confirmed) return;
+        const data = session.readStream(0) orelse return;
+        self.read_early += data.len;
+        testing.allocator.free(data);
+    }
+
+    fn done(self: *@This()) bool {
+        return self.fins > 0;
+    }
+
+    /// The second connection's first stream is there, for the server to read.
+    fn arrived(server: *Server(EarlySink)) bool {
+        const items = server.conn_mgr.entries.items;
+        return items.len == 2 and items[1].conn.streams.getStream(0) != null;
+    }
+};
+
+const QuietClient = struct {
+    pub const protocol: Protocol = .quic;
+    pub fn onStreamData(_: *@This(), _: *ClientSession, _: u64, _: []const u8, _: bool) void {}
+
+    fn hasTicket(conn: *connection.Connection) bool {
+        return conn.session_ticket != null;
+    }
+};
+
+test "e2e: a native-QUIC handler hears 0-RTT data after the client's Finished, and once" {
+    // Until then it may be another client's first flight, sent again.
+    var sh = EarlySink{};
+    var ch = QuietClient{};
+    var e: E2e(EarlySink, QuietClient) = undefined;
+    try e.init(29575, &sh, &ch);
+    defer e.deinit();
+    try runUntil(&e.loop, e.client.conn, QuietClient.hasTicket, 5000);
+    const ticket = e.client.conn.session_ticket.?;
+
+    var c: HandClient = undefined;
+    try c.init(29575, &ticket);
+    defer c.deinit();
+    const s = try c.conn.openStream();
+    try s.send.writeData("early, ");
+    c.conn.datagrams_enabled = true; // ours forgets that the server takes them
+    try c.conn.sendDatagram("early");
+    try c.send();
+    try runUntil(&e.loop, &e.server, EarlySink.arrived, 5000);
+    try runFor(&e.loop, 5);
+    try testing.expectEqual(@as(usize, 0), sh.len + sh.read_early + sh.datagrams);
+
+    try runUntil(&e.loop, &c, HandClient.connected, 5000);
+    try s.send.writeData("late");
+    s.send.close();
+    try c.send();
+    try runUntil(&e.loop, &sh, EarlySink.done, 5000);
+    try runFor(&e.loop, 20);
+    try testing.expectEqualStrings("early, late", sh.heard[0..sh.len]);
+    try testing.expectEqual(@as(usize, 1), sh.fins);
+    try testing.expectEqual(@as(usize, 1), sh.datagrams);
+}
+
+test "e2e: a native-QUIC handler hears a client that finishes, writes and closes in one pass" {
+    var sh = EarlySink{};
+    var ch = QuietClient{};
+    var e: E2e(EarlySink, QuietClient) = undefined;
+    try e.init(29576, &sh, &ch);
+    defer e.deinit();
+    try runUntil(&e.loop, e.client.conn, QuietClient.hasTicket, 5000);
+
+    var c: HandClient = undefined;
+    try c.init(29576, null);
+    defer c.deinit();
+    try c.send();
+    try runUntil(&e.loop, &c, HandClient.connected, 5000);
+    const s = try c.conn.openStream();
+    try s.send.writeData("bye");
+    s.send.close();
+    // Handed over, they are all read before the pass that follows.
+    var buf: [2048]u8 = undefined;
+    for (0..2) |_| {
+        while (true) {
+            const n = try c.conn.send(&buf);
+            if (n == 0) break;
+            e.server.injectDatagram(buf[0..n], c.conn.paths[0].local_addr, e.server.local_addr, 0);
+        }
+        c.conn.pkt_num_spaces[1].crypto_seal = null; // for a close under 1-RTT keys
+        c.conn.close(0, "");
+    }
+    try testing.expect(e.server.conn_mgr.entries.items[1].conn.isDraining());
+    try runUntil(&e.loop, &sh, EarlySink.done, 5000);
+    try testing.expectEqualStrings("bye", sh.heard[0..sh.len]);
 }
 
 /// Ticks every 10 ms from `onPass` once `due_ns` is set, writing a datagram
