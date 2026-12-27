@@ -111,6 +111,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - C API: STREAM_RESET (11) and STOP_SENDING (12) events, with the client's error
   code. A host that kept something for each stream was never told of one that
   ended this way.
+- C API: `qz_session_header` reads a header of a session's request, until the
+  session is answered. A host was given only the path, so it couldn't refuse the
+  pages of other sites by their `origin`; one that isn't open to all of them has
+  to look before `qz_session_accept`.
 
 ### Changed
 

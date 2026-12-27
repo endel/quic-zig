@@ -25,6 +25,9 @@ const ConnEntry = quic.connection_manager.ConnEntry;
 /// Types are added at the end; skip one you don't know.
 const EventType = enum(u8) {
     none = 0,
+    /// A client asks for a session, at the path in the payload. Until
+    /// `qz_session_accept` or `qz_session_reject` answers it,
+    /// `qz_session_header` has the request's headers.
     connect_request = 1,
     session_ready = 2,
     session_closed = 3,
@@ -165,6 +168,19 @@ const Client = struct {
     packets: u64 = 0,
 };
 
+const SessionKey = struct { client_id: u64, session_id: u64 };
+
+/// `headers` in one block, a NUL after each name and each value: neither holds
+/// one (RFC 9114 §10.3).
+fn packHeaders(allocator: Allocator, headers: []const quic.qpack.Header) ![]u8 {
+    var len: usize = 0;
+    for (headers) |h| len += h.name.len + h.value.len + 2;
+    const block = try allocator.alloc(u8, len);
+    var w: std.Io.Writer = .fixed(block);
+    for (headers) |h| w.print("{s}\x00{s}\x00", .{ h.name, h.value }) catch unreachable;
+    return block;
+}
+
 pub const CApiHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;
 
@@ -172,6 +188,9 @@ pub const CApiHandler = struct {
     next_client_id: u64 = 1,
     entry_to_client: std.AutoHashMapUnmanaged(*ConnEntry, u64) = .empty,
     clients: std.AutoHashMapUnmanaged(u64, Client) = .empty,
+    /// The headers of each session the host has yet to answer; see
+    /// `packHeaders`. A client has `MAX_SESSIONS` at most.
+    requests: std.array_hash_map.Auto(SessionKey, []u8) = .empty,
     event_queue: std.Deque(QueuedEvent) = .empty,
     /// What the events of `event_queue` cost.
     queued: usize = 0,
@@ -184,6 +203,8 @@ pub const CApiHandler = struct {
         var clients = self.clients.valueIterator();
         while (clients.next()) |c| c.waits.deinit(self.allocator);
         self.clients.deinit(self.allocator);
+        for (self.requests.values()) |headers| self.allocator.free(headers);
+        self.requests.deinit(self.allocator);
     }
 
     /// The client's id, which it gets with its first event.
@@ -394,17 +415,21 @@ pub const CApiHandler = struct {
     // Handler callbacks — copy data and push to event_queue
     // -----------------------------------------------------------------------
 
-    pub fn onConnectRequest(self: *CApiHandler, session: *event_loop.Session, session_id: u64, path: []const u8) void {
-        self.announce(session, session_id, path) catch session.rejectSession(session_id, 503) catch {};
+    pub fn onConnectRequest(self: *CApiHandler, session: *event_loop.Session, session_id: u64, path: []const u8, headers: []const quic.qpack.Header) void {
+        self.announce(session, session_id, path, headers) catch session.rejectSession(session_id, 503) catch {};
     }
 
     /// Fails with nothing kept: the host never hears of the session.
-    fn announce(self: *CApiHandler, session: *event_loop.Session, session_id: u64, path: []const u8) error{ QueueFull, OutOfMemory }!void {
+    fn announce(self: *CApiHandler, session: *event_loop.Session, session_id: u64, path: []const u8, headers: []const quic.qpack.Header) error{ QueueFull, OutOfMemory }!void {
         if (self.queued >= max_backlog) return error.QueueFull;
         const path_copy = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_copy);
+        const headers_copy = try packHeaders(self.allocator, headers);
+        errdefer self.allocator.free(headers_copy);
+        try self.requests.ensureUnusedCapacity(self.allocator, 1);
         try self.reserve();
         const client_id = try self.getOrAssignClientId(session.entry);
+        self.requests.putAssumeCapacity(.{ .client_id = client_id, .session_id = session_id }, headers_copy);
         self.append(.{
             .event_type = .connect_request,
             .client_id = client_id,
@@ -412,6 +437,12 @@ pub const CApiHandler = struct {
             .data = path_copy,
         });
         self.holdBack(session, client_id, null);
+    }
+
+    /// The session is answered, or over.
+    fn forgetRequest(self: *CApiHandler, client_id: u64, session_id: u64) void {
+        const kv = self.requests.fetchSwapRemove(.{ .client_id = client_id, .session_id = session_id }) orelse return;
+        self.allocator.free(kv.value);
     }
 
     pub fn onSessionReady(self: *CApiHandler, session: *event_loop.Session, session_id: u64) void {
@@ -474,6 +505,7 @@ pub const CApiHandler = struct {
 
     pub fn onSessionClosed(self: *CApiHandler, session: *event_loop.Session, session_id: u64, error_code: u32, reason: []const u8, abrupt: bool) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
+        self.forgetRequest(client_id, session_id);
         const reason_copy: ?[]u8 = if (reason.len > 0) (self.allocator.dupe(u8, reason) catch null) else null;
         self.append(.{
             .event_type = .session_closed,
@@ -550,6 +582,8 @@ const ERR_INVALID_ARG: i32 = -6;
 /// The session is closed, by either side, or never was: draft-16 §6 allows no
 /// new stream or datagram on it, and its streams take no more writes.
 const ERR_SESSION_GONE: i32 = -7;
+/// The session's request has no such header.
+const ERR_NO_HEADER: i32 = -8;
 
 fn sendError(err: anyerror) i32 {
     return if (err == error.SessionGone) ERR_SESSION_GONE else ERR_STREAM;
@@ -680,12 +714,53 @@ export fn qz_is_client_connected(handle: ?*anyopaque, client_id: u64) i32 {
 // Exported C functions — Session management
 // ---------------------------------------------------------------------------
 
+/// Accept a session asked for. A page of any site can ask for one, and the
+/// server doesn't look at which: a host that isn't open to all of them has to,
+/// by the `origin` that `qz_session_header` gives, and refuse the others with
+/// a 403 (draft-16 §3.2).
 export fn qz_session_accept(handle: ?*anyopaque, client_id: u64, session_id: u64) i32 {
     const ws = getWtServer(handle) orelse return ERR_INVALID_ARG;
     const entry = getEntry(ws, client_id) orelse return ERR_INVALID_CLIENT;
     var session = event_loop.Session{ .entry = entry };
     session.acceptSession(session_id) catch return ERR_INVALID_SESSION;
+    ws.handler.forgetRequest(client_id, session_id);
     return ERR_OK;
+}
+
+/// Writes the value of a header of a session's request into `buf`, for as long
+/// as the session is unanswered, and returns its length. ERR_NO_HEADER says that
+/// the client sent no such header, as one that isn't a browser may leave
+/// `origin` out. No other error says that: ERR_TOO_LARGE is for a value `buf`
+/// can't hold, ERR_INVALID_SESSION for a session that is answered or over.
+///
+/// `name` may be in any case, and `:authority`, `:path` or `:scheme`. A header
+/// the client repeated is one value here, joined by ", ", or "; " for `cookie`.
+export fn qz_session_header(
+    handle: ?*anyopaque,
+    client_id: u64,
+    session_id: u64,
+    name: ?[*]const u8,
+    name_len: u32,
+    buf: ?[*]u8,
+    buf_len: u32,
+) i32 {
+    const ws = getWtServer(handle) orelse return ERR_INVALID_ARG;
+    const wanted = cBytes(name, name_len) orelse return ERR_INVALID_ARG;
+    if (buf == null and buf_len > 0) return ERR_INVALID_ARG;
+    if (getEntry(ws, client_id) == null) return ERR_INVALID_CLIENT;
+    const headers = ws.handler.requests.get(.{ .client_id = client_id, .session_id = session_id }) orelse return ERR_INVALID_SESSION;
+
+    const joint = if (std.ascii.eqlIgnoreCase(wanted, "cookie")) "; " else ", "; // RFC 9114 §4.2.1, RFC 9110 §5.3
+    var out: std.Io.Writer = .fixed(if (buf) |b| b[0..buf_len] else &.{});
+    var found = false;
+    var parts = std.mem.splitScalar(u8, headers, 0);
+    while (parts.next()) |header| {
+        const value = parts.next() orelse break;
+        if (!std.ascii.eqlIgnoreCase(header, wanted)) continue;
+        out.print("{s}{s}", .{ if (found) joint else "", value }) catch return ERR_TOO_LARGE;
+        found = true;
+    }
+    return if (found) @intCast(out.end) else ERR_NO_HEADER;
 }
 
 /// Refuse a session not yet accepted with an HTTP status (300–599).
@@ -693,10 +768,10 @@ export fn qz_session_reject(handle: ?*anyopaque, client_id: u64, session_id: u64
     const ws = getWtServer(handle) orelse return ERR_INVALID_ARG;
     const entry = getEntry(ws, client_id) orelse return ERR_INVALID_CLIENT;
     var session = event_loop.Session{ .entry = entry };
-    session.rejectSession(session_id, status) catch |err| return switch (err) {
-        error.InvalidStatus => ERR_INVALID_ARG,
-        else => ERR_INVALID_SESSION,
-    };
+    const answer = session.rejectSession(session_id, status);
+    answer catch |err| if (err == error.InvalidStatus) return ERR_INVALID_ARG;
+    ws.handler.forgetRequest(client_id, session_id); // over, even if the answer failed
+    answer catch return ERR_INVALID_SESSION;
     return ERR_OK;
 }
 
@@ -705,6 +780,7 @@ export fn qz_session_close(handle: ?*anyopaque, client_id: u64, session_id: u64)
     const entry = getEntry(ws, client_id) orelse return;
     var session = event_loop.Session{ .entry = entry };
     session.closeSession(session_id);
+    ws.handler.forgetRequest(client_id, session_id);
 }
 
 /// Ask the client to wind one session down (WT_DRAIN_SESSION), closing
@@ -751,6 +827,7 @@ export fn qz_session_close_error(
     const bytes = cBytes(reason, reason_len) orelse return ERR_INVALID_ARG;
     const entry = getEntry(ws, client_id) orelse return ERR_INVALID_CLIENT;
     var session = event_loop.Session{ .entry = entry };
+    defer ws.handler.forgetRequest(client_id, session_id);
     session.closeSessionWithError(session_id, err_code, bytes) catch return ERR_INVALID_SESSION;
     return ERR_OK;
 }
@@ -1065,7 +1142,7 @@ test "c_api: the queue has a limit of its own, for clients that have left too" {
         p.init();
         defer p.deinit();
         var s = p.session();
-        h.onConnectRequest(&s, 0, "/");
+        h.onConnectRequest(&s, 0, "/", &.{});
         for (0..32) |_| h.onDatagram(&s, 0, &chunk);
         h.onConnectionClosed(&s);
     }
@@ -1112,7 +1189,7 @@ test "c_api: a session there is no memory to announce is refused" {
 
         var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = allocations });
         h.allocator = failing.allocator();
-        h.onConnectRequest(&s, 0, "/");
+        h.onConnectRequest(&s, 0, "/", &.{.{ .name = "origin", .value = "https://example.com" }});
         h.allocator = testing.allocator;
 
         if (!failing.has_induced_failure) break;
@@ -1122,7 +1199,7 @@ test "c_api: a session there is no memory to announce is refused" {
         try testing.expectEqual(@as(?u64, null), h.entry_to_client.get(&c.entry));
         try testing.expectEqual(@as(u32, 0), qz_server_connection_count(&ws));
     }
-    try testing.expect(allocations > 3);
+    try testing.expect(allocations > 5);
 }
 
 test "c_api: a client whose event there is no memory for is cut off, and the host told" {
@@ -1137,7 +1214,7 @@ test "c_api: a client whose event there is no memory for is cut off, and the hos
         defer c.deinit();
         for (1..quic.webtransport.MAX_SESSIONS) |i| try c.open(4 * i, .active);
         var s = c.session();
-        for (0..quic.webtransport.MAX_SESSIONS) |i| h.onConnectRequest(&s, 4 * i, "/");
+        for (0..quic.webtransport.MAX_SESSIONS) |i| h.onConnectRequest(&s, 4 * i, "/", &.{});
 
         // Bytes that count up, and then no memory for good.
         var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = allocations });
@@ -1177,7 +1254,7 @@ test "c_api: a datagram there is no memory for is dropped, and nothing else" {
     try c.init(.active);
     defer c.deinit();
     var s = c.session();
-    h.onConnectRequest(&s, 0, "/");
+    h.onConnectRequest(&s, 0, "/", &.{});
 
     // Without a slot for it, then without room for its payload.
     for (1..3) |queued| {
@@ -1204,7 +1281,7 @@ test "c_api: an event too big for the host's buffer doesn't stall the queue" {
     var s = p.session();
 
     const big: [10 * 1024]u8 = @splat('b');
-    h.onConnectRequest(&s, 0, &big);
+    h.onConnectRequest(&s, 0, &big, &.{});
     h.onDatagram(&s, 0, &big);
     h.onStreamData(&s, 4, &big, true);
     h.onSessionClosed(&s, 0, 7, big[0..1024], false);
@@ -1332,6 +1409,7 @@ test "c_api: NULL from C is refused, not dereferenced" {
     try testing.expectEqual(@as(i32, 0), qz_is_client_connected(null, 1));
     try testing.expectEqual(ERR_INVALID_ARG, qz_session_accept(null, 1, 0));
     try testing.expectEqual(ERR_INVALID_ARG, qz_session_reject(null, 1, 0, 409));
+    try testing.expectEqual(ERR_INVALID_ARG, qz_session_header(null, 1, 0, null, 0, null, 0));
     qz_session_close(null, 1, 0);
     try testing.expectEqual(STREAM_ERROR, qz_stream_open_bidi(null, 1, 0));
     try testing.expectEqual(STREAM_ERROR, qz_stream_open_uni(null, 1, 0));
@@ -1352,6 +1430,9 @@ test "c_api: NULL from C is refused, not dereferenced" {
     try testing.expectEqual(ERR_INVALID_ARG, qz_stream_send(&ws, 1, 0, null, 5));
     try testing.expectEqual(ERR_INVALID_ARG, qz_datagram_send(&ws, 1, 0, null, 5));
     try testing.expectEqual(ERR_INVALID_ARG, qz_session_close_error(&ws, 1, 0, 0, null, 5));
+    var buf: [5]u8 = undefined;
+    try testing.expectEqual(ERR_INVALID_ARG, qz_session_header(&ws, 1, 0, null, 5, &buf, buf.len));
+    try testing.expectEqual(ERR_INVALID_ARG, qz_session_header(&ws, 1, 0, "origin", 6, null, 5));
 }
 
 /// A browser's side of a session with the C API's server.
@@ -1618,7 +1699,7 @@ test "c_api: a client that goes on asking for sessions while held back is closed
     const path: [16 * 1024]u8 = @splat('p');
     for (0..1000) |i| {
         if (entry.conn.state != .connected) break;
-        h.onConnectRequest(&s, 4 + 4 * i, &path);
+        h.onConnectRequest(&s, 4 + 4 * i, &path, &.{});
     }
     try testing.expect(entry.conn.state != .connected);
     try testing.expect(queueSize(h) <= max_client_backlog + max_excess + 2 * path.len);
@@ -1771,4 +1852,70 @@ fn expectAbort(ev: HostEvent, id: u64, session_id: u64, code: u32) !void {
     try testing.expectEqual(@as(usize, 12), ev.rest.len);
     try testing.expectEqual(session_id, std.mem.readInt(u64, ev.rest[0..8], .little));
     try testing.expectEqual(code, std.mem.readInt(u32, ev.rest[8..12], .little));
+}
+
+fn headerOf(ws: *WtServer, session_id: u64, name: []const u8, buf: []u8) i32 {
+    return qz_session_header(ws, 1, session_id, name.ptr, @intCast(name.len), buf.ptr, @intCast(buf.len));
+}
+
+test "c_api: a host sees whose page asks for a session, and where" {
+    var lo: Loopback = undefined;
+    try lo.initWith(29848, .{ .connect_headers = &.{
+        .{ .name = "origin", .value = "https://example.com" },
+        .{ .name = "x-tag", .value = "a" },
+        .{ .name = "cookie", .value = "a=1" },
+        .{ .name = "x-tag", .value = "" },
+        .{ .name = "cookie", .value = "b=2" },
+    } });
+    defer lo.deinit();
+    const id = (try lo.next(.connect_request)).id;
+
+    var buf: [32]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "origin", "https://example.com" },
+        .{ "Origin", "https://example.com" },
+        .{ ":authority", "localhost:29848" },
+        // Repeated: RFC 9110 §5.3, and RFC 9114 §4.2.1 for a cookie.
+        .{ "x-tag", "a, " },
+        .{ "cookie", "a=1; b=2" },
+    }) |want| {
+        const name, const value = want;
+        try testing.expectEqual(@as(i32, @intCast(value.len)), headerOf(lo.ws, id, name, buf[0..value.len]));
+        try testing.expectEqualStrings(value, buf[0..value.len]);
+        try testing.expectEqual(ERR_TOO_LARGE, headerOf(lo.ws, id, name, buf[0 .. value.len - 1]));
+    }
+    try testing.expectEqual(ERR_NO_HEADER, headerOf(lo.ws, id, "referer", &buf));
+    try testing.expectEqual(ERR_NO_HEADER, headerOf(lo.ws, id, "https://example.com", &buf));
+}
+
+test "c_api: a session's headers go once it is answered or over" {
+    var ws: WtServer = undefined;
+    testServer(&ws);
+    const h = &ws.handler;
+    defer h.deinit();
+    var c: TestClient = undefined;
+    try c.init(.connecting);
+    defer c.deinit();
+    for (1..quic.webtransport.MAX_SESSIONS) |i| try c.open(4 * i, .connecting);
+    var s = c.session();
+    const headers = [_]quic.qpack.Header{.{ .name = "origin", .value = "https://example.com" }};
+    for (0..quic.webtransport.MAX_SESSIONS) |i| h.onConnectRequest(&s, 4 * i, "/", &headers);
+
+    var buf: [32]u8 = undefined;
+    try testing.expectEqual(ERR_INVALID_ARG, qz_session_reject(&ws, 1, 4, 200)); // no answer
+    for (0..4) |i| try testing.expectEqual(@as(i32, 19), headerOf(&ws, 4 * i, "origin", &buf));
+
+    try testing.expectEqual(ERR_OK, qz_session_accept(&ws, 1, 0));
+    try testing.expectEqual(ERR_OK, qz_session_reject(&ws, 1, 4, 403));
+    qz_session_close(&ws, 1, 8);
+    try testing.expectEqual(ERR_OK, qz_session_close_error(&ws, 1, 12, 7, null, 0));
+    for (0..4) |i| try testing.expectEqual(ERR_INVALID_SESSION, headerOf(&ws, 4 * i, "origin", &buf));
+
+    // The client goes before it has an answer.
+    try c.open(16, .connecting);
+    h.onConnectRequest(&s, 16, "/", &headers);
+    try testing.expectEqual(@as(i32, 19), headerOf(&ws, 16, "origin", &buf));
+    c.leave(h);
+    try testing.expectEqual(ERR_INVALID_CLIENT, headerOf(&ws, 16, "origin", &buf));
+    try testing.expectEqual(@as(usize, 0), h.requests.count());
 }
