@@ -51,7 +51,7 @@
 | 8.1.4 | Address Validation Token Integrity | ✅ Done | AES-128-GCM + timestamp validation; a Retry token is valid only on an Initial to the SCID its Retry gave |
 | 8.2 | Path Validation | ✅ Done | A new address is asked before anything else goes there, and either end moves to it only once it has answered. RFC 9000 §9.3 has a server send there at once; waiting costs a peer behind a rebound NAT about a round trip, and a forwarded packet nothing |
 | 8.2.1 | Initiating Path Validation | ✅ Done | 1200 bytes where the 3x limit allows; asked again after a PTO (999 ms at least for another host), then after twice as long each time, with the same data, so that an answer to any copy will do (§13.3 has new data in each). Not done: a second, full-size challenge after one that the limit kept small |
-| 8.2.2 | Path Validation Responses | ✅ Done | Echoes 8-byte data. Sent past the congestion window, like receiver credit: by at most two datagrams on a validated path; to a new one the 3x limit bounds it |
+| 8.2.2 | Path Validation Responses | ✅ Done | Echoed the way the challenge came, in 1200 bytes where the 3x limit allows. On the path in use it goes past the congestion window, like receiver credit, by at most two datagrams |
 | 8.2.3 | Successful Path Validation | ✅ Done | Validates the path the challenge went by, whichever way the answer comes |
 | 8.2.4 | Failed Path Validation | ✅ Done | Given up after 3 times the PTO, or 999 ms where that is longer. The connection is still where it was |
 | **9** | **Connection Migration** | | |

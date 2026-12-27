@@ -348,6 +348,7 @@ pub const PacketPacker = struct {
         ack_only: bool,
     ) !usize {
         if (buf.len < 64) return 0; // Not enough space
+        var pad_to = pad_target;
 
         // We build the packet in a temporary buffer, then encrypt into buf
         var tmp: [ABSOLUTE_MAX_PACKET_SIZE]u8 = undefined;
@@ -565,6 +566,9 @@ pub const PacketPacker = struct {
                     }
                     try writer.writeAll(encoded);
                     ack_eliciting = true;
+                    // They try the path for datagrams of this size too (RFC
+                    // 9000 §8.2.1, §8.2.2), if the 3x limit has room for one.
+                    if ((pcf == .path_challenge or pcf == .path_response) and buf.len >= MIN_INITIAL_PACKET_SIZE) pad_to = MIN_INITIAL_PACKET_SIZE;
                     if (pcf == .new_connection_id) self.cid_seq_sent = @max(self.cid_seq_sent, pcf.new_connection_id.seq_num);
                     if (record) |r| {
                         control_frames[control_frame_count] = r;
@@ -705,7 +709,7 @@ pub const PacketPacker = struct {
         // 8. IMMEDIATE_ACK when this packet leaves the window full: the
         // peer's raised threshold would otherwise hold the ACK we wait on
         // (draft-ietf-quic-ack-frequency 8.1.1, and 7 for PTO probes).
-        if (imm_room > 0 and ack_eliciting and fbs.seek + 1 + AEAD_TAG_LEN >= window_left.?) {
+        if (imm_room > 0 and ack_eliciting and @max(fbs.seek + 1 + AEAD_TAG_LEN, pad_to) >= window_left.?) {
             try writer.writeByte(0x1f); // IMMEDIATE_ACK frame
         }
 
@@ -734,11 +738,11 @@ pub const PacketPacker = struct {
 
         // Pad to target size (RFC 9000 §14.1): Initial, 0-RTT, or Handshake
         // when used to pad a coalesced server datagram to 1200 bytes.
-        if (pad_target > 0 and (pkt_type == .initial or pkt_type == .zero_rtt or pkt_type == .handshake)) {
+        if (pad_to > 0) {
             const current_total = fbs.seek - header_start + AEAD_TAG_LEN;
-            if (current_total < pad_target) {
+            if (current_total < pad_to) {
                 // Within effective_max: the send buffer may be cut to the amplification budget.
-                const pad_needed = @min(pad_target - current_total, effective_max - fbs.seek);
+                const pad_needed = @min(pad_to - current_total, effective_max + imm_room - fbs.seek);
                 @memset(tmp[fbs.seek..][0..pad_needed], 0x00);
                 fbs.seek += pad_needed;
             }
@@ -1471,6 +1475,13 @@ test "PacketPacker: pending control frames in 1-RTT" {
 
     // Control frame should be consumed from the queue
     try testing.expectEqual(@as(?frame_mod.PendingControlFrame, null), pending_frames.pop());
+
+    // Datagrams with one are full-size, to try the path (RFC 9000 §8.2.1,
+    // §8.2.2), unless what the 3x limit leaves is less than that.
+    try testing.expectEqual(MIN_INITIAL_PACKET_SIZE, written);
+    pending_frames.push(.{ .path_response = challenge });
+    const small = try packer.packCoalesced(out_buf[0..600], &pkt_handler, &crypto_mgr, &streams, &pending_frames, null, null, null, &keys.seal, 1000, null, false);
+    try testing.expect(small > 0 and small < 100);
 
     // Sent packet should be ack-eliciting
     const app_idx = @backingInt(ack_handler.EncLevel.application);

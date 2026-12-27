@@ -1189,9 +1189,10 @@ test "ACK_FREQUENCY: a PTO probe asks for its ACK at once" {
 test "PATH_CHALLENGE: a peer that never acknowledges the responses can't grow the server's records" {
     // PATH_RESPONSE goes out even when congestion-limited, so a peer
     // challenging in every packet and acknowledging nothing kept the server
-    // sending, and recording, past its window. Within a large window, tiny
-    // responses made a record of every few dozen bytes of it.
+    // sending, and recording, past its window.
+    defer sys.test_clock = null;
     for ([_]u64{ 0, 1000 }) |window_packets| {
+        sys.test_clock = 1_000 * std.time.ns_per_s;
         var p: Pair = undefined;
         try p.init();
         defer p.deinit();
@@ -1205,14 +1206,17 @@ test "PATH_CHALLENGE: a peer that never acknowledges the responses can't grow th
             var data: [8]u8 = undefined;
             std.mem.writeInt(u64, &data, i, .little);
             p.client.pending_frames.push(.{ .path_challenge = data });
-            // It ignores its own window, as an attacker would.
+            // It ignores its own window and pace, as an attacker would.
             p.client.pkt_handler.bytes_in_flight = 0;
+            p.client.pacer = .init();
+            sys.test_clock.? += std.time.ns_per_ms; // the server keeps to its own
             replies += try p.sendUnheard() orelse continue;
         }
         const window = sconn.cc.sendWindow();
-        try testing.expect(replies >= 100);
+        try testing.expect(replies >= window / mds);
         // Two datagrams of slack, and the packet that crossed it.
-        try testing.expect(sconn.pkt_handler.bytes_in_flight <= window + 3 * mds);
+        try testing.expect(sconn.pkt_handler.bytes_in_flight >= window);
+        try testing.expect(sconn.pkt_handler.bytes_in_flight <= window + 3 * MAX_DGRAM);
         try testing.expect(tracker.sent_packets.count() <= ack_handler.maxTrackedPackets(window, mds));
     }
 }
