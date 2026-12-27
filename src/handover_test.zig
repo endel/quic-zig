@@ -15,6 +15,7 @@ const event_loop = @import("event_loop.zig");
 const connection = @import("quic/connection.zig");
 const quic_lb = @import("quic/quic_lb.zig");
 const tls13 = @import("quic/tls13.zig");
+const h3 = @import("h3/connection.zig");
 
 const xev = event_loop.Xev;
 const Server = event_loop.Server;
@@ -821,6 +822,11 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
         steered: std.ArrayList(ForeignDatagram) = .empty,
 
         fn init(self: *Self, port: u16) !void {
+            return self.initVia(port, port);
+        }
+
+        /// With the client's packets going to `client_port`, for a relay.
+        fn initVia(self: *Self, port: u16, client_port: u16) !void {
             self.* = .{ .loop = try .init(.{}), .moved = .init(gpa), .servers = undefined, .client = undefined };
             const tls = testTlsConfig();
             for (&self.servers, &self.handlers, &self.memory, 0..) |*s, *h, *m, i| {
@@ -838,7 +844,7 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
                 s.start();
             }
             self.client = try Client(ClientHandler).init(gpa, &self.client_handler, .{
-                .port = port,
+                .port = client_port,
                 .skip_cert_verify = true,
                 .conn_config = if (@hasDecl(ClientHandler, "conn_config")) ClientHandler.conn_config else null,
                 .loop = &self.loop,
@@ -864,6 +870,9 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
         }
         fn ready(self: *Self) bool {
             return self.client_handler.ready != null;
+        }
+        fn cancelled(self: *Self) bool {
+            return self.client_handler.cancelled != null;
         }
         fn first(self: *Self) bool {
             return self.handlers[0].datagrams == 1;
@@ -1013,6 +1022,12 @@ const HeadServer = struct {
 const AskingClient = struct {
     pub const protocol: event_loop.Protocol = .h3;
     const conn_config: connection.ConnectionConfig = .{ .initial_max_stream_data_bidi_local = 64 * 1024 };
+    /// The code its request was given up with.
+    cancelled: ?u64 = null,
+
+    pub fn onRequestCancelled(self: *AskingClient, _: *ClientSession, _: u64, code: u64) void {
+        self.cancelled = code;
+    }
 
     pub fn onConnected(_: *AskingClient, session: *ClientSession) void {
         ask(session);
@@ -1069,6 +1084,23 @@ test "handover: a request ends with the server it came to, and only that one hea
     f.client.stop();
     try f.runUntil(F.goneThere, 5000);
     try testing.expectEqual(@as(u32, 1), f.handlers[0].gone);
+}
+
+test "handover: a request in flight is reset for its client, by the new server" {
+    const F = PairFixture(HeadServer, AskingClient);
+    var relay: Relay = undefined;
+    try relay.init(29827, .{ 29828, 29829 }, 0);
+    defer relay.deinit();
+    var f: F = undefined;
+    try f.initVia(29828, 29827);
+    defer f.deinit();
+    try f.runUntil(F.asked, 10_000);
+    var s: Session = .{ .entry = f.servers[0].conn_mgr.entries.items[0] };
+    try s.handOver(&.{2});
+    try f.runUntil(F.handed, 3000);
+    _ = try f.servers[1].adopt(f.handlers[0].handover.?);
+    try f.runUntil(F.cancelled, 3000);
+    try testing.expectEqual(@as(?u64, @backingInt(h3.H3Error.request_cancelled)), f.client_handler.cancelled);
 }
 
 test "handover: a connection closed on hearing its requests are gone stays and closes where it is" {
