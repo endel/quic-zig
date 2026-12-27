@@ -1061,6 +1061,8 @@ pub const Conn = struct {
         self.server.timers.clear(&self.deadline);
         self.answer_queued = false;
         const head = &parsed.head;
+        const passed_on = self.skip_exchange;
+        self.skip_exchange = false;
         self.keep_alive = head.keep_alive and !self.server.draining;
         self.http10 = head.version == .http10;
         self.head_only = std.mem.eql(u8, head.method, "HEAD");
@@ -1092,7 +1094,7 @@ pub const Conn = struct {
             if (req.answered) return parsed.len;
         };
         if (h.stream) |st| if (self.startStream(st, head) == .taken) return parsed.len;
-        if (h.exchange) |ex| if (!self.skip_exchange and offerable(head)) {
+        if (h.exchange) |ex| if (!passed_on and offerable(head)) {
             const total = parsed.len + @as(usize, @intCast(head.content_length orelse 0));
             if (buf.len < total) {
                 // The head is parsed again once the body is in.
@@ -1110,7 +1112,6 @@ pub const Conn = struct {
                 .passed => {},
             }
         };
-        self.skip_exchange = false;
         if (h.raw != null) return self.startRaw();
         if (!is_get) {
             self.respond(405, "Method not allowed", .close, "Allow: GET, HEAD\r\n");

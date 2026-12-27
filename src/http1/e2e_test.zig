@@ -2301,6 +2301,49 @@ test "http1: a request that comes in pieces is gone through once, not again for 
     try testing.expectEqualStrings("now", try h.bytes(&c, 3));
 }
 
+/// Has no answer to a request at first, and `ready` once its exchange passes.
+const LateHandler = struct {
+    pub const protocol: event_loop.Protocol = .webtransport;
+    offers: u32 = 0,
+    ready: bool = false,
+    pending: ?*event_loop.HttpExchange = null,
+
+    pub fn onHttpRequest(self: *LateHandler, req: *event_loop.HttpRequest, _: []const u8) void {
+        if (!self.ready) return;
+        self.ready = false;
+        req.respond(200, "text/plain", "");
+    }
+
+    pub fn onHttpExchange(self: *LateHandler, ex: *event_loop.HttpExchange) void {
+        self.offers += 1;
+        self.pending = ex;
+    }
+
+    pub fn onHttpExchangeGone(_: *LateHandler, _: *event_loop.HttpExchange) void {}
+
+    fn asked(self: *LateHandler) bool {
+        return self.pending != null;
+    }
+};
+
+test "http1: a request passed on and then answered doesn't hide the next one" {
+    var h: HarnessFor(LateHandler) = undefined;
+    try h.init(29816, .{ .tls = false });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    for (1..3) |n| {
+        try c.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        try h.spinUntil(&h.handler, LateHandler.asked);
+        try testing.expectEqual(n, h.handler.offers);
+        h.handler.ready = true;
+        h.handler.pending.?.pass();
+        h.handler.pending = null;
+        try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 200 OK\r\n"));
+    }
+}
+
 test "http1: a client's end, come while an exchange waited, reaches the raw handler it is passed to" {
     for ([_]u16{ 29810, 29811 }, [_]bool{ false, true }) |port, use_tls| {
         var h: ExchangeHarness = undefined;
