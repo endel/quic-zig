@@ -1706,7 +1706,9 @@ pub const Tls13Handshake = struct {
     server_sig_scheme: tls.SignatureScheme = .ecdsa_secp256r1_sha256,
 
     zero_rtt_accepted: bool = false,
-    pending_install_early: bool = false,
+    /// The QUIC version 0-RTT comes in: the one the ClientHello did, though
+    /// the server may move to another right after (RFC 9369 §4.1).
+    pending_install_early: ?u32 = null,
     received_ticket: ?SessionTicket = null,
     /// Client: for the tickets of this session. Counts once CertificateVerify
     /// has been checked, before any comes.
@@ -1758,7 +1760,7 @@ pub const Tls13Handshake = struct {
         self.in_offset = 0;
         self.pending_install_handshake = false;
         self.pending_install_app = false;
-        self.pending_install_early = false;
+        self.pending_install_early = null;
         self.handshake_keys_installed = false;
         self.app_keys_installed = false;
         self.leaf_pub_key_len = 0;
@@ -1847,7 +1849,7 @@ pub const Tls13Handshake = struct {
         self.in_offset = 0;
         self.pending_install_handshake = false;
         self.pending_install_app = false;
-        self.pending_install_early = false;
+        self.pending_install_early = null;
         self.handshake_keys_installed = false;
         self.app_keys_installed = false;
         self.leaf_pub_key_len = 0;
@@ -1950,11 +1952,10 @@ pub const Tls13Handshake = struct {
     // Call repeatedly until you get wait_for_data or complete.
     pub fn step(self: *Tls13Handshake) !Action {
         // If we need to install early (0-RTT) keys, do that first
-        if (self.pending_install_early) {
-            self.pending_install_early = false;
+        if (self.pending_install_early) |qv| {
+            self.pending_install_early = null;
             // The session's suite: a client has none negotiated yet, a server that one.
             const cs = if (self.is_server) self.negotiated_cipher_suite else self.config.session_ticket.?.cipher_suite;
-            const qv = self.config.quic_version;
             return Action{ .install_keys = .{
                 .level = .early_data,
                 .open = KeySchedule.makeOpenFull(self.key_schedule.client_early_traffic_secret, cs, qv),
@@ -2082,7 +2083,7 @@ pub const Tls13Handshake = struct {
         if (self.early_data_offered) {
             const transcript_hash = self.transcript.current();
             self.key_schedule.deriveEarlyDataSecret(transcript_hash);
-            self.pending_install_early = true;
+            self.pending_install_early = self.config.quic_version;
 
             // SSLKEYLOGFILE: write early traffic secret
             if (self.config.keylog_file) |f| {
@@ -2740,7 +2741,7 @@ pub const Tls13Handshake = struct {
         if (self.zero_rtt_accepted) {
             const transcript_hash = self.transcript.current();
             self.key_schedule.deriveEarlyDataSecret(transcript_hash);
-            self.pending_install_early = true;
+            self.pending_install_early = self.config.quic_version;
 
             // SSLKEYLOGFILE: write early traffic secret
             if (self.config.keylog_file) |f| {

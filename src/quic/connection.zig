@@ -1551,7 +1551,10 @@ pub const Connection = struct {
         var switched = false;
         var opened = false;
         defer if (switched) {
-            if (opened) self.version_negotiated = true else self.restoreVersion(prior);
+            if (opened) {
+                self.version_negotiated = true;
+                self.early_data_seal = null; // 0-RTT never goes in this version (RFC 9369 §4.1)
+            } else self.restoreVersion(prior);
         };
         if (!self.is_server and self.enable_v2 and header.version != 0 and header.version != self.version) {
             if (header.packet_type != .initial or self.version_negotiated or !protocol.isSupportedVersion(header.version)) return;

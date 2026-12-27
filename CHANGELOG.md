@@ -387,6 +387,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   handshake, as BoringSSL's servers send it after 0-RTT. It was dropped.
 - 0-RTT works with a server that uses ChaCha20. The client encrypted it with
   AES-128 all the same, so it had to be sent again as 1-RTT.
+- 0-RTT is read by a server that moves the connection to QUIC v2. It said it had
+  taken it and then dropped every packet, until the client sent them again.
 - An upload begun as 0-RTT makes use of a larger stream window than the ticket's
   connection had. It stopped at the old one until the server sent more credit,
   which some, quic-go's for one, may never do.

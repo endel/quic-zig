@@ -69,12 +69,16 @@ switchVersion(new_version):
   4. Update TLS config.quic_version (for correct HKDF labels in handshake/app keys)
 ```
 
-### Session tickets (§5)
+### Session tickets (§5) and 0-RTT (§4.1)
 
 A ticket belongs to the version of the connection it came on, the negotiated
 one, and is declined on a connection that begins with the other. Our client
 always begins with v1, so after one that moved to v2 its next handshake is a
 full one.
+
+With a ticket from v1 it can send 0-RTT to a server that then moves to v2. That
+stays in v1: the server makes its keys for v1, and the client sends no more of it
+once it has moved, but waits for its 1-RTT keys.
 
 ## Testing
 
@@ -91,8 +95,8 @@ the case, which is why the default matrix (`interop/runner/matrix.sh`) shows it
 as unsupported; run `interop/runner/matrix.sh ngtcp2 v2` to cover it.
 
 Unit tests: a client moves only for an Initial that opens under the new keys,
-and closes when the server's Chosen Version differs; an event-loop e2e test
-negotiates v2 end to end.
+and closes when the server's Chosen Version differs; 0-RTT sent before the move is
+read, and none is sent after it; an event-loop e2e test negotiates v2 end to end.
 
 ## Caveats
 

@@ -1857,6 +1857,57 @@ test "handshake: 0-RTT is sent in the cipher suite of its ticket" {
     }
 }
 
+test "handshake: 0-RTT stays in the version the connection began with" {
+    // RFC 9369 §4.1. The ticket is from before the server knew QUIC v2.
+    const v2 = @import("protocol.zig").QUIC_V2;
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var server_tls = serverTls();
+    server_tls.ticket_key = @splat(7);
+    server_tls.enable_early_data = true;
+    const ticket = try ticketFrom(server_tls);
+    var client_tls = clientTls();
+    client_tls.session_ticket = &ticket;
+    client_tls.enable_early_data = true;
+    var p: Pair = undefined;
+    try p.start(server_tls, .{ .enable_v2 = true }, .{ .enable_v2 = true }, client_tls);
+    defer p.deinit();
+
+    const s = try p.client.openStream();
+    try s.send.writeData("as v1");
+    try p.clientSends();
+    const sconn = p.mgr.entries.items[0].conn;
+    try testing.expectEqual(v2, sconn.version);
+    try testing.expectEqual(5, sconn.conn_flow_ctrl.base.highest_received);
+
+    // The server's Initial moves the client to v2 ahead of its handshake keys.
+    var buf: [MAX_DGRAM]u8 = undefined;
+    const n = try sconn.send(&buf);
+    var r = io.fixedBufferStream(buf[0..n]);
+    const initial = try packet.Header.parse(&r, 0);
+    const end = r.seek + initial.remainder_len;
+    p.client.handleDatagram(buf[0..end], .{ .to = p.c_addr, .from = p.s_addr, .datagram_size = end });
+    try testing.expect(p.client.version == v2 and p.client.state == .handshake);
+    try s.send.writeData(", then as v2");
+    var out: [MAX_DGRAM]u8 = undefined;
+    while (true) {
+        const m = try p.client.send(&out);
+        if (m == 0) break;
+        var pos: usize = 0;
+        while (pos < m) {
+            r = io.fixedBufferStream(out[pos..m]);
+            const h = try packet.Header.parse(&r, 0);
+            try testing.expect(h.packet_type != .zero_rtt);
+            pos += r.seek + h.remainder_len;
+        }
+    }
+    p.client.handleDatagram(buf[end..n], .{ .to = p.c_addr, .from = p.s_addr, .datagram_size = n - end });
+    try p.clientSends();
+    const d = sconn.streams.getStream(s.stream_id).?.recv.read() orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(d);
+    try testing.expectEqualStrings("as v1, then as v2", d);
+}
+
 test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allows now" {
     // A restarted server has another ticket key, and may allow less than the
     // one the ticket is from, whose limits the client went by so far.
