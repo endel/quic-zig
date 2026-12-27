@@ -2195,6 +2195,84 @@ test "http1: onHttpHead takes a request at its head, its body sized or chunked, 
     try testing.expectEqual(@as(u32, 0), h.handler.gone);
 }
 
+/// What a test has a handler answer with, not always as it should, and to
+/// "/next" as it should.
+const Reply = struct {
+    status: u16 = 200,
+    content_type: []const u8 = "text/plain",
+    lines: []const u8 = "",
+    headers: []const parser.Header = &.{},
+    /// For `sendHead`; the body's own when null.
+    length: ?u64 = null,
+    body: []const u8 = "body",
+
+    fn of(self: Reply, target: []const u8) Reply {
+        return if (std.mem.eql(u8, target, "/next")) .{ .body = "next" } else self;
+    }
+
+    // Through each of the three ways to give one.
+    const Request = struct {
+        pub const protocol: event_loop.Protocol = .webtransport;
+        say: Reply = .{},
+
+        pub fn onHttpRequest(self: *Request, req: *event_loop.HttpRequest, target: []const u8) void {
+            const a = self.say.of(target);
+            req.respondWith(a.status, a.content_type, a.lines, a.body);
+        }
+    };
+    const Whole = struct {
+        pub const protocol: event_loop.Protocol = .webtransport;
+        say: Reply = .{},
+
+        pub fn onHttpExchange(self: *Whole, ex: *event_loop.HttpExchange) void {
+            const a = self.say.of(ex.target());
+            ex.respond(a.status, a.lines, a.body);
+        }
+        pub fn onHttpExchangeGone(_: *Whole, _: *event_loop.HttpExchange) void {}
+    };
+    const Head = struct {
+        pub const protocol: event_loop.Protocol = .webtransport;
+        say: Reply = .{},
+
+        pub fn onHttpHead(self: *Head, ex: *event_loop.Exchange) void {
+            const a = self.say.of(ex.target);
+            const length = a.length orelse return ex.respond(a.status, a.headers, a.body);
+            ex.sendHead(a.status, a.headers, length) catch return;
+            ex.write(a.body) catch return;
+            ex.finish();
+        }
+        pub fn onHttpBody(_: *Head, _: *event_loop.Exchange, _: []const u8) void {}
+        pub fn onHttpEnd(_: *Head, _: *event_loop.Exchange) void {}
+        pub fn onHttpGone(_: *Head, _: *event_loop.Exchange) void {}
+    };
+};
+
+/// All that comes back for `request` with one for "/next" behind it, on a
+/// connection that closes after that one's answer at the latest.
+fn answersTo(h: anytype, c: *TestClient, request: []const u8) ![]const u8 {
+    try c.connect(h.port, false);
+    try c.send(request);
+    try c.send("GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    try h.eof(c);
+    return c.in.items;
+}
+
+test "http1: an answer that isn't as long as it said is the connection's last" {
+    var h: HarnessFor(Reply.Head) = undefined;
+    try h.init(29746, .{ .tls = false });
+    defer h.deinit();
+    for ([_]u64{ 3, 5 }) |length| {
+        h.handler.say = .{ .length = length };
+        var c: TestClient = .{};
+        defer c.deinit();
+        const got = try answersTo(&h, &c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        errdefer std.debug.print("{s}\n", .{got});
+        // The next answer would be read as the rest of this one's body.
+        try testing.expect(std.mem.count(u8, got, "HTTP/1.1 ") <= 1);
+        try testing.expect(std.mem.indexOf(u8, got, "next") == null);
+    }
+}
+
 /// What `c` would send, sealed but not sent, for a server to be given as one
 /// read. Valid until `c` sends.
 fn sealed(c: *TestClient, plaintext: []const u8) ![]u8 {

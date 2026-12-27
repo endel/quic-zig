@@ -41,6 +41,8 @@ pub const Exchange = struct {
     /// by whichever worker takes it, as the request's callbacks are.
     mailbox: ?*Mailbox = null,
     answer: Answer = .none,
+    /// Of the length the answer's head gave, what is still to be written.
+    left: ?u64 = null,
     impl: *anyopaque,
     vtable: *const VTable,
 
@@ -100,12 +102,15 @@ pub const Exchange = struct {
 
     /// The status line and `headers`. Content-Length comes from
     /// `content_length`; without one, HTTP/1.1 sends the body chunked.
-    /// Connection and framing headers are the transport's own.
+    /// Connection and framing headers are the transport's own. An answer that
+    /// ends up longer or shorter than that is aborted: over HTTP/1.1 its client
+    /// would read the next one as part of it, or part of it as the next.
     pub fn sendHead(self: *Exchange, status: u16, headers: []const Header, content_length: ?u64) WriteError!void {
         if (self.answer != .none) return error.Closed;
         const no_body = status < 200 or status == 204 or status == 304;
         const framing: Framing = if (no_body) .none else if (content_length) |n| .{ .length = n } else .unknown;
         self.answer = if (no_body or self.head_only) .bodiless else .body;
+        self.left = if (self.answer == .body) content_length else null;
         self.vtable.head(self.impl, status, headers, framing) catch {
             self.abort();
             return error.Closed;
@@ -120,6 +125,13 @@ pub const Exchange = struct {
             .bodiless => return,
             .body => if (data.len == 0) return,
         }
+        if (self.left) |*left| {
+            if (data.len > left.*) {
+                self.abort();
+                return error.Closed;
+            }
+            left.* -= data.len;
+        }
         self.vtable.body(self.impl, data) catch {
             self.abort();
             return error.Closed;
@@ -131,7 +143,8 @@ pub const Exchange = struct {
         switch (self.answer) {
             .done => return,
             .none => self.sendHead(204, &.{}, null) catch return,
-            .bodiless, .body => {},
+            .bodiless => {},
+            .body => if ((self.left orelse 0) > 0) return self.abort(),
         }
         self.answer = .done;
         self.vtable.end(self.impl);
@@ -280,4 +293,40 @@ test "a respond after the head is refused, and holds nothing back" {
     ex.finish();
     ex.respond(500, &.{}, "sorry");
     try t.expect("end;");
+}
+
+test "an answer is as long as it said, or the client is told it isn't" {
+    var t: Noted = .{};
+    var whole = t.exchange();
+    try whole.sendHead(200, &.{}, 5);
+    try whole.write("ab");
+    try whole.write("cde");
+    whole.finish();
+    try t.expect("200;length 5;ab;cde;end;");
+
+    var short = t.exchange();
+    try short.sendHead(200, &.{}, 5);
+    try short.write("ab");
+    short.finish();
+    try t.expect("200;length 5;ab;reset;");
+
+    var long = t.exchange();
+    try long.sendHead(200, &.{}, 5);
+    try long.write("abc");
+    try std.testing.expectError(error.Closed, long.write("def"));
+    try std.testing.expectError(error.Closed, long.write("d"));
+    long.finish();
+    try t.expect("200;length 5;abc;reset;");
+
+    // One that says nothing of its length, and one without a body.
+    var open = t.exchange();
+    try open.sendHead(200, &.{}, null);
+    try open.write("abc");
+    open.finish();
+    var head = t.exchange();
+    head.head_only = true;
+    try head.sendHead(200, &.{}, 5);
+    try head.write("abc");
+    head.finish();
+    try t.expect("200;abc;end;200;length 5;end;");
 }

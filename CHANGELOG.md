@@ -103,6 +103,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `Connection.peerAddress()`, `localAddress()` and `getEcnMark()` after every
   `send`, no longer once ahead of them all: a datagram may go to an address
   the connection isn't at yet.
+- An `Exchange`'s answer that ends up longer or shorter than the length given to
+  `sendHead` is aborted, so its client can tell: over HTTP/1.1 it read the next
+  answer as part of it.
 - An HTTP/1.1 request gets a 400 when its `Host` names no host, or its target
   is neither a path, a whole URL, nor what CONNECT and OPTIONS allow. One for
   `http://host/path` reaches a handler as `/path`, with that host as its
