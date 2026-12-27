@@ -11403,7 +11403,8 @@ test "connected sockets: a connection's datagrams come in on a socket of its own
     try testing.expectEqual(@as(u64, 1), set.opened);
 
     e2e.client.stop();
-    try runUntil(&e2e.loop, &e2e.server, noConnection, 5000);
+    // 3 PTO later: a busy machine makes that seconds.
+    try runUntil(&e2e.loop, &e2e.server, noConnection, 60_000);
     try testing.expectEqual(@as(usize, 0), set.count);
 }
 

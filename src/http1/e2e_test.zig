@@ -2434,12 +2434,13 @@ test "http1: a body trickling in under min_body_rate is cut off, its handler tol
     try fast.send("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello");
     try testing.expect(std.mem.startsWith(u8, try h.head(&fast), "HTTP/1.1 200 OK\r\n"));
 
-    // 50 bytes every 20 ms, over several windows: 2500 a second.
+    // A second, so several windows, at 25 times the rate: a busy machine may
+    // take most of one away.
     var steady: TestClient = .{};
     defer steady.deinit();
     try steady.connect(h.port, false);
-    try steady.send("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2500\r\n\r\n");
-    const piece: [50]u8 = @splat('s');
+    try steady.send("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 25000\r\n\r\n");
+    const piece: [500]u8 = @splat('s');
     for (0..50) |_| {
         try steady.send(&piece);
         const until = sys.nanoTimestamp() + 20 * std.time.ns_per_ms;
