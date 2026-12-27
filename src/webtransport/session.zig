@@ -1866,7 +1866,7 @@ pub const WebTransportConnection = struct {
             self.fin_delivered.putAssumeCapacity(stream_id, {});
             self.quic.streams.releaseRecvStream(stream_id);
         }
-        if (data.len > 0) if (self.limitedSession(session_id)) |session| session.fc.recordReceived(data.len);
+        if (self.getSession(session_id)) |session| session.fc.recordReceived(data.len); // limited or not, see `grantsCredit`
         return .{ .stream_data = .{ .stream_id = stream_id, .data = data, .fin = fin } };
     }
 
@@ -5483,6 +5483,31 @@ test "WT flow control: the peer's opens slide our grant forward" {
     var buf: [4]h3_frame.H3Frame = undefined;
     const capsules = try collectCapsules(stream.send.write_buffer.items[pre_len..], &buf);
     try testing.expectEqualDeep(&[_]h3_frame.H3Frame{.{ .wt_max_streams_bidi = 3 }}, capsules);
+}
+
+test "WT flow control: what the application reads slides our data grant forward, for a peer of one session too" {
+    // Safari 26.4 sends WT_MAX_SESSIONS = 1, for which §5.1 has no limits
+    // bind, and waits for credit all the same.
+    for ([_]u64{ 1, MAX_SESSIONS }) |peer_sessions| {
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initServerWith(.{ .streams = 8, .data = 1000 });
+        defer setup.deinit();
+        setup.h3.peer_settings.wt_max_sessions_v13 = peer_sessions;
+        const send = &setup.quic_conn.streams.getStream(session_id).?.send;
+        try testing.expectEqual(null, try setup.wt.poll()); // the first grants
+        send.send_offset = send.write_offset;
+        const start = send.write_buffer.items.len;
+
+        var bytes: [16 + 900]u8 = @splat('x');
+        const len = buildWtBidiPrefix(&bytes, session_id);
+        try (try setup.quic_conn.streams.getOrCreateStream(4)).recv.handleStreamFrame(0, bytes[0 .. len + 900], false);
+        while (try setup.wt.poll()) |ev| if (ev == .stream_data) {
+            testing.allocator.free(ev.stream_data.data);
+            try testing.expectEqual(900, setup.wt.getSession(session_id).?.fc.data.bytes_read); // at once
+        };
+        var frames: [2]h3_frame.H3Frame = undefined;
+        try testing.expectEqualDeep(&[_]h3_frame.H3Frame{.{ .wt_max_data = 1900 }}, try collectCapsules(send.write_buffer.items[start..], &frames));
+    }
 }
 
 test "WT flow control: a credit past what a capsule can say is granted as the most it can" {

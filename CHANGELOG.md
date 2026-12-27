@@ -573,6 +573,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A WebTransport session with a limit of its own (WT_MAX_DATA) no longer runs
   out of it for good after streams are reset or stopped: what they never sent
   counted as sent.
+- Safari can send more than 16 MB in a WebTransport session: it waits for
+  credit that a server gave it once and never raised.
 
 ## 0.6.0
 

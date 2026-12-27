@@ -70,6 +70,8 @@ as gating on the *server's* value alone, and a peer reading it that way waits
 forever for a credit we would otherwise never send. A capsule the peer must
 ignore costs a dozen bytes; the deadlock costs every client-initiated stream.
 Safari 26.4 sends `WT_MAX_SESSIONS = 1`, which is exactly the case that matters.
+So what such a peer sends is counted as any other's, and its credit raised as it
+is read. Given 16 MB once and no more, WebKit 27.2 stopped there for good.
 
 ### An overrun raises the window, not the connection
 
