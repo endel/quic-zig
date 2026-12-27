@@ -484,6 +484,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   MoQ relay's subscribers weren't told. The reason is cut to 200 bytes of text.
 - A FETCH at the MoQ relay lost an object with more than 1 KiB of properties,
   and between drafts what came after it couldn't be read.
+- A FETCH that the publisher has no objects for ends at once at the MoQ relay,
+  where it took a minute.
 - The MoQ relay no longer slows down with the square of its connections: with
   256 clients of 200 open streams each, every pass of its loop took some 30 ms.
   With nothing to do it now sleeps, instead of waking every 50 ms.

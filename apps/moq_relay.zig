@@ -1566,8 +1566,6 @@ const RelayHandler = struct {
         // set in onBidiStream). Uni streams carry either SETUP (first one) or
         // object data (subgroup streams).
         const buf = self.clients[ci].buffer(stream_id) orelse return;
-        if (buf.len() < 3) return;
-
         var peek = io_compat.fixedBufferStream(@as([]const u8, buf.slice()));
         const first_varint = moq_wire.readVarInt(&peek) catch |e| return self.unread(ci, stream_id, e, "stream type");
 
@@ -6528,6 +6526,31 @@ test "a FETCH from the cache ends with a reset when it can't all be sent" {
     const at: Location = .{ .group = 1, .object = 0 };
     try std.testing.expectError(error.WtDataLimitReached, tr.r.serveFetch(&l, out, .draft_17, &tr.r.tracks[0], at, at, false));
     try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 1));
+}
+
+test "a FETCH the publisher has nothing for ends as soon as it says so" {
+    // §3.2.1: the FETCH_HEADER and a FIN, two bytes in all. They were taken
+    // for a stream not begun yet, and the requester waited out the minute.
+    for ([_]bool{ true, false }) |at_once| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const f = try fetchAcross(&tr);
+        var buf: [8]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+        try std.testing.expectEqual(@as(usize, 2), fbs.seek);
+        var s = tr.session(0);
+        if (at_once) tr.r.onStreamData(&s, 2, buf[0..2], true) else {
+            for (buf[0..2]) |*b| tr.r.onStreamData(&s, 2, b[0..1], false);
+            tr.r.onStreamData(&s, 2, "", true);
+        }
+
+        try std.testing.expect(!f.active);
+        var items: [1]moq_obj.FetchItem = undefined;
+        try std.testing.expectEqual(@as(usize, 0), (try fetched(&tr, 3, &items)).len);
+        try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.fin_queued);
+    }
 }
 
 test "a FETCH passed on fails with the first object that can't be read" {
