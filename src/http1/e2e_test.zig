@@ -2957,9 +2957,18 @@ fn QueueHarness(comptime H: type) type {
 
         /// In place: the pool's threads call `handlers`.
         fn init(self: *Self, config: http1.Config, listen: http1.ListenOptions, workers: u32, loops: u32) !void {
+            try self.create(config, listen, workers, loops);
+            errdefer self.pool.destroy();
+            try self.start();
+        }
+
+        /// Listening, with no thread to accept yet.
+        fn create(self: *Self, config: http1.Config, listen: http1.ListenOptions, workers: u32, loops: u32) !void {
             self.stats = .{};
             self.pool = try .create(testing.allocator, config, listen, .{ .workers = workers, .balance = .shared, .loops = loops });
-            errdefer self.pool.destroy();
+        }
+
+        fn start(self: *Self) !void {
             var bound: [8]http1.Handlers = undefined;
             const n = self.pool.count();
             for (self.handlers[0..n], bound[0..n], 0..) |*h, *b, i| {
@@ -3410,6 +3419,66 @@ test "shared: many clients at once, each answered with its own" {
     for (threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), failed.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), h.stats.gone.load(.monotonic));
+}
+
+test "shared: an accept with no descriptor left is tried again, with nobody else connecting" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.create(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    const shared = h.pool.shared.?;
+    // They connect while there are descriptors, and wait to be accepted.
+    var clients: [6]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    for (&clients) |*c| {
+        try c.connect(h.pool.port(), false);
+        try c.send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+    {
+        var limit: std.c.rlimit = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.NOFILE, &limit));
+        const next = std.c.dup(0);
+        _ = std.c.close(next);
+        var low = limit;
+        low.cur = @intCast(next);
+        try testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.NOFILE, &low));
+        defer _ = std.c.setrlimit(.NOFILE, &limit);
+        try h.start();
+        for (0..200_000) |_| {
+            if (shared.refused.load(.seq_cst)) break;
+            sys.sleepNs(50 * std.time.ns_per_us);
+        } else return error.Timeout;
+    }
+
+    var served: usize = 0;
+    var dropped: usize = 0;
+    for (0..200_000) |_| {
+        served = 0;
+        dropped = 0;
+        for (&clients) |*c| {
+            c.poll();
+            if (c.in.items.len > 0) served += 1 else if (c.eof) dropped += 1;
+        }
+        if (served + dropped == clients.len) break;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    }
+    // macOS drops the one an accept has no descriptor for, Linux none.
+    try testing.expectEqual(clients.len, served + dropped);
+    try testing.expect(if (comptime builtin.target.os.tag == .linux) dropped == 0 else served > 0);
+
+    // Nothing is left to wake for: no sweep starts another.
+    for (&clients) |*c| {
+        sys.close(c.fd);
+        c.fd = sys.invalid_socket;
+    }
+    for (0..200_000) |_| {
+        if (shared.conn_count.load(.seq_cst) == 0 and !shared.ticking.load(.seq_cst)) break;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    }
+    for (0..70) |_| {
+        try testing.expect(!shared.ticking.load(.seq_cst));
+        sys.sleepNs(10 * std.time.ns_per_ms);
+    }
 }
 
 test "http1: an accept with no descriptor left pauses the listener, which comes back" {

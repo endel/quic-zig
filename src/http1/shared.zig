@@ -207,6 +207,9 @@ pub const Shared = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// A sweep is on its way.
     ticking: std.atomic.Value(bool) = .init(false),
+    /// Accept had no descriptor for a connection that waits: the next sweep
+    /// tries again, as the queue tells of it once.
+    refused: std.atomic.Value(bool) = .init(false),
 
     /// Whether the workers awake follow the work there is (`weigh`).
     follows_load: bool = true,
@@ -503,7 +506,7 @@ pub const Shared = struct {
         if (b & (want.drain | want.stop) != 0) self.closeListener();
         if (b & want.read == 0 or self.listen_fd == closed_fd) return false;
         var n: usize = 0;
-        // To the end: the queue tells of a backlog once.
+        // To the end, now or in a while: the queue tells of a backlog once.
         while (socket.acceptNow(self.listen_fd)) |fd| {
             self.admit(w, fd);
             n += 1;
@@ -511,6 +514,10 @@ pub const Shared = struct {
                 _ = self.listener.pending.fetchOr(want.read, .seq_cst);
                 return true;
             }
+        }
+        if (socket.acceptRefused()) {
+            self.refused.store(true, .seq_cst);
+            onArmed(self);
         }
         return false;
     }
@@ -557,7 +564,7 @@ pub const Shared = struct {
     }
 
     /// Fires the deadlines that are due, each under its seat's lock, and
-    /// comes back while any is set.
+    /// comes back while any is set, or accept is refused.
     fn sweep(self: *Shared, w: *Worker) void {
         // Before the scan: one set behind it starts the next sweep itself.
         self.ticking.store(false, .seq_cst);
@@ -569,6 +576,8 @@ pub const Shared = struct {
             if (at > now) armed = true else self.run(w, &seat.cell, want.deadline);
         }
         if (armed) onArmed(self);
+        // Last: what a deadline closed gave its descriptor back.
+        if (self.refused.swap(false, .seq_cst)) self.run(w, &self.listener, want.read);
     }
 
     // ─── Workers awake ───────────────────────────────────────────────

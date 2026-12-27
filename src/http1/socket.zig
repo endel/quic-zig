@@ -620,11 +620,7 @@ pub fn acceptNow(listen_fd: std.posix.socket_t) ?std.posix.socket_t {
 /// After `acceptNow` gave nothing: whether a connection was waiting that
 /// the process or the system had no descriptor for.
 pub fn acceptRefused() bool {
-    if (comptime builtin.target.os.tag == .windows) return false;
-    return switch (std.posix.errno(-1)) {
-        .MFILE, .NFILE, .NOBUFS, .NOMEM => true,
-        else => false,
-    };
+    return sys.outOfDescriptors();
 }
 
 pub fn setNoDelay(fd: std.posix.socket_t) void {

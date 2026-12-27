@@ -264,6 +264,16 @@ pub fn wouldBlock() bool {
     return posix.errno(@as(isize, -1)) == .AGAIN;
 }
 
+/// After a call that opens a descriptor gave none: whether the process or
+/// the system has no more, or no memory for one.
+pub fn outOfDescriptors() bool {
+    if (is_windows) return windows.outOfDescriptors();
+    return switch (posix.errno(@as(isize, -1))) {
+        .MFILE, .NFILE, .NOBUFS, .NOMEM => true,
+        else => false,
+    };
+}
+
 /// Starts connecting a nonblocking TCP socket. False when that's failed
 /// already; `connectState` says how it gets on.
 pub fn connect(sock: socket_t, addr: *const sockaddr, len: socklen_t) bool {
@@ -1151,6 +1161,24 @@ test "an answer to port 0 is an error, not the end of the process" {
     defer close(tx);
     const to: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     try std.testing.expectError(error.Unexpected, sendto(tx, "x", 0, @ptrCast(&to), @sizeOf(posix.sockaddr.in)));
+}
+
+test "outOfDescriptors tells a lack of them from nobody to accept" {
+    const cases: [3]struct { posix.E, i32, bool } = .{
+        .{ .MFILE, 10024, true },
+        .{ .NOBUFS, 10055, true },
+        .{ .AGAIN, 10035, false },
+    };
+    for (cases) |case| {
+        const errno, const winsock, const refused = case;
+        if (comptime is_windows) {
+            const ws2 = struct {
+                extern "ws2_32" fn WSASetLastError(err: i32) callconv(.winapi) void;
+            };
+            ws2.WSASetLastError(winsock);
+        } else c._errno().* = @backingInt(errno);
+        try std.testing.expectEqual(refused, outOfDescriptors());
+    }
 }
 
 test "a UDP socket on Windows queues more than the 64 KB it would by default" {

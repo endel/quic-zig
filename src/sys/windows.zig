@@ -243,6 +243,13 @@ pub fn wouldBlock() bool {
     return ws2.WSAGetLastError() == .WSAEWOULDBLOCK;
 }
 
+pub fn outOfDescriptors() bool {
+    return switch (ws2.WSAGetLastError()) {
+        .WSAEMFILE, .WSAENOBUFS => true,
+        else => false,
+    };
+}
+
 pub fn connect(s: socket_t, addr: *const sockaddr, len: socklen_t) bool {
     return ws2.connect(s, addr, @intCast(len)) == 0 or wouldBlock();
 }
