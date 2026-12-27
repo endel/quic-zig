@@ -769,10 +769,8 @@ pub const Conn = struct {
     /// the handler's `onWsHandover`.
     pub fn onSocketParked(self: *Conn) void {
         if (self.phase != .moving or self.server.stopping) return;
-        if (self.server.shared) |s| {
-            self.server.timers.clear(&self.deadline);
-            return s.toLoop(self);
-        }
+        self.server.timers.clear(&self.deadline);
+        if (self.server.shared) |s| return s.toLoop(self);
         self.server.removeConn(self);
         self.server.ws_count -= 1;
         const h = self.server.handlers;
@@ -801,14 +799,13 @@ pub const Conn = struct {
             .ws_open => self.onPingTimer(),
             // No Close answered ours; the connection ends abnormally.
             .ws_closing => self.finish(websocket.CloseCode.abnormal, .abort),
-            // Cleared by handOver.
-            .moving => {},
             // Never set: the handler keeps its own time.
             .raw, .exchange => {},
             // A body that kept up gets another window.
             .head, .stream => if (self.bodyKeptUp()) self.armBodyWindow() else self.finish(websocket.CloseCode.abnormal, .abort),
-            // Handshake, idle keep-alive, a stalled answer, or linger.
-            .static_body, .closing => self.finish(websocket.CloseCode.abnormal, .abort),
+            // Handshake, idle keep-alive, a stalled answer (`.moving` waits for
+            // one too), or linger.
+            .static_body, .moving, .closing => self.finish(websocket.CloseCode.abnormal, .abort),
         }
     }
 
@@ -1009,6 +1006,7 @@ pub const Conn = struct {
         if (self.sock.cell != null and self.needsLoop(head)) {
             // Parsed again there, the input untouched.
             self.phase = .moving;
+            self.armStall();
             self.sock.park();
             return null;
         }
@@ -1466,7 +1464,7 @@ pub const Conn = struct {
         if (!self.in_message) return error.NotInMessage;
         if (self.ws.notified or self.phase != .ws_open or !self.sock.isOpen()) return error.Closed;
         self.phase = .moving;
-        self.server.timers.clear(&self.deadline);
+        self.armStall();
         self.sock.park();
     }
 

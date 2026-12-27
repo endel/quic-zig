@@ -310,6 +310,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A client that takes nothing is cut off after `stall_timeout_ms` while its
+  WebSocket waits to be handed over (`WsConn.handOver`). Its connection stayed
+  for as long as it liked.
 - A client that resets its HTTP/1.1 connection before a handler has answered is
   told of at once (`onHttpGone`, `onHttpExchangeGone`, `onRawClose`). Its
   connection counted against `max_connections` until the handler answered.

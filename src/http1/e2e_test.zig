@@ -1384,6 +1384,47 @@ test "ws: handOver only from onWsMessage; a discarded handover ends the connecti
     try testing.expectEqual(@as(u32, 0), h.handler.closes);
 }
 
+test "ws: a client that takes nothing is cut off while its WebSocket waits to move" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // see the handover test
+    var h: Harness = undefined;
+    try h.init(29804, .{ .tls = false });
+    defer h.deinit();
+    try h.smallBuffers();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connectWith(h.port, false, 8 * 1024);
+    try c.sendRequest("/", "13", null);
+    _ = try h.head(&c);
+    const conn = h.server.http1_server.?.conns.?;
+    // Echoes it leaves unread, until the kernel takes no more of them.
+    const message: [4000]u8 = @splat('e');
+    for (0..2000) |_| {
+        const before = conn.sock.drained + conn.sock.buffered();
+        try c.sendFrame(.binary, true, &message);
+        for (0..100_000) |_| {
+            if (conn.sock.drained + conn.sock.buffered() > before) break;
+            try h.step();
+        } else return error.Timeout;
+        for (0..5) |_| try h.step();
+        if (conn.sock.buffered() > 0) break;
+    } else return error.TestUnexpectedResult;
+    try c.sendFrame(.binary, true, "move");
+    for (0..100_000) |_| {
+        if (conn.phase == .moving) break;
+        try h.step();
+    } else return error.Timeout;
+
+    sys.test_clock = sys.nanoTimestamp();
+    defer sys.test_clock = null;
+    sys.test_clock.? += 31 * std.time.ns_per_s;
+    for (0..100_000) |_| {
+        if (h.handler.closes > 0) break;
+        try h.step();
+    } else return error.Timeout;
+    try testing.expectEqual(@as(u16, 1006), h.handler.close_code);
+    try testing.expect(h.handler.handed == null);
+}
+
 test "ws: a server that stops while a WebSocket waits to move closes it there" {
     var h: Harness = undefined;
     try h.init(29479, .{ .tls = false });
@@ -3507,6 +3548,43 @@ test "shared: a loop holds no more of the queue's connections than it may, nor d
         try askUpgrade(&clients[7], port);
         if (nextAnswer(&clients[7])) |_| break else |_| sys.sleepNs(std.time.ns_per_ms);
     } else return error.Timeout;
+}
+
+test "shared: a client that takes nothing is cut off while its connection waits to leave the queue" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    // Set before a thread reads it, and only moved from then on.
+    sys.test_clock = sys.nanoTimestamp();
+    defer sys.test_clock = null;
+    var h: QueueHarness(QueueWsHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 1, 1);
+    defer h.pool.destroy();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connectWith(h.pool.port(), false, 8 * 1024);
+    // Answers it leaves unread, until the kernel takes no more of them.
+    const body: [48 * 1024]u8 = @splat('b');
+    const shared = h.pool.shared.?;
+    for (1..400) |n| {
+        try c.send("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 49152\r\n\r\n");
+        try c.send(&body);
+        for (0..100_000) |_| {
+            if (h.heads() == n and shared.seats[0].conn.?.phase == .head) break;
+            sys.sleepNs(50 * std.time.ns_per_us);
+        } else return error.Timeout;
+        if (shared.seats[0].conn.?.sock.buffered() > 0) break;
+    } else return error.TestUnexpectedResult;
+    try c.sendRequest("/chat", "13", null);
+    for (0..100_000) |_| {
+        if (shared.seats[0].conn.?.phase == .moving) break;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    } else return error.Timeout;
+
+    sys.test_clock.? += 31 * std.time.ns_per_s;
+    for (0..100_000) |_| {
+        if (shared.conn_count.load(.seq_cst) == 0) break;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    } else return error.Timeout;
+    try testing.expectEqual(@as(u32, 0), h.stats.upgrades[0].load(.monotonic));
 }
 
 test "shared: requests answered by whichever worker is free, kept alive and pipelined in order" {
