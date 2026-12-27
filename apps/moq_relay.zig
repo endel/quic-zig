@@ -708,9 +708,10 @@ const FwdState = struct {
     /// and `outs` is walked for every chunk.
     resyncs: std.ArrayListUnmanaged(Resync) = .empty,
 
-    /// `timeout_ms`: its subscriber's SUBGROUP_DELIVERY_TIMEOUT. `resyncing`:
+    /// `sub_sid`: the request stream of the subscription it is for.
+    /// `timeout_ms`: that one's SUBGROUP_DELIVERY_TIMEOUT. `resyncing`:
     /// written from its entry in `resyncs`, not sent the stream's bytes.
-    const Out = struct { sid: u64, sub_ci: usize, timeout_ms: u64 = 0, resyncing: bool = false };
+    const Out = struct { sid: u64, sub_ci: usize, sub_sid: u64 = 0, timeout_ms: u64 = 0, resyncing: bool = false };
 
     /// An output opened after the group's stream had begun. The bytes that
     /// follow name each object by its distance from the one before, which
@@ -2435,6 +2436,12 @@ const RelayHandler = struct {
             while (si < t.sub_count) {
                 if (t.subs[si].client_idx == ci and t.subs[si].stream_id == stream_id) {
                     t.removeSub(si);
+                    // §3.1.2: a cancelled subscription's open streams are
+                    // reset. One that ended lets them run to their end.
+                    for (&self.clients) |*c| {
+                        if (!c.active) continue;
+                        for (c.streams.values()) |sl| self.resetOutputs(&sl.fwd, ci, stream_id, moq_codes.STREAM_RESET_CANCELLED);
+                    }
                 } else si += 1;
             }
             if (t.sub_count == 0 and t.upstream_idx != null and t.upstream_idx != ci) self.unsubscribeUpstream(t);
@@ -2691,23 +2698,26 @@ const RelayHandler = struct {
             if (!c.active) continue;
             for (c.streams.values()) |sl| {
                 const ti = sl.fwd.track_idx orelse continue;
-                if (&self.tracks[ti] == t) self.resetOutputs(&sl.fwd, sub_ci);
+                if (&self.tracks[ti] == t) self.resetOutputs(&sl.fwd, sub_ci, null, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
             }
         }
         if (t.sub_count == 0 and t.upstream_idx != null) self.unsubscribeUpstream(t);
         t.reapIfIdle();
     }
 
-    fn resetOutputs(self: *RelayHandler, fs: *FwdState, sub_ci: usize) void {
+    /// Resets what `fs` feeds client `sub_ci`: all of it, or what is for the
+    /// subscription on its stream `sub_sid`.
+    fn resetOutputs(self: *RelayHandler, fs: *FwdState, sub_ci: usize, sub_sid: ?u64, code: u64) void {
         var i: usize = 0;
         while (i < fs.out_count) {
-            if (fs.outs[i].sub_ci != sub_ci) {
+            const o = fs.outs[i];
+            if (o.sub_ci != sub_ci or (sub_sid orelse o.sub_sid) != o.sub_sid) {
                 i += 1;
                 continue;
             }
             if (self.link(sub_ci)) |l_| {
                 var l = l_;
-                l.reset(fs.outs[i].sid, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
+                l.reset(o.sid, code);
             }
             fs.removeOut(i);
         }
@@ -2732,7 +2742,7 @@ const RelayHandler = struct {
             return null;
         };
         sub.streams += 1;
-        fs.outs[fs.out_count] = .{ .sid = out, .sub_ci = sub.client_idx, .timeout_ms = sub.subgroup_timeout_ms };
+        fs.outs[fs.out_count] = .{ .sid = out, .sub_ci = sub.client_idx, .sub_sid = sub.stream_id, .timeout_ms = sub.subgroup_timeout_ms };
         fs.out_count += 1;
         return &fs.outs[fs.out_count - 1];
     }
@@ -3116,14 +3126,12 @@ const RelayHandler = struct {
                 t.live.append(self.alloc, chunk);
             };
             // Forward to currently-attached subscribers.
-            var slow: [MAX_SUBS_PER_TRACK]usize = undefined;
-            var n_slow: usize = 0;
+            var slow: std.bit_set.Static(MAX_CLIENTS) = .empty;
             for (0..fs.out_count) |i| {
                 const sub_ci = fs.outs[i].sub_ci;
                 var l = self.link(sub_ci) orelse continue;
                 if ((l.s.streamBufferedBytes(fs.outs[i].sid) orelse 0) + chunk.len > MAX_OUT_BACKLOG) {
-                    slow[n_slow] = sub_ci;
-                    n_slow += 1;
+                    slow.set(sub_ci);
                     continue;
                 }
                 if (fs.outs[i].resyncing) continue;
@@ -3132,8 +3140,9 @@ const RelayHandler = struct {
                 };
             }
             fs.forwarded_pos = buf.len();
-            for (slow[0..n_slow]) |sub_ci| {
-                if (self.fwdTrack(fs)) |t| self.dropSlowSubscriber(t, sub_ci) else self.resetOutputs(fs, sub_ci);
+            var it = slow.iterator(.{});
+            while (it.next()) |sub_ci| {
+                if (self.fwdTrack(fs)) |t| self.dropSlowSubscriber(t, sub_ci) else self.resetOutputs(fs, sub_ci, null, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
             }
             if (fs.resyncs.items.len > 0) self.feedResyncs(fs, ci, stream_id, false);
         }
@@ -3630,6 +3639,95 @@ test "a subscriber that can't keep up is dropped, not queued for" {
     try std.testing.expectEqual(@as(usize, 0), r.tracks[0].sub_count);
     try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_TOO_FAR_BEHIND), out.reset_err);
     try std.testing.expect(tr.conns[1].streams.getStream(4).?.send.fin_queued);
+}
+
+test "cancelling a subscription resets what it has in flight" {
+    // The group went on arriving on a stream nobody wanted, so SUBSCRIBE and
+    // cancel in a loop queued the live group once more for every turn.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    _ = namedTrack(&tr);
+    try publishGroup(&tr, 2, 1, &.{ "a", "b" }, false);
+    const fs = tr.r.clients[0].fwdState(2).?;
+    var subscriber = tr.session(1);
+
+    for ([_]u64{ 8, 12, 16 }, [_]u64{ 3, 7, 11 }) |sid, out| {
+        try sendRequest(&tr, 1, sid, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = sid, .track_namespace = test_ns, .track_name = "t", .filter = null });
+        try std.testing.expectEqual(@as(usize, 1), fs.out_count);
+        if (sid == 12) tr.r.onStopSending(&subscriber, 0, sid, 0) else tr.r.onStreamReset(&subscriber, 0, sid, 0);
+        try std.testing.expectEqual(@as(usize, 0), fs.out_count);
+        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), tr.conns[1].streams.send_streams.get(out).?.reset_err);
+    }
+
+    // Another subscription of the same client's goes on.
+    for ([_]u64{ 20, 24 }) |sid| {
+        try sendRequest(&tr, 1, sid, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = sid, .track_namespace = test_ns, .track_name = "t", .filter = null });
+    }
+    tr.r.onStreamReset(&subscriber, 0, 20, 0);
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, 2, &.{ 0, 1, 'c' }, true);
+    var ids: [4]u64 = undefined;
+    var payloads: [4][]const u8 = undefined;
+    const kept = try relayedObjects(&tr, 19, &ids, &payloads);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 1, 2 }, ids[0..kept.n]);
+    try std.testing.expect(tr.conns[1].streams.send_streams.get(19).?.fin_queued);
+}
+
+test "a subscription that ends still gets the rest of the group in flight" {
+    // Over because its range is, or because the track is: neither is a cancel.
+    for ([_]enum { range, track }{ .range, .track }) |over| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        const t = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+            .request_id = 8,
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .filter = .{ .type = .absolute_range, .start = .{ .group = 1, .object = 0 }, .end_group_delta = 0 },
+        });
+        try publishGroup(&tr, 2, 1, &.{"a"}, false);
+        switch (over) {
+            .range => try publishGroup(&tr, 6, 2, &.{"z"}, true),
+            .track => tr.r.endPublication(t, moq_codes.DONE_TRACK_ENDED, ""),
+        }
+        try std.testing.expectEqual(@as(u64, 1), (try sentPublishDone(&tr, 8)).?.stream_count);
+        try std.testing.expectEqual(@as(usize, 0), t.sub_count);
+
+        var publisher = tr.session(0);
+        tr.r.onStreamData(&publisher, 2, &.{ 0, 1, 'b' }, false);
+        tr.r.onStreamData(&publisher, 2, &.{ 0, 1, 'c' }, true);
+        var ids: [4]u64 = undefined;
+        var payloads: [4][]const u8 = undefined;
+        const got = try relayedObjects(&tr, 3, &ids, &payloads);
+        try std.testing.expectEqualSlices(u64, &.{ 0, 1, 2 }, ids[0..got.n]);
+        const out = tr.conns[1].streams.send_streams.get(3).?;
+        try std.testing.expect(out.fin_queued and out.reset_err == null);
+    }
+}
+
+test "a client behind on more outputs than a track has subscribers is dropped once" {
+    // Each output took a place in an array of MAX_SUBS_PER_TRACK, on the stack.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    try tr.openGroup(2);
+    const fs = tr.r.clients[0].fwdState(2).?;
+    const chunk: [64 * 1024]u8 = @splat('x');
+    var publisher = tr.session(0);
+    for (1..MAX_OUT_BACKLOG / chunk.len) |_| tr.r.onStreamData(&publisher, 2, &chunk, false);
+    try std.testing.expectEqual(@as(usize, 1), fs.out_count);
+
+    while (fs.out_count <= MAX_SUBS_PER_TRACK) : (fs.out_count += 1) {
+        try std.testing.expect(fs.reserveOut(tr.r.alloc));
+        fs.outs[fs.out_count] = fs.outs[0]; // one stream, or the test would queue 1 GiB
+    }
+    tr.r.onStreamData(&publisher, 2, &chunk, false);
+    try std.testing.expectEqual(@as(usize, 0), fs.out_count);
+    try std.testing.expectEqual(@as(usize, 0), tr.r.tracks[0].sub_count);
 }
 
 test "resubscribing can't make the relay queue replays without end" {
