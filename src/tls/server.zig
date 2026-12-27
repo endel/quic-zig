@@ -100,10 +100,14 @@ pub const Config = struct {
     groups: []const Group = &.{ .x25519, .secp256r1 },
     /// Enables session tickets: after each handshake a client that can use
     /// one gets one, sealed with this AES-128-GCM key, that lets it resume with
-    /// PSK-DHE. Every server that should accept a ticket needs the same key;
-    /// rotating it invalidates outstanding tickets. Tickets are bound to the
-    /// SNI they were issued under.
+    /// PSK-DHE. Every server that should accept a ticket needs the same key.
+    /// Tickets are bound to the SNI they were issued under.
     ticket_key: ?[16]u8 = null,
+    /// Keys whose tickets are accepted besides `ticket_key`'s, so that
+    /// replacing that one costs no client its session: the old key stays here
+    /// for a `ticket_lifetime_s`. Where several servers share the key, the new
+    /// one comes here first, on all of them.
+    accepted_ticket_keys: []const [16]u8 = &.{},
     /// How long a ticket stays valid, in seconds. RFC 8446 caps it at 7 days,
     /// and a longer value is clamped to that. A resumed session gets a new
     /// ticket, for up to 7 days after its full handshake.
@@ -921,7 +925,9 @@ pub const Conn = struct {
             const identity = try ids.vec(u16);
             _ = try ids.int(u32); // obfuscated_ticket_age: only 0-RTT needs it
             binder = try binders.vec(u8);
-            t = openTicket(key, identity, &plain) orelse continue;
+            t = openTicket(key, identity, &plain) orelse for (self.config.accepted_ticket_keys) |k| {
+                break openTicket(k, identity, &plain) orelse continue;
+            } else continue;
             if (hashLen(t.suite) != hashLen(self.suite)) continue;
             const now = sys.realtimeSeconds();
             if (now < t.issued_s or now - t.issued_s > self.ticketLifetime() or now - t.began_s > max_ticket_lifetime_s) continue;
@@ -2707,6 +2713,29 @@ test "a client that can't resume with one gets no ticket" {
         try client.handshake(&conn);
         try client.pump(&conn);
         try testing.expect(client.received == null);
+    }
+}
+
+test "a ticket resumes after its key was replaced, while that is still accepted" {
+    var certs: TestCerts = undefined;
+    try certs.load();
+    var config: Config = .{ .certs = &certs.entries, .ticket_key = @splat(7) };
+    const ticket = try fullHandshakeForTicket(&config, .aes_128_gcm_sha256, null);
+    config.ticket_key = @splat(8);
+    for ([_][]const [16]u8{ &.{ @splat(6), @splat(7) }, &.{@splat(6)} }, [_]bool{ true, false }) |accepted, resumed| {
+        config.accepted_ticket_keys = accepted;
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator, .offer = ticket };
+        defer client.deinit();
+        try client.handshake(&conn);
+        try testing.expectEqual(resumed, conn.isResumed());
+
+        // The next one is sealed with the new key.
+        try client.pump(&conn);
+        const next = client.received.?;
+        var plain: [max_ticket_len]u8 = undefined;
+        try testing.expect(openTicket(@splat(8), next.identity[0..next.len], &plain) != null);
     }
 }
 

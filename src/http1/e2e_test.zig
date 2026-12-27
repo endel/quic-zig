@@ -1162,9 +1162,11 @@ test "ws: over TLS, with ALPN http/1.1" {
 test "http1: listeners given one ticket key seal tickets with it; others draw their own" {
     // Equal keys are what lets one resume another's session: see tls/server.zig.
     const key: [16]u8 = @splat(0x4b);
+    const old: [1][16]u8 = .{@splat(0x4a)};
     var shared: Pair = undefined;
-    try shared.init(29453, .{ .ticket_key = key });
+    try shared.init(29453, .{ .ticket_key = key, .accepted_ticket_keys = &old });
     defer shared.deinit();
+    try testing.expectEqual(&old, shared.a.server.http1_server.?.tlsConfig().?.accepted_ticket_keys);
     try testing.expectEqual(key, shared.a.server.http1_server.?.tlsConfig().?.ticket_key.?);
     try testing.expectEqual(key, shared.b.server.http1_server.?.tlsConfig().?.ticket_key.?);
 

@@ -94,6 +94,8 @@ pub const Config = struct {
     /// (`reuse_port`) should share a key, or a client the kernel hands to
     /// another of them can't resume its session there.
     ticket_key: ?[16]u8 = null,
+    /// See `tls_server.Config.accepted_ticket_keys`.
+    accepted_ticket_keys: []const [16]u8 = &.{},
     /// Time for the TLS handshake and the first request head.
     handshake_timeout_ms: u32 = 10_000,
     /// How long an idle connection waits for its next request, from when
@@ -489,7 +491,12 @@ pub const Server = struct {
             self.single_entry[0] = .{ .server_names = &.{}, .cert = c.single.?, .client_auth = c.client_auth };
             break :blk self.single_entry[0..];
         };
-        self.tls_conf = .{ .certs = entries, .alpn = &.{"http/1.1"}, .ticket_key = self.ticket_key };
+        self.tls_conf = .{
+            .certs = entries,
+            .alpn = &.{"http/1.1"},
+            .ticket_key = self.ticket_key,
+            .accepted_ticket_keys = self.config.accepted_ticket_keys,
+        };
     }
 
     /// Before `start`: this server takes what a shared queue's workers

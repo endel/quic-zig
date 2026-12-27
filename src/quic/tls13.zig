@@ -1471,6 +1471,11 @@ pub const TlsConfig = struct {
     /// handshake.
     session_ticket: ?*const SessionTicket = null,
     ticket_key: ?[16]u8 = null, // AES-128-GCM key for encrypting/decrypting tickets (server)
+    /// Server: keys whose tickets are accepted besides `ticket_key`'s, so that
+    /// replacing that one costs no client its session: the old key stays here
+    /// for a week. Where several servers share the key, the new one comes here
+    /// first, on all of them.
+    accepted_ticket_keys: []const [16]u8 = &.{},
     /// Send stream data as 0-RTT when resuming (client), or take it (server).
     /// Off until an application asks, as RFC 8446 E.5 has it: 0-RTT has no
     /// forward secrecy, and whoever saw it can send it to a server again. What
@@ -3202,7 +3207,9 @@ pub const Tls13Handshake = struct {
 
         // One of ours, for this name and QUIC version, and neither past the
         // session's time (RFC 8446 §4.6.1) nor from before our clock was set back?
-        var session = SealedSession.open(offer.identity, ticket_key) orelse return;
+        var session = SealedSession.open(offer.identity, ticket_key) orelse for (self.config.accepted_ticket_keys) |k| {
+            break SealedSession.open(offer.identity, k) orelse continue;
+        } else return;
         defer crypto.secureZero(u8, &session.psk);
         const now_s = sys.realtimeSeconds();
         if (now_s < session.issued_s or now_s - session.began_s > ticket_lifetime_s) return;
@@ -5435,6 +5442,34 @@ test "server: a ticket past its time, or of another name or QUIC version, gets a
         var server = Tls13Handshake.initServer(on_version, .{});
         _ = try runLoopback(&client, &server);
         try std.testing.expectEqual(t.resumed, server.using_psk);
+    }
+}
+
+test "server: a ticket resumes after its key was replaced, while that is still accepted" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var server_config: TlsConfig = .{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+    };
+    const ticket = try issueTicket(server_config);
+    var client_config = test_client_config;
+    client_config.session_ticket = &ticket;
+    server_config.ticket_key = @splat(8);
+    for ([_][]const [16]u8{ &.{ @splat(6), @splat(7) }, &.{@splat(6)} }, [_]bool{ true, false }) |accepted, resumed| {
+        server_config.accepted_ticket_keys = accepted;
+        var client = Tls13Handshake.initClient(client_config, .{});
+        var server = Tls13Handshake.initServer(server_config, .{});
+        _ = try runLoopback(&client, &server);
+        try std.testing.expectEqual(resumed, server.using_psk);
+
+        // The next one is sealed with the new key.
+        const next = client.received_ticket.?;
+        try std.testing.expect(SealedSession.open(next.ticket[0..next.ticket_len], @splat(8)) != null);
     }
 }
 
