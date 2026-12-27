@@ -197,6 +197,7 @@ pub const Conn = struct {
     first_hello: [32]u8 = @splat(0),
     ccs_sent: bool = false,
     early_data_skip: usize = 0,
+    idle_records: common.IdleRecords = .{},
     peer_closed: bool = false,
     close_sent: bool = false,
     /// The peer asked for a KeyUpdate; one is sent before our next record,
@@ -397,6 +398,7 @@ pub const Conn = struct {
                     else => false,
                 };
                 if (!in_handshake or payload.len != 1 or payload[0] != 1) return error.UnexpectedMessage;
+                try self.idle_records.count(false);
             },
             ct_alert => {
                 // Unprotected alerts only before the handshake is done: a client
@@ -429,11 +431,13 @@ pub const Conn = struct {
                 switch (plain[end - 1]) {
                     ct_handshake => {
                         if (content.len == 0) return error.UnexpectedMessage;
+                        try self.idle_records.count(self.state != .connected);
                         try self.handleHandshakeBytes(content);
                     },
                     ct_alert => try self.handleAlert(content),
                     ct_app_data => {
                         if (self.state != .connected) return error.UnexpectedMessage;
+                        try self.idle_records.count(content.len > 0);
                         self.app_in.items.len += content.len; // opened there
                     },
                     else => return error.UnexpectedMessage,
@@ -470,7 +474,7 @@ pub const Conn = struct {
         const desc: tls.Alert.Description = @fromBackingInt(@intCast(payload[1]));
         switch (desc) {
             .close_notify => self.peer_closed = true,
-            .user_canceled => {},
+            .user_canceled => try self.idle_records.count(false),
             else => {
                 self.peer_alert = desc;
                 return error.PeerAlert;
@@ -2197,7 +2201,7 @@ test "repeated KeyUpdate requests are answered once, before our next record" {
     try client.handshake(&conn);
     conn.consumeOutput(conn.pendingOutput().len);
 
-    for (0..1000) |_| {
+    for (0..common.IdleRecords.max) |_| {
         try client.sendProtected(&conn, .handshake, &.{ hs_key_update, 0, 0, 1, 1 });
         client.write_keys = client.write_keys.?.next(client.suite);
     }
@@ -2206,6 +2210,53 @@ test "repeated KeyUpdate requests are answered once, before our next record" {
     try conn.write("reply");
     try client.pump(&conn);
     try testing.expectEqualStrings("reply", client.app_data.items);
+}
+
+test "too many records that bring nothing, with no data between, end the connection" {
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries };
+    const Kind = enum {
+        key_update,
+        empty,
+        user_canceled,
+
+        fn send(kind: @This(), client: *MiniClient, conn: *Conn) !void {
+            switch (kind) {
+                .key_update => {
+                    try client.sendProtected(conn, .handshake, &.{ hs_key_update, 0, 0, 1, 0 });
+                    client.write_keys = client.write_keys.?.next(client.suite);
+                },
+                .empty => try client.sendProtected(conn, .application_data, ""),
+                .user_canceled => try client.sendProtected(conn, .alert, &.{ 1, @backingInt(tls.Alert.Description.user_canceled) }),
+            }
+        }
+    };
+    for ([_]Kind{ .key_update, .empty, .user_canceled }) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator };
+        defer client.deinit();
+        try client.handshake(&conn);
+        for (0..3) |_| {
+            for (0..common.IdleRecords.max) |_| try kind.send(&client, &conn);
+            try client.sendProtected(&conn, .application_data, "x");
+        }
+        for (0..common.IdleRecords.max) |_| try kind.send(&client, &conn);
+        try testing.expectError(error.UnexpectedMessage, kind.send(&client, &conn));
+    }
+
+    // And change_cipher_spec, which may come once, before the handshake is done.
+    var conn = Conn.init(testing.allocator, &config);
+    defer conn.deinit();
+    var client: MiniClient = .{ .gpa = testing.allocator };
+    defer client.deinit();
+    client.generateKeys();
+    try client.clientHello(&client.ch1, null);
+    try client.sendPlain(&conn, ct_handshake, client.ch1.items);
+    for (0..common.IdleRecords.max) |_| try client.sendPlain(&conn, ct_ccs, &.{1});
+    try testing.expectError(error.UnexpectedMessage, client.sendPlain(&conn, ct_ccs, &.{1}));
 }
 
 test "KeyUpdate sharing a record with more handshake data is rejected" {

@@ -228,6 +228,19 @@ pub fn sealedLen(cs: CipherSuite, content_len: usize) usize {
     };
 }
 
+/// Counts records in a row that bring nothing: KeyUpdate, tickets, empty
+/// data, user_canceled. Each costs us work, so a peer gets only so many.
+pub const IdleRecords = struct {
+    n: u8 = 0,
+
+    pub const max = 32;
+
+    pub fn count(self: *IdleRecords, progress: bool) Error!void {
+        self.n = if (progress) 0 else self.n + 1;
+        if (self.n > max) return error.UnexpectedMessage;
+    }
+};
+
 /// Room for `data_len` bytes of application data in records of
 /// `max_plaintext`, with a KeyUpdate before or between them.
 pub fn sealedDataLen(cs: CipherSuite, data_len: usize) usize {

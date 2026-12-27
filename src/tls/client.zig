@@ -195,6 +195,7 @@ pub const Conn = struct {
     /// Written before the handshake finished; sealed once it does.
     early_app: std.ArrayList(u8) = .empty,
 
+    idle_records: common.IdleRecords = .{},
     ccs_sent: bool = false,
     peer_closed: bool = false,
     close_sent: bool = false,
@@ -352,6 +353,7 @@ pub const Conn = struct {
                 // first hello; ignored until the handshake is done.
                 const in_handshake = self.state != .connected and (self.read_keys != null or self.hrr_seen);
                 if (!in_handshake or payload.len != 1 or payload[0] != 1) return error.UnexpectedMessage;
+                try self.idle_records.count(false);
             },
             ct_alert => {
                 // Unprotected alerts only before the server has keys.
@@ -376,11 +378,13 @@ pub const Conn = struct {
                 switch (plain[end - 1]) {
                     ct_handshake => {
                         if (content.len == 0) return error.UnexpectedMessage;
+                        try self.idle_records.count(self.state != .connected);
                         try self.handleHandshakeBytes(content);
                     },
                     ct_alert => try self.handleAlert(content),
                     ct_app_data => {
                         if (self.state != .connected) return error.UnexpectedMessage;
+                        try self.idle_records.count(content.len > 0);
                         self.app_in.items.len += content.len; // opened there
                     },
                     else => return error.UnexpectedMessage,
@@ -409,7 +413,7 @@ pub const Conn = struct {
         const desc: tls.Alert.Description = @fromBackingInt(@intCast(payload[1]));
         switch (desc) {
             .close_notify => self.peer_closed = true,
-            .user_canceled => {},
+            .user_canceled => try self.idle_records.count(false),
             else => {
                 self.peer_alert = desc;
                 return error.PeerAlert;
@@ -1181,6 +1185,41 @@ fn expectRejected(client_config: *const Config, want: Error, alert: tls.Alert.De
     try testing.expectError(error.PeerAlert, p.server.feed(p.client.pendingOutput()));
     try testing.expectEqual(alert, p.server.peerAlert().?);
     try testing.expectError(error.ConnectionFailed, p.client.feed("x"));
+}
+
+test "too many records from the server that bring nothing end the connection" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const server_config: tls_server.Config = .{ .certs = &certs.entries };
+    const Record = struct { tls.ContentType, []const u8 };
+    const ticket = [_]u8{ hs_new_session_ticket, 0, 0, 15 } ++ @as([8]u8, @splat(0)) ++ .{ 0, 0, 2, 0xaa, 0xbb, 0, 0 };
+    for ([_]Record{
+        .{ .handshake, &.{ hs_key_update, 0, 0, 1, 0 } },
+        .{ .handshake, &ticket },
+        .{ .application_data, "" },
+        .{ .alert, &.{ 1, @backingInt(tls.Alert.Description.user_canceled) } },
+    }) |record| {
+        errdefer std.debug.print("{t} {x}\n", .{ record[0], record[1] });
+        var p = try Pair.init(&.{ .server_name = "localhost", .skip_cert_verify = true }, &server_config);
+        defer p.deinit();
+        try p.pump();
+        const T = struct {
+            fn send(pair: *Pair, inner: tls.ContentType, content: []const u8) !void {
+                var buf: [64]u8 = undefined;
+                const sealed = buf[0..common.sealedLen(pair.server.suite, content.len)];
+                const keys = &pair.server.write_keys.?;
+                common.sealInto(pair.server.suite, keys, inner, content, sealed);
+                if (inner == .handshake and content[0] == hs_key_update) keys.* = keys.next(pair.server.suite);
+                try pair.client.feed(sealed);
+            }
+        };
+        for (0..3) |_| {
+            for (0..common.IdleRecords.max) |_| try T.send(&p, record[0], record[1]);
+            try T.send(&p, .application_data, "x");
+        }
+        for (0..common.IdleRecords.max) |_| try T.send(&p, record[0], record[1]);
+        try testing.expectError(error.UnexpectedMessage, T.send(&p, record[0], record[1]));
+    }
 }
 
 test "a write that runs out of memory queues nothing, and goes out whole when tried again" {
