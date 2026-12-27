@@ -307,10 +307,10 @@ pub const PacketPacker = struct {
         if (handshake_seal != null and offset < dgram.len) {
             const hs_pad: usize = if (offset > 0)
                 MIN_INITIAL_PACKET_SIZE -| offset // Coalesced after Initial: pad remainder
-            else if (!self.is_server and initial_seal == null)
+            else if (!self.is_server and initial_seal == null and !(self.closing and app_seal != null))
                 MIN_INITIAL_PACKET_SIZE // Standalone client Handshake: full pad
             else
-                0;
+                0; // a close goes in 1-RTT as well: the server may have no other keys left
             const hs_len = try self.packSinglePacket(
                 dgram[offset..],
                 .handshake,

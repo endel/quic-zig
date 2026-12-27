@@ -621,6 +621,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   client sends an echo server 30 MB before it reads anything.
 - A server, client or pool that fails to start leaves nothing open. A program
   that tried again until its TCP port was free ran out of file descriptors.
+- A client that closes right after connecting is heard. Closed before the
+  server's HANDSHAKE_DONE had reached it, it left its connection on the server
+  until the idle timeout.
 
 ## 0.6.0
 

@@ -2267,6 +2267,37 @@ test "handshake: a client that closes as it finishes leaves no connected server"
     try testing.expectEqual(connection.State.draining, sconn.state);
 }
 
+test "handshake: a client that closes before HANDSHAKE_DONE has reached it is heard" {
+    // The server, done, has no Handshake keys left: it reads the close in 1-RTT
+    // or not at all, and would keep the connection until its idle timeout.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var h: HalfOpen = undefined;
+    try h.init(serverTls());
+    defer h.deinit();
+    const sconn = h.server();
+    var buf: [MAX_DGRAM]u8 = undefined;
+    var resp: [MAX_DGRAM]u8 = undefined;
+    while (true) {
+        const m = try sconn.send(&buf);
+        if (m == 0) break;
+        h.client.handleDatagram(buf[0..m], .{ .to = addr(40000), .from = addr(4433), .datagram_size = m });
+    }
+    while (true) {
+        const n = try h.client.send(&buf);
+        if (n == 0) break;
+        _ = h.mgr.recvDatagram(buf[0..n], addr(40000), addr(4433), 0, &resp);
+    }
+    while (try sconn.send(&buf) > 0) {} // on its way
+    try testing.expect(sconn.handshake_confirmed and !h.client.handshake_confirmed);
+
+    h.client.close(7, "");
+    const n = try h.client.send(&buf);
+    _ = h.mgr.recvDatagram(buf[0..n], addr(40000), addr(4433), 0, &resp);
+    try testing.expectEqual(connection.State.draining, sconn.state);
+    try testing.expectEqual(7, sconn.local_err.?.code);
+}
+
 test "stream data in the packet that closes the connection still arrives" {
     // Our packer puts it behind the CONNECTION_CLOSE.
     sys.test_clock = 1_000 * std.time.ns_per_s;
