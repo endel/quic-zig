@@ -114,6 +114,16 @@ timeout didn't fire in any of these runs.
                                            (7796666), failing as rebind-port does when
                                            the first rebind lands mid-handshake
 
+### Rerun at `09ddc1b5` (security fixes, 27 Dec 2026), quic-go only
+Run natively on arm64, for which quiche publishes no image. All 44 cells match:
+38 pass, `connectionmigration` fails as below, and 5 are unsupported. Rerun on
+its own, `rebind-addr` quic-zig<-quic-go passes 8 of 8 and `rebind-port` 7 of 7.
+
+A new client address is now validated before anything else goes there. In the
+trace it is challenged on its first packet and gets data again 52 to 54 ms
+later, one round trip with the link's queue full. The 10 MB take 9.1 s at
+10 Mbit/s, with no pause over 100 ms.
+
 ## OpenSSL
 
 Peer: `quay.io/openssl-ci/openssl-quic-interop:latest` (OpenSSL 4.2.0-dev, built
