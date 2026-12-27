@@ -2459,6 +2459,10 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.frame_encoding_error), @backingInt(FrameType.new_connection_id), "NEW_CONNECTION_ID: 0-byte connection ID");
                     return error.ProtocolViolation;
                 }
+                if (self.dcid_len == 0) {
+                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.new_connection_id), "NEW_CONNECTION_ID from a peer that uses none");
+                    return error.ProtocolViolation;
+                }
                 if (ncid.seq_num > self.peer_max_cid_seq) {
                     self.peer_max_cid_seq = ncid.seq_num;
                 }
@@ -4417,6 +4421,12 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "retry_scid present without Retry");
                     return error.TransportParameterError;
                 }
+            }
+
+            // RFC 9000 §18.2
+            if (peer_tp.preferred_address != null and self.dcid_len == 0) {
+                self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "preferred_address without connection IDs");
+                return error.TransportParameterError;
             }
 
             // RFC 9368 §4: TLS authenticates the Chosen Version and not the
@@ -7227,6 +7237,21 @@ test "transport parameters: a min_ack_delay above the max_ack_delay is TRANSPORT
     try std.testing.expectError(error.TransportParameterError, conn.validatePeerTransportParams(&tp));
 }
 
+test "transport parameters: a preferred_address from a server that uses no connection ID is refused" {
+    // RFC 9000 §18.2.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.is_server = false;
+    const tp: transport_params.TransportParams = .{
+        .original_destination_connection_id = .init(conn.odcid_buf[0..conn.odcid_len]),
+        .initial_source_connection_id = .init(conn.peer_initial_scid[0..conn.peer_initial_scid_len]),
+        .preferred_address = .{ .ipv4_addr = .{ 127, 0, 0, 1 }, .ipv4_port = 443, .cid_len = 8 },
+    };
+    try conn.validatePeerTransportParams(&tp);
+    conn.dcid_len = 0;
+    try std.testing.expectError(error.TransportParameterError, conn.validatePeerTransportParams(&tp));
+}
+
 test "the peer's transport parameters are kept only once they hold up" {
     // An ACK shifts by ack_delay_exponent: past 63 there is no such shift.
     var conn = testConnection(std.testing.allocator);
@@ -7825,6 +7850,18 @@ test "a server keeps the first SCID its peer proved, and checks initial_source_c
     try std.testing.expectError(error.TransportParameterError, conn.validatePeerTransportParams(&tp));
     tp.initial_source_connection_id = .init(&first);
     try conn.validatePeerTransportParams(&tp);
+}
+
+test "NEW_CONNECTION_ID from a peer that uses no connection ID is PROTOCOL_VIOLATION" {
+    // RFC 9000 §19.15. Taken, it would have us send to an ID where the peer
+    // looks for none.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.dcid_len = 0;
+    conn.peer_cid_pool.setInitial(&.{});
+    var cid: [8]u8 = @splat(0xab);
+    try std.testing.expectError(error.ProtocolViolation, conn.processFrame(&.{ .new_connection_id = .{ .seq_num = 1, .retire_prior_to = 0, .conn_id = &cid, .stateless_reset_token = @splat(1) } }, .application, 0));
+    try std.testing.expectEqual(@as(u64, @backingInt(TransportError.protocol_violation)), conn.local_err.?.code);
 }
 
 test "NEW_CONNECTION_ID past our active_connection_id_limit is CONNECTION_ID_LIMIT_ERROR" {

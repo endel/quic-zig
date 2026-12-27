@@ -146,7 +146,7 @@
 | 19.12 | DATA_BLOCKED (0x14) | ✅ Done | |
 | 19.13 | STREAM_DATA_BLOCKED (0x15) | ✅ Done | Uni streams included |
 | 19.14 | STREAMS_BLOCKED (0x16-0x17) | ✅ Done | Bidi + uni |
-| 19.15 | NEW_CONNECTION_ID (0x18) | ✅ Done | |
+| 19.15 | NEW_CONNECTION_ID (0x18) | ✅ Done | From a peer that uses no connection ID a PROTOCOL_VIOLATION, as its preferred_address is a TRANSPORT_PARAMETER_ERROR (§18.2) |
 | 19.16 | RETIRE_CONNECTION_ID (0x19) | ✅ Done | One for a CID the peer was not sent yet, or the one its packet came on, is PROTOCOL_VIOLATION |
 | 19.17 | PATH_CHALLENGE (0x1a) | ✅ Done | |
 | 19.18 | PATH_RESPONSE (0x1b) | ✅ Done | |
