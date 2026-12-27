@@ -687,6 +687,12 @@ pub const Conn = struct {
 
     pub fn onSocketEof(self: *Conn) void {
         switch (self.phase) {
+            // A write failed: what the handler still answers has no one to go
+            // to, and it is told so.
+            .raw, .exchange, .stream => if (self.sock.write_failed) return self.finish(websocket.CloseCode.abnormal, .abort),
+            else => {},
+        }
+        switch (self.phase) {
             // Let what is queued go out; the socket ends itself.
             .closing => {},
             // A client that half-closed after its request still gets the answer.
@@ -697,9 +703,7 @@ pub const Conn = struct {
             // Half-closed after its request: it still gets the answer, then
             // the connection ends.
             .exchange => self.keep_alive = false,
-            // Unless it is a write that failed: an answer still being made
-            // has no one to go to, and its handler is told so.
-            .stream => if (self.stream.body.done and !self.sock.write_failed) {
+            .stream => if (self.stream.body.done) {
                 self.keep_alive = false;
             } else self.finish(websocket.CloseCode.abnormal, .abort),
             // A failed write: the new server reads the end.

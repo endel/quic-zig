@@ -1659,6 +1659,37 @@ test "http1: a raw connection's abort drops what was queued, and onRawClose foll
     try h.handlerCloses(1);
 }
 
+fn closesOnceWritesFail(port: u16, h1: event_loop.Http1Config, use_tls: bool, comptime ask: []const u8) !void {
+    var h: RawHarness = undefined;
+    try h.init(port, h1);
+    defer h.deinit();
+    defer h.handler.received.deinit(testing.allocator);
+    h.handler.close_on_end = false; // an answer goes on past the client's end
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, use_tls);
+    if (use_tls) try h.handshake(&c);
+    try c.send(std.fmt.comptimePrint("POST /sse HTTP/1.1\r\nHost: a\r\nContent-Length: {d}\r\n\r\n", .{ask.len}) ++ ask);
+    try h.spinUntil(&h, rawOpened);
+    const owed = h.handler.raw.?.owesDrain();
+    c.abort();
+
+    const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
+    while (h.server.http1_server.?.conn_count > 0) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        if (h.handler.raw) |raw| if (!owed) raw.write("data: beat\n\n") catch {};
+        try h.step();
+    }
+    try testing.expectEqual(@as(u32, 1), h.handler.closes);
+    try testing.expectEqual(@as(u32, 0), h.handler.drains);
+}
+
+test "http1: a raw connection whose writes fail is closed, its handler told once, a drain it was owed dropped" {
+    try closesOnceWritesFail(29724, .{ .tls = false }, false, "hi");
+    try closesOnceWritesFail(29725, .{}, true, "hi");
+    try closesOnceWritesFail(29726, .{ .tls = false }, false, "big");
+}
+
 /// Takes every request as an exchange: answers "/now" inside the callback,
 /// passes "/raw" there, and leaves the rest pending for the test.
 const ExchangeHandler = struct {
@@ -1969,6 +2000,34 @@ test "http1: behind an exchange of the largest size, the client's end is still n
     try testing.expect(std.mem.indexOf(u8, try h.head(&c), "Connection: close\r\n") != null);
     try testing.expectEqualStrings("late", try h.bytes(&c, 4));
     try h.eof(&c);
+}
+
+test "http1: an exchange waiting behind an answer that can't be sent is gone" {
+    var h: ExchangeHarness = undefined;
+    try h.init(29727, .{ .tls = false });
+    defer h.deinit();
+    const sndbuf: c_int = 32 * 1024;
+    try sys.setsockopt(h.server.http1_server.?.listen_fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connectWith(h.port, false, 16 * 1024);
+    try c.send("GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n");
+    try h.spinUntil(&h, exchangePending);
+    const first = h.handler.pending.?;
+    h.handler.pending = null;
+    const long: [socket.high_water]u8 = @splat('a');
+    first.respond(200, "", &long);
+    try testing.expectEqualStrings("/b", h.handler.target());
+    try testing.expect(h.server.http1_server.?.conns.?.sock.buffered() > 0);
+
+    c.abort(); // the first never read
+    const W = struct {
+        fn gone(hh: *ExchangeHarness) bool {
+            return hh.handler.gone > 0;
+        }
+    };
+    try h.spinUntil(&h, W.gone);
+    try testing.expect(h.handler.pending == null);
 }
 
 /// Takes requests at their head (`onHttpHead`), each body streamed in.
