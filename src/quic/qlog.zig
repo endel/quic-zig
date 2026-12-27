@@ -12,60 +12,61 @@ const packet = @import("packet.zig");
 const ack_handler = @import("ack_handler.zig");
 
 pub const QlogWriter = struct {
-    file: sys.File,
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    name_buf: [2 * packet.CONNECTION_ID_MAX_SIZE + "_server.sqlog".len]u8 = undefined,
+    name_len: usize,
+    /// Null until `open`; what is logged before waits in `early`.
+    file: ?sys.File = null,
+    early: std.ArrayList(u8) = .empty,
     start_time: i64, // nanoTimestamp at connection creation
 
     const Self = @This();
 
-    /// No-op where there is no filesystem (ESP-IDF): call sites keep their
-    /// `if (conn.qlog_writer) |*ql|` shape, the writer just never exists.
-    fn emit(self: *Self, bytes: []const u8) void {
-        self.file.writeAll(bytes) catch {};
-    }
+    /// The most `early` holds. A handshake logs a kilobyte or two by then.
+    const MAX_EARLY = 16 * 1024;
 
-    pub fn init(dir_path: []const u8, odcid: []const u8, is_server: bool) ?Self {
-        // Ensure directory exists (ignore "already exists")
-        sys.makeDir(dir_path) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return null,
+    /// A server's client may be made up until its address is proven, so no
+    /// file is made for it before `open`. `dir` has to outlive the writer.
+    pub fn init(allocator: std.mem.Allocator, dir: []const u8, odcid: []const u8, is_server: bool) Self {
+        var self: Self = .{
+            .allocator = allocator,
+            .dir = dir,
+            .name_len = undefined,
+            .start_time = sys.nanoTimestamp(),
         };
-
-        // Build full path: {dir_path}/{odcid_hex}_{role}.sqlog
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var pos: usize = 0;
-        if (dir_path.len + 1 + odcid.len * 2 + 20 >= path_buf.len) return null;
-        @memcpy(path_buf[pos..][0..dir_path.len], dir_path);
-        pos += dir_path.len;
-        if (pos == 0 or path_buf[pos - 1] != '/') {
-            path_buf[pos] = '/';
-            pos += 1;
-        }
-        for (odcid) |b| {
-            const h = hexByte(b);
-            path_buf[pos] = h[0];
-            path_buf[pos + 1] = h[1];
-            pos += 2;
-        }
-        const suffix = if (is_server) "_server.sqlog" else "_client.sqlog";
-        @memcpy(path_buf[pos..][0..suffix.len], suffix);
-        pos += suffix.len;
-
-        // Named after an ODCID the client chose: never someone else's file.
-        const file = sys.createFileNew(path_buf[0..pos]) catch return null;
-        const now: i64 = sys.nanoTimestamp();
-
-        var self = Self{
-            .file = file,
-            .start_time = now,
-        };
-
-        // Write header
+        const name = std.fmt.bufPrint(&self.name_buf, "{x}{s}", .{ odcid, if (is_server) "_server.sqlog" else "_client.sqlog" }) catch unreachable;
+        self.name_len = name.len;
         self.writeHeader(odcid, is_server);
         return self;
     }
 
+    /// Opens the file, what was logged until now at its start. False if there
+    /// can be none.
+    pub fn open(self: *Self) bool {
+        if (self.file != null) return true;
+        sys.makeDir(self.dir) catch |err| if (err != error.PathAlreadyExists) return false;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sep = if (std.mem.endsWith(u8, self.dir, "/")) "" else "/";
+        const path = std.fmt.bufPrint(&path_buf, "{s}{s}{s}", .{ self.dir, sep, self.name_buf[0..self.name_len] }) catch return false;
+        // Named after an ODCID the client chose: never someone else's file.
+        self.file = sys.createFileNew(path) catch return false;
+        self.emit(self.early.items);
+        self.early.clearAndFree(self.allocator);
+        return true;
+    }
+
+    fn emit(self: *Self, bytes: []const u8) void {
+        if (self.file) |file| {
+            file.writeAll(bytes) catch {};
+        } else if (self.early.items.len + bytes.len <= MAX_EARLY) {
+            self.early.appendSlice(self.allocator, bytes) catch {};
+        }
+    }
+
     pub fn deinit(self: *Self) void {
-        self.file.close();
+        if (self.file) |file| file.close();
+        self.early.deinit(self.allocator);
     }
 
     fn writeHeader(self: *Self, odcid: []const u8, is_server: bool) void {
@@ -379,7 +380,9 @@ test "a trace never opens a file that is already there" {
     try existing.writeAll("keep");
     existing.close();
 
-    try std.testing.expect(QlogWriter.init(dir, &odcid, true) == null);
+    var writer = QlogWriter.init(std.testing.allocator, dir, &odcid, true);
+    defer writer.deinit();
+    try std.testing.expect(!writer.open());
     const kept = try sys.readFileAlloc(std.testing.allocator, path, 64);
     defer std.testing.allocator.free(kept);
     try std.testing.expectEqualStrings("keep", kept);

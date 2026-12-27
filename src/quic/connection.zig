@@ -615,7 +615,8 @@ pub const ConnectionConfig = struct {
     disable_pmtud: bool = false,
     // QUIC-LB CID encoding config (server-side, for load balancer routing)
     quic_lb: ?quic_lb.Config = null,
-    // QLOG output directory (if set, writes .sqlog files)
+    // QLOG output directory (if set, writes .sqlog files). A server writes none
+    // for a client that never proves its address: see QlogWriter.init.
     qlog_dir: ?[]const u8 = null,
     // Keep-alive period in milliseconds (0 = disabled). When enabled, PINGs are
     // sent after this duration of silence, clamped to idle_timeout/2 so the
@@ -1164,10 +1165,9 @@ pub const Connection = struct {
         // Initialize QLOG if configured
         if (config.qlog_dir) |dir| {
             const qlog_odcid = if (odcid) |o| o else header.dcid;
-            conn.qlog_writer = qlog.QlogWriter.init(dir, qlog_odcid, is_server);
-            if (conn.qlog_writer != null) {
-                conn.qlog_writer.?.connectionStarted(now);
-            }
+            conn.qlog_writer = .init(allocator, dir, qlog_odcid, is_server);
+            conn.qlog_writer.?.connectionStarted(now);
+            if (conn.paths[0].is_validated) conn.openQlog();
         }
 
         // Set token key for NEW_TOKEN generation (server)
@@ -1245,6 +1245,13 @@ pub const Connection = struct {
             },
         });
         self.ack_freq_send_seq += 1;
+    }
+
+    fn openQlog(self: *Connection) void {
+        const ql = if (self.qlog_writer) |*w| w else return;
+        if (ql.open()) return;
+        ql.deinit();
+        self.qlog_writer = null;
     }
 
     pub fn deinit(self: *Connection) void {
@@ -1663,6 +1670,7 @@ pub const Connection = struct {
         // Lift the anti-amplification limit immediately.
         if (self.is_server and epoch == .handshake and !self.paths[self.active_path_idx].is_validated) {
             self.paths[self.active_path_idx].is_validated = true;
+            self.openQlog();
             std.log.debug("path validated via Handshake packet (amplification limit lifted)", .{});
         }
 
@@ -5296,10 +5304,9 @@ pub fn connectInto(
 
     // Initialize QLOG if configured
     if (config.qlog_dir) |dir| {
-        conn.qlog_writer = qlog.QlogWriter.init(dir, &dcid, false);
-        if (conn.qlog_writer != null) {
-            conn.qlog_writer.?.connectionStarted(now);
-        }
+        conn.qlog_writer = .init(allocator, dir, &dcid, false);
+        conn.qlog_writer.?.connectionStarted(now);
+        conn.openQlog();
     }
 
     // Generate static reset key and register initial SCID with deterministic token

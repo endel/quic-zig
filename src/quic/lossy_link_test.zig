@@ -1614,6 +1614,58 @@ test "qlog: every packet the server sends is traced once, as its own type" {
     try testing.expectEqual(handler.next_pn[2] - skipped, std.mem.count(u8, trace, sent ++ "\"1RTT\""));
 }
 
+test "qlog: a client has its file, the start of its log in it, once its address is proven" {
+    // Opened for every Initial accepted, files were anyone's to make: a
+    // packet each, from an address that needn't exist.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var p: Pair = undefined;
+    try p.initWith(.{ .qlog_dir = dir }, .{});
+    defer p.deinit();
+
+    const c = try testing.allocator.create(connection.Connection);
+    defer testing.allocator.destroy(c);
+    try connection.connectInto(c, testing.allocator, "localhost", .{}, clientTls(), null);
+    defer c.deinit();
+    const from = addr(40001);
+    c.paths[0].peer_addr = p.s_addr;
+    c.paths[0].local_addr = from;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{x}_server.sqlog", .{ dir, c.odcid_buf[0..c.odcid_len] });
+
+    var buf: [MAX_DGRAM]u8 = undefined;
+    var resp: [MAX_DGRAM]u8 = undefined;
+    for (0..10) |round| {
+        while (true) {
+            const n = try c.send(&buf);
+            if (n == 0) break;
+            _ = p.mgr.recvDatagram(buf[0..n], from, p.s_addr, 0, &resp);
+        }
+        try testing.expectEqual(@as(usize, 2), p.mgr.entries.items.len);
+        const server = p.mgr.entries.items[1].conn;
+        while (true) {
+            const n = try server.send(&buf);
+            if (n == 0) break;
+            c.handleDatagram(buf[0..n], .{ .to = from, .from = p.s_addr, .datagram_size = n });
+        }
+        if (round > 0) continue;
+        if (sys.openFileRead(path)) |file| {
+            file.close();
+            return error.FileForAnyone;
+        } else |err| try testing.expectEqual(error.FileNotFound, err);
+    }
+    try testing.expect(c.handshake_confirmed);
+    const trace = try sys.readFileAlloc(testing.allocator, path, 1 << 20);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.startsWith(u8, trace, "{\"qlog_version\""));
+    const started = std.mem.indexOf(u8, trace, "transport:connection_started").?;
+    const initial = std.mem.indexOf(u8, trace, "\"transport:packet_received\",\"data\":{\"header\":{\"packet_type\":\"initial\"").?;
+    const handshake = std.mem.indexOf(u8, trace, "\"transport:packet_received\",\"data\":{\"header\":{\"packet_type\":\"handshake\"").?;
+    try testing.expect(started < initial and initial < handshake);
+}
+
 test "stateless reset: a client whose server lost the connection drains" {
     sys.test_clock = 1_000 * std.time.ns_per_s;
     defer sys.test_clock = null;

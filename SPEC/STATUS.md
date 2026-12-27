@@ -530,7 +530,7 @@ own, or be answered by it later as exchanges (`onHttpExchange`).
 
 | § | Section | Status | Notes |
 |---|---------|--------|-------|
-| — | JSON-SEQ (.sqlog) output format | ✅ Done | Per-connection files with ODCID naming |
+| — | JSON-SEQ (.sqlog) output format | ✅ Done | Per-connection files with ODCID naming. A server's is opened once the client has proven its address, with the log's start held until then |
 | — | transport:connection_started/closed | ✅ Done | |
 | — | transport:packet_sent/received | ✅ Done | With frame serialization (all 24+ types). packet_sent is one event per packet, coalesced ones included, logged as the packer seals it; sent PINGs and PADDING are not shown |
 | — | transport:packet_dropped | ✅ Done | |
