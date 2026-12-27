@@ -1597,6 +1597,7 @@ test "no session ticket under client auth" {
             try p.server.feed(out);
             p.client.consumeOutput(n);
             if (p.server.handshakeComplete()) break;
+            p.server.psk_dhe_ke = true; // our client can't resume, and says so
             const back = p.server.pendingOutput();
             const m = back.len;
             try p.client.feed(back);

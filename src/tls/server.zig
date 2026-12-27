@@ -98,8 +98,8 @@ pub const Config = struct {
     /// Server preference order. A group the client already sent a key share
     /// for wins over a preferred one that would cost a HelloRetryRequest.
     groups: []const Group = &.{ .x25519, .secp256r1 },
-    /// Enables session tickets: after each handshake the client gets one
-    /// ticket, sealed with this AES-128-GCM key, that lets it resume with
+    /// Enables session tickets: after each handshake a client that can use
+    /// one gets one, sealed with this AES-128-GCM key, that lets it resume with
     /// PSK-DHE. Every server that should accept a ticket needs the same key;
     /// rotating it invalidates outstanding tickets. Tickets are bound to the
     /// SNI they were issued under.
@@ -181,6 +181,8 @@ pub const Conn = struct {
     resumed: bool = false,
     /// When the session we resume had its full handshake.
     began_s: ?i64 = null,
+    /// The client resumes with a key exchange, the only way we do it.
+    psk_dhe_ke: bool = false,
     /// The selected certificate's client-auth policy, once the ClientHello is in.
     client_auth: ?*const tls13.ClientAuth = null,
     /// The client's verified leaf certificate (DER), owned.
@@ -668,11 +670,11 @@ pub const Conn = struct {
 
         // RFC 8446 §4.2.9: a PSK offer must say how it may be used.
         if (ch.psk_identities != null and ch.psk_modes == null) return error.MissingExtension;
+        self.psk_dhe_ke = mem.indexOfScalar(u8, ch.psk_modes orelse "", psk_dhe_ke) != null;
         var psk: ?Resumption = null;
         // A ticket carries no client identity: with client auth, always a full handshake.
-        if (config.ticket_key) |key| if (self.client_auth == null) {
-            if (ch.psk_identities != null and mem.indexOfScalar(u8, ch.psk_modes.?, psk_dhe_ke) != null)
-                psk = try self.acceptTicket(key, msg, ch);
+        if (config.ticket_key) |key| if (self.client_auth == null and self.psk_dhe_ke and ch.psk_identities != null) {
+            psk = try self.acceptTicket(key, msg, ch);
         };
         self.resumed = psk != null;
         if (psk) |r| self.began_s = r.began_s;
@@ -850,7 +852,7 @@ pub const Conn = struct {
         self.state = .connected;
 
         // Nothing may follow our close_notify.
-        if (self.config.ticket_key) |key| if (!self.close_sent and self.client_auth == null) try self.sendTicket(key);
+        if (self.config.ticket_key) |key| if (!self.close_sent and self.client_auth == null and self.psk_dhe_ke) try self.sendTicket(key);
         crypto.secureZero(u8, &self.master_secret);
     }
 
@@ -1528,7 +1530,7 @@ const MiniClient = struct {
     /// Ticket to offer for resumption.
     offer: ?ClientTicket = null,
     corrupt_binder: bool = false,
-    omit_psk_modes: bool = false,
+    psk_modes: []const u8 = &.{psk_dhe_ke},
 
     random: [32]u8 = undefined,
     x25519: X25519.KeyPair = undefined,
@@ -1650,8 +1652,11 @@ const MiniClient = struct {
             try b.end(u16, a_list);
             try b.end(u16, a);
         }
+        if (c.psk_modes.len > 0) {
+            try b.bytes(&.{ 0, ext.psk_key_exchange_modes, 0, @intCast(1 + c.psk_modes.len), @intCast(c.psk_modes.len) });
+            try b.bytes(c.psk_modes);
+        }
         if (c.offer) |*t| {
-            if (!c.omit_psk_modes) try b.bytes(&.{ 0, ext.psk_key_exchange_modes, 0, 2, 1, psk_dhe_ke });
             const L = hashLen(t.suite);
             try b.u16_(ext.pre_shared_key);
             const e = try b.begin(u16);
@@ -2688,6 +2693,23 @@ test "no ticket follows our close_notify" {
     try testing.expect(client.received == null);
 }
 
+test "a client that can't resume with one gets no ticket" {
+    // RFC 8446 §4.2.9: it lists psk_ke alone, or no mode.
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries, .ticket_key = @splat(7) };
+    for ([_][]const u8{ &.{0}, &.{} }) |modes| {
+        errdefer std.debug.print("modes {any}\n", .{modes});
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator, .psk_modes = modes };
+        defer client.deinit();
+        try client.handshake(&conn);
+        try client.pump(&conn);
+        try testing.expect(client.received == null);
+    }
+}
+
 test "a ticket lifetime past seven days is clamped" {
     var certs: TestCerts = undefined;
     try certs.load();
@@ -2871,7 +2893,7 @@ test "a bad binder is decrypt_error, a PSK without modes is missing_extension" {
     {
         var conn = Conn.init(testing.allocator, &config);
         defer conn.deinit();
-        var client: MiniClient = .{ .gpa = testing.allocator, .offer = ticket, .omit_psk_modes = true };
+        var client: MiniClient = .{ .gpa = testing.allocator, .offer = ticket, .psk_modes = &.{} };
         defer client.deinit();
         try testing.expectError(error.MissingExtension, client.handshake(&conn));
         try expectAlert(&conn, .missing_extension);
