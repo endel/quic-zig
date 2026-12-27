@@ -100,41 +100,41 @@ const Relay = struct {
 
     /// The seam a session writes through. Unlike a client, a relay writes
     /// to sessions other than the one whose callback is running, so this
-    /// reaches the connection through its entry rather than through the
-    /// event loop's per-poll Session.
+    /// makes the event loop's Session from the connection's entry. Not past
+    /// it to the transport: Session has the loop send what was written.
     const Ref = struct {
         owner: *Self,
         idx: usize,
 
-        fn wtc(self: *Ref) ?*wt.WebTransportConnection {
-            const c = &self.owner.clients[self.idx];
-            const entry = c.entry orelse return null;
-            return entry.wt_conn;
+        fn session(self: *Ref) ?event_loop.Session {
+            const entry = self.owner.clients[self.idx].entry orelse return null;
+            if (entry.wt_conn == null) return null;
+            return .{ .entry = entry };
         }
 
         pub fn openUni(self: *Ref) !u64 {
-            const w = self.wtc() orelse return error.NotConnected;
-            return w.openUniStream(self.owner.clients[self.idx].wt_session_id, null);
+            var s = self.session() orelse return error.NotConnected;
+            return s.openUniStream(self.owner.clients[self.idx].wt_session_id, null);
         }
         pub fn openBidi(self: *Ref) !u64 {
-            const w = self.wtc() orelse return error.NotConnected;
-            return w.openBidiStream(self.owner.clients[self.idx].wt_session_id, null);
+            var s = self.session() orelse return error.NotConnected;
+            return s.openBidiStream(self.owner.clients[self.idx].wt_session_id, null);
         }
         pub fn write(self: *Ref, stream_id: u64, data: []const u8) !void {
-            const w = self.wtc() orelse return error.NotConnected;
-            return w.sendStreamData(stream_id, data);
+            var s = self.session() orelse return error.NotConnected;
+            return s.sendStreamData(stream_id, data);
         }
         pub fn finish(self: *Ref, stream_id: u64) void {
-            const w = self.wtc() orelse return;
-            w.closeStream(stream_id);
+            var s = self.session() orelse return;
+            s.closeStream(stream_id);
         }
         pub fn reset(self: *Ref, stream_id: u64, code: u64) void {
-            const w = self.wtc() orelse return;
-            w.resetStream(stream_id, @truncate(code));
+            var s = self.session() orelse return;
+            s.resetStream(stream_id, @truncate(code));
         }
         fn unsent(self: *Ref, stream_id: u64) u64 {
-            const w = self.wtc() orelse return 0;
-            return w.quic.streamBufferedBytes(stream_id) orelse 0;
+            const s = self.session() orelse return 0;
+            return s.entry.conn.streamBufferedBytes(stream_id) orelse 0;
         }
     };
 
@@ -675,4 +675,31 @@ test "a subscriber that can't keep up loses the group, not the relay's memory" {
     for (0..32) |_| r.forwardFlow(0, 2, &chunk);
     try std.testing.expect(!r.flows[0].active);
     try std.testing.expect(out.reset_err != null);
+}
+
+test "what the relay writes to a client other than the one it hears from is sent" {
+    // It went straight to the transport, which tells the event loop nothing:
+    // a pass visits only connections with something new, so a subscriber got
+    // its group with its own next packet, if it sent one.
+    var r: Relay = .{};
+    const conn = try relay_test.conn();
+    defer relay_test.free(conn);
+    var h3c: quic.h3.H3Connection = undefined;
+    var wtc = wt.WebTransportConnection.init(std.testing.allocator, &h3c, conn, true);
+    defer wtc.deinit();
+    var entry: cm.ConnEntry = .{ .conn = conn, .wt_conn = &wtc };
+    r.clients[1] = .{ .active = true, .entry = &entry, .ref = .{ .owner = &r, .idx = 1 } };
+    const out = try conn.openUniStream();
+    try wtc.wt_uni_streams.put(out.stream_id, 0); // as openUniStream registers it
+
+    const to = &r.clients[1].ref;
+    entry.needs_visit = false;
+    try to.write(out.stream_id, "frame");
+    try std.testing.expect(entry.needs_visit);
+    entry.needs_visit = false;
+    to.finish(out.stream_id);
+    try std.testing.expect(entry.needs_visit);
+    entry.needs_visit = false;
+    to.reset(out.stream_id, lite_session.ResetCode.CANCEL);
+    try std.testing.expect(entry.needs_visit);
 }
