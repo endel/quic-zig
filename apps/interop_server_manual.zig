@@ -27,6 +27,8 @@ const transport_params = lib.transport_params;
 const manual_loop = @import("manual_loop.zig");
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
+/// What may wait for one client before it is refused more files.
+const max_unsent = 16 * 1024 * 1024;
 
 const TestCase = enum {
     handshake,
@@ -310,6 +312,12 @@ fn pollH3Server(h3c: *h3.H3Connection, alloc: std.mem.Allocator, www_dir: []cons
                 var path: []const u8 = "/";
                 for (hdr.headers) |h_item| {
                     if (std.mem.eql(u8, h_item.name, ":path")) path = h_item.value;
+                }
+
+                // Each answer holds its whole file until the client has it.
+                if (h3c.quic_conn.sendBufferedBytes() > max_unsent) {
+                    h3c.cancelRequest(hdr.stream_id, @backingInt(h3.H3Error.excessive_load));
+                    continue;
                 }
 
                 // Read file and send response

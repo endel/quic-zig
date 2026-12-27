@@ -558,6 +558,10 @@ pub fn readFile(handle: fd_t, dest: []u8) sys.ReadError!usize {
     };
 }
 
+pub fn readFileAt(handle: fd_t, dest: []u8, offset: u64) sys.ReadError!usize {
+    return ioFile(handle).readPositionalAll(io(), dest, offset) catch error.InputOutput;
+}
+
 pub fn fileSize(handle: fd_t) !u64 {
     return ioFile(handle).length(io());
 }

@@ -2423,6 +2423,7 @@ pub fn Server(comptime Handler: type) type {
                 if (wtc.writable_waits.items.len > 0 or wtc.held_streams.count() > 0) return true;
             }
             if (entry.h3_conn) |h3c| if (h3c.writable_waits.items.len > 0) return true;
+            if (entry.h0_conn) |h0c| if (h0c.files.items.len > 0) return true;
             return false;
         }
 
@@ -7663,6 +7664,80 @@ test "e2e: a peer uni stream carries well past its 1 MiB initial window" {
     try runUntil(&e2e.loop, &server_handler, UniSink.done, 20_000);
     try testing.expectEqual(UNI_BODY, server_handler.bytes);
     try testing.expect(server_handler.ok);
+}
+
+/// Serves files over HTTP/0.9.
+const FileServer = struct {
+    pub const protocol: Protocol = .h0;
+
+    root: []const u8,
+
+    pub fn onH0Request(self: *@This(), session: *Session, stream_id: u64, path: []const u8) void {
+        session.serveFile(stream_id, self.root, path) catch unreachable;
+    }
+};
+
+/// Asks for `/f` twice, over HTTP/0.9, and reads both answers.
+const FileClient = struct {
+    pub const protocol: Protocol = .quic;
+
+    bytes: [2]usize = @splat(0),
+    ok: bool = true,
+    ended: u32 = 0,
+
+    pub fn onConnected(_: *@This(), session: *ClientSession) void {
+        for (0..2) |_| {
+            const id = session.openStream() catch unreachable;
+            session.writeStream(id, "GET /f\r\n") catch unreachable;
+            session.closeQuicStream(id);
+        }
+    }
+
+    pub fn onStreamData(self: *@This(), _: *ClientSession, stream_id: u64, data: []const u8, fin: bool) void {
+        const n = &self.bytes[@intCast(stream_id / 4)];
+        for (data, n.*..) |b, off| {
+            if (b != e2eBodyByte(off)) self.ok = false;
+        }
+        n.* += data.len;
+        if (fin) self.ended += 1;
+    }
+};
+
+test "e2e: HTTP/0.9 sends a file as it is taken, and keeps nothing of it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [64]u8 = undefined;
+    const body = try testing.allocator.alloc(u8, UNI_BODY);
+    defer testing.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = e2eBodyByte(i);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = body });
+
+    var client_handler = FileClient{};
+    var server_handler = FileServer{ .root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
+    var e2e: E2e(FileServer, FileClient) = undefined;
+    try e2e.init(29706, &server_handler, &client_handler);
+    defer e2e.deinit();
+
+    const Watch = struct {
+        server: *Server(FileServer),
+        client: *FileClient,
+        most: u64 = 0,
+
+        fn done(self: *@This()) bool {
+            const entries = self.server.conn_mgr.entries.items;
+            if (entries.len == 0) return false;
+            const conn = entries[0].conn;
+            self.most = @max(self.most, conn.sendBufferedBytes());
+            const h0c = entries[0].h0_conn orelse return false;
+            return self.client.ended == 2 and conn.streams.streams.count() == 0 and
+                h0c.files.items.len + h0c.finished_streams.count() + h0c.stream_bufs.count() == 0;
+        }
+    };
+    var watch: Watch = .{ .server = &e2e.server, .client = &client_handler };
+    try runUntil(&e2e.loop, &watch, Watch.done, 20_000);
+    try testing.expectEqual([2]usize{ UNI_BODY, UNI_BODY }, client_handler.bytes);
+    try testing.expect(client_handler.ok);
+    try testing.expect(watch.most > 0 and watch.most < 256 * 1024);
 }
 
 /// Holds the first request's response open, then finishes it from another

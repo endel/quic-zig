@@ -7,6 +7,9 @@ const sys = lib.sys;
 const testing = std.testing;
 
 const MAX_FILE_SIZE: usize = 4 * 1024 * 1024; // 4MB
+/// What may wait for one peer before it is refused more files: an answer
+/// holds its whole file until the peer has it.
+pub const max_unsent = 16 * 1024 * 1024;
 const PathBuf = [std.fs.max_path_bytes]u8;
 
 /// The path of `name` in `endpoint` under `root`, refused if it would leave

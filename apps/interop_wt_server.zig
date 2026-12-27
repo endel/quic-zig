@@ -652,6 +652,7 @@ fn handleBidiStreamComplete(
             if (mem.startsWith(u8, data, "GET ")) {
                 const filename = mem.trim(u8, data[4..], " \r\n");
                 std.log.info("transfer bidi: GET {s} on stream {d}", .{ filename, stream_id });
+                if (wt.quic.sendBufferedBytes() > wt_files.max_unsent) return wt.resetStream(stream_id, 0);
                 const file_data = wt_files.read(alloc, "/www", state.sessionPath(), filename) catch |err| {
                     std.log.err("transfer bidi: file not found: {s}: {any}", .{ filename, err });
                     return wt.resetStream(stream_id, 0);
@@ -693,6 +694,7 @@ fn handleUniStreamComplete(
             if (mem.startsWith(u8, data, "GET ")) {
                 const filename = mem.trim(u8, data[4..], " \r\n");
                 std.log.info("transfer uni: GET {s}", .{filename});
+                if (wt.quic.sendBufferedBytes() > wt_files.max_unsent) return;
                 const file_data = wt_files.read(alloc, "/www", state.sessionPath(), filename) catch |err| {
                     std.log.err("transfer uni: file not found: {s}: {any}", .{ filename, err });
                     return;

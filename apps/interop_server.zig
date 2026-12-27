@@ -18,7 +18,7 @@ const event_loop = lib.event_loop;
 const connection = lib.connection;
 const quic_crypto = lib.crypto;
 const tls13 = lib.tls13;
-const qpack = lib.qpack;
+const h0 = lib.h0;
 const transport_params = lib.transport_params;
 
 const TestCase = enum {
@@ -81,26 +81,48 @@ const H3InteropHandler = struct {
     alloc: std.mem.Allocator,
     www_dir: []const u8,
 
-    pub fn onRequest(self: *H3InteropHandler, session: *event_loop.Session, stream_id: u64, headers: []const qpack.Header) void {
-        var path: []const u8 = "/";
-        for (headers) |h_item| {
-            if (std.mem.eql(u8, h_item.name, ":path")) path = h_item.value;
-        }
+    pub fn onHttpHead(self: *H3InteropHandler, ex: *event_loop.Exchange) void {
+        ex.user_data = self.open(ex.target) catch return ex.respond(404, &.{}, "Not Found\n");
+    }
 
-        // Read file and send response
-        const file_data = readFileFromWww(self.alloc, self.www_dir, path) catch {
-            const resp_headers = [_]qpack.Header{
-                .{ .name = ":status", .value = "404" },
+    pub fn onHttpBody(_: *H3InteropHandler, _: *event_loop.Exchange, _: []const u8) void {}
+
+    pub fn onHttpEnd(self: *H3InteropHandler, ex: *event_loop.Exchange) void {
+        const file: *h0.PiecewiseFile = @ptrCast(@alignCast(ex.user_data.?));
+        ex.sendHead(200, &.{}, file.size) catch return self.onHttpGone(ex);
+        self.onHttpWritable(ex);
+    }
+
+    /// The file is read as the client takes it.
+    pub fn onHttpWritable(self: *H3InteropHandler, ex: *event_loop.Exchange) void {
+        const file: *h0.PiecewiseFile = @ptrCast(@alignCast(ex.user_data orelse return));
+        var buf: [16 * 1024]u8 = undefined;
+        while (file.at < file.size) {
+            if (ex.bufferedAmount() >= 128 * 1024) return;
+            const piece = file.next(&buf) catch {
+                self.onHttpGone(ex);
+                return ex.abort();
             };
-            session.sendResponse(stream_id, &resp_headers, "Not Found\n") catch {};
-            return;
-        };
-        defer self.alloc.free(file_data);
+            ex.write(piece) catch return self.onHttpGone(ex);
+        }
+        self.onHttpGone(ex);
+        ex.finish();
+    }
 
-        const resp_headers = [_]qpack.Header{
-            .{ .name = ":status", .value = "200" },
-        };
-        session.sendResponse(stream_id, &resp_headers, file_data) catch {};
+    pub fn onHttpGone(self: *H3InteropHandler, ex: *event_loop.Exchange) void {
+        const file: *h0.PiecewiseFile = @ptrCast(@alignCast(ex.user_data orelse return));
+        ex.user_data = null;
+        file.deinit(self.alloc);
+        self.alloc.destroy(file);
+    }
+
+    fn open(self: *H3InteropHandler, target: []const u8) !*h0.PiecewiseFile {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = h0.resolvePath(&path_buf, self.www_dir, target) orelse return error.BadPathName;
+        const file = try self.alloc.create(h0.PiecewiseFile);
+        errdefer self.alloc.destroy(file);
+        file.* = try .init(self.alloc, path);
+        return file;
     }
 };
 
@@ -281,12 +303,6 @@ pub fn main(_: std.process.Init.Minimal) !void {
         defer server.deinit();
         try server.run();
     }
-}
-
-fn readFileFromWww(alloc: std.mem.Allocator, www_dir: []const u8, path: []const u8) ![]u8 {
-    var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const full_path = lib.h0.resolvePath(&full_path_buf, www_dir, path) orelse return error.BadPathName;
-    return sys.readFileAlloc(alloc, full_path, 10 * 1024 * 1024);
 }
 
 fn loadFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {

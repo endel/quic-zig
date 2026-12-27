@@ -893,6 +893,22 @@ pub const File = struct {
         }
     }
 
+    /// `read` from `offset` on, leaving the file's own position alone.
+    pub fn readAt(self: File, dest: []u8, offset: u64) ReadError!usize {
+        if (is_windows) return windows.readFileAt(self.fd, dest, offset);
+        while (true) {
+            const rc = c.pread(self.fd, dest.ptr, dest.len, @intCast(offset));
+            if (rc >= 0) return @intCast(rc);
+            switch (posix.errno(rc)) {
+                .INTR => continue,
+                .IO => return error.InputOutput,
+                .ISDIR => return error.IsDir,
+                .ACCES, .PERM => return error.AccessDenied,
+                else => |err| return unexpected(err),
+            }
+        }
+    }
+
     pub const Stat = struct { size: u64 };
 
     /// Returns file size via lseek (portable across Linux/Darwin/BSD without

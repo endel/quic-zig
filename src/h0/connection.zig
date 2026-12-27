@@ -20,8 +20,9 @@ pub const ALPN = [_][]const u8{ "hq-interop", "hq-32", "hq-31", "hq-30", "hq-29"
 /// Maximum request line length (GET /path\r\n).
 const MAX_REQUEST_LINE = 4096;
 
-/// Maximum file size to serve (10MB).
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+/// A file is read on while fewer bytes of it than this wait to be sent.
+const max_unsent = 64 * 1024;
+const piece_len = 16 * 1024;
 
 /// Event returned by poll().
 pub const H0Event = union(enum) {
@@ -60,6 +61,41 @@ fn resolvePathOn(os: std.Target.Os.Tag, out: []u8, root_dir: []const u8, request
     return std.fmt.bufPrint(out, "{s}{s}{s}", .{ root_dir, sep, rel }) catch null;
 }
 
+/// A file read a piece at a time, as whoever it goes to takes it. It is open
+/// only while read: one client can ask for a thousand, and a process has
+/// fewer descriptors than that to give.
+pub const PiecewiseFile = struct {
+    path: []const u8,
+    size: u64,
+    at: u64 = 0,
+
+    pub fn init(gpa: Allocator, path: []const u8) !PiecewiseFile {
+        const file = try sys.openFileRead(path);
+        defer file.close();
+        if (try file.kind() != .file) return error.NotAFile;
+        const size = (try file.stat()).size;
+        return .{ .path = try gpa.dupe(u8, path), .size = size };
+    }
+
+    pub fn deinit(self: *PiecewiseFile, gpa: Allocator) void {
+        gpa.free(self.path);
+    }
+
+    /// The next bytes of it, `at` short of `size`. Fails if the file no
+    /// longer has the size it began with.
+    pub fn next(self: *PiecewiseFile, buf: []u8) ![]const u8 {
+        const file = try sys.openFileRead(self.path);
+        defer file.close();
+        if ((try file.stat()).size != self.size) return error.FileChanged;
+        const n = try file.readAt(buf[0..@min(buf.len, self.size - self.at)], self.at);
+        if (n == 0) return error.FileChanged;
+        self.at += n;
+        return buf[0..n];
+    }
+};
+
+const Answer = struct { stream_id: u64, file: PiecewiseFile };
+
 /// HTTP/0.9 connection layer over QUIC.
 pub const H0Connection = struct {
     allocator: Allocator,
@@ -69,6 +105,8 @@ pub const H0Connection = struct {
     // Per-stream request buffers (accumulate partial "GET /path\r\n")
     stream_bufs: std.AutoHashMap(u64, std.ArrayList(u8)),
     finished_streams: std.AutoHashMap(u64, void),
+    /// Answers with more of their file to read.
+    files: std.ArrayList(Answer) = .empty,
 
     // Scratch buffer for path extraction
     path_buf: [MAX_REQUEST_LINE]u8 = undefined,
@@ -91,6 +129,8 @@ pub const H0Connection = struct {
         }
         self.stream_bufs.deinit();
         self.finished_streams.deinit();
+        for (self.files.items) |*a| a.file.deinit(self.allocator);
+        self.files.deinit(self.allocator);
     }
 
     /// Open a bidi stream and send an HTTP/0.9 GET request.
@@ -130,19 +170,56 @@ pub const H0Connection = struct {
     }
 
     /// Serve a file from the given root directory on the specified stream.
+    /// It is read as the client takes it, on each `poll` from here on; if it
+    /// changes size meanwhile the stream is reset.
     pub fn serveFile(self: *H0Connection, stream_id: u64, root_dir: []const u8, path: []const u8) !void {
         var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const file_data = if (resolvePath(&full_path_buf, root_dir, path)) |full_path|
-            sys.readFileAlloc(self.allocator, full_path, MAX_FILE_SIZE) catch |err| {
-                std.log.err("H0: failed to read file '{s}': {any}", .{ full_path, err });
-                return self.answerNothing(stream_id);
-            }
-        else
+        const full_path = resolvePath(&full_path_buf, root_dir, path) orelse return self.answerNothing(stream_id);
+        var file = PiecewiseFile.init(self.allocator, full_path) catch |err| {
+            std.log.err("H0: failed to read file '{f}': {any}", .{ std.zig.fmtString(full_path), err });
             return self.answerNothing(stream_id);
-        defer self.allocator.free(file_data);
+        };
+        errdefer file.deinit(self.allocator);
 
-        std.log.info("H0: serving {d} bytes on stream {d}", .{ file_data.len, stream_id });
-        try self.sendResponse(stream_id, file_data);
+        std.log.info("H0: serving {d} bytes on stream {d}", .{ file.size, stream_id });
+        if (!self.sendFile(stream_id, &file)) return file.deinit(self.allocator);
+        try self.files.append(self.allocator, .{ .stream_id = stream_id, .file = file });
+    }
+
+    /// Queue as much of `file` as may wait and its client has given credit
+    /// for. False once there is no more to come.
+    fn sendFile(self: *H0Connection, stream_id: u64, file: *PiecewiseFile) bool {
+        const stream = self.quic_conn.streams.getStream(stream_id) orelse return false;
+        const send = &stream.send;
+        send.incremental = true; // as in `sendResponse`
+        var buf: [piece_len]u8 = undefined;
+        while (!send.resetRequested()) {
+            if (file.at == file.size) {
+                send.close();
+                return false;
+            }
+            if (send.unsent() >= max_unsent or self.quic_conn.streamSendCapacity(stream_id) == 0) return true;
+            const piece = file.next(&buf) catch |err| {
+                std.log.warn("H0: lost '{f}' on the way: {any}", .{ std.zig.fmtString(file.path), err });
+                send.reset(0);
+                return false;
+            };
+            send.writeData(piece) catch send.reset(0);
+        }
+        return false;
+    }
+
+    fn sendFiles(self: *H0Connection) void {
+        var i: usize = 0;
+        while (i < self.files.items.len) {
+            const a = &self.files.items[i];
+            if (self.sendFile(a.stream_id, &a.file)) {
+                i += 1;
+            } else {
+                a.file.deinit(self.allocator);
+                _ = self.files.swapRemove(i);
+            }
+        }
     }
 
     /// Close the stream with an empty response.
@@ -244,6 +321,7 @@ pub const H0Connection = struct {
             }
         }
 
+        self.sendFiles();
         return null;
     }
 };
@@ -382,4 +460,59 @@ test "a request leaves nothing behind once its stream is gone" {
         try testing.expectEqual(@as(u32, 0), h0.finished_streams.count());
         try testing.expectEqual(@as(u32, 0), h0.stream_bufs.count());
     }
+}
+
+test "serveFile holds a piece of the file at a time, and sends all of it" {
+    const conn = try testing.allocator.create(quic_connection.Connection);
+    defer testing.allocator.destroy(conn);
+    try testServer(conn);
+    defer conn.deinit();
+    conn.streams.setMaxIncomingStreams(10, 10);
+    var h0 = H0Connection.init(testing.allocator, conn, true);
+    defer h0.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var content: [300_000]u8 = undefined;
+    for (&content, 0..) |*b, i| b.* = @truncate(i / 7);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = &content });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty", .data = "" });
+
+    conn.conn_flow_ctrl.base.send_window = 4 << 20;
+    const Case = enum { whole, cut_short, stopped };
+    for ([_]Case{ .whole, .cut_short, .stopped }, 0..) |case, i| {
+        const s = try conn.streams.getOrCreateStream(4 * i);
+        s.send.send_window = 0;
+        try h0.serveFile(s.stream_id, root, "/f");
+        try testing.expectEqual(@as(u64, 0), s.send.write_offset); // no credit yet
+        s.send.updateSendWindow(1 << 20);
+        try testing.expectEqual(null, try h0.poll());
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        while (true) {
+            try testing.expect(s.send.unsent() <= max_unsent + piece_len);
+            const f = (s.send.popStreamFrame(1200) orelse break).stream;
+            try got.appendSlice(testing.allocator, f.data);
+            if (f.fin) break;
+            if (got.items.len > content.len / 2) switch (case) {
+                .whole => {},
+                // An end would say this is all of it.
+                .cut_short => try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = "shorter" }),
+                .stopped => s.send.reset(0),
+            };
+            try testing.expectEqual(null, try h0.poll());
+        }
+        try testing.expectEqual(case == .whole, s.send.fin_sent);
+        try testing.expectEqual(case != .whole, s.send.reset_err != null);
+        if (case == .whole) try testing.expectEqualSlices(u8, &content, got.items);
+        try testing.expectEqual(null, try h0.poll());
+        try testing.expectEqual(@as(usize, 0), h0.files.items.len);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = &content });
+    }
+
+    const s = try conn.streams.getOrCreateStream(12);
+    try h0.serveFile(s.stream_id, root, "/empty");
+    try testing.expect(s.send.fin_queued and s.send.write_offset == 0);
 }
