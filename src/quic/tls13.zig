@@ -1819,10 +1819,22 @@ pub const Tls13Handshake = struct {
     fn newP256KeyPair(self: *Tls13Handshake) void {
         while (true) {
             sys.randomBytes(&self.p256_secret);
-            const public = P256.basePoint.mulPublic(self.p256_secret, .big) catch continue;
+            const public = P256.basePoint.mul(self.p256_secret, .big) catch continue;
             self.p256_public = public.toUncompressedSec1();
             return;
         }
+    }
+
+    /// What our key and the peer's share make in the group agreed on. A share
+    /// that is no point of it, or one of small order, is the peer's mistake
+    /// (RFC 8446 §4.2.8.2, §7.4.2).
+    fn sharedSecret(self: *const Tls13Handshake) error{IllegalParameter}![32]u8 {
+        if (self.negotiated_group == .secp256r1) {
+            const theirs = P256.fromSec1(&self.peer_p256_public) catch return error.IllegalParameter;
+            const point = theirs.mul(self.p256_secret, .big) catch return error.IllegalParameter;
+            return point.toUncompressedSec1()[1..33].*; // its x coordinate
+        }
+        return X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch error.IllegalParameter;
     }
 
     pub fn initClient(config: TlsConfig, local_tp: transport_params.TransportParams) Tls13Handshake {
@@ -2201,16 +2213,7 @@ pub const Tls13Handshake = struct {
         // Update transcript with ServerHello
         self.transcript.update(msg);
 
-        // Compute shared secret based on negotiated group
-        var shared_secret: [32]u8 = undefined;
-        if (self.negotiated_group == .secp256r1) {
-            const peer_point = P256.fromSec1(self.peer_p256_public[0..65]) catch return error.KeyScheduleError;
-            const shared_point = peer_point.mulPublic(self.p256_secret, .big) catch return error.KeyScheduleError;
-            const shared_uncompressed = shared_point.toUncompressedSec1();
-            @memcpy(&shared_secret, shared_uncompressed[1..33]);
-        } else {
-            shared_secret = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.KeyScheduleError;
-        }
+        const shared_secret = try self.sharedSecret();
 
         // The server took no ticket: it starts from no PSK, and so do we.
         if (!self.using_psk) self.key_schedule = KeySchedule.init();
@@ -2833,9 +2836,7 @@ pub const Tls13Handshake = struct {
         // Prepare key share based on negotiated group
         var ks_data_buf: [65]u8 = undefined;
         const ks_data: []const u8 = if (self.negotiated_group == .secp256r1) blk: {
-            // Generate P-256 ephemeral key pair
-            sys.randomBytes(&self.p256_secret);
-            self.p256_public = (P256.basePoint.mulPublic(self.p256_secret, .big) catch return error.KeyScheduleError).toUncompressedSec1();
+            self.newP256KeyPair();
             @memcpy(&ks_data_buf, &self.p256_public);
             break :blk ks_data_buf[0..65];
         } else blk: {
@@ -2857,18 +2858,7 @@ pub const Tls13Handshake = struct {
         self.transcript.update(msg);
         std.log.debug("server transcript after SH ({d} bytes): {f}", .{ msg.len, &self.transcript });
 
-        // Compute shared secret based on negotiated group
-        var shared_secret: [32]u8 = undefined;
-        if (self.negotiated_group == .secp256r1) {
-            // P-256 ECDH: multiply peer's public key by our secret
-            const peer_point = P256.fromSec1(self.peer_p256_public[0..65]) catch return error.KeyScheduleError;
-            const shared_point = peer_point.mulPublic(self.p256_secret, .big) catch return error.KeyScheduleError;
-            // Extract X coordinate (bytes 1..33 of uncompressed point)
-            const shared_uncompressed = shared_point.toUncompressedSec1();
-            @memcpy(&shared_secret, shared_uncompressed[1..33]);
-        } else {
-            shared_secret = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.KeyScheduleError;
-        }
+        const shared_secret = try self.sharedSecret();
 
         // Derive handshake secrets
         const transcript_hash = self.transcript.current();
@@ -7190,6 +7180,33 @@ fn testServerAnswer(server: *Tls13Handshake, certs: *const test_certs.TestCerts,
         .send_data => |sd| return sd.data,
         else => {},
     };
+}
+
+test "a key share that is no point, or makes a secret of zeros, is an IllegalParameter" {
+    // RFC 8446 §4.2.8.2, §7.4.2.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    for ([_]tls.NamedGroup{ .x25519, .secp256r1 }) |group| {
+        errdefer std.debug.print("{t}\n", .{group});
+        var config = test_client_config;
+        config.key_share_groups = &.{group};
+        var client = Tls13Handshake.initClient(config, .{});
+        const hello = (try client.step()).send_data.data;
+        var server: Tls13Handshake = undefined;
+        const answer = try testServerAnswer(&server, &certs, hello);
+
+        // The list of one, as a client sends it, and that one alone.
+        var share: [2 + 4 + 65]u8 = @splat(0);
+        const len: u16 = if (group == .x25519) 32 else 65;
+        writeU16(&share, 4 + len);
+        writeU16(share[2..], @backingInt(group));
+        writeU16(share[4..], len);
+        if (group == .secp256r1) share[6] = 4; // uncompressed, x = y = 0
+        var out: [2048]u8 = undefined;
+        client.provideData(withExtension(&out, answer, .key_share, true, share[2..][0 .. 4 + len]));
+        try std.testing.expectError(error.IllegalParameter, client.step());
+        try std.testing.expectError(error.IllegalParameter, testServerAnswer(&server, &certs, withExtension(&out, hello, .key_share, false, share[0 .. 6 + len])));
+    }
 }
 
 test "server: a ClientHello with no share in a group it supports gets a HelloRetryRequest" {
