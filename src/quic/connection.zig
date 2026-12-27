@@ -7948,6 +7948,20 @@ test "a ClientHello that doesn't offer TLS 1.3 is answered with protocol_version
     try std.testing.expectEqual(0x0100 + 70, conn.local_err.?.code);
 }
 
+test "a NewSessionTicket that can't be parsed is answered with decode_error" {
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    try connectInto(conn, std.testing.allocator, "localhost", .{}, .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} }, null);
+    defer conn.deinit();
+    conn.tls13_hs.?.state = .connected;
+    conn.state = .connected;
+    conn.handshake_confirmed = true;
+    var nst = [_]u8{ 4, 0, 0, 3, 0, 0, 0 };
+    try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = &nst } }, .application, 0);
+    try conn.advanceHandshake();
+    try std.testing.expectEqual(0x0100 + 50, conn.local_err.?.code);
+}
+
 test "CRYPTO data TLS can't be handed for want of memory ends the handshake" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const addr = makeIpv4Addr(192, 0, 2, 7, 5000);

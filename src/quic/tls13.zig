@@ -2041,18 +2041,12 @@ pub const Tls13Handshake = struct {
             .server_send_ticket => return self.serverSendTicket(),
 
             .connected => {
-                // Check for post-handshake messages
-                if (self.readHandshakeMsg()) |msg| {
-                    // RFC 9001 §6: KeyUpdate (24) MUST NOT be used in QUIC
-                    if (msg[0] == 24) return error.UnexpectedMessage;
-                    // RFC 9001 §8.3: EndOfEarlyData (5) MUST NOT be sent in QUIC
-                    if (msg[0] == 5) return error.UnexpectedMessage;
-                    if (!self.is_server and msg[0] == @backingInt(tls.HandshakeType.new_session_ticket)) {
-                        self.parseNewSessionTicket(msg);
-                        return ._continue;
-                    }
-                }
-                return .complete;
+                const msg = self.readHandshakeMsg() orelse return .complete;
+                // Nothing else comes this late over QUIC: no KeyUpdate and no
+                // request for a certificate (RFC 9001 §4.4, §6).
+                if (self.is_server or msg[0] != @backingInt(tls.HandshakeType.new_session_ticket)) return error.UnexpectedMessage;
+                try self.parseNewSessionTicket(msg);
+                return ._continue;
             },
         }
     }
@@ -3226,52 +3220,31 @@ pub const Tls13Handshake = struct {
 
     // ─── Client: Parse NewSessionTicket ──────────────────────────────
 
-    fn parseNewSessionTicket(self: *Tls13Handshake, msg: []const u8) void {
+    /// Keeps the ticket as `received_ticket`, unless it is of no use to us.
+    fn parseNewSessionTicket(self: *Tls13Handshake, msg: []const u8) error{ DecodeError, IllegalParameter }!void {
+        // lifetime(4), age_add(4), then nonce, ticket and extensions, each
+        // behind its length.
         const body = msg[4..];
-        if (body.len < 13) return; // minimum: lifetime(4) + age_add(4) + nonce_len(1) + nonce(>=0) + ticket_len(2)
+        if (body.len < 4 + 4 + 1) return error.DecodeError;
+        const lifetime = std.mem.readInt(u32, body[0..4], .big);
+        const ticket_age_add = std.mem.readInt(u32, body[4..8], .big);
+        const nonce_len = body[8];
+        var rest = body[9..];
+        if (nonce_len > rest.len) return error.DecodeError;
+        const nonce_data = rest[0..nonce_len];
+        rest = rest[nonce_len..];
+        if (rest.len < 2 or readLen(rest) == 0 or readLen(rest) > rest.len - 2) return error.DecodeError;
+        const ticket_data = rest[2..][0..readLen(rest)];
 
-        var pos: usize = 0;
-        const lifetime = std.mem.readInt(u32, body[pos..][0..4], .big);
-        pos += 4;
-        const ticket_age_add = std.mem.readInt(u32, body[pos..][0..4], .big);
-        pos += 4;
-
-        const nonce_len = body[pos];
-        pos += 1;
-        if (pos + nonce_len > body.len) return;
-        const nonce_data = body[pos..][0..nonce_len];
-        pos += nonce_len;
-
-        if (pos + 2 > body.len) return;
-        const ticket_len = readU16(body[pos..]);
-        pos += 2;
-        if (pos + ticket_len > body.len) return;
-        const ticket_data = body[pos..][0..ticket_len];
-        pos += ticket_len;
-
-        // Parse extensions
         var early_data_size: u32 = 0;
-        if (pos + 2 <= body.len) {
-            const ext_len = readU16(body[pos..]);
-            pos += 2;
-            var ext_pos: usize = 0;
-            const ext_end = @min(pos + ext_len, body.len);
-            const ext_buf = body[pos..ext_end];
-            while (ext_pos + 4 <= ext_buf.len) {
-                const etype = readU16(ext_buf[ext_pos..]);
-                ext_pos += 2;
-                const elen = readU16(ext_buf[ext_pos..]);
-                ext_pos += 2;
-                if (ext_pos + elen > ext_buf.len) break;
-                if (etype == @backingInt(tls.ExtensionType.early_data) and elen >= 4) {
-                    early_data_size = std.mem.readInt(u32, ext_buf[ext_pos..][0..4], .big);
-                }
-                ext_pos += elen;
-            }
-        }
+        var exts: Extensions = try .init(rest[2 + ticket_data.len ..]);
+        while (try exts.next()) |e| if (e.kind == @backingInt(tls.ExtensionType.early_data)) {
+            if (e.data.len != 4) return error.DecodeError;
+            early_data_size = std.mem.readInt(u32, e.data[0..4], .big);
+        };
 
         if (lifetime == 0) return; // to be discarded at once (RFC 8446 §4.6.1)
-        if (ticket_len > SessionTicket.max_len) return; // of no use in part
+        if (ticket_data.len > SessionTicket.max_len) return; // of no use in part
 
         // Derive PSK from resumption_master_secret + nonce
         // First compute resumption_master_secret if not yet done
@@ -3292,7 +3265,7 @@ pub const Tls13Handshake = struct {
         ticket.proof = self.server_proof;
 
         @memcpy(ticket.ticket[0..ticket_data.len], ticket_data);
-        ticket.ticket_len = ticket_len;
+        ticket.ticket_len = @intCast(ticket_data.len);
 
         const agreed = self.negotiatedAlpn();
         ticket.alpn_len = @intCast(@min(agreed.len, ticket.alpn.len));
@@ -5664,6 +5637,88 @@ test "client: a ticket to be discarded at once, or too long to keep whole, is no
         _ = try client.step();
         try std.testing.expectEqual(t.kept_for, if (client.received_ticket) |*k| k.lifetime else null);
         if (client.received_ticket) |*k| try std.testing.expectEqual(t.len, k.ticket_len);
+    }
+}
+
+/// A client that has finished its handshake, with a server that has no
+/// ticket for it.
+fn connectedClient() !Tls13Handshake {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var client = Tls13Handshake.initClient(test_client_config, .{});
+    var server = Tls13Handshake.initServer(.{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+    }, .{});
+    _ = try runLoopback(&client, &server);
+    return client;
+}
+
+test "client: a NewSessionTicket that can't be parsed ends the connection" {
+    const ready = try connectedClient();
+    var buf: [256]u8 = undefined;
+    const nst = testNewSessionTicket(&buf, 60, 100);
+    const block = nst.len - 2; // its extensions, of which it has none
+    const T = struct {
+        fn take(from: Tls13Handshake, msg: []const u8) !bool {
+            var client = from;
+            client.provideData(msg);
+            _ = try client.step();
+            return client.received_ticket != null;
+        }
+    };
+    try std.testing.expect(try T.take(ready, nst));
+
+    var out: [256]u8 = undefined;
+    // Cut short anywhere.
+    for (0..nst.len - 4) |len| {
+        errdefer std.debug.print("{d} bytes\n", .{len});
+        @memcpy(out[0 .. 4 + len], nst[0 .. 4 + len]);
+        std.mem.writeInt(u24, out[1..4], @intCast(len), .big);
+        try std.testing.expectError(error.DecodeError, T.take(ready, out[0 .. 4 + len]));
+    }
+    var way: usize = 0;
+    while (misfitExtensions(&out, nst, block, way)) |bad| : (way += 1) {
+        errdefer std.debug.print("way {d}\n", .{way});
+        try std.testing.expectError(error.DecodeError, T.take(ready, bad));
+    }
+    try std.testing.expectError(error.DecodeError, T.take(ready, testNewSessionTicket(&out, 60, 0)));
+
+    const E = struct { exts: []const u8, err: ?anyerror = null };
+    for ([_]E{
+        .{ .exts = "\x3a\x3a\x00\x01\x00" }, // GREASE, to be ignored (RFC 8446 §4.6.1)
+        .{ .exts = "\x00\x2a\x00\x04\xff\xff\xff\xff" }, // early_data
+        .{ .exts = "\x00\x2a\x00\x00", .err = error.DecodeError },
+        .{ .exts = "\x00\x2a\x00\x05\xff\xff\xff\xff\x00", .err = error.DecodeError },
+        .{ .exts = "\x00\x2a\x00\x04\xff\xff\xff\xff\x00\x2a\x00\x04\x00\x00\x00\x00", .err = error.IllegalParameter },
+    }, 0..) |e, i| {
+        errdefer std.debug.print("extensions {d}\n", .{i});
+        const len = nst.len + e.exts.len;
+        @memcpy(out[0..nst.len], nst);
+        @memcpy(out[nst.len..len], e.exts);
+        writeU16(out[block..], @intCast(e.exts.len));
+        std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
+        const r = T.take(ready, out[0..len]);
+        if (e.err) |err| try std.testing.expectError(err, r) else try std.testing.expect(try r);
+    }
+}
+
+test "after the handshake, all but a NewSessionTicket for a client ends the connection" {
+    // A server asking for a certificate only now (RFC 8446 §4.6.2), KeyUpdate
+    // (RFC 9001 §6), and a client's ticket.
+    var client = try connectedClient();
+    client.provideData(&.{ @backingInt(tls.HandshakeType.certificate_request), 0, 0, 3, 0, 0, 0 });
+    try std.testing.expectError(error.UnexpectedMessage, client.step());
+
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{ &.{ @backingInt(tls.HandshakeType.key_update), 0, 0, 1, 0 }, testNewSessionTicket(&buf, 60, 100) }) |msg| {
+        var server = Tls13Handshake.initServer(test_client_config, .{});
+        server.state = .connected;
+        server.provideData(msg);
+        try std.testing.expectError(error.UnexpectedMessage, server.step());
     }
 }
 
