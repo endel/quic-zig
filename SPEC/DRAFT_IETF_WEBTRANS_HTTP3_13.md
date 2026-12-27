@@ -104,6 +104,16 @@ waits for it to leave, then names the limit as it stands by then: the peer
 chooses how often it asks and how much of the CONNECT stream it takes, so
 otherwise it would choose how much of this we keep.
 
+## What a stream costs a session (§5.4)
+
+Its final size, less the header we put before it: that is what the other end
+goes by. We count bytes as the application writes them, since a write past the
+limit is refused rather than buffered, so a reset has to give back what it left
+unsent. Neither end would otherwise ever return that credit, and a session that
+resets streams, or whose peer stops them, would stall for good.
+`WebTransportConnection.charge` keeps the two in line, on every write, reset and
+STOP_SENDING; a write to a stream already reset costs nothing.
+
 ## RESET_STREAM_AT (§4.3; draft-16 §3.1, §4.4)
 
 Both ends send the `reset_stream_at` transport parameter, as draft-16 §3.1
@@ -113,7 +123,8 @@ stream we opened, by the application or because its session ended, goes as
 RESET_STREAM_AT whose Reliable Size covers the stream's header, so the peer
 can still tell which session it was for. A stream the peer opened carries no
 header from us and is reset plainly. The reset waits for the header to be
-acknowledged, which it nearly always already is.
+acknowledged, which it nearly always already is; nothing else of the stream goes
+out in the meantime, so its final size is known at once.
 
 §5.3's note still stands: the two ends cannot agree on which streams are open,
 which is why our stream limit counts opens rather than closures, and does not

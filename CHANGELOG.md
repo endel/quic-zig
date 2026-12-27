@@ -570,6 +570,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - HTTP/1.1 and WebSocket connections give back the memory a large message or
   answer took. Echoing 1 MB over TLS left a connection holding 3 MB until it
   closed.
+- A WebTransport session with a limit of its own (WT_MAX_DATA) no longer runs
+  out of it for good after streams are reset or stopped: what they never sent
+  counted as sent.
 
 ## 0.6.0
 

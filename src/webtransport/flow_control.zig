@@ -198,8 +198,10 @@ pub const SessionFlowControl = struct {
         return self.data.sendWindowSize() >= len;
     }
 
-    pub fn recordSent(self: *SessionFlowControl, len: usize) void {
-        self.data.addBytesSent(len);
+    /// A stream counts for `now` bytes where it did for `was`: more as it is
+    /// written, less once a reset leaves some of that unsent.
+    pub fn recordSent(self: *SessionFlowControl, was: u64, now: u64) void {
+        self.data.bytes_sent = self.data.bytes_sent + now - was;
     }
 
     /// Record a write the limit refused, so one WT_DATA_BLOCKED goes out
@@ -336,7 +338,7 @@ test "StreamLimit: a zero window grants nothing" {
 test "SessionFlowControl: an unstated data limit does not block a send" {
     var fc = SessionFlowControl.init(.{ .max_streams_bidi = 100, .max_streams_uni = 100, .max_data = 1024 });
     try testing.expect(fc.canSend(1 << 20));
-    fc.recordSent(1 << 20);
+    fc.recordSent(0, 1 << 20);
     try testing.expect(fc.canSend(1 << 20));
 }
 
@@ -352,7 +354,7 @@ test "SessionFlowControl: a stated data limit blocks, and WT_MAX_DATA unblocks" 
     var fc = SessionFlowControl.init(.{ .max_streams_bidi = 100, .max_streams_uni = 100, .max_data = 1024 });
     fc.applyPeerSettings(null, null, 10);
     try testing.expect(fc.canSend(10));
-    fc.recordSent(10);
+    fc.recordSent(0, 10);
     try testing.expect(!fc.canSend(1));
 
     fc.recordSendBlocked();

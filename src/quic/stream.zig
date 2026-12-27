@@ -860,6 +860,10 @@ pub const SendStream = struct {
     /// takes precedence over RFC 9218 urgency for scheduling.
     send_order: ?i64 = null,
 
+    /// How much of the stream its WebTransport session counts against the
+    /// peer's credit. That layer's to keep; nothing here reads it.
+    session_charged: u64 = 0,
+
     /// Whether FIN has been queued.
     fin_queued: bool = false,
 
@@ -1087,8 +1091,9 @@ pub const SendStream = struct {
         return items[rel..][0..@intCast(@min(max_len, items.len - rel))];
     }
 
-    /// Close the stream (queue FIN).
+    /// Close the stream (queue FIN). A reset stream has its end already.
     pub fn close(self: *SendStream) void {
+        if (self.resetRequested()) return;
         self.fin_queued = true;
         if (self.ledger) |l| l.send_due = true;
     }
@@ -1144,14 +1149,21 @@ pub const SendStream = struct {
     /// draft-ietf-quic-reliable-stream-reset §5). Those are guaranteed by
     /// holding the reset back until the peer has acknowledged them, which
     /// spares the send paths a partly reset stream; nothing more is taken
-    /// meanwhile. The connection writes the Reliable Size only to a peer that
-    /// advertised reset_stream_at; asking for one without, a caller only
-    /// delays its reset.
+    /// meanwhile, and nothing past them goes out that hasn't already. The
+    /// connection writes the Reliable Size only to a peer that advertised
+    /// reset_stream_at; asking for one without, a caller only delays its reset.
     pub fn resetAt(self: *SendStream, error_code: u64, reliable: u64) void {
         if (self.resetRequested()) return;
         self.reliable_size = @min(reliable, self.write_offset);
         if (self.ack_offset >= self.reliable_size) return self.resetNow(error_code);
         self.reset_pending = @min(error_code, MAX_VARINT);
+
+        const end = @max(self.send_offset, self.reliable_size);
+        if (end == self.write_offset) return;
+        if (self.ledger) |l| l.committed -= self.write_offset - end;
+        self.write_buffer.items.len -= @intCast(self.write_offset - end);
+        self.write_offset = end;
+        self.fin_queued = false; // it would call what is left the whole
     }
 
     /// Reset, or a reset waiting on its Reliable Size: nothing more goes in.
@@ -1168,6 +1180,12 @@ pub const SendStream = struct {
         self.reset_pending = null;
         self.reset_err = @min(error_code, MAX_VARINT); // or its frame could not be written
         self.framesDue();
+    }
+
+    /// How long the stream is in the end, as things stand: all that is
+    /// written, but once it is reset only what was sent.
+    pub fn finalSize(self: *const SendStream) u64 {
+        return if (self.reset_err != null) self.send_offset else self.write_offset;
     }
 
     /// Bytes written and not yet sent, whatever holds them back.
@@ -4669,6 +4687,26 @@ test "SendStream: a write after the FIN fails, and none of it is sent" {
     ss.reset(0);
     try ss.writeData("later");
     try testing.expectEqual(@as(u64, 3), ss.write_offset);
+}
+
+test "SendStream: resetAt sends no more than its Reliable Size, and no FIN" {
+    var ledger: SendLedger = .{};
+    var ss = SendStream.init(testing.allocator, 2);
+    defer ss.deinit();
+    ss.ledger = &ledger;
+    try ss.writeData("hdr" ++ "payload");
+    ss.close();
+    _ = ss.popStreamFrame(1);
+    ss.resetAt(9, 3);
+    ss.close();
+    try testing.expectEqual(3, ledger.committed); // the rest needs no connection credit
+    try testing.expectEqualStrings("hdr", ss.write_buffer.items);
+    try testing.expectEqualStrings("dr", ss.popStreamFrame(1200).?.stream.data);
+    try testing.expect(!ss.fin_sent);
+    try testing.expectEqual(null, ss.popStreamFrame(1200));
+    try ss.onAck(0, 3, false);
+    try testing.expectEqual(9, ss.reset_err);
+    try testing.expectEqual(3, ledger.committed);
 }
 
 test "SendStream: resetAt waits for its Reliable Size to be acknowledged" {

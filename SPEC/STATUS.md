@@ -575,7 +575,7 @@ as quic-go does, since webtransport-go images built on quic-go 0.59 know only it
 |---|---------|--------|-------|
 | 3 | reset_stream_at transport parameter | ✅ Done | Always advertised, client and server, on both codepoints; a value is TRANSPORT_PARAMETER_ERROR |
 | 4 | RESET_STREAM_AT frame (0x24) | ✅ Done | Parsed as a RESET_STREAM with a Reliable Size; one past the Final Size is FRAME_ENCODING_ERROR. Written only to a peer that advertised the parameter, and only when the Reliable Size is not zero |
-| 5 | Resetting streams | ✅ Done | Received: the reset takes effect once the Reliable Size has been read, so every consumer (raw QUIC, H3, WebTransport) sees the data, then the reset. Sent: `SendStream.resetAt` holds the reset back until those bytes are acknowledged, which spares the send paths a partly reset stream (§3.2 lets a reset be withheld) |
+| 5 | Resetting streams | ✅ Done | Received: the reset takes effect once the Reliable Size has been read, so every consumer (raw QUIC, H3, WebTransport) sees the data, then the reset. Sent: `SendStream.resetAt` holds the reset back until those bytes are acknowledged, which spares the send paths a partly reset stream (§3.2 lets a reset be withheld), and sends nothing new past them |
 | 5.2 | Multiple RESET_STREAM_AT | ✅ Done | A lower Reliable Size takes effect, a higher one is ignored, a changed error code is STREAM_STATE_ERROR and a changed Final Size FINAL_SIZE_ERROR |
 | 3 | 0-RTT | — | Not remembered across resumption: a 0-RTT reset goes out as a plain RESET_STREAM |
 

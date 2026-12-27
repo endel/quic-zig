@@ -402,13 +402,17 @@ pub const WebTransportConnection = struct {
         return error.WtStreamLimitReached;
     }
 
+    /// The id of the session a stream belongs to.
+    fn sessionOf(self: *const WebTransportConnection, stream_id: u64) ?u64 {
+        const streams = if (stream_mod.isBidi(stream_id)) &self.wt_bidi_streams else &self.wt_uni_streams;
+        return streams.get(stream_id);
+    }
+
     /// The session whose §5.6 limits bind this stream, or null when session
     /// flow control is not in force — the common case, and the cheap exit.
     fn limitedSessionForStream(self: *WebTransportConnection, stream_id: u64) ?*Session {
         if (!self.flowControlEnabled()) return null;
-        // RFC 9000 §2.1 puts the direction in bit 1, so only one map can hold it.
-        const streams = if (stream_id & 0x2 != 0) &self.wt_uni_streams else &self.wt_bidi_streams;
-        return self.getSession(streams.get(stream_id) orelse return null);
+        return self.getSession(self.sessionOf(stream_id) orelse return null);
     }
 
     /// As above, for a session we already have the id of.
@@ -543,7 +547,7 @@ pub const WebTransportConnection = struct {
         const send_stream = try self.openUni(session_id, send_order, data.len);
         try send_stream.writeData(data);
         send_stream.close();
-        if (session) |sess| sess.fc.recordSent(data.len);
+        self.charge(send_stream, session_id);
         return send_stream.stream_id;
     }
 
@@ -581,7 +585,8 @@ pub const WebTransportConnection = struct {
         }
     }
 
-    /// Send data on a WT stream.
+    /// Send data on a WT stream. Dropped once the stream is reset, by us or
+    /// by the peer's STOP_SENDING.
     /// Fails with `error.SessionGone` once the stream's session has ended,
     /// which reset the stream (§6), and `error.StreamNotFound` for any other
     /// stream that is not a WebTransport stream we send on; with
@@ -589,27 +594,33 @@ pub const WebTransportConnection = struct {
     /// `error.WtDataLimitReached` when the write would exceed the session's
     /// §5.6.4 credit, and a WT_DATA_BLOCKED then asks the peer for more.
     pub fn sendStreamData(self: *WebTransportConnection, stream_id: u64, data: []const u8) !void {
-        if (!self.wt_bidi_streams.contains(stream_id) and !self.wt_uni_streams.contains(stream_id)) {
+        const session_id = self.sessionOf(stream_id) orelse
             return if (self.gone_streams.contains(stream_id)) error.SessionGone else error.StreamNotFound;
-        }
-        const session = self.limitedSessionForStream(stream_id);
-        if (session) |sess| {
-            if (!sess.fc.canSend(data.len)) {
-                sess.fc.recordSendBlocked();
-                return error.WtDataLimitReached;
-            }
-        }
+        const ss = self.quic.streams.getSendStream(stream_id) orelse return error.StreamNotFound;
+        if (ss.resetRequested()) return;
+        if (self.limitedSession(session_id)) |sess| if (!sess.fc.canSend(data.len)) {
+            sess.fc.recordSendBlocked();
+            return error.WtDataLimitReached;
+        };
+        try ss.writeData(data);
+        self.charge(ss, session_id);
+    }
 
-        // A bidi stream we own, or a uni send stream.
-        if (self.quic.streams.getStream(stream_id)) |stream| {
-            try stream.send.writeData(data);
-        } else if (self.quic.streams.send_streams.get(stream_id)) |send_stream| {
-            try send_stream.writeData(data);
-        } else {
-            return error.StreamNotFound;
-        }
+    /// Bring what a session has used of the peer's credit in line with one of
+    /// its streams. §5.4 counts a stream at its final size, header aside: all
+    /// that is written, until a reset leaves some of it unsent.
+    fn charge(self: *WebTransportConnection, ss: *stream_mod.SendStream, session_id: u64) void {
+        const session = self.getSession(session_id) orelse return;
+        const counts = ss.finalSize() -| self.headerLen(ss.stream_id, session_id);
+        session.fc.recordSent(ss.session_charged, counts);
+        ss.session_charged = counts;
+    }
 
-        if (session) |sess| sess.fc.recordSent(data.len);
+    /// Length of the header we put before a stream's data: none on the peer's.
+    fn headerLen(self: *const WebTransportConnection, stream_id: u64, session_id: u64) u64 {
+        if (!stream_mod.isLocal(stream_id, self.is_server)) return 0;
+        const ty = if (stream_mod.isBidi(stream_id)) WT_BIDI_STREAM_TYPE else WT_UNI_STREAM_TYPE;
+        return packet.varIntLength(ty) + packet.varIntLength(session_id);
     }
 
     /// Close a WT stream with FIN. A stream of an ended session is left as
@@ -661,7 +672,7 @@ pub const WebTransportConnection = struct {
     /// is dropped without an event — `stream_stop_sending` and `session_closed`
     /// say why. A `min_bytes` larger than the peer's window never fires.
     pub fn notifyWritable(self: *WebTransportConnection, session_id: u64, stream_id: ?u64, min_bytes: u64) !void {
-        const of_stream = if (stream_id) |id| self.wt_bidi_streams.get(id) orelse self.wt_uni_streams.get(id) else null;
+        const of_stream = if (stream_id) |id| self.sessionOf(id) else null;
         const wait: WritableWait = .{
             .session_id = of_stream orelse session_id,
             .stream_id = stream_id,
@@ -883,12 +894,9 @@ pub const WebTransportConnection = struct {
     /// goes as RESET_STREAM_AT covering its header when the peer takes it,
     /// so the peer can still tell which session it was for (draft-16 §4.4).
     fn resetDataStream(self: *WebTransportConnection, ss: *stream_mod.SendStream, session_id: ?u64, code: u64) void {
-        var reliable: u64 = 0;
-        if (session_id) |sid| if (stream_mod.isLocal(ss.stream_id, self.is_server) and self.quic.peerTakesResetStreamAt()) {
-            const ty = if (stream_mod.isBidi(ss.stream_id)) WT_BIDI_STREAM_TYPE else WT_UNI_STREAM_TYPE;
-            reliable = packet.varIntLength(ty) + packet.varIntLength(sid);
-        };
-        ss.resetAt(code, reliable);
+        const sid = session_id orelse return ss.resetAt(code, 0);
+        ss.resetAt(code, if (self.quic.peerTakesResetStreamAt()) self.headerLen(ss.stream_id, sid) else 0);
+        self.charge(ss, sid);
     }
 
     /// Stop receiving on a WT stream (sends STOP_SENDING to peer).
@@ -1814,7 +1822,7 @@ pub const WebTransportConnection = struct {
             var settled: ?struct { id: u64, session: u64, to: Association } = null;
             var it = self.held_streams.keyIterator();
             while (it.next()) |id| {
-                const session_id = self.wt_bidi_streams.get(id.*) orelse self.wt_uni_streams.get(id.*) orelse {
+                const session_id = self.sessionOf(id.*) orelse {
                     settled = .{ .id = id.*, .session = 0, .to = .gone };
                     break;
                 };
@@ -1873,7 +1881,9 @@ pub const WebTransportConnection = struct {
         const streams = &self.quic.streams;
         const reset = if (streams.getRecvStream(stream_id)) |r| r.reset_err else null;
         if (reset != null) streams.releaseRecvStream(stream_id);
-        const stop = if (streams.getSendStream(stream_id)) |snd| snd.peer_stop_sending else null;
+        const snd = streams.getSendStream(stream_id);
+        const stop = if (snd) |s| s.peer_stop_sending else null;
+        if (stop != null) self.charge(snd.?, session_id); // QUIC has reset it
         return self.abortEvent(session_id, stream_id, reset, stop);
     }
 
@@ -5238,6 +5248,54 @@ test "WT flow control: a spent data credit blocks the write, and WT_MAX_DATA fre
     _ = try setup.wt.poll();
     try setup.wt.sendStreamData(stream_id, "efgh");
     try testing.expectError(error.WtDataLimitReached, setup.wt.sendStreamData(stream_id, "i"));
+}
+
+test "WT flow control: a reset stream costs what it sent, whoever reset it and when" {
+    // §5.4: the peer goes by a stream's final size, header aside. Credit spent
+    // on the rest is credit it has no reason to give back.
+    const Reset = enum { ours, stopped, ours_then_stopped, stopped_then_ours };
+    const Opened = enum { uni, bidi, by_peer };
+    for (std.enums.values(Reset)) |how| for (std.enums.values(Opened)) |opened| for ([_]bool{ false, true }) |takes_reset_at| for ([_]?u64{ null, 10, 60 }) |sent| {
+        errdefer std.debug.print("{t}, {t}, RESET_STREAM_AT {}, sent {?d}\n", .{ how, opened, takes_reset_at, sent });
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initServerWith(.{ .streams = 8, .data = 4096, .peer_data = 100 });
+        defer setup.deinit();
+        setup.quic_conn.peer_params = .{ .reset_stream_at = takes_reset_at };
+        setup.quic_conn.conn_flow_ctrl.base.send_window = 1 << 30;
+
+        const id = switch (opened) {
+            .uni => try setup.wt.openUniStream(session_id, null),
+            .bidi => try setup.wt.openBidiStream(session_id, null),
+            .by_peer => id: {
+                var prefix: [16]u8 = undefined;
+                const len = buildWtBidiPrefix(&prefix, session_id);
+                try (try setup.quic_conn.streams.getOrCreateStream(4)).recv.handleStreamFrame(0, prefix[0..len], false);
+                break :id (try pollFor(&setup.wt, .bidi_stream)).bidi_stream.stream_id;
+            },
+        };
+        const ss = setup.quic_conn.streams.getSendStream(id).?;
+        const header = ss.write_offset;
+        try setup.wt.sendStreamData(id, &@as([60]u8, @splat('x')));
+        try testing.expectEqual(40, setup.wt.sendCapacity(session_id));
+        while (sent) |n| if (ss.popStreamFrame(header + n - ss.send_offset) == null or ss.send_offset == header + n) break;
+
+        const stop = appErrorCodeToH3(3);
+        if (how == .stopped or how == .stopped_then_ours) ss.peerStopped(stop);
+        if (how == .ours or how == .ours_then_stopped) setup.wt.resetStream(id, 1);
+        try setup.wt.sendStreamData(id, &@as([200]u8, @splat('x'))); // dropped, whatever the credit
+        if (how == .stopped_then_ours) setup.wt.resetStream(id, 1);
+        if (how == .ours_then_stopped) ss.peerStopped(stop);
+        if (how != .ours) _ = try pollFor(&setup.wt, .stream_stop_sending);
+        setup.wt.closeStream(id);
+
+        // What still goes, and is acknowledged.
+        while (ss.popStreamFrame(1200)) |f| try testing.expect(!f.stream.fin);
+        if (ss.send_offset > 0) try ss.onAck(0, ss.send_offset, false);
+        try testing.expect(ss.reset_err != null);
+        const cost = ss.send_offset -| header;
+        try testing.expectEqual(sent orelse 0, cost);
+        try testing.expectEqual(100 - cost, setup.wt.sendCapacity(session_id));
+    };
 }
 
 test "WT backpressure: sendCapacity follows MAX_DATA, and a session wait fires when it rises" {
