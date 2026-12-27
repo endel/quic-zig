@@ -61,8 +61,21 @@ reason.
 
 The gate above it is §5.1's: the limits bind at all only when **both** endpoints
 advertise `WT_MAX_SESSIONS` above one, on the draft-13 codepoint. Chrome,
-Firefox and quic-go send the pre-draft-13 spelling, so nothing in this family
-applies to them and none of it can regress them.
+Firefox and webtransport-go before 0.13 send the pre-draft-13 spelling, so
+nothing in this family applies to them and none of it can regress them.
+
+webtransport-go 0.13 speaks draft-16, where the limits bind once both endpoints
+announce a non-zero one in SETTINGS. We announce none by default, so it leaves
+them off, ignores our capsules, and works with our client and our server alike
+(27 Dec 2026: several sessions on a connection, echoes, resets, stops). **With
+`wt_advertise_credits` and limits of its own it doesn't:**
+
+- §5.6.2 and §5.6.4 of draft-16 end a session over a capsule that doesn't raise
+  the limit, and our first ones repeat what SETTINGS said. Its server closes our
+  client's session at once. In a build without the repeats, both ends counted
+  alike through 400 resets and as many stops.
+- Its client sends no `WT_MAX_SESSIONS`, so our server never raises what it
+  announced: such a client is stuck after 100 streams.
 
 Granting is deliberately wider than that gate: we send credit to any peer that
 sent the draft-13 `WT_MAX_SESSIONS` at all, whatever its value. §5.1 can be read
