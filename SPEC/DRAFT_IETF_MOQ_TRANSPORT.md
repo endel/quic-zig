@@ -402,6 +402,10 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   ID, the publisher's FETCH_OK stays upstream, and a refusal resets the fill
   stream after its header (§3.4.1). PUBLISH_DONE's Stream Count includes it
   (§9.9).
+- A FETCH stream that can't go on is reset, never finished short. That is with
+  UNKNOWN_OBJECT_STATUS where a draft-17 publisher says that part of a group is
+  unknown: later drafts have no End of Range inside the group of the object
+  before it (§11.4.1.1).
 - TRACK_STATUS for a track the relay has no state for is passed to its
   namespace's publisher; LARGEST_OBJECT is the larger of what the publisher
   reported and what the relay has received, as §9.20.17 asks.

@@ -158,5 +158,7 @@ pub const STREAM_RESET_CANCELLED: u64 = 0x1;
 pub const STREAM_RESET_DELIVERY_TIMEOUT: u64 = 0x2;
 /// The subscription outran the publisher's resource limits and is ending.
 pub const STREAM_RESET_TOO_FAR_BEHIND: u64 = 0x5;
+/// A FETCH that can't say what comes next in its range; draft-17 has it as 0x4.
+pub const STREAM_RESET_UNKNOWN_OBJECT_STATUS: u64 = 0x6;
 /// The endpoint is overloaded, and resets this stream only.
 pub const STREAM_RESET_EXCESSIVE_LOAD: u64 = 0x9;

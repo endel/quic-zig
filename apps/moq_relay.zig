@@ -358,16 +358,27 @@ const Sub = struct {
     }
 };
 
-/// Writes straight onto one of a client's streams.
+/// Writes onto one of a client's streams, small pieces gathered: a send costs
+/// more than the few bytes of an object's header. The last ones go with `flush`.
 const LinkWriter = struct {
     l: *Link,
     sid: u64,
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
 
-    pub fn writeAll(self: LinkWriter, bytes: []const u8) !void {
-        try self.l.send(self.sid, bytes);
+    pub fn writeAll(self: *LinkWriter, bytes: []const u8) !void {
+        if (self.len + bytes.len > self.buf.len) try self.flush();
+        if (bytes.len > self.buf.len) return self.l.send(self.sid, bytes);
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
     }
-    pub fn writeByte(self: LinkWriter, b: u8) !void {
-        try self.l.send(self.sid, &.{b});
+    pub fn writeByte(self: *LinkWriter, b: u8) !void {
+        try self.writeAll(&.{b});
+    }
+    fn flush(self: *LinkWriter) !void {
+        const n = self.len;
+        self.len = 0;
+        if (n > 0) try self.l.send(self.sid, self.buf[0..n]);
     }
 };
 
@@ -1766,7 +1777,7 @@ const RelayHandler = struct {
         moq_msg.writeFetchOk(&fbs, .{ .end = end }, draft) catch return;
         l.send(stream_id, buf[0..fbs.seek]) catch return;
         const n = if (openFetchStream(&l, f.request_id)) |out| self.serveFetch(&l, out, draft, t, start, end, descending) else 0;
-        std.debug.print("[relay] FETCH client={d} {d}/{d}..{d}/{d}: {d} objects\n", .{ ci, start.group, start.object, end.group, end.object, n });
+        std.debug.print("[relay] FETCH client={d} {d}/{d}..{d}/{d}: {!d} objects\n", .{ ci, start.group, start.object, end.group, end.object, n });
         self.finishAnswered(ci, stream_id);
     }
 
@@ -1790,12 +1801,13 @@ const RelayHandler = struct {
         return out;
     }
 
-    /// The held groups' objects on FETCH stream `out`; returns how many. In
-    /// ascending order a FIN'd gap reads as objects that don't exist (§3.2),
-    /// so whatever the cache can't vouch for is said to be unknown instead.
-    fn serveFetch(_: *RelayHandler, l: *Link, out: u64, draft: moq_version.Draft, t: *const Track, start: Location, end: Location, descending: bool) usize {
-        var head: [1024]u8 = undefined;
-        var fbs = io_compat.fixedBufferStream(&head);
+    /// The held groups' objects on FETCH stream `out`; returns how many, or
+    /// resets it when one can't be sent. In ascending order a FIN'd gap reads
+    /// as objects that don't exist (§3.2), so whatever the cache can't vouch
+    /// for is said to be unknown instead.
+    fn serveFetch(_: *RelayHandler, l: *Link, out: u64, draft: moq_version.Draft, t: *const Track, start: Location, end: Location, descending: bool) !usize {
+        errdefer l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+        var w: LinkWriter = .{ .l = l, .sid = out };
 
         var held: [N_CACHED_GROUPS + 1]*const CachedGroup = undefined;
         const groups = t.heldGroups(&held);
@@ -1808,20 +1820,20 @@ const RelayHandler = struct {
             while (it.nextWithin(start, end)) |o| {
                 if (o.status != 0) continue; // a status, not an object to fetch
                 const at: Location = .{ .group = g.hdr.group, .object = o.id };
-                fbs.seek = 0;
                 if (!descending) if (unknownBefore(c.at, start, at)) |gap| {
-                    moq_obj.writeFetchItemHead(&fbs, .{ .end_of_range = .{ .kind = .unknown, .at = gap } }, &c) catch {};
+                    try moq_obj.writeFetchItem(&w, .{ .end_of_range = .{ .kind = .unknown, .at = gap } }, &c);
                 };
-                moq_obj.writeFetchItemHead(&fbs, .{ .object = .{
+                moq_obj.writeFetchItem(&w, .{ .object = .{
                     .group = at.group,
                     .subgroup = it.subgroup(),
                     .id = at.object,
                     .publisher_priority = g.hdr.publisher_priority orelse 128,
                     .properties = if (g.hdr.per_object_properties) o.properties else null,
                     .payload = o.payload,
-                } }, &c) catch continue;
-                l.send(out, head[0..fbs.seek]) catch return sent;
-                l.send(out, o.payload) catch return sent;
+                } }, &c) catch |e| switch (e) {
+                    error.InvalidObjectHeader => continue, // of another subgroup, behind what was sent
+                    else => return e,
+                };
                 sent += 1;
             }
         }
@@ -1829,10 +1841,9 @@ const RelayHandler = struct {
         // Largest Object can be further on than anything the relay has.
         const tail_unknown = if (c.at) |p| end.group > p.group else true;
         if (!descending and tail_unknown) {
-            fbs.seek = 0;
-            moq_obj.writeFetchItemHead(&fbs, .{ .end_of_range = .{ .kind = .unknown, .at = end } }, &c) catch {};
-            l.send(out, head[0..fbs.seek]) catch {};
+            try moq_obj.writeFetchItem(&w, .{ .end_of_range = .{ .kind = .unknown, .at = end } }, &c);
         }
+        try w.flush();
         l.finish(out);
         return sent;
     }
@@ -2144,22 +2155,19 @@ const RelayHandler = struct {
         // Nothing slows the publisher down to its requester's pace.
         if (dl.backlog() + buf.len() > MAX_CLIENT_BACKLOG) {
             std.debug.print("[relay] FETCH client {d}: too far behind; cut off\n", .{f.down_ci});
-            if (!f.answered and !f.fill) self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_EXCESSIVE_LOAD, "too far behind");
-            self.cancelFetchFwd(f, moq_codes.STREAM_RESET_EXCESSIVE_LOAD);
-            return self.refuseFetchStream(ci, stream_id);
+            return self.cutFetch(f, moq_codes.ERR_EXCESSIVE_LOAD, moq_codes.STREAM_RESET_EXCESSIVE_LOAD, "too far behind");
         }
+        var w: LinkWriter = .{ .l = &dl, .sid = out };
         var pos: usize = 0;
         if (f.up_cursor.deltas == f.down_cursor.deltas) {
             dl.send(out, buf.slice()) catch {};
             pos = buf.len();
         } else while (moq_obj.readFetchItem(buf.slice()[pos..], &f.up_cursor) catch return self.fetchGarbled(f)) |r| {
-            var head: [1024]u8 = undefined;
-            var hfbs = io_compat.fixedBufferStream(&head);
-            moq_obj.writeFetchItemHead(&hfbs, r.item, &f.down_cursor) catch {};
-            dl.send(out, head[0..hfbs.seek]) catch {};
-            if (r.item == .object) dl.send(out, r.item.object.payload) catch {};
+            moq_obj.writeFetchItem(&w, r.item, &f.down_cursor) catch |e| if (unsentCode(r.item, e)) |code|
+                return self.cutFetch(f, moq_codes.ERR_INTERNAL_ERROR, code, "what comes next can't be passed on");
             pos += r.consumed;
         }
+        w.flush() catch return self.cutFetch(f, moq_codes.ERR_INTERNAL_ERROR, moq_codes.STREAM_RESET_INTERNAL_ERROR, "what comes next can't be passed on");
         buf.consume(pos);
         if (fin) {
             if (buf.len() > 0) return self.fetchGarbled(f); // §11.3: cut short in an object
@@ -2167,6 +2175,23 @@ const RelayHandler = struct {
             self.endUpstream(ci, f.up_sid);
             f.active = false;
         }
+    }
+
+    /// The reset code for a FETCH whose next item wasn't written, for `e`, or
+    /// null where a gap says the same.
+    fn unsentCode(item: moq_obj.FetchItem, e: anyerror) ?u64 {
+        if (e != error.InvalidObjectHeader or item == .object) return moq_codes.STREAM_RESET_INTERNAL_ERROR;
+        // Since draft-18 a range can't end in the group of the item before it.
+        return if (item.end_of_range.kind == .does_not_exist) null else moq_codes.STREAM_RESET_UNKNOWN_OBJECT_STATUS;
+    }
+
+    /// The rest of the publisher's answer can't be passed on: the requester
+    /// hears so on each of its streams that is still open, and the publisher
+    /// is asked for no more.
+    fn cutFetch(self: *RelayHandler, f: *FetchFwd, err: u64, reset_code: u64, why: []const u8) void {
+        if (!f.answered and !f.fill) self.failRequest(f.down_ci, f.down_sid, err, why);
+        self.cancelFetchFwd(f, reset_code);
+        self.refuseFetchStream(f.up_ci, f.up_data.?);
     }
 
     fn refuseFetchStream(self: *RelayHandler, ci: usize, stream_id: u64) void {
@@ -3003,7 +3028,7 @@ const RelayHandler = struct {
         if (l.backlog() > MAX_SUB_BACKLOG) return l.reset(out, moq_codes.STREAM_RESET_EXCESSIVE_LOAD);
         if (!t.holdsFrom(r.start) and self.forwardFetch(t, sub.client_idx, sub.stream_id, sub.request_id, r.start, r.end, descending, out)) return;
         const n = self.serveFetch(&l, out, self.clients[sub.client_idx].draft, t, r.start, r.end, descending);
-        std.debug.print("[relay] fill client={d} {d}/{d}..{d}/{d}: {d} objects\n", .{ sub.client_idx, r.start.group, r.start.object, r.end.group, r.end.object, n });
+        std.debug.print("[relay] fill client={d} {d}/{d}..{d}/{d}: {!d} objects\n", .{ sub.client_idx, r.start.group, r.start.object, r.end.group, r.end.object, n });
     }
 
     /// `filter` is the subscriber's, null when it sent none; the first
@@ -3235,12 +3260,13 @@ const RelayHandler = struct {
     /// it, so the output can take them as they come.
     fn feedResync(t: *const Track, l: *Link, rs: *FwdState.Resync, draft: moq_version.Draft, fin: bool) bool {
         const hdr = t.live.hdr;
-        const w: LinkWriter = .{ .l = l, .sid = rs.sid };
+        var w: LinkWriter = .{ .l = l, .sid = rs.sid };
         while (rs.it.nextWithin(rs.start, rs.end)) |obj| {
             if (!rs.hdr_sent) rs.sendHeader(l, hdr, draft, obj.id == rs.it.at.first);
-            moq_obj.writeSubgroupObject(w, obj, rs.sent, hdr.per_object_properties) catch return false;
+            moq_obj.writeSubgroupObject(&w, obj, rs.sent, hdr.per_object_properties) catch return false;
             rs.sent = obj.id;
         }
+        w.flush() catch return false;
         const next: Location = .{ .group = hdr.group, .object = if (rs.it.at.prev) |p| p +| 1 else 0 };
         const rest_wanted = next.order(rs.start) != .lt and (if (rs.end) |e| e.group > hdr.group else true);
         if (rs.sent == rs.it.at.prev and rest_wanted) {
@@ -3285,13 +3311,14 @@ const RelayHandler = struct {
             if (whole) {
                 l.send(out, cg.bytes()) catch {};
             } else {
-                const w: LinkWriter = .{ .l = &l, .sid = out };
+                var w: LinkWriter = .{ .l = &l, .sid = out };
                 var prev: ?u64 = null;
                 var next: ?moq_obj.SubgroupObject = head;
                 while (next) |o| : (next = objs.nextWithin(sub.start, sub.end)) {
-                    moq_obj.writeSubgroupObject(w, o, prev, cg.hdr.per_object_properties) catch break;
+                    moq_obj.writeSubgroupObject(&w, o, prev, cg.hdr.per_object_properties) catch break;
                     prev = o.id;
                 }
+                w.flush() catch {};
             }
             l.finish(out);
         }
@@ -6365,6 +6392,144 @@ test "a FETCH for what the relay doesn't hold goes to the publisher, across draf
     try std.testing.expect(tr.r.clients[0].slotOf(2) == null);
 }
 
+/// Client 1, on draft-18, fetches what only client 0, on draft-17, has: what
+/// that sends for it is re-encoded on the way.
+fn fetchAcross(tr: *TestRelay) !*FetchFwd {
+    tr.r.clients[0].draft = .draft_17;
+    tr.r.clients[1].draft = .draft_18;
+    namedTrack(tr).upstream_largest = .{ .group = 9, .object = 4 };
+    try sendRequest(tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = 8, .body = .{ .standalone = .{
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+    } } });
+    return &tr.r.fetch_fwds[0];
+}
+
+/// Client 0's answer to `f`, on its stream 2.
+fn answerFetch(tr: *TestRelay, f: *const FetchFwd, items: []const moq_obj.FetchItem) !void {
+    var buf: [4096]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+    var c = moq_obj.FetchCursor.init(tr.r.clients[0].draft, false);
+    for (items) |item| {
+        moq_obj.writeFetchItem(&fbs, item, &c) catch {
+            c.at = null; // out of order, so by its whole Location
+            try moq_obj.writeFetchItem(&fbs, item, &c);
+        };
+    }
+    var s = tr.session(0);
+    tr.r.onStreamData(&s, 2, buf[0..fbs.seek], true);
+}
+
+test "an object is fetched with all of its properties" {
+    // Past 1 KiB of them the requester got half a header with the payload
+    // behind it, or, from the cache, was told of no such object.
+    const properties: [2000]u8 = @splat('p');
+    for ([_]bool{ false, true }) |cached| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        if (cached) {
+            setDraft(&tr, .draft_18);
+            _ = namedTrack(&tr);
+            var buf: [4096]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try moq_obj.writeSubgroupHeader(&fbs, .{
+                .track_alias = 5,
+                .group = 2,
+                .subgroup = 0,
+                .publisher_priority = 128,
+                .end_of_group = false,
+                .per_object_properties = true,
+            }, .draft_18);
+            try moq_obj.writeSubgroupObject(&fbs, .{ .id = 0, .properties = &properties, .payload = "x" }, null, true);
+            try moq_obj.writeSubgroupObject(&fbs, .{ .id = 1, .payload = "y" }, 0, true);
+            var s = tr.session(0);
+            tr.r.onStreamData(&s, 2, buf[0..fbs.seek], true);
+            try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = 8, .body = .{ .standalone = .{
+                .track_namespace = test_ns,
+                .track_name = "t",
+                .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+            } } });
+        } else try answerFetch(&tr, try fetchAcross(&tr), &.{
+            .{ .object = .{ .group = 2, .id = 0, .properties = &properties, .payload = "x" } },
+            .{ .object = .{ .group = 2, .id = 1, .payload = "y" } },
+        });
+
+        var items: [8]moq_obj.FetchItem = undefined;
+        const got = try fetched(&tr, 3, &items);
+        try std.testing.expectEqual(@as(usize, 2), got.len);
+        try expectFetched(got[0], 2, 0, "x");
+        try std.testing.expectEqualStrings(&properties, got[0].object.properties.?);
+        try expectFetched(got[1], 2, 1, "y");
+        try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.fin_queued);
+    }
+}
+
+test "a FETCH ends with a reset where its requester can't be told what comes next" {
+    // The next object went out as if there were nothing before it, or behind
+    // half of what couldn't be written.
+    const x: moq_obj.FetchItem = .{ .object = .{ .group = 2, .id = 1, .payload = "x" } };
+    const y: moq_obj.FetchItem = .{ .object = .{ .group = 2, .id = 6, .payload = "y" } };
+    const Case = struct { next: moq_obj.FetchItem, code: ?u64, no_memory: bool = false };
+    for ([_]Case{
+        // Drafts since 18 have no range that ends inside the last object's group.
+        .{ .next = .{ .end_of_range = .{ .kind = .unknown, .at = .{ .group = 2, .object = 5 } } }, .code = moq_codes.STREAM_RESET_UNKNOWN_OBJECT_STATUS },
+        // Nothing there is what a gap says.
+        .{ .next = .{ .end_of_range = .{ .kind = .does_not_exist, .at = .{ .group = 2, .object = 5 } } }, .code = null },
+        .{ .next = .{ .object = .{ .group = 2, .id = 0, .payload = "out of order" } }, .code = moq_codes.STREAM_RESET_INTERNAL_ERROR },
+        .{ .next = .{ .object = .{ .group = 2, .id = 2, .payload = &@as([2000]u8, @splat('z')) } }, .code = moq_codes.STREAM_RESET_INTERNAL_ERROR, .no_memory = true },
+    }) |case| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const f = try fetchAcross(&tr);
+        if (case.no_memory) {
+            // Its FETCH_HEADER is out by then.
+            var l = tr.r.link(1).?;
+            f.out = RelayHandler.openFetchStream(&l, 8);
+            tr.conns[1].streams.send_streams.get(3).?.allocator = failing.allocator();
+        }
+        try answerFetch(&tr, f, &.{ x, case.next, y });
+
+        const out = tr.conns[1].streams.send_streams.get(3).?;
+        try std.testing.expectEqual(case.code, out.reset_err);
+        try std.testing.expect(!f.active);
+        if (case.code == null) {
+            var items: [8]moq_obj.FetchItem = undefined;
+            const got = try fetched(&tr, 3, &items);
+            try std.testing.expectEqual(@as(usize, 2), got.len);
+            try expectFetched(got[1], 2, 6, "y");
+            continue;
+        }
+        // It had no answer yet, and the publisher needn't go on.
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_INTERNAL_ERROR), try sentError(&tr, 1, 8));
+        try std.testing.expect(tr.conns[0].streams.getStream(f.up_sid).?.send.reset_err != null);
+        try std.testing.expectEqual(@as(?u64, null), closedWith(&tr, 0));
+    }
+}
+
+test "a FETCH from the cache ends with a reset when it can't all be sent" {
+    // Its stream stayed open, and the requester waited for the rest.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    _ = namedTrack(&tr);
+    try publishGroup(&tr, 2, 1, &.{"object"}, true);
+    var wt_client: NoCredit = undefined;
+    wt_client.init(&tr, 1);
+    defer wt_client.deinit();
+    wt_client.wtc.sessions[0].fc.raiseSendDataLimit(4); // the header fits
+
+    var l = tr.r.link(1).?;
+    const out = RelayHandler.openFetchStream(&l, 8).?;
+    const at: Location = .{ .group = 1, .object = 0 };
+    try std.testing.expectError(error.WtDataLimitReached, tr.r.serveFetch(&l, out, .draft_17, &tr.r.tracks[0], at, at, false));
+    try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 1));
+}
+
 test "a FETCH passed on fails with the first object that can't be read" {
     // A bad one was waited on, as if more of it were to come, and one the
     // publisher's FIN cut short ended as if there were no more.
@@ -6372,21 +6537,12 @@ test "a FETCH passed on fails with the first object that can't be read" {
         var tr: TestRelay = undefined;
         try tr.init();
         defer tr.deinit();
-        tr.r.clients[0].draft = .draft_17;
-        tr.r.clients[1].draft = .draft_18;
-        const largest: Location = .{ .group = 9, .object = 4 };
-        namedTrack(&tr).upstream_largest = largest;
-        try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = 8, .body = .{ .standalone = .{
-            .track_namespace = test_ns,
-            .track_name = "t",
-            .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
-        } } });
-        const f = &tr.r.fetch_fwds[0];
+        const f = try fetchAcross(&tr);
         var publisher = tr.session(0);
         var buf: [128]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
         if (answered) {
-            try moq_msg.writeFetchOk(&fbs, .{ .end = largest }, .draft_17);
+            try moq_msg.writeFetchOk(&fbs, .{ .end = .{ .group = 9, .object = 4 } }, .draft_17);
             tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], false);
         }
         fbs.seek = 0;
