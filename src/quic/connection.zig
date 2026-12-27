@@ -868,6 +868,9 @@ pub const Connection = struct {
     // Key update manager for 1-RTT key rotation (RFC 9001 Section 6)
     key_update: ?quic_crypto.KeyUpdateManager = null,
 
+    /// Packets received that no key opened (RFC 9001 §6.6).
+    unopened_packets: u64 = 0,
+
     // Whether PMTUD is disabled
     disable_pmtud: bool = false,
 
@@ -1685,6 +1688,7 @@ pub const Connection = struct {
             // Decrypt using KeyUpdateManager: first do header unprotection with the
             // (unchanging) HP key, then select the right AEAD key based on key phase
             const result = packet.decryptWithKeyUpdate(header, fbs, space, &self.key_update.?) catch {
+                self.countUnopened(self.key_update.?.cipher_suite);
                 // Dropped (RFC 9001 §6.3); the error lets the caller test for a stateless reset.
                 return error.UndecryptablePacket;
             };
@@ -1692,6 +1696,7 @@ pub const Connection = struct {
             key_generation = result.generation;
         } else {
             payload = packet.decrypt(header, fbs, space) catch {
+                if (space.crypto_open) |*open| self.countUnopened(open.cipher_suite);
                 std.log.debug("silently dropping packet enc_level={s}", .{@tagName(enc_level)});
                 // A short header ends the datagram, and may be a stateless reset.
                 if (header.packet_type == .one_rtt) return error.UndecryptablePacket;
@@ -1731,7 +1736,12 @@ pub const Connection = struct {
                     // Opened with the next keys: the peer updated, and our
                     // send keys MUST follow before we acknowledge (§6.2).
                     .next => {
-                        ku.rollKeys();
+                        const next_pn = self.nextAppPacketNumber();
+                        if (ku.peerMustWait(next_pn)) {
+                            self.closeWithTransportError(@backingInt(TransportError.key_update_error), 0, "keys updated again before the last update was acknowledged");
+                            return error.ProtocolViolation;
+                        }
+                        ku.rollKeys(next_pn);
                         self.packer.key_phase = ku.key_phase;
                         std.log.debug("key update: peer-initiated, new key_phase={}", .{ku.key_phase});
                         ku.onCurrentPacketOpened(header.packet_number, now, pto_ns);
@@ -2095,13 +2105,7 @@ pub const Connection = struct {
             }
 
             if (enc_level == .application) {
-                if (self.key_update) |*ku| {
-                    if (ku.first_sent_with_current) |first_pn| {
-                        if (pkt.pn >= first_pn) {
-                            ku.first_acked_with_current = true;
-                        }
-                    }
-                }
+                if (self.key_update) |*ku| ku.onPacketAcked(pkt.pn);
             }
         }
 
@@ -2813,6 +2817,8 @@ pub const Connection = struct {
                             hs.negotiated_cipher_suite,
                             self.version,
                         );
+                        // A client's earlier ones were 0-RTT, with keys of their own.
+                        if (!self.is_server) self.key_update.?.first_sent_with_current = self.nextAppPacketNumber();
                         std.log.debug("KeyUpdateManager initialized for 1-RTT key rotation", .{});
                     }
 
@@ -3550,6 +3556,8 @@ pub const Connection = struct {
             return 0;
         }
 
+        if (self.renewKeys()) return self.sendPacket(out_buf, now);
+
         const probe_len = try self.sendPathProbe(out_buf, now);
         if (probe_len > 0) return probe_len;
 
@@ -3613,18 +3621,6 @@ pub const Connection = struct {
         }
 
         self.queueControlForPacket();
-
-        // Check if we should proactively initiate a key update (RFC 9001 Section 6)
-        if (self.key_update) |*ku| {
-            if (ku.shouldInitiateUpdate() and ku.canUpdate()) {
-                ku.rollKeys();
-                self.packer.key_phase = ku.key_phase;
-                std.log.debug("key update: self-initiated at {d} packets, new key_phase={}", .{
-                    quic_crypto.CONFIDENTIALITY_LIMIT,
-                    ku.key_phase,
-                });
-            }
-        }
 
         const send_buf = self.amplificationLimit(out_buf) orelse return 0;
 
@@ -3706,15 +3702,6 @@ pub const Connection = struct {
                     if (hs_tracker.ack_eliciting_in_flight == 0) {
                         self.dropHandshakeKeys();
                     }
-                }
-            }
-
-            // Track packets sent with current keys for key update
-            if (self.key_update) |*ku| {
-                if (app_seal != null) {
-                    const app_idx = @backingInt(ack_handler.EncLevel.application);
-                    const pn = self.pkt_handler.next_pn[app_idx];
-                    if (pn > 0) ku.onPacketSent(pn - 1);
                 }
             }
 
@@ -4857,6 +4844,33 @@ pub const Connection = struct {
         self.pkt_handler.dropSpace(.handshake);
     }
 
+    fn nextAppPacketNumber(self: *const Connection) u64 {
+        return self.pkt_handler.next_pn[@backingInt(ack_handler.EncLevel.application)];
+    }
+
+    /// Change the 1-RTT keys in time (RFC 9001 §6.6). True when that couldn't
+    /// be done, and the connection has been closed over it.
+    fn renewKeys(self: *Connection) bool {
+        const ku = if (self.key_update) |*k| k else return false;
+        const next_pn = self.nextAppPacketNumber();
+        if (!ku.shouldInitiateUpdate(next_pn)) return false;
+        if (self.initiateKeyUpdate()) return false;
+        if (ku.wornOut(next_pn)) {
+            self.closeWithTransportError(@backingInt(TransportError.aead_limit_reached), 0, "keys used up");
+            return true;
+        }
+        // A peer acknowledges no ACKs: with nothing else to send, ask it to.
+        const app = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
+        if (app.ack_eliciting_in_flight == 0) self.pending_frames.push(.{ .ping = {} });
+        return false;
+    }
+
+    fn countUnopened(self: *Connection, cipher_suite: quic_crypto.CipherSuite) void {
+        self.unopened_packets += 1;
+        if (self.unopened_packets >= cipher_suite.integrityLimit())
+            self.closeWithTransportError(@backingInt(TransportError.aead_limit_reached), 0, "too many packets failed to open");
+    }
+
     /// Initiate a key update (RFC 9001 §6).
     /// The next 1-RTT packet will use the new key phase.
     /// Returns true if the key update was initiated, false if not possible
@@ -4864,8 +4878,9 @@ pub const Connection = struct {
     pub fn initiateKeyUpdate(self: *Connection) bool {
         if (self.key_update) |*ku| {
             if (ku.canUpdate()) {
-                ku.rollKeys();
+                ku.rollKeys(self.nextAppPacketNumber());
                 self.packer.key_phase = ku.key_phase;
+                std.log.debug("key update: self-initiated, new key_phase={}", .{ku.key_phase});
                 return true;
             }
         }

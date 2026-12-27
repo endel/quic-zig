@@ -54,12 +54,20 @@ pub const CipherSuite = enum(u16) {
         };
     }
 
-    /// Confidentiality limit: max packets before key rotation required.
-    /// RFC 9001 Section 6.6: 2^23 for AES-128-GCM, 2^62 for ChaCha20.
+    /// How many packets one set of keys may protect (RFC 9001 §6.6).
     pub fn confidentialityLimit(self: CipherSuite) u64 {
         return switch (self) {
             .aes_128_gcm_sha256 => 1 << 23,
             .chacha20_poly1305_sha256 => 1 << 62,
+        };
+    }
+
+    /// How many packets may fail to open before the connection has to end
+    /// (RFC 9001 §6.6).
+    pub fn integrityLimit(self: CipherSuite) u64 {
+        return switch (self) {
+            .aes_128_gcm_sha256 => 1 << 52,
+            .chacha20_poly1305_sha256 => 1 << 36,
         };
     }
 };
@@ -608,10 +616,6 @@ pub fn deriveHpKeyPaddedV(secret: [32]u8, actual_len: usize, version: u32) [max_
     return deriveKeyPaddedL(secret, actual_len, protocol.quicLabel(version, .hp));
 }
 
-/// AES-128-GCM confidentiality limit: 2^23 packets (~8M).
-/// After this many packets, keys must be rotated to maintain security.
-pub const CONFIDENTIALITY_LIMIT: u64 = 1 << 23;
-
 /// Derive the next traffic secret for key update.
 /// RFC 9001 Section 6.1:
 ///   secret_<n+1> = HKDF-Expand-Label(secret_<n>, "quic ku", "", 32)
@@ -670,14 +674,18 @@ pub const KeyUpdateManager = struct {
     // key phase is the previous keys; above it, the next (RFC 9001 §6.5).
     current_first_recv_pn: ?u64 = null,
 
-    // Packet number of first packet sent with current keys
-    first_sent_with_current: ?u64 = null,
+    /// `confidentialityLimit`; tests lower it.
+    limit: u64,
+
+    /// Number of the first packet the current keys protect. Every packet takes
+    /// a number, whichever way it is sent, so the numbers since count them.
+    first_sent_with_current: u64 = 0,
 
     // Whether a packet sent with current keys has been ACKed
     first_acked_with_current: bool = false,
 
-    // Number of packets sent with current keys
-    packets_sent_with_current: u64 = 0,
+    /// These aren't the handshake's keys any more.
+    updated: bool = false,
 
     /// Initialize the key update manager from initial traffic secrets.
     /// `recv_secret` is the peer's traffic secret (for decryption).
@@ -719,6 +727,7 @@ pub const KeyUpdateManager = struct {
             .hp_open_ctx = null,
             .hp_seal_ctx = null,
             .cipher_suite = cipher_suite,
+            .limit = cipher_suite.confidentialityLimit(),
             .version = version,
             .recv_secret = recv_secret,
             .send_secret = send_secret,
@@ -736,8 +745,9 @@ pub const KeyUpdateManager = struct {
 
     /// Rotate keys: prev←current, current←next, pre-compute new next.
     /// Toggles the key phase bit. The previous keys stay until a packet
-    /// opens with the new ones; see `onCurrentPacketOpened`.
-    pub fn rollKeys(self: *KeyUpdateManager) void {
+    /// opens with the new ones; see `onCurrentPacketOpened`. `next_pn` is the
+    /// number of the next packet to be sent.
+    pub fn rollKeys(self: *KeyUpdateManager, next_pn: u64) void {
         // Move current → previous
         self.prev_open = self.current_open;
         self.prev_open_expires = null;
@@ -775,10 +785,9 @@ pub const KeyUpdateManager = struct {
         // Toggle key phase
         self.key_phase = !self.key_phase;
 
-        // Reset tracking for the new generation
-        self.first_sent_with_current = null;
+        self.first_sent_with_current = next_pn;
         self.first_acked_with_current = false;
-        self.packets_sent_with_current = 0;
+        self.updated = true;
     }
 
     pub const Generation = enum { previous, current, next };
@@ -815,12 +824,13 @@ pub const KeyUpdateManager = struct {
         return .{ .seal = &self.current_seal, .key_phase = self.key_phase };
     }
 
-    /// Record that a packet was sent with current keys.
-    pub fn onPacketSent(self: *KeyUpdateManager, pn: u64) void {
-        if (self.first_sent_with_current == null) {
-            self.first_sent_with_current = pn;
-        }
-        self.packets_sent_with_current += 1;
+    /// A packet sent as number `pn` has been acknowledged.
+    pub fn onPacketAcked(self: *KeyUpdateManager, pn: u64) void {
+        if (pn >= self.first_sent_with_current) self.first_acked_with_current = true;
+    }
+
+    fn sentWithCurrent(self: *const KeyUpdateManager, next_pn: u64) u64 {
+        return next_pn - self.first_sent_with_current;
     }
 
     /// Drop previous-generation keys if they have expired.
@@ -833,10 +843,23 @@ pub const KeyUpdateManager = struct {
         }
     }
 
-    /// Check if we should proactively initiate a key update.
-    /// Returns true if packets sent with current keys >= confidentiality limit.
-    pub fn shouldInitiateUpdate(self: *const KeyUpdateManager) bool {
-        return self.packets_sent_with_current >= self.cipher_suite.confidentialityLimit();
+    /// Whether it is time for new keys: halfway to the limit, since an update
+    /// may have to wait for an acknowledgment first.
+    pub fn shouldInitiateUpdate(self: *const KeyUpdateManager, next_pn: u64) bool {
+        return self.sentWithCurrent(next_pn) >= self.limit / 2;
+    }
+
+    /// Whether the current keys are good for one packet more, the one that
+    /// says the connection ends (RFC 9001 §6.6).
+    pub fn wornOut(self: *const KeyUpdateManager, next_pn: u64) bool {
+        return self.sentWithCurrent(next_pn) + 1 >= self.limit;
+    }
+
+    /// Whether the peer may not change keys again yet: it needs an
+    /// acknowledgment sent with the current ones, and we sent nothing with
+    /// them (RFC 9001 §6.2).
+    pub fn peerMustWait(self: *const KeyUpdateManager, next_pn: u64) bool {
+        return self.updated and self.sentWithCurrent(next_pn) == 0;
     }
 
     /// Check if we are allowed to initiate a key update.
@@ -893,7 +916,7 @@ test "KeyUpdateManager: init and basic operations" {
     try std.testing.expectEqualSlices(u8, &send_hp, &mgr.hp_seal);
 
     // Should not initiate update yet (0 packets sent)
-    try std.testing.expect(!mgr.shouldInitiateUpdate());
+    try std.testing.expect(!mgr.shouldInitiateUpdate(0));
     try std.testing.expect(!mgr.canUpdate());
 }
 
@@ -910,7 +933,7 @@ test "KeyUpdateManager: roll keys" {
     // Roll keys
     const now: i64 = 1_000_000_000;
     const pto: i64 = 100_000_000; // 100ms
-    mgr.rollKeys();
+    mgr.rollKeys(40);
 
     // Key phase should toggle
     try std.testing.expect(mgr.key_phase);
@@ -932,10 +955,17 @@ test "KeyUpdateManager: roll keys" {
     try std.testing.expectEqualSlices(u8, &recv_hp, &mgr.current_open.hp_key);
     try std.testing.expectEqualSlices(u8, &send_hp, &mgr.current_seal.hp_key);
 
-    // Counters should be reset
-    try std.testing.expect(mgr.first_sent_with_current == null);
-    try std.testing.expect(!mgr.first_acked_with_current);
-    try std.testing.expectEqual(@as(u64, 0), mgr.packets_sent_with_current);
+    // An ACK for what the old keys protected says nothing of the new ones
+    mgr.onPacketAcked(39);
+    try std.testing.expect(!mgr.canUpdate());
+    mgr.onPacketAcked(40);
+    try std.testing.expect(mgr.canUpdate());
+
+    // The count starts anew
+    try std.testing.expect(!mgr.shouldInitiateUpdate(40 + mgr.limit / 2 - 1));
+    try std.testing.expect(mgr.shouldInitiateUpdate(40 + mgr.limit / 2));
+    try std.testing.expect(!mgr.wornOut(40 + mgr.limit - 2));
+    try std.testing.expect(mgr.wornOut(40 + mgr.limit - 1));
 }
 
 test "KeyUpdateManager: prev key expiry" {
@@ -948,7 +978,7 @@ test "KeyUpdateManager: prev key expiry" {
 
     const now: i64 = 1_000_000_000;
     const pto: i64 = 100_000_000;
-    mgr.rollKeys();
+    mgr.rollKeys(0);
 
     // Never let go before a packet opens with the new keys
     mgr.maybeDropPrevKeys(now + 1000 * pto);
@@ -986,8 +1016,8 @@ test "KeyUpdateManager: encrypt/decrypt roundtrip across key update" {
     try std.testing.expectEqualStrings(plaintext, decrypted);
 
     // Roll both sides
-    client.rollKeys();
-    server.rollKeys();
+    client.rollKeys(1);
+    server.rollKeys(0);
 
     // Client encrypts with new keys, server decrypts (generation 1)
     var ciphertext2: [plaintext.len + Aead.tag_length]u8 = undefined;

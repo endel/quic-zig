@@ -2431,6 +2431,124 @@ test "key update: a packet sent before an update and delivered after it still op
     try testing.expectEqualStrings("early", d);
 }
 
+/// How many packets `conn`'s current keys protect.
+fn packetsUnderKeys(conn: *const connection.Connection) u64 {
+    return conn.pkt_handler.next_pn[@backingInt(ack_handler.EncLevel.application)] - conn.key_update.?.first_sent_with_current;
+}
+
+test "key update: an end with only ACKs to send changes its keys in time too" {
+    // RFC 9001 §6.6. Nobody acknowledges an ACK, and without one for the last
+    // keys it may not change them again: it has to ask.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.initWith(.{ .max_datagram_frame_size = 1200 }, .{ .max_datagram_frame_size = 1200 });
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    sconn.key_update.?.limit = 24; // the client's alone would change both
+    var changes: usize = 0;
+    var phase = sconn.key_update.?.key_phase;
+    for (0..400) |_| {
+        try p.client.sendDatagram("x");
+        sys.test_clock.? += 30 * std.time.ns_per_ms;
+        while (p.exchange()) {}
+        try testing.expect(sconn.isEstablished() and p.client.isEstablished());
+        try testing.expect(packetsUnderKeys(sconn) <= 24);
+        changes += @intFromBool(sconn.key_update.?.key_phase != phase);
+        phase = sconn.key_update.?.key_phase;
+    }
+    try testing.expect(changes > 10);
+}
+
+test "key update: keys that can't be changed in time end the connection" {
+    // Nothing the server sends is acknowledged, so it may not update.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    sys.test_clock.? += 25 * std.time.ns_per_ms;
+    while (p.exchange()) {}
+    try testing.expect(sconn.initiateKeyUpdate());
+    sconn.key_update.?.limit = 8;
+    const s = try sconn.openStream();
+    try s.send.writeData(&@as([32 * 1024]u8, @splat('x')));
+
+    var buf: [MAX_DGRAM]u8 = undefined;
+    var packets: usize = 0;
+    while (true) : (packets += 1) {
+        const n = try sconn.send(&buf);
+        if (n == 0) break;
+        p.client.handleDatagram(buf[0..n], .{ .to = p.c_addr, .from = p.s_addr, .datagram_size = n });
+    }
+    try testing.expectEqual(@as(usize, 8), packets); // the last says why
+    try testing.expectEqual(@backingInt(frame_mod.TransportError.aead_limit_reached), p.client.local_err.?.code);
+}
+
+test "key update: a peer that updates again before it can have an ACK is closed" {
+    // Each update costs the one who follows it a key derivation (RFC 9001 §6.2).
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    sys.test_clock.? += 25 * std.time.ns_per_ms;
+    while (p.exchange()) {}
+    var buf: [MAX_DGRAM]u8 = undefined;
+    var resp: [MAX_DGRAM]u8 = undefined;
+    for (0..2) |i| {
+        try testing.expect(sconn.isEstablished());
+        p.client.key_update.?.first_acked_with_current = true; // it isn't
+        try testing.expect(p.client.initiateKeyUpdate());
+        p.client.sendKeepAlive();
+        const n = try p.client.send(&buf);
+        try testing.expect(n > 0);
+        _ = p.mgr.recvDatagram(buf[0..n], p.c_addr, p.s_addr, 0, &resp);
+        try testing.expectEqual(i == 1, sconn.local_err != null);
+    }
+    try testing.expectEqual(@backingInt(frame_mod.TransportError.key_update_error), sconn.local_err.?.code);
+}
+
+test "key update: a peer's first may come before we sent anything with the handshake's keys" {
+    // It takes a confirmed handshake, not an ACK (RFC 9001 §6.1).
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    sys.test_clock.? += 25 * std.time.ns_per_ms;
+    while (p.exchange()) {}
+    p.client.key_update.?.first_sent_with_current += packetsUnderKeys(p.client); // as if it had not
+    try testing.expect(sconn.initiateKeyUpdate());
+    try testing.expect(try sendAndRead(&p, sconn, p.client, "on"));
+    try testing.expect(p.client.local_err == null and p.client.key_update.?.key_phase);
+}
+
+test "a connection ends once as many packets as may have failed to open" {
+    // RFC 9001 §6.6: each is a try at a forgery.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    sconn.unopened_packets = sconn.key_update.?.cipher_suite.integrityLimit() - 2;
+    var buf: [MAX_DGRAM]u8 = undefined;
+    var resp: [MAX_DGRAM]u8 = undefined;
+    for (0..2) |_| {
+        try testing.expect(sconn.local_err == null);
+        p.client.sendKeepAlive();
+        const n = try p.client.send(&buf);
+        try testing.expect(n > 0);
+        buf[n - 1] ^= 1;
+        _ = p.mgr.recvDatagram(buf[0..n], p.c_addr, p.s_addr, 0, &resp);
+    }
+    try testing.expectEqual(@backingInt(frame_mod.TransportError.aead_limit_reached), sconn.local_err.?.code);
+}
+
 test "handshake: a client that sends no key share is asked for one, and connects" {
     // RFC 8446 4.1.4 over QUIC: the HelloRetryRequest and the second
     // ClientHello both travel in Initial packets.
@@ -2565,6 +2683,10 @@ test "handshake: 0-RTT is sent in the cipher suite of its ticket" {
         const d = r.recv.read() orelse return error.TestUnexpectedResult;
         defer testing.allocator.free(d);
         try testing.expectEqualStrings("early", d);
+
+        // An ACK for those packets says nothing of the 1-RTT keys.
+        while (p.exchange()) {}
+        try testing.expect(p.client.key_update.?.first_sent_with_current > 0);
     }
 }
 

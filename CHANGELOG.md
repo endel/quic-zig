@@ -628,6 +628,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   came up right after a pass. A lost packet was then not resent, nor a closed
   connection freed, until something else arrived or the older deadline came,
   30 seconds away at worst.
+- A connection changes its keys before they have protected more packets than
+  AES-128-GCM may (RFC 9001 §6.6), and closes with `AEAD_LIMIT_REACHED` when it
+  can't. Some packets weren't counted, and past the limit it went on. A peer that
+  changes keys faster than it may is closed with `KEY_UPDATE_ERROR`.
 - `keep_alive_period` longer than 15 s works with a `max_idle_timeout` longer
   than 30 s: it was held to 15 s whatever that was.
 

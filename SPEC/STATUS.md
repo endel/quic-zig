@@ -212,14 +212,14 @@
 | 5.6 | Use of 0-RTT Keys | ✅ Done | Early key install + 0-RTT packing |
 | 5.7 | Receiving Out-of-Order Protected Packets | ✅ Done | Packet number window. A server holds the client's 1-RTT packets until its handshake completes, and sends 0.5-RTT data once it has 1-RTT keys, under the client's transport parameters from the ClientHello: ACK (of 0-RTT only), CRYPTO and STREAM frames. Control frames, PINGs and PMTU probes wait for the handshake, since a 1-RTT PING draws a 1-RTT ACK instead of the Handshake one the server needs. HTTP/3's SETTINGS go out this way |
 | 5.8 | Retry Packet Integrity | ✅ Done | AES-128-GCM tag verification |
-| 6 | Key Update | ✅ Done | 3-generation keys, phase bit, 2^23 limit |
-| 6.1 | Initiating a Key Update | ✅ Done | Proactive at confidentiality limit; old read keys kept until a packet opens with the new ones |
+| 6 | Key Update | ✅ Done | 3-generation keys, phase bit |
+| 6.1 | Initiating a Key Update | ✅ Done | Halfway to the limit of 6.6, and only once a packet sent with the current keys is acknowledged; old read keys kept until a packet opens with the new ones |
 | 6.2 | Responding to a Key Update | ✅ Done | A packet opened with the next keys rolls ours, send keys included |
 | 6.3 | Timing of Receive Key Generation | ✅ Done | Next keys pre-generated |
 | 6.4 | Send Key Update | ✅ Done | |
 | 6.5 | Receiving with Different Keys | ✅ Done | The other phase is the previous keys below the lowest packet number opened with the current ones, the next above it; previous keys go 3×PTO after that first packet. Choosing by time alone dropped a peer's second update for good |
-| 6.6 | Key Update and HP Keys | ✅ Done | HP keys never change |
-| 6.7 | Key Update Error Code | ✅ Done | KEY_UPDATE_ERROR |
+| 6.6 | Limits on AEAD Usage | ✅ Done | Every packet counts, by its number: 2^23 for one set of AES-128-GCM keys, no limit for ChaCha20-Poly1305. An end with only ACKs to send asks for the acknowledgment an update needs with a PING. Keys that can't be changed in time end the connection with AEAD_LIMIT_REACHED, and so do 2^52 packets (2^36 for ChaCha20-Poly1305) that fail to open |
+| 6.7 | Key Update Error Code | ✅ Done | KEY_UPDATE_ERROR for a second update that comes before we sent anything with the keys of the first |
 | 7 | Security of Initial Messages | ✅ Done | Known keys, anti-amplification |
 | 8 | Handshake Done | ✅ Done | Server sends HANDSHAKE_DONE |
 | 8.1 | Protocol Negotiation | ✅ Done | Both ends close with `no_application_protocol` (0x178) when ALPN agrees on nothing, also when the peer leaves it out. An empty `alpn` on both leaves it out |
