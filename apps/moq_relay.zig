@@ -673,6 +673,11 @@ const Link = struct {
             self.s.entry.wake();
         } else self.s.stopSending(stream_id, @truncate(code));
     }
+    /// The relay has asked for no more of it.
+    fn stopped(self: *const Link, stream_id: u64) bool {
+        const rs = self.s.entry.conn.streams.getRecvStream(stream_id) orelse return false;
+        return rs.stop_sending_err != null;
+    }
     fn datagram(self: *Link, bytes: []const u8) !void {
         return if (self.raw) self.s.sendQuicDatagram(bytes) else self.s.sendDatagram(self.wt_session_id, bytes);
     }
@@ -1406,8 +1411,12 @@ const RelayHandler = struct {
         }
 
         // The relay's own bidi streams have a slot until they are over, and
-        // what comes after that is no request of the peer's.
-        if (stream_id & 0x3 == 0x1 and self.clients[ci].slotOf(stream_id) == null) return;
+        // what comes after that is no request of the peer's. Nor is what still
+        // comes on a stream it gave up a new one.
+        if (self.clients[ci].slotOf(stream_id) == null) {
+            if (stream_id & 0x3 == 0x1) return;
+            if (self.link(ci)) |l| if (l.stopped(stream_id)) return;
+        }
 
         if (data.len > 0) {
             const buf = self.clients[ci].buffer(stream_id) orelse
@@ -6316,6 +6325,40 @@ test "a stream past the client's table is refused, not dropped where the peer ca
     tr.r.onStreamData(&publisher, extra, "\x10\x05\x01", false);
     try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_INTERNAL_ERROR), st.stop_sending_err);
     try std.testing.expect(c.slotOf(extra) == null);
+}
+
+test "what still comes on a stream the relay gave up is no new stream" {
+    // Once there was room again it was read from the middle, as a group of its
+    // own where it looked like one.
+    for ([_]enum { no_room, alias_unknown }{ .no_room, .alias_unknown }) |why| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const c = &tr.r.clients[0];
+        const st = try tr.conns[0].streams.getOrCreateRecvStream(2);
+        var publisher = tr.session(0);
+        switch (why) {
+            .no_room => {
+                var sid: u64 = 1000;
+                while (c.streams.count() < MAX_STREAMS_PER_CLIENT) : (sid += 4) c.setRole(sid, .answered);
+                tr.r.onStreamData(&publisher, 2, "\x10\x05\x01", false);
+                c.clearSlot(1000);
+            },
+            .alias_unknown => {
+                tr.r.onStreamData(&publisher, 2, "\x10\x07\x01\x80", false);
+                try std.testing.expect(c.held.first != null);
+                waitHeld(&tr);
+            },
+        }
+        try std.testing.expect(st.stop_sending_err != null);
+        try tr.openGroup(2);
+        try std.testing.expect(c.slotOf(2) == null);
+        try std.testing.expect(tr.conns[1].streams.send_streams.get(3) == null);
+        tr.r.onStreamData(&publisher, 2, "", true);
+        try std.testing.expect(c.slotOf(2) == null);
+    }
 }
 
 test "a stream that outgrows its buffer is refused, not cut short" {
