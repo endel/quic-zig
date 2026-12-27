@@ -112,6 +112,8 @@ const timeval = std.os.windows.ws2_32.timeval;
 
 extern "bcrypt" fn BCryptGenRandom(algorithm: ?*anyopaque, buf: [*]u8, len: u32, flags: u32) callconv(.winapi) i32;
 extern "kernel32" fn SwitchToThread() callconv(.winapi) i32;
+extern "kernel32" fn SetHandleInformation(handle: fd_t, mask: u32, flags: u32) callconv(.winapi) i32;
+extern "kernel32" fn GetHandleInformation(handle: fd_t, flags: *u32) callconv(.winapi) i32;
 extern "kernel32" fn CancelIoEx(handle: fd_t, overlapped: ?*anyopaque) callconv(.winapi) i32;
 
 const ws2 = struct {
@@ -189,10 +191,23 @@ fn len32(n: usize) i32 {
 
 // --- sockets ---
 
+const HANDLE_FLAG_INHERIT: u32 = 1;
+
+/// Winsock makes every socket one that child processes inherit.
+fn keepFromChildren(s: socket_t) socket_t {
+    _ = SetHandleInformation(s, HANDLE_FLAG_INHERIT, 0);
+    return s;
+}
+
+pub fn inherited(handle: fd_t) bool {
+    var flags: u32 = 0;
+    return GetHandleInformation(handle, &flags) == 0 or flags & HANDLE_FLAG_INHERIT != 0;
+}
+
 pub fn socket(domain: u32, sock_type: u32, protocol: u32) sys.SocketError!socket_t {
     startup();
     const s = ws2.socket(@intCast(domain), @intCast(sock_type), @intCast(protocol));
-    if (s != INVALID_SOCKET) return s;
+    if (s != INVALID_SOCKET) return keepFromChildren(s);
     return switch (ws2.WSAGetLastError()) {
         .WSAEACCES => error.PermissionDenied,
         .WSAEAFNOSUPPORT => error.AddressFamilyNotSupported,
@@ -325,7 +340,7 @@ pub fn listen(s: socket_t, backlog: u31) sys.ListenError!void {
 
 pub fn accept(s: socket_t) sys.AcceptError!socket_t {
     const conn = ws2.accept(s, null, null);
-    if (conn != INVALID_SOCKET) return conn;
+    if (conn != INVALID_SOCKET) return keepFromChildren(conn);
     return switch (ws2.WSAGetLastError()) {
         .WSAEWOULDBLOCK, .WSAEINTR => error.WouldBlock,
         // Also what closing the listener from another thread looks like,

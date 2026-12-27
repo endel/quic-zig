@@ -181,7 +181,7 @@ pub fn udpSocket(family: u32, options: UdpSocketOptions) SocketError!socket_t {
     const fd = if (is_windows)
         try windows.udpSocket(family)
     else
-        try socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
+        try socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
     errdefer close(fd);
     if (family == posix.AF.INET6) {
         const v6only: c_int = @intFromBool(!options.dual_stack);
@@ -616,7 +616,10 @@ pub fn accept(sock: socket_t) AcceptError!socket_t {
     if (is_windows) return windows.accept(sock);
     const rc = c.accept(sock, null, null);
     switch (posix.errno(rc)) {
-        .SUCCESS => return @intCast(rc),
+        .SUCCESS => {
+            _ = c.fcntl(@intCast(rc), posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC));
+            return @intCast(rc);
+        },
         .AGAIN => return error.WouldBlock,
         .BADF => unreachable,
         .CONNABORTED => return error.ConnectionAborted,
@@ -966,7 +969,7 @@ pub fn openFileRead(path: []const u8) OpenError!File {
     if (is_windows) return .{ .fd = try windows.openFileRead(path) };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try pathZ(path, &path_buf);
-    const flags: posix.O = .{ .ACCMODE = .RDONLY };
+    const flags: posix.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
     const rc = c.open(z.ptr, flags, @as(posix.mode_t, 0));
     switch (posix.errno(rc)) {
         .SUCCESS => return .{ .fd = @intCast(rc) },
@@ -985,14 +988,14 @@ pub fn openFileRead(path: []const u8) OpenError!File {
 /// the `std.fs.cwd().createFile(path, .{})` pattern.
 pub fn createFile(path: []const u8) OpenError!File {
     if (is_windows) return .{ .fd = try windows.createFile(path) };
-    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true });
+    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true });
 }
 
 /// Create a file that must not exist yet: `error.PathAlreadyExists` if
 /// anything is there, a symlink included (O_EXCL does not follow one).
 pub fn createFileNew(path: []const u8) OpenError!File {
     if (is_windows) return .{ .fd = try windows.createFileNew(path) };
-    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true });
+    return openForWrite(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true });
 }
 
 fn openForWrite(path: []const u8, flags: posix.O) OpenError!File {
@@ -1060,7 +1063,7 @@ pub fn readFileAlloc(
     if (is_windows) return windows.readFileAlloc(gpa, path, max_bytes);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try pathZ(path, &path_buf);
-    const flags: posix.O = .{ .ACCMODE = .RDONLY };
+    const flags: posix.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true };
     const fd_rc = c.open(z.ptr, flags, @as(posix.mode_t, 0));
     if (fd_rc < 0) switch (posix.errno(fd_rc)) {
         .ACCES, .PERM => return error.AccessDenied,
@@ -1327,5 +1330,42 @@ test "randomBytes: a getrandom that fails is no success" {
     for ([_]std.os.linux.E{ .NOSYS, .PERM }) |e| {
         Fake.results = &.{e};
         try std.testing.expectError(error.GetrandomFailed, fillRandom(Fake.getrandom, &buf));
+    }
+}
+
+/// Whether a child process would get `fd` too.
+fn inherited(fd: fd_t) bool {
+    if (is_windows) return windows.inherited(fd);
+    return c.fcntl(fd, posix.F.GETFD, @as(c_int, 0)) & posix.FD_CLOEXEC == 0;
+}
+
+test "a child process inherits none of our sockets and files" {
+    const udp = try udpSocket(posix.AF.INET, .{});
+    defer close(udp);
+    const listener = try tcpSocket(posix.AF.INET);
+    defer close(listener);
+    const loopback: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try bind(listener, @ptrCast(&loopback), @sizeOf(posix.sockaddr.in));
+    try listen(listener, 1);
+    var at: posix.sockaddr.in = undefined;
+    var at_len: socklen_t = @sizeOf(posix.sockaddr.in);
+    try getsockname(listener, @ptrCast(&at), &at_len);
+    const client = try tcpSocket(posix.AF.INET);
+    defer close(client);
+    _ = connect(client, @ptrCast(&at), at_len);
+    const accepted = while (true) break accept(listener) catch |e| if (e == error.WouldBlock) continue else return e;
+    defer close(accepted);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/f", .{tmp.sub_path});
+    const out = try createFile(path);
+    defer out.close();
+    const in = try openFileRead(path);
+    defer in.close();
+
+    for ([_]fd_t{ udp, listener, client, accepted, out.fd, in.fd }) |fd| {
+        try std.testing.expect(!inherited(fd));
     }
 }
