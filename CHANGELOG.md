@@ -135,7 +135,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   Before, any stream with a send order went ahead of every stream without.
 - The MoQ relay gives each subscriber only what its filter passes. A
   Largest Object subscriber is no longer replayed the groups the relay
-  holds; the demo pages now ask for Absolute Start {0, 0} to get them.
+  holds; the demo pages now ask for Absolute Start {0, 0} to get them. On
+  drafts 17 and 18 a subscription ends with its range, once all of it has
+  been sent, and a range already over is refused with INVALID_RANGE.
 - The MoQ relay allocates as traffic needs: it starts at 7 MB resident instead
   of 318 MB, and its binary is 8.7 MB instead of 177 MB. It takes 256
   clients, 1024 tracks and 1024 subscribers per track.
@@ -363,7 +365,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   cut mid-object at 256 KiB.
 - The MoQ relay subscribed upstream for Largest Object whatever its
   subscriber asked for, so a publisher could start past objects the
-  subscriber wanted. It now forwards the subscriber's filter, or none.
+  subscriber wanted. It now has no filter there when a subscriber wants more
+  than what is new.
 - A namespace withdrawn by finishing its PUBLISH_NAMESPACE stream, as moq-net
   does on drafts 17 and 18, is now withdrawn at the relay, and its
   subscribers hear NAMESPACE_DONE.

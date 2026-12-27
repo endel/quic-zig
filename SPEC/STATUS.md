@@ -688,7 +688,7 @@ details, and [moq-interop.md](moq-interop.md) for the interop runner.
 | Subscribe / publish flows (raw QUIC) | ✅ Done |
 | Relay: fanout, namespace registry, rendezvous timeouts, PUBLISH_DONE | ✅ Done |
 | Relay: WebTransport and native QUIC on one port, chosen by ALPN | ✅ Done |
-| Relay: SUBSCRIBE routed to the namespace's publisher with the subscriber's filter; FORWARD, REQUEST_UPDATE; withdrawal by reset or (17/18) FIN | ✅ Done |
+| Relay: SUBSCRIBE routed to the namespace's publisher; each subscriber's filter applied at the relay; FORWARD, REQUEST_UPDATE; withdrawal by reset or (17/18) FIN | ✅ Done |
 | Relay: SUBSCRIBE_TRACKS answered with PUBLISH; PREFIX_OVERLAP; early data streams and datagrams held for their alias | ✅ Done |
 | WebTransport browser client/server + protocol negotiation | ✅ Done |
 | Interop test client (18 cases incl. namespace discovery, `data-subgroup-basic` and eight more MoQT Test tuples, TAP 14, containerised) | ✅ Done |

@@ -74,6 +74,8 @@ const MAX_CLIENT_BACKLOG: usize = MAX_SUB_BACKLOG + (N_CACHED_GROUPS + 1) * CACH
 /// How long a data stream naming an alias we don't know yet waits for the
 /// control message that establishes it (§11.4.2: "a brief period").
 const HELD_STREAM_MS: i128 = 2000;
+/// Something else than the time that passes decides.
+const NOT_YET: i128 = std.math.maxInt(i128);
 /// Datagrams waiting the same way (§11.3); past its share of them, a
 /// client's oldest goes.
 const MAX_HELD_DATAGRAMS: usize = 64;
@@ -293,6 +295,8 @@ const Sub = struct {
     streams: u64 = 0,
     /// False while its SUBSCRIBE waits on the publisher's answer upstream.
     answered: bool = true,
+    /// When it may end, a group past its range having come (`rangePassed`).
+    ends_ns: ?i128 = null,
     /// FORWARD (§9.3): 0 keeps the subscription but delivers no objects,
     /// until a REQUEST_UPDATE turns it on.
     forward: bool = true,
@@ -317,6 +321,16 @@ const Sub = struct {
     fn wantsGroup(self: *const Sub, g: u64) bool {
         if (g < self.start.group) return false;
         return if (self.end) |e| g <= e.group else true;
+    }
+
+    /// It has no use for anything published before now.
+    fn wantsOnlyNew(self: *const Sub) bool {
+        const f = self.filter orelse return false;
+        return switch (f.type) {
+            .latest_object => true,
+            .next_group_start => f.relative_groups == 0,
+            .absolute_start, .absolute_range => false,
+        };
     }
 
     fn passes(self: *const Sub, at: Location) bool {
@@ -397,6 +411,8 @@ const Track = struct {
     /// Grown on demand up to MAX_SUBS_PER_TRACK; the first `sub_count` live.
     subs: []Sub = &.{},
     sub_count: usize = 0,
+    /// When the next of them may end; NOT_YET while its streams keep it.
+    ends_ns: ?i128 = null,
 
     // Completed groups cached for late subscribers.
     cached: [N_CACHED_GROUPS]CachedGroup = @splat(.{}),
@@ -537,6 +553,13 @@ const Track = struct {
             return .{ .group = g.hdr.group, .object = g.read.first orelse continue };
         }
         return null;
+    }
+
+    /// Whether it holds a group of the range `sub` asked for.
+    fn holdsAnyFor(self: *const Track, sub: *const Sub) bool {
+        var held: [N_CACHED_GROUPS + 1]*const CachedGroup = undefined;
+        for (self.heldGroups(&held)) |g| if (sub.wantsGroup(g.hdr.group)) return true;
+        return false;
     }
 
     /// Whether the cache reaches back to `start`; what it holds from there
@@ -1004,6 +1027,9 @@ const RelayHandler = struct {
 
     pub fn onPass(self: *RelayHandler, now_ns: i64) ?i64 {
         if (self.asks_waiting) self.askWaiting();
+        for (self.tracks[0..self.track_count]) |*t| {
+            if (t.active and t.ends_ns != null and now_ns >= t.ends_ns.?) self.endRanges(t, now_ns);
+        }
         return self.drain(now_ns);
     }
 
@@ -1101,7 +1127,7 @@ const RelayHandler = struct {
                 }
                 t.removeSub(si);
             }
-            if (t.sub_count == 0 and t.upstream_idx != null and t.upstream_idx != ci) self.unsubscribeUpstream(t);
+            self.releaseUpstream(t);
             t.reapIfIdle();
         }
         for (&self.ns_subs) |*n| {
@@ -2710,7 +2736,7 @@ const RelayHandler = struct {
                     }
                 } else si += 1;
             }
-            if (t.sub_count == 0 and t.upstream_idx != null and t.upstream_idx != ci) self.unsubscribeUpstream(t);
+            self.releaseUpstream(t);
             t.reapIfIdle();
         }
         for (&self.ns_subs) |*n| {
@@ -2745,17 +2771,25 @@ const RelayHandler = struct {
     }
 
     /// Subscribes to a track at the publisher in its `upstream_idx`, on
-    /// behalf of client `asker`.
+    /// behalf of client `asker`. Not with its filter: whoever joins later is
+    /// served from this subscription too. Largest Object keeps the publisher
+    /// from sending what it holds to subscribers with no use for that.
     fn askPublisher(self: *RelayHandler, t: *Track, asker: usize) void {
-        const opts: SubOpts = .{ .filter = t.subs[0].filter, .new_group_request = t.new_group_request };
+        const only_new = for (t.subs[0..t.sub_count]) |*sub| {
+            if (!sub.wantsOnlyNew()) break false;
+        } else true;
+        const opts: SubOpts = .{
+            .filter = if (only_new) .{ .type = .latest_object } else null,
+            .new_group_request = t.new_group_request,
+        };
         if (self.subscribeUpstream(t, t.upstream_idx.?, asker, opts)) return;
         self.failWaitingSubs(t, requestError(moq_codes.ERR_EXCESSIVE_LOAD, "publisher has no stream left"));
     }
 
     /// §5.1: a relay with no publisher for a track asks the namespace's
     /// publisher for it, and answers its own subscribers once that answers.
-    /// Carries the first subscriber's filter and NEW_GROUP_REQUEST (§9.20.19
-    /// says a relay MUST), not its delivery timeouts, which are its own.
+    /// Carries NEW_GROUP_REQUEST (§9.20.19 says a relay MUST), not their
+    /// delivery timeouts, which are their own.
     fn subscribeUpstream(self: *RelayHandler, t: *Track, owner: usize, asker: usize, opts: SubOpts) bool {
         var parts: [moq_wire.MAX_TUPLE_PARTS][]const u8 = undefined;
         var fields: [256]u8 = undefined;
@@ -2778,10 +2812,11 @@ const RelayHandler = struct {
         return true;
     }
 
-    /// Nobody downstream wants the track any more: cancel the relay's own
-    /// subscription (§3.3.3, a withdrawn request is a reset stream).
-    fn unsubscribeUpstream(self: *RelayHandler, t: *Track) void {
+    /// Cancels the relay's own subscription to a track once nobody
+    /// downstream wants it (§3.3.3, a withdrawn request is a reset stream).
+    fn releaseUpstream(self: *RelayHandler, t: *Track) void {
         const owner = t.upstream_idx orelse return;
+        if (t.sub_count > 0) return;
         if (t.pub_stream_id) |sid| self.cancelRequest(owner, sid);
         t.dropPublisherState(self.alloc);
         t.active = false;
@@ -2856,14 +2891,28 @@ const RelayHandler = struct {
     /// The track has its publisher now: the subscribers that waited for one
     /// are answered, and get what it is known to have.
     fn answerWaiting(self: *RelayHandler, t: *Track) void {
-        for (t.subs[0..t.sub_count]) |*sub| {
-            if (sub.answered) continue;
-            sub.answered = true;
-            sub.joined_at = t.largest();
-            sub.setRange();
-            self.sendSubscribeOk(sub);
-            self.startDelivery(t, sub);
+        var si: usize = 0;
+        while (si < t.sub_count) {
+            if (t.subs[si].answered or self.answer(t, &t.subs[si])) si += 1 else t.removeSub(si);
         }
+        self.releaseUpstream(t);
+    }
+
+    /// SUBSCRIBE_OK, and what the relay holds of what it asked for. False for
+    /// one that is refused instead: its range is over, and none of it held.
+    fn answer(self: *RelayHandler, t: *Track, sub: *Sub) bool {
+        sub.answered = true;
+        sub.joined_at = t.largest();
+        sub.setRange();
+        if (sub.joined_at) |l| if (sub.pastEnd(l.group) and !t.holdsAnyFor(sub) and
+            moq_version.Rules.of(self.clients[sub.client_idx].draft).range_ends_subscription)
+        {
+            self.failRequest(sub.client_idx, sub.stream_id, moq_codes.ERR_INVALID_RANGE, "the range is over");
+            return false;
+        };
+        self.sendSubscribeOk(sub);
+        self.startDelivery(t, sub);
+        return true;
     }
 
     /// The publisher has said its last word on a request of the relay's: both
@@ -2963,15 +3012,13 @@ const RelayHandler = struct {
                 self.asks_waiting = true;
                 return;
             }
-            const sub = &t.subs[t.sub_count - 1];
-            sub.joined_at = t.largest();
-            sub.setRange();
-            self.sendSubscribeOk(sub);
+            if (!self.answer(t, &t.subs[t.sub_count - 1])) {
+                t.sub_count -= 1;
+                return;
+            }
             std.debug.print("[relay] SUBSCRIBE_OK → client {d} alias={d} (track {d}, {d} subs, pub={?d})\n", .{
                 ci, alias, ti, t.sub_count, t.publisher_idx,
             });
-
-            self.startDelivery(t, sub);
             self.resumeIfWanted(t);
         }
     }
@@ -2982,21 +3029,11 @@ const RelayHandler = struct {
         const status = moq_version.Rules.of(self.clients[sub_ci].draft).done_too_far_behind;
         var si: usize = 0;
         while (si < t.sub_count) {
-            const sub = t.subs[si];
-            if (sub.client_idx != sub_ci) {
+            if (t.subs[si].client_idx != sub_ci) {
                 si += 1;
                 continue;
             }
-            var buf: [256]u8 = undefined;
-            var fbs = io_compat.fixedBufferStream(&buf);
-            if (moq_msg.writePublishDone(&fbs, .{
-                .status_code = status,
-                .stream_count = sub.streams,
-                .reason = "too far behind",
-            })) |_| {
-                self.sendToClient(sub_ci, sub.stream_id, buf[0..fbs.seek]);
-                self.finishAnswered(sub_ci, sub.stream_id);
-            } else |_| {}
+            self.sendDone(&t.subs[si], status, "too far behind");
             t.removeSub(si);
         }
         std.debug.print("[relay] client {d} too far behind; subscription dropped\n", .{sub_ci});
@@ -3007,7 +3044,7 @@ const RelayHandler = struct {
                 if (&self.tracks[ti] == t) self.resetOutputs(&sl.fwd, sub_ci, null, moq_codes.STREAM_RESET_TOO_FAR_BEHIND);
             }
         }
-        if (t.sub_count == 0 and t.upstream_idx != null) self.unsubscribeUpstream(t);
+        self.releaseUpstream(t);
         t.reapIfIdle();
     }
 
@@ -3320,7 +3357,9 @@ const RelayHandler = struct {
     /// PUBLISH_DONE was waiting for.
     fn streamClosed(self: *RelayHandler, t: *Track) void {
         t.streams_closed += 1;
-        if (t.done) |p| if (t.streams_closed >= p.stream_count) self.endPending(t);
+        if (t.done) |p| {
+            if (t.streams_closed >= p.stream_count) self.endPending(t);
+        } else if (t.ends_ns != null) self.endRanges(t, sys.nanoTimestamp());
     }
 
     /// Ends the publication as its PUBLISH_DONE said, whatever came of the
@@ -3332,46 +3371,66 @@ const RelayHandler = struct {
 
     /// Sends PUBLISH_DONE to every subscriber of `t`, then forgets both them
     /// and the publisher — a publication cannot end for one and not the other.
-    /// The draft asks for a FIN on each subscription's bidi stream right after.
     fn endPublication(self: *RelayHandler, t: *Track, status: u64, reason: []const u8) void {
-        for (t.subs[0..t.sub_count]) |sub| {
-            var buf: [256]u8 = undefined;
-            var fbs = io_compat.fixedBufferStream(&buf);
-            if (moq_msg.writePublishDone(&fbs, .{
-                .status_code = status,
-                .stream_count = sub.streams,
-                .reason = reason,
-            })) |_| {
-                self.sendToClient(sub.client_idx, sub.stream_id, buf[0..fbs.seek]);
-                self.finishAnswered(sub.client_idx, sub.stream_id);
-                std.debug.print("[relay] PUBLISH_DONE → client {d} status={d} streams={d}\n", .{
-                    sub.client_idx, status, sub.streams,
-                });
-            } else |_| {}
-        }
+        for (t.subs[0..t.sub_count]) |*sub| self.sendDone(sub, status, reason);
         t.sub_count = 0;
         t.dropPublisherState(self.alloc);
         t.active = false;
     }
 
-    /// One subscriber's PUBLISH_DONE: its range is over, or it is.
-    fn endSubscription(self: *RelayHandler, t: *Track, sub_ci: usize, sub_sid: u64, status: u64, reason: []const u8) void {
-        const si = for (t.subs[0..t.sub_count], 0..) |sub, i| {
-            if (sub.client_idx == sub_ci and sub.stream_id == sub_sid) break i;
-        } else return;
+    /// PUBLISH_DONE for one subscription, with the FIN the draft asks for
+    /// right after.
+    fn sendDone(self: *RelayHandler, sub: *const Sub, status: u64, reason: []const u8) void {
         var buf: [256]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
-        if (moq_msg.writePublishDone(&fbs, .{
-            .status_code = status,
-            .stream_count = t.subs[si].streams,
-            .reason = reason,
-        })) |_| {
-            self.sendToClient(sub_ci, sub_sid, buf[0..fbs.seek]);
-            self.finishAnswered(sub_ci, sub_sid);
-        } else |_| {}
-        std.debug.print("[relay] PUBLISH_DONE → client {d} status={d} streams={d}\n", .{ sub_ci, status, t.subs[si].streams });
-        t.removeSub(si);
-        if (t.sub_count == 0 and t.upstream_idx != null) self.unsubscribeUpstream(t);
+        moq_msg.writePublishDone(&fbs, .{ .status_code = status, .stream_count = sub.streams, .reason = reason }) catch return;
+        self.sendToClient(sub.client_idx, sub.stream_id, buf[0..fbs.seek]);
+        self.finishAnswered(sub.client_idx, sub.stream_id);
+        std.debug.print("[relay] PUBLISH_DONE → client {d} status={d} streams={d}\n", .{ sub.client_idx, status, sub.streams });
+    }
+
+    /// A group past `sub`'s range has come, which ends the subscription on
+    /// the drafts that say so. Not at once: a group of the range may have
+    /// been overtaken, and gets as long as a stream waiting for its alias.
+    fn rangePassed(self: *RelayHandler, t: *Track, sub: *Sub) void {
+        if (sub.ends_ns != null or !moq_version.Rules.of(self.clients[sub.client_idx].draft).range_ends_subscription) return;
+        const at = sys.nanoTimestamp() + HELD_STREAM_MS * std.time.ns_per_ms;
+        sub.ends_ns = at;
+        t.ends_ns = @min(t.ends_ns orelse at, at);
+    }
+
+    /// Ends the subscriptions whose range is over and has had its time, but
+    /// for those still being fed: PUBLISH_DONE MUST NOT come before their
+    /// streams have closed (§9.13), nor the relay's own subscription end,
+    /// which has the publisher reset what it has open.
+    fn endRanges(self: *RelayHandler, t: *Track, now: i128) void {
+        // By client: where a range ends anything, each has one subscription
+        // to a track.
+        var fed: std.bit_set.Static(MAX_CLIENTS) = .empty;
+        if (t.publisher_idx) |ci| for (self.clients[ci].streams.values()) |sl| {
+            if (sl.fwd.out_count == 0 or self.fwdTrack(&sl.fwd) != t) continue;
+            for (sl.fwd.outs[0..sl.fwd.out_count]) |o| fed.set(o.sub_ci);
+        };
+        t.ends_ns = null;
+        var si: usize = 0;
+        while (si < t.sub_count) {
+            const sub = &t.subs[si];
+            var at = sub.ends_ns orelse {
+                si += 1;
+                continue;
+            };
+            if (now >= at) {
+                if (!fed.isSet(sub.client_idx)) {
+                    self.sendDone(sub, moq_codes.DONE_SUBSCRIPTION_ENDED, "end of range");
+                    t.removeSub(si);
+                    continue;
+                }
+                at = NOT_YET;
+            }
+            t.ends_ns = @min(t.ends_ns orelse at, at);
+            si += 1;
+        }
+        self.releaseUpstream(t);
     }
 
     fn tryForwardData(self: *RelayHandler, ci: usize, stream_id: u64, fin: bool) void {
@@ -3414,17 +3473,12 @@ const RelayHandler = struct {
 
             // Open a subscriber output stream for each subscriber, write rewritten header.
             fs.out_count = 0;
-            var ended: [16]struct { ci: usize, sid: u64 } = undefined;
-            var n_ended: usize = 0;
             for (t.subs[0..t.sub_count]) |*sub| {
                 if (!sub.forward or !sub.answered) continue;
                 // Group by group: a stream already open when a subscriber
                 // joins mid-group is not one it is fed.
                 if (!sub.wantsGroup(h.group)) {
-                    if (sub.pastEnd(h.group) and n_ended < ended.len) {
-                        ended[n_ended] = .{ .ci = sub.client_idx, .sid = sub.stream_id };
-                        n_ended += 1;
-                    }
+                    if (sub.pastEnd(h.group)) self.rangePassed(t, sub);
                     continue;
                 }
                 var l = self.link(sub.client_idx) orelse continue;
@@ -3438,7 +3492,6 @@ const RelayHandler = struct {
                 if (!sendSubgroupHeader(&l, o.sid, h, sub.alias, self.clients[sub.client_idx].draft)) fs.removeOut(fs.out_count - 1);
             }
             std.debug.print("[relay] stream from client {d} → {d} subs (group={d})\n", .{ ci, fs.out_count, h.group });
-            for (ended[0..n_ended]) |e| self.endSubscription(t, e.ci, e.sid, moq_codes.DONE_SUBSCRIPTION_ENDED, "end of range");
 
             fs.header_parsed = true;
             fs.forwarded_pos = fbs.seek;
@@ -3492,6 +3545,7 @@ const RelayHandler = struct {
                     .at_ns = now + @as(i128, o.timeout_ms) * std.time.ns_per_ms,
                 }) catch {};
             }
+            fs.out_count = 0;
             if (self.fwdTrack(fs)) |t| if (t.ownsLive(ci, stream_id)) {
                 const group = t.live.hdr.group;
                 if (t.live.overflowed) {
@@ -3552,8 +3606,9 @@ const RelayHandler = struct {
         const obj = moq_obj.readDatagramObject(data) catch return true;
         const at: Location = .{ .group = obj.group, .object = obj.object orelse 0 };
 
-        for (t.subs[0..t.sub_count]) |sub| {
+        for (t.subs[0..t.sub_count]) |*sub| {
             if (!sub.forward or !sub.answered) continue;
+            if (sub.pastEnd(obj.group)) self.rangePassed(t, sub);
             if (!sub.passes(at) or sub.expiredAfter(held_ns)) continue;
             var l = self.link(sub.client_idx) orelse continue;
             var buf: [1600]u8 = undefined;
@@ -4069,11 +4124,13 @@ test "cancelling a subscription resets what it has in flight" {
 
 test "a subscription that ends still gets the rest of the group in flight" {
     // Over because its range is, or because the track is: neither is a cancel.
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
     for ([_]enum { range, track }{ .range, .track }) |over| {
         var tr: TestRelay = undefined;
         try tr.init();
         defer tr.deinit();
-        setDraft(&tr, .draft_22);
+        setDraft(&tr, .draft_18);
         const t = namedTrack(&tr);
         try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
             .request_id = 8,
@@ -4083,15 +4140,20 @@ test "a subscription that ends still gets the rest of the group in flight" {
         });
         try publishGroup(&tr, 2, 1, &.{"a"}, false);
         switch (over) {
-            .range => try publishGroup(&tr, 6, 2, &.{"z"}, true),
+            .range => {
+                try publishGroup(&tr, 6, 2, &.{"z"}, true);
+                waitHeld(&tr);
+                // PUBLISH_DONE MUST NOT come before the streams it counts.
+                try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 8));
+            },
             .track => tr.r.endPublication(t, moq_codes.DONE_TRACK_ENDED, ""),
         }
-        try std.testing.expectEqual(@as(u64, 1), (try sentPublishDone(&tr, 8)).?.stream_count);
-        try std.testing.expectEqual(@as(usize, 0), t.sub_count);
 
         var publisher = tr.session(0);
         tr.r.onStreamData(&publisher, 2, &.{ 0, 1, 'b' }, false);
         tr.r.onStreamData(&publisher, 2, &.{ 0, 1, 'c' }, true);
+        try std.testing.expectEqual(@as(u64, 1), (try sentPublishDone(&tr, 8)).?.stream_count);
+        try std.testing.expectEqual(@as(usize, 0), t.sub_count);
         var ids: [4]u64 = undefined;
         var payloads: [4][]const u8 = undefined;
         const got = try relayedObjects(&tr, 3, &ids, &payloads);
@@ -4570,9 +4632,10 @@ test "a track held back for one viewer is asked for when it's another's turn" {
     try pull(&tr, 1, 8, 51, false);
     const t = &tr.r.tracks[tr.r.findTrack("ns/", "1-208").?];
     try std.testing.expect(t.upstream_pending and t.pub_stream_id == null);
-    try sendRequest(&tr, 2, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "1-208" });
+    try sendRequest(&tr, 2, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "1-208", .filter = null });
     _ = tr.r.onPass(sys.nanoTimestamp());
     try std.testing.expect(t.pub_stream_id != null);
+    try std.testing.expectEqual(@as(?moq_msg.Filter, null), try askedFilter(&tr, "1-208")); // enough for both
 }
 
 test "a viewer's fills are passed on while more of its SUBSCRIBEs wait" {
@@ -4996,35 +5059,176 @@ test "a held group whose alias never comes is let go" {
     try std.testing.expect(r.clients[0].slotOf(2) == null);
 }
 
-test "the upstream SUBSCRIBE carries the subscriber's filter, absence included" {
-    // §10.2.9: no SUBSCRIPTION_FILTER means unfiltered. The relay asked
-    // upstream for Largest Object instead, so a publisher that had already
-    // produced (0,0) started after it, and moq-rs's data-subgroup-basic
-    // missed that object.
+test "the upstream SUBSCRIBE asks for what anyone may want, whoever comes first" {
+    // Whoever subscribes later is served from it too: one viewer that asked
+    // for group 2^60 left the rest a subscription nothing came of. And where
+    // there is no filter there must be none, not Largest Object: moq-rs's
+    // data-subgroup-basic missed the (0,0) its publisher had already produced.
+    const far: Location = .{ .group = 1 << 60, .object = 0 };
+    const latest: moq_msg.Filter = .{ .type = .latest_object };
+    const cases = [_]struct { asked: ?moq_msg.Filter, upstream: ?moq_msg.Filter }{
+        .{ .asked = null, .upstream = null },
+        .{ .asked = latest, .upstream = latest },
+        .{ .asked = .{ .type = .next_group_start }, .upstream = latest },
+        .{ .asked = .{ .type = .absolute_start, .start = far }, .upstream = null },
+        .{ .asked = .{ .type = .absolute_range, .start = far, .end_group_delta = 0 }, .upstream = null },
+        .{ .asked = .{ .type = .next_group_start, .relative_groups = 2 }, .upstream = null },
+    };
+    for ([_]moq_version.Draft{ .draft_18, .draft_22 }) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+        // Only draft-22 can start groups back.
+        const n = if (draft == .draft_22) cases.len else cases.len - 1;
+        for (cases[0..n], 0..) |c, i| {
+            const name = [_]u8{'a' + @as(u8, @intCast(i))};
+            try sendRequest(&tr, 1, 12 + 4 * i, moq_msg.writeSubscribe, moq_msg.Subscribe{
+                .track_namespace = test_ns,
+                .track_name = &name,
+                .filter = c.asked,
+            });
+            try std.testing.expectEqual(c.upstream, try askedFilter(&tr, &name));
+        }
+    }
+}
+
+/// The filter of the relay's own SUBSCRIBE for track `name`.
+fn askedFilter(tr: *TestRelay, name: []const u8) !?moq_msg.Filter {
+    const t = &tr.r.tracks[tr.r.findTrack("ns/", name).?];
+    const st = tr.conns[0].streams.getStream(t.pub_stream_id.?).?;
+    const env = (try moq_msg.parseEnvelope(st.send.write_buffer.items)).env;
+    var ns_buf: moq_msg.NamespaceBuf = undefined;
+    return (try moq_msg.decodeSubscribe(env.payload, &ns_buf, tr.r.clients[0].draft)).filter;
+}
+
+/// Client 1 subscribes to groups `first` to `last` of "ns/t", on stream 8,
+/// and the relay to the track, on the stream returned: client 0 announced it
+/// and answers with alias 5.
+fn subscribeRange(tr: *TestRelay, first: u64, last: u64, largest: ?Location) !u64 {
+    try sendRequest(tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    const t = namedTrack(tr);
+    t.dropPublisherState(tr.r.alloc);
+    try sendRequest(tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .request_id = 8,
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .filter = .{ .type = .absolute_range, .start = .{ .group = first, .object = 0 }, .end_group_delta = last - first },
+    });
+    const up = t.pub_stream_id.?;
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 5, .largest = largest });
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, up, buf[0..fbs.seek], false);
+    return up;
+}
+
+test "a range that is over before it is asked for is refused, but on draft-22" {
+    // The publisher refused it when it was sent the range.
+    for (moq_version.PREFERRED) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        const up = try subscribeRange(&tr, 1, 2, .{ .group = 9, .object = 4 });
+        const kept = draft == .draft_22; // §3.3.1: it is always valid
+        try std.testing.expectEqual(if (kept) null else @as(?u64, moq_codes.ERR_INVALID_RANGE), try sentError(&tr, 1, 8));
+        try std.testing.expectEqual(kept, tr.r.tracks[0].active);
+        try std.testing.expectEqual(kept, tr.conns[0].streams.getStream(up).?.send.reset_err == null);
+    }
+}
+
+test "a subscriber gets the groups of its range that a later one overtook" {
+    // Upstream isn't told the range, so what is past it comes as well.
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
     var tr: TestRelay = undefined;
     try tr.init();
     defer tr.deinit();
     setDraft(&tr, .draft_18);
-    tr.r.tracks[0].deinit(tr.r.alloc);
-    tr.r.tracks[0] = .{};
-    tr.r.track_count = 0;
-    const ns: []const []const u8 = &.{ "moq-test", "dp" };
-    try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+    _ = try subscribeRange(&tr, 1, 2, null);
+    try publishGroup(&tr, 2, 3, &.{"past"}, true);
+    try publishGroup(&tr, 6, 2, &.{ "a", "b" }, true);
+    _ = tr.r.onPass(sys.nanoTimestamp());
+    try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 8));
+    var ids: [4]u64 = undefined;
+    var payloads: [4][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), (try relayedObjects(&tr, 3, &ids, &payloads)).n);
 
-    const cases = [_]?moq_msg.Filter{ null, .{ .type = .next_group_start } };
-    for (cases, 0..) |want, i| {
-        const name: []const u8 = if (i == 0) "a" else "b";
-        try sendRequest(&tr, 1, 12 + 4 * i, moq_msg.writeSubscribe, moq_msg.Subscribe{
-            .track_namespace = ns,
-            .track_name = name,
-            .filter = want,
-        });
-        const t = &tr.r.tracks[tr.r.findTrack("moq-test/dp/", name).?];
-        const st = tr.conns[0].streams.getStream(t.pub_stream_id.?).?;
-        const env = (try moq_msg.parseEnvelope(st.send.write_buffer.items)).env;
-        var ns_buf: moq_msg.NamespaceBuf = undefined;
-        const up = try moq_msg.decodeSubscribe(env.payload, &ns_buf, .draft_18);
-        try std.testing.expectEqual(want, up.filter);
+    waitHeld(&tr);
+    const done = (try sentPublishDone(&tr, 8)) orelse return error.NoPublishDone;
+    try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
+    try std.testing.expectEqual(@as(u64, 1), done.stream_count);
+    try std.testing.expect(!tr.r.tracks[0].active);
+}
+
+/// As long as anything is held for passes.
+fn waitHeld(tr: *TestRelay) void {
+    sys.test_clock.? += HELD_STREAM_MS * std.time.ns_per_ms;
+    _ = tr.r.onPass(sys.nanoTimestamp());
+}
+
+test "a draft-22 subscription outlives its range" {
+    // §3.3.1: "A publisher does not end a subscription solely because the
+    // Largest Object advances past the end", and SUBSCRIPTION_ENDED is gone.
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    _ = try subscribeRange(&tr, 1, 1, null);
+    try publishGroup(&tr, 2, 1, &.{"a"}, true);
+    try publishGroup(&tr, 6, 2, &.{"z"}, true);
+    waitHeld(&tr);
+    var types: [2]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_SUBSCRIBE_OK}, sentTypes(tr.conns[1], 8, &types));
+    try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
+    try std.testing.expectEqual(@as(usize, 1), tr.r.tracks[0].sub_count);
+}
+
+test "a range ends once its last group is there, and the relay's own subscription not before" {
+    // That one was cancelled with the last subscription served from it, and
+    // a publisher MUST then reset what it has open: the end of the range was
+    // lost on the way.
+    for ([_]enum { alone, other_cancels, other_leaves, leaves }{ .alone, .other_cancels, .other_leaves, .leaves }) |how| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        const up = try subscribeRange(&tr, 1, 1, null);
+        if (how == .other_cancels or how == .other_leaves) {
+            tr.connect(2, .draft_18);
+            try sendRequest(&tr, 2, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "t", .filter = null });
+        }
+        try publishGroup(&tr, 2, 1, &.{"a"}, false);
+        try publishGroup(&tr, 6, 2, &.{"z"}, true);
+        waitHeld(&tr);
+        var other = tr.session(2);
+        switch (how) {
+            .alone => {},
+            .other_cancels => tr.r.onStreamReset(&other, 0, 8, 0),
+            .other_leaves => tr.r.dropClient(&tr.entries[2]),
+            .leaves => tr.r.dropClient(&tr.entries[1]),
+        }
+        const asked = &tr.conns[0].streams.getStream(up).?.send;
+        try std.testing.expectEqual(how == .leaves, asked.reset_err != null);
+        if (how == .leaves) continue;
+        // §10.11: "MUST NOT send PUBLISH_DONE until it has closed all streams".
+        try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 8));
+
+        var publisher = tr.session(0);
+        tr.r.onStreamData(&publisher, 2, &.{ 0, 1, 'b' }, true);
+        var ids: [4]u64 = undefined;
+        var payloads: [4][]const u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 2), (try relayedObjects(&tr, 3, &ids, &payloads)).n);
+        const done = (try sentPublishDone(&tr, 8)) orelse return error.NoPublishDone;
+        try std.testing.expectEqual(@as(u64, 1), done.stream_count);
+        try std.testing.expect(asked.reset_err != null); // nobody is left to want it
     }
 }
 
@@ -5155,11 +5359,14 @@ test "a subscription the relay has ended answers no update, and gives its slot b
     // subscriber's connection, and the slot stayed: a client's 512th
     // subscription, one after another, was its last.
     const Over = enum { track, range, behind };
+    sys.test_clock = std.time.ns_per_s;
+    defer sys.test_clock = null;
     for ([_]Over{ .track, .range, .behind }) |over| for ([_]bool{ false, true }) |fin_first| {
+        if (over == .range and fin_first) continue; // there a FIN withdraws the request
         var tr: TestRelay = undefined;
         try tr.init();
         defer tr.deinit();
-        setDraft(&tr, .draft_22);
+        setDraft(&tr, if (over == .range) .draft_18 else .draft_22);
         const t = namedTrack(&tr);
         try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
             .track_namespace = test_ns,
@@ -5170,7 +5377,10 @@ test "a subscription the relay has ended answers no update, and gives its slot b
         if (fin_first) tr.r.onStreamData(&subscriber, 8, "", true);
         switch (over) {
             .track => tr.r.endPublication(t, moq_codes.DONE_TRACK_ENDED, ""),
-            .range => try publishGroup(&tr, 2, 2, &.{"z"}, true),
+            .range => {
+                try publishGroup(&tr, 2, 2, &.{"z"}, true);
+                waitHeld(&tr);
+            },
             .behind => {
                 _ = try leaveUnsent(&tr, 1, MAX_CLIENT_BACKLOG);
                 try publishGroup(&tr, 2, 1, &.{"a"}, true);
@@ -5760,10 +5970,11 @@ test "a stream that outgrows its buffer is refused, not cut short" {
 }
 
 test "a message whose handling frees its stream's slot is the last one read there" {
-    // It names an alias, and the group held for that alias is past the range
-    // of the only subscriber: the relay's own subscription ends with that
-    // one, and the slot goes while its buffer is still being read.
-    for ([_]bool{ false, true }) |by_publish| {
+    // The relay's own subscription ends with the only one it was for, and the
+    // slot goes while its buffer is still being read: the group held for the
+    // alias it names finds that subscriber too far behind, or it says that
+    // the range is over.
+    for ([_]enum { behind, behind_by_publish, refused }{ .behind, .behind_by_publish, .refused }) |how| {
         var tr: TestRelay = undefined;
         try tr.init();
         defer tr.deinit();
@@ -5771,28 +5982,39 @@ test "a message whose handling frees its stream's slot is the last one read ther
         const r = tr.r;
         const t = namedTrack(&tr);
         t.dropPublisherState(r.alloc);
-        try testSub(r, t, .{ .client_idx = 1, .stream_id = 4, .answered = false, .filter = .{
+        try testSub(r, t, .{ .client_idx = 1, .stream_id = 4, .answered = false, .filter = if (how == .refused) .{
             .type = .absolute_range,
             .start = .{ .group = 0, .object = 0 },
             .end_group_delta = 0,
-        } });
+        } else null });
         try std.testing.expect(r.subscribeUpstream(t, 0, 1, .{}));
         const upstream = t.pub_stream_id.?;
+        if (how != .refused) _ = try leaveUnsent(&tr, 1, MAX_CLIENT_BACKLOG);
 
         try publishGroup(&tr, 2, 1, &.{"held"}, false); // under alias 5
         var buf: [64]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
-        try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = if (by_publish) 6 else 5 });
+        try moq_msg.writeSubscribeOk(&fbs, .{
+            .track_alias = if (how == .behind_by_publish) 6 else 5,
+            .largest = if (how == .refused) .{ .group = 1, .object = 0 } else null,
+        });
         var publisher = tr.session(0);
-        r.onStreamData(&publisher, upstream, buf[0..fbs.seek], false);
-        if (by_publish) try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{
+        // With the FIN there is nothing to keep the slot for.
+        const over = how != .behind_by_publish;
+        r.onStreamData(&publisher, upstream, buf[0..fbs.seek], over);
+        if (!over) try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{
             .track_namespace = test_ns,
             .track_name = "t",
             .track_alias = 5,
         });
 
-        const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
-        try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
+        if (over) try std.testing.expect(r.clients[0].slotOf(upstream) == null);
+        if (how == .refused) {
+            try std.testing.expectEqual(moq_codes.ERR_INVALID_RANGE, (try sentError(&tr, 1, 4)).?);
+        } else {
+            const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
+            try std.testing.expectEqual(moq_version.Rules.of(.draft_18).done_too_far_behind, done.status_code);
+        }
     }
 }
 
@@ -6083,7 +6305,7 @@ test "a subscriber is replayed only what its filter lets through" {
     const g4 = try relayedObjects(&tr, 7, &ids, &payloads);
     try std.testing.expectEqualSlices(u64, &.{ 0, 1 }, ids[0..g4.n]);
 
-    // Absolute Range ending at group 4: group 5 ends the subscription.
+    // Absolute Range ending at group 4: group 5 doesn't pass.
     try sendRequest(&tr, 1, 16, moq_msg.writeSubscribe, moq_msg.Subscribe{
         .request_id = 16,
         .track_namespace = test_ns,
@@ -6093,7 +6315,7 @@ test "a subscriber is replayed only what its filter lets through" {
     const live_before = tr.conns[1].streams.send_streams.count();
     try publishGroup(&tr, 10, 5, &.{"f"}, true);
     var types: [4]u64 = undefined;
-    try std.testing.expectEqualSlices(u64, &.{ moq_codes.MSG_SUBSCRIBE_OK, moq_codes.MSG_PUBLISH_DONE }, sentTypes(tr.conns[1], 16, &types));
+    try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_SUBSCRIBE_OK}, sentTypes(tr.conns[1], 16, &types));
     // Group 5 went to the Largest Object and Absolute Start subscribers.
     try std.testing.expectEqual(live_before + 2, tr.conns[1].streams.send_streams.count());
 }

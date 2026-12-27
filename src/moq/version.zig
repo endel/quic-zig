@@ -92,6 +92,10 @@ pub const Rules = struct {
     /// A second subscription to a track is refused, with
     /// DUPLICATE_SUBSCRIPTION. draft-19 (#1775) allows several at once.
     one_subscription_per_track: bool,
+    /// A subscription ends with its range, by PUBLISH_DONE with
+    /// SUBSCRIPTION_ENDED, and a range that is already over is refused with
+    /// INVALID_RANGE. Since draft-20 (#1833) it stays, to be updated.
+    range_ends_subscription: bool,
 
     pub fn of(draft: Draft) Rules {
         return switch (draft) {
@@ -109,6 +113,7 @@ pub const Rules = struct {
                 .fetch_id_deltas = false,
                 .fetch_range_in_filter = false,
                 .one_subscription_per_track = true,
+                .range_ends_subscription = true,
             },
             .draft_18 => .{
                 .required_request_id_delta = false,
@@ -124,6 +129,7 @@ pub const Rules = struct {
                 .fetch_id_deltas = true,
                 .fetch_range_in_filter = false,
                 .one_subscription_per_track = true,
+                .range_ends_subscription = true,
             },
             // 19 to 21 are skipped: no peer registered with the runner
             // speaks them.
@@ -141,6 +147,7 @@ pub const Rules = struct {
                 .fetch_id_deltas = true,
                 .fetch_range_in_filter = true,
                 .one_subscription_per_track = false,
+                .range_ends_subscription = false,
             },
         };
     }
