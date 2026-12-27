@@ -17,7 +17,8 @@
   nothing either way and is not looked at
 - **Issuer/subject name matching**: before any signature
 - **Length**: ten certificates at most
-- **Time validity**: Not-before/not-after checked against `sys.realtimeSeconds()`.
+- **Time validity**: Not-before/not-after checked against `sys.realtimeSeconds()`,
+  the trust anchor's too, since one may expire long after it was loaded.
   Until Sept 2026 this read `sys.nanoTimestamp()`, which is `CLOCK_MONOTONIC`
   — its zero is the last boot, so every real certificate came back
   `CertificateNotYetValid` and nothing here could ever succeed. See

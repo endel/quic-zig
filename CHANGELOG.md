@@ -231,6 +231,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A chain with a SHA-1 signature or an RSA key under 2048 bits is refused, so
   a private CA that signs with either stops working until it's replaced. A CA
   you trust may still have a SHA-1 signature on itself.
+- A CA you trust stops vouching for others the moment it expires, not at the
+  next start of a program that had already loaded it.
 - A QUIC connection needs an application protocol that both ends name, or it
   closes with `no_application_protocol` (0x178). A peer that named none was
   served as if it had picked our first. If only one of your ends sets `alpn`,

@@ -588,10 +588,11 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
     var certs: [max_client_chain]Certificate.Parsed = undefined;
     if (chain.len == 0 or chain.len > certs.len) return error.BadCertificate;
     var refused: usize = 0;
+    var verdict: ChainError = error.UnknownCa;
     for (chain, certs[0..chain.len], 0..) |der, *cert, i| {
         if (!certificateWellFormed(der)) return error.BadCertificate;
         cert.* = (Certificate{ .buffer = der, .index = 0 }).parse() catch return error.BadCertificate;
-        if (now_s < cert.validity.not_before or now_s > cert.validity.not_after) return error.CertificateExpired;
+        if (!inDate(cert.*, now_s)) return error.CertificateExpired;
         const exts = parseX509Extensions(der);
         if (exts.unusable) return error.BadCertificate;
         if (purpose) |p| if (!exts.allows(p)) return error.BadCertificate;
@@ -604,7 +605,8 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
         }
         verifyAnchored(purpose, bundle, cert.*, i, now_s) catch |err| {
             if (err == error.UnknownCa) continue;
-            refused += 1;
+            verdict = err;
+            if (err == error.BadCertificate) refused += 1;
             if (refused < max_anchor_refusals) continue;
             break;
         };
@@ -613,7 +615,7 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
         while (below > 0) : (below -= 1) try verifyLink(certs[below - 1], certs[below], now_s);
         return certs[0];
     }
-    return if (refused > 0) error.BadCertificate else error.UnknownCa;
+    return verdict;
 }
 
 /// Signatures that may turn out not to be the anchor's before the chain is
@@ -623,9 +625,10 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
 const max_anchor_refusals = 3;
 
 /// Checks that the trust anchor `cert` names as its issuer signed it, `depth`
-/// certificates above the leaf. UnknownCa, before any signature is looked at,
-/// when there is no such anchor or it may not issue certificates.
-fn verifyAnchored(purpose: ?Purpose, bundle: *const Certificate.Bundle, cert: Certificate.Parsed, depth: usize, now_s: i64) error{ UnknownCa, BadCertificate }!void {
+/// certificates above the leaf. Before any signature is looked at: UnknownCa
+/// when there is no such anchor or it may not issue certificates,
+/// CertificateExpired outside its dates.
+fn verifyAnchored(purpose: ?Purpose, bundle: *const Certificate.Bundle, cert: Certificate.Parsed, depth: usize, now_s: i64) ChainError!void {
     const at = bundle.find(cert.issuer()) orelse return error.UnknownCa;
     const bytes = bundle.bytes.items[at..];
     const der = bytes[0..(readTlv(bytes, 0, bytes.len) orelse return error.UnknownCa).end];
@@ -639,7 +642,12 @@ fn verifyAnchored(purpose: ?Purpose, bundle: *const Certificate.Bundle, cert: Ce
     const is_ca = exts.is_ca orelse (anchor.version != .v3);
     if (exts.unusable or !is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
     if (purpose) |p| if (!exts.allows(p)) return error.UnknownCa;
-    verifyLink(cert, anchor, now_s) catch return error.BadCertificate;
+    if (!inDate(anchor, now_s)) return error.CertificateExpired;
+    return verifyLink(cert, anchor, now_s);
+}
+
+fn inDate(cert: Certificate.Parsed, now_s: i64) bool {
+    return now_s >= cert.validity.not_before and now_s <= cert.validity.not_after;
 }
 
 /// Checks `issuer`'s signature on `cert`. Every signature a chain rests on
@@ -5400,7 +5408,11 @@ test "QUIC client certificates: required, optional, refused" {
 
 /// `verifyPeerChain` now, without the leaf it returns.
 fn judge(chain: []const []const u8, bundle: *const Certificate.Bundle) ChainError!void {
-    _ = try verifyPeerChain(chain, bundle, sys.realtimeSeconds());
+    return judgeAt(chain, bundle, sys.realtimeSeconds());
+}
+
+fn judgeAt(chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!void {
+    _ = try verifyPeerChain(chain, bundle, now_s);
 }
 
 /// What a client that trusts `bundle` says of a server's Certificate message.
@@ -5646,6 +5658,29 @@ test "verifyPeerChain: SHA-1 signatures and RSA keys under 2048 bits prove nothi
         const verdict = judge(&.{leaf}, &try b.bundle(&.{root}));
         if (bits == 2048) try verdict else try std.testing.expectError(error.BadCertificate, verdict);
     }
+}
+
+test "verifyPeerChain: a trust anchor vouches within its own dates" {
+    // A bundle drops the expired as it loads; a server then runs for years.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const now = sys.realtimeSeconds();
+    const mid_2048 = 2477174400;
+    const is_ca: []const []const u8 = &.{b.isCa()};
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 2, .signer = 1 });
+    const ending = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = is_ca, .not_after = "480101000000Z" });
+    const starting = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = is_ca, .not_before = "480101000000Z" });
+
+    try judgeAt(&.{leaf}, &try b.bundle(&.{ending}), now);
+    try std.testing.expectError(error.CertificateExpired, judgeAt(&.{leaf}, &try b.bundle(&.{ending}), mid_2048));
+    try std.testing.expectError(error.CertificateExpired, judgeAt(&.{leaf}, &try b.bundle(&.{starting}), now));
+    try judgeAt(&.{leaf}, &try b.bundle(&.{starting}), mid_2048);
+
+    // One that has expired doesn't hide another CA further up.
+    const other = b.certificate(.{ .subject = "other", .issuer = "other", .key = 3, .signer = 3, .extensions = is_ca });
+    const crossed = b.certificate(.{ .subject = "root", .issuer = "other", .key = 1, .signer = 3, .extensions = is_ca });
+    try judgeAt(&.{ leaf, crossed }, &try b.bundle(&.{ ending, other }), mid_2048);
 }
 
 test "client: a server's certificate has to be good for a server" {
