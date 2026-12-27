@@ -29,18 +29,10 @@ const Subscriber = struct {
     track_alias: u64 = 0,
 };
 
-const MoqServerHandler = struct {
-    pub const protocol: event_loop.Protocol = .quic;
-    /// The publish tick is ours, not QUIC's, so the loop has to be woken
-    /// on a cadence rather than only when the peer sends something.
-    pub const poll_interval_ms: u64 = 100;
-
-    /// Fixed by the ALPN this server advertises.
-    draft: moq_version.Draft = moq_version.DEFAULT,
-    control_out: ?u64 = null,
-    peer_control: ?u64 = null,
+/// What the server knows of one connection.
+const Client = struct {
+    draft: moq_version.Draft,
     setup_sent: bool = false,
-    setup_received: bool = false,
     subscribers: [MAX_SUBSCRIBERS]Subscriber = @splat(.{}),
     subscriber_count: usize = 0,
     group_id: u64 = 0,
@@ -48,43 +40,28 @@ const MoqServerHandler = struct {
 
     stream_roles: [256]StreamRole = @splat(.unknown),
 
-    fn setRole(self: *MoqServerHandler, sid: u64, role: StreamRole) void {
+    fn setRole(self: *Client, sid: u64, role: StreamRole) void {
         if (sid < 256) self.stream_roles[@intCast(sid)] = role;
     }
-    fn getRole(self: *MoqServerHandler, sid: u64) StreamRole {
+    fn getRole(self: *Client, sid: u64) StreamRole {
         if (sid < 256) return self.stream_roles[@intCast(sid)];
         return .unknown;
     }
 
-    pub fn onStreamData(self: *MoqServerHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, _: bool) void {
-        if (data.len == 0) return;
-
-        const role = self.getRole(stream_id);
-        switch (role) {
-            .unknown => self.handleNewStream(session, stream_id, data),
-            .control => self.handleControl(stream_id, data),
-            .request => self.handleRequest(session, stream_id, data),
-            .data => {},
-        }
-    }
-
-    fn handleNewStream(self: *MoqServerHandler, session: *event_loop.Session, stream_id: u64, data: []const u8) void {
+    fn handleNewStream(self: *Client, session: *event_loop.Session, stream_id: u64, data: []const u8) void {
         const parsed = moq_msg.parseEnvelope(data) catch return;
 
         if (parsed.env.type == moq_codes.MSG_SETUP) {
-            self.peer_control = stream_id;
             self.setRole(stream_id, .control);
-            self.setup_received = true;
             const opts = moq_msg.decodeSetupPayload(parsed.env.payload) catch return;
             std.debug.print("[MoQ] Received SETUP", .{});
-            if (opts.implementation) |impl| std.debug.print(" impl=\"{s}\"", .{impl});
+            if (opts.implementation) |impl| std.debug.print(" impl=\"{f}\"", .{std.zig.fmtString(impl)});
             std.debug.print("\n", .{});
 
             if (!self.setup_sent) {
                 // Open our control uni stream and send SETUP back.
                 const conn = session.entry.conn;
                 const send_stream = conn.openUniStream() catch return;
-                self.control_out = send_stream.stream_id;
 
                 var buf: [256]u8 = undefined;
                 var fbs = io_compat.fixedBufferStream(&buf);
@@ -102,13 +79,12 @@ const MoqServerHandler = struct {
         }
     }
 
-    fn handleControl(self: *MoqServerHandler, stream_id: u64, data: []const u8) void {
+    fn handleControl(stream_id: u64, data: []const u8) void {
         const parsed = moq_msg.parseEnvelope(data) catch return;
         std.debug.print("[MoQ] Control msg type=0x{x} on stream {d}\n", .{ parsed.env.type, stream_id });
-        _ = self;
     }
 
-    fn handleRequest(self: *MoqServerHandler, session: *event_loop.Session, stream_id: u64, data: []const u8) void {
+    fn handleRequest(self: *Client, session: *event_loop.Session, stream_id: u64, data: []const u8) void {
         const parsed = moq_msg.parseEnvelope(data) catch return;
         switch (parsed.env.type) {
             moq_codes.MSG_SUBSCRIBE => self.handleSubscribe(session, stream_id, parsed.env.payload),
@@ -116,10 +92,10 @@ const MoqServerHandler = struct {
         }
     }
 
-    fn handleSubscribe(self: *MoqServerHandler, session: *event_loop.Session, stream_id: u64, payload: []const u8) void {
+    fn handleSubscribe(self: *Client, session: *event_loop.Session, stream_id: u64, payload: []const u8) void {
         var ns_buf: moq_msg.NamespaceBuf = undefined;
         const sub = moq_msg.decodeSubscribe(payload, &ns_buf, self.draft) catch return;
-        std.debug.print("[MoQ] SUBSCRIBE ns_parts={d} name=\"{s}\"\n", .{ sub.track_namespace.len, sub.track_name });
+        std.debug.print("[MoQ] SUBSCRIBE ns_parts={d} name=\"{f}\"\n", .{ sub.track_namespace.len, std.zig.fmtString(sub.track_name) });
 
         const alias: u64 = self.subscriber_count + 1;
 
@@ -143,7 +119,7 @@ const MoqServerHandler = struct {
         self.publishOneTick(conn);
     }
 
-    fn publishOneTick(self: *MoqServerHandler, conn: *@import("quic").connection.Connection) void {
+    fn publishOneTick(self: *Client, conn: *@import("quic").connection.Connection) void {
         var payload_buf: [128]u8 = undefined;
         const payload = std.fmt.bufPrint(&payload_buf, "tick {d}", .{self.group_id}) catch return;
 
@@ -184,8 +160,7 @@ const MoqServerHandler = struct {
         self.group_id += 1;
     }
 
-    pub fn onPollComplete(self: *MoqServerHandler, session: *event_loop.Session) void {
-        if (!self.setup_sent or !self.setup_received) return;
+    fn tick(self: *Client, conn: *@import("quic").connection.Connection) void {
         if (self.subscriber_count == 0) return;
 
         const now: i128 = sys.nanoTimestamp();
@@ -193,7 +168,42 @@ const MoqServerHandler = struct {
         if (now - self.last_tick_ns < 1_000_000_000) return;
         self.last_tick_ns = now;
 
-        self.publishOneTick(session.entry.conn);
+        self.publishOneTick(conn);
+    }
+};
+
+const MoqServerHandler = struct {
+    pub const protocol: event_loop.Protocol = .quic;
+    /// The publish tick is ours, not QUIC's, so the loop has to be woken
+    /// on a cadence rather than only when the peer sends something.
+    pub const poll_interval_ms: u64 = 100;
+
+    alloc: std.mem.Allocator,
+    /// By `Session.id`, from a connection's first data to its end.
+    clients: std.AutoHashMapUnmanaged(u64, Client) = .empty,
+
+    pub fn onStreamData(self: *MoqServerHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, _: bool) void {
+        if (data.len == 0) return;
+        const slot = self.clients.getOrPut(self.alloc, session.id()) catch return;
+        const client = slot.value_ptr;
+        // The ALPN says which of the drafts we offer the client picked.
+        if (!slot.found_existing) client.* = .{ .draft = moq_version.Draft.fromAlpn(session.alpn()) orelse moq_version.DEFAULT };
+
+        switch (client.getRole(stream_id)) {
+            .unknown => client.handleNewStream(session, stream_id, data),
+            .control => Client.handleControl(stream_id, data),
+            .request => client.handleRequest(session, stream_id, data),
+            .data => {},
+        }
+    }
+
+    pub fn onPollComplete(self: *MoqServerHandler, session: *event_loop.Session) void {
+        const client = self.clients.getPtr(session.id()) orelse return;
+        client.tick(session.entry.conn);
+    }
+
+    pub fn onConnectionClosed(self: *MoqServerHandler, session: *event_loop.Session) void {
+        _ = self.clients.remove(session.id());
     }
 };
 
@@ -239,7 +249,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     for (alpn) |a| std.debug.print(" {s}", .{a});
     std.debug.print(", h3\n\n", .{});
 
-    var handler = MoqServerHandler{};
+    var handler: MoqServerHandler = .{ .alloc = alloc };
     var server = try event_loop.Server(MoqServerHandler).init(alloc, &handler, .{
         .address = "0.0.0.0",
         .port = port,
