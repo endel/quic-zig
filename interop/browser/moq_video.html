@@ -249,10 +249,19 @@ function parseSubgroupHeader(data, off) {
 
 // ─── UI helpers ───────────────────────────────────────────────────
 
+// Text, never HTML: a peer's bytes end up in it.
+function span(cls, text) {
+  const el = document.createElement('span');
+  el.className = cls;
+  el.textContent = text;
+  return el;
+}
+
 function log(cls, msg) {
   const el = document.getElementById('log');
-  const t = new Date().toLocaleTimeString();
-  el.innerHTML += `<div><span class="log-time">${t}</span> <span class="${cls}">${msg}</span></div>`;
+  const row = document.createElement('div');
+  row.append(span('log-time', new Date().toLocaleTimeString()), ' ', span(cls, msg));
+  el.append(row);
   el.scrollTop = el.scrollHeight;
 }
 function setStatus(cls, text) {

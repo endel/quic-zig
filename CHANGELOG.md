@@ -363,6 +363,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   rather than dropping its bytes or cutting them short. It used to lose a
   client's streams past 64 and a held stream past 64 KiB, and cached groups
   cut mid-object at 256 KiB.
+- The demo pages show what a peer sends as text. `moq.html`, `moq_video.html`
+  and `index.html` put it into the page as HTML, script and all.
 - The MoQ relay subscribed upstream for Largest Object whatever its
   subscriber asked for, so a publisher could start past objects the
   subscriber wanted. It now has no filter there when a subscriber wants more

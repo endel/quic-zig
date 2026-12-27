@@ -3,7 +3,8 @@
 // hand-written JS.
 //
 // This exists because the page's encoders are a second implementation of
-// the draft, and they drifted from it the same way the Zig ones had.
+// the draft, and they drifted from it the same way the Zig ones had. It also
+// checks that no page takes a peer's bytes for HTML.
 //
 // Usage: node tools/moq_browser_test.mjs
 import { spawn, execFileSync } from 'node:child_process';
@@ -74,15 +75,33 @@ try {
 
   // The relay serves the demo pages over HTTP/1.1 on the same port, so
   // the page's origin is the relay's and no extra httpd is needed.
-  const open = async () => {
+  const open = async (name = 'moq_video.html') => {
     const page = await browser.newPage();
     page.on('pageerror', (e) => console.log('  [page error]', e.message));
-    await page.goto(`https://127.0.0.1:${PORT}/moq_video.html`, {
+    await page.goto(`https://127.0.0.1:${PORT}/${name}`, {
       waitUntil: 'domcontentloaded',
       timeout: 15000,
     });
     return page;
   };
+
+  // What a peer sends is text to every page: they share the origin that has
+  // the camera.
+  const markup = '<img src=x onerror="document.title = 1">';
+  const plain = await Promise.all(Object.entries({
+    // A subgroup header (alias 1, group 0, priority 128) and object 0.
+    'moq.html': (m) => parseSubgroupStream(new Uint8Array([0x10, 1, 0, 128, 0, m.length, ...new TextEncoder().encode(m)])),
+    'moq_video.html': (m) => log('log-recv', m),
+    'index.html': (m) => log(m),
+  }).map(async ([name, show]) => {
+    const page = await open(name);
+    await page.evaluate(show, markup);
+    const ok = await page.evaluate((m) => ['objects', 'log'].map((id) => document.getElementById(id)).every(
+      (el) => !el || (el.textContent.includes(m) && !el.querySelector('img'))), markup);
+    await page.close();
+    console.log(`${name} shows markup as text:`, ok ? 'OK' : 'FAIL');
+    return ok;
+  })).then((all) => all.every(Boolean));
 
   const pub = await open();
   const sub = await open();
@@ -129,7 +148,7 @@ try {
 
   cleanup();
   process.exit(
-    pubOk === 'ok' && subOk === 'ok' && sawPublish && sawSubscribeOk && sawForward && !sawError ? 0 : 1,
+    plain && pubOk === 'ok' && subOk === 'ok' && sawPublish && sawSubscribeOk && sawForward && !sawError ? 0 : 1,
   );
 } catch (e) {
   console.error('ERROR:', e.message);

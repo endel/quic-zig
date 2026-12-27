@@ -254,10 +254,19 @@ function buildSubscribe(nsParts, trackName) {
 let wt = null;
 let controlWriter = null;
 
+// Text, never HTML: a peer's bytes end up in it.
+function span(cls, text) {
+  const el = document.createElement('span');
+  el.className = cls;
+  el.textContent = text;
+  return el;
+}
+
 function log(cls, msg) {
   const el = document.getElementById('log');
-  const t = new Date().toLocaleTimeString();
-  el.innerHTML += `<div><span class="log-time">${t}</span> <span class="${cls}">${msg}</span></div>`;
+  const row = document.createElement('div');
+  row.append(span('log-time', new Date().toLocaleTimeString()), ' ', span(cls, msg));
+  el.append(row);
   el.scrollTop = el.scrollHeight;
 }
 
@@ -272,7 +281,7 @@ function addObject(group, obj, payload) {
   if (el.querySelector('em')) el.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'obj-entry';
-  div.innerHTML = `<span class="obj-group">group ${group} obj ${obj}</span> → <span class="obj-payload">${payload}</span>`;
+  div.append(span('obj-group', `group ${group} obj ${obj}`), ' → ', span('obj-payload', payload));
   el.prepend(div);
   while (el.children.length > 100) el.removeChild(el.lastChild);
 }

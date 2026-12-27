@@ -102,10 +102,20 @@
 let transport = null;
 let connectCount = 0;
 
+// Text, never HTML: a peer's bytes end up in it.
+function span(cls, text) {
+  const el = document.createElement('span');
+  el.className = cls;
+  el.textContent = text;
+  return el;
+}
+
 function log(msg, cls = 'info') {
   const el = document.getElementById('log');
   const d = new Date(); const t = String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0')+'.'+String(d.getMilliseconds()).padStart(3,'0');
-  el.innerHTML += `<div><span class="log-time">${t}</span> <span class="log-${cls}">${msg}</span></div>`;
+  const row = document.createElement('div');
+  row.append(span('log-time', t), ' ', span(`log-${cls}`, msg));
+  el.append(row);
   el.scrollTop = el.scrollHeight;
 }
 
