@@ -901,6 +901,8 @@ pub const H3Connection = struct {
     /// Safe mid-way through a DATA frame: what `recvBody` has not returned
     /// yet stays buffered and comes back first after the resume.
     pub fn pauseBody(self: *H3Connection, stream_id: u64) !void {
+        // Its end would never come to clear the mark.
+        if (self.quic_conn.streams.getStream(stream_id) == null) return error.StreamNotFound;
         try self.paused_bodies.put(self.allocator, stream_id, {});
         // Not a server's: once it has answered in full, the body may go.
         if (!self.is_server) self.quic_conn.streams.holdRecvStream(stream_id);
@@ -4029,6 +4031,15 @@ test "H3 pauseBody: mid-frame pause holds the rest, other streams go on, resume 
     try testing.expectEqual(@as(usize, 100), read);
     try testing.expectEqualSlices(u8, &payload, &got);
     try testing.expect(finished);
+}
+
+test "H3 pauseBody: a stream that isn't there can't be paused, and leaves nothing behind" {
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    for (0..100) |i| try testing.expectError(error.StreamNotFound, h3.pauseBody(4 * i));
+    try testing.expectEqual(@as(usize, 0), h3.paused_bodies.count());
 }
 
 test "H3 pauseBody: a paused stream leaves its data unread in QUIC" {

@@ -354,6 +354,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - If you drive a `Tls13Handshake` yourself: `step` can fail with
   `CryptoBufferExceeded` and `BadPskBinder`, and `inputRoom` is how much
   `provideData` takes.
+- `qpack.decodeHeaders` fails for a block that needs a dynamic table, where it
+  left those fields out, and `pauseRequestBody` for a request that is over.
 - `Config.source_filter` is asked about the HTTP/1.1 listener's connections
   too, and one it refuses is closed as it is accepted.
   `http1.ListenOptions.source_filter` is the same for a server without QUIC.

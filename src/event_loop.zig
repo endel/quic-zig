@@ -576,6 +576,7 @@ pub const Session = struct {
     /// is held per paused request. For a proxy whose upstream is slower
     /// than its client. Safe to call from inside `onData`. Resume it before
     /// finishing the response: what is left after that may go unseen.
+    /// `error.StreamNotFound` once the request is over.
     pub fn pauseRequestBody(self: *Session, stream_id: u64) !void {
         const h3c = self.entry.h3_conn orelse return error.NoH3Connection;
         try h3c.pauseBody(stream_id);
