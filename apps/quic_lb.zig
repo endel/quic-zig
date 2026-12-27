@@ -230,7 +230,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Check if this is from a known backend (return traffic)
         if (isFromBackend(&config, &src_addr)) {
             // Find client by: 1) DCID in response, 2) fallback to backend address
-            const resp_dcid = extractDcid(recv_buf[0..n]);
+            // A short header doesn't say how long it is: typically 8 bytes for our implementation.
+            const resp_dcid = destinationCid(recv_buf[0..n], @min(8, n - 1));
             const client_entry = if (resp_dcid) |dcid|
                 findClientByCid(&client_mappings, dcid) orelse findMappingForBackend(&client_mappings, &src_addr)
             else
@@ -251,27 +252,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         // This is from a client — extract server_id from CID
-        // QUIC long header: byte 0 has form bit (1), then DCID starts at offset 6 (after version+len)
-        // QUIC short header: byte 0 has form bit (0), DCID starts at offset 1
-        const is_long_header = (recv_buf[0] & 0x80) != 0;
-
-        var dcid_offset: usize = undefined;
-        var dcid_len: usize = undefined;
-
-        if (is_long_header) {
-            // Long header: byte 5 = DCID length, DCID starts at byte 6
-            if (n < 6) continue;
-            dcid_len = recv_buf[5];
-            dcid_offset = 6;
-            if (n < dcid_offset + dcid_len) continue;
-        } else {
-            // Short header: DCID starts at byte 1, length from config
-            dcid_len = quic_lb.cidLength(&config.lb_config);
-            dcid_offset = 1;
-            if (n < dcid_offset + dcid_len) continue;
-        }
-
-        const dcid = recv_buf[dcid_offset .. dcid_offset + dcid_len];
+        const dcid = destinationCid(recv_buf[0..n], quic_lb.cidLength(&config.lb_config)) orelse continue;
 
         // Try to extract server_id from CID for routing
         var backend_addr: ?net.Address = null;
@@ -307,8 +288,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         // Store client → backend mapping for return traffic
         // Extract client's SCID from long header (Initial/Handshake)
-        if (is_long_header and n > dcid_offset + dcid_len + 1) {
-            const scid_len_pos = dcid_offset + dcid_len;
+        const is_long_header = (recv_buf[0] & 0x80) != 0;
+        if (is_long_header and n > 6 + dcid.len + 1) {
+            const scid_len_pos = 6 + dcid.len;
             const scid_len_val = recv_buf[scid_len_pos];
             if (n > scid_len_pos + 1 + scid_len_val) {
                 const scid = recv_buf[scid_len_pos + 1 .. scid_len_pos + 1 + scid_len_val];
@@ -336,20 +318,13 @@ fn isFromBackend(config: *const LbConfig, addr: *const posix.sockaddr.storage) b
     return false;
 }
 
-fn extractDcid(pkt: []const u8) ?[]const u8 {
-    if (pkt.len < 2) return null;
-    if (pkt[0] & 0x80 != 0) {
-        // Long header: DCID len at byte 5, DCID at byte 6
-        if (pkt.len < 6) return null;
-        const dcid_len = pkt[5];
-        if (pkt.len < 6 + dcid_len) return null;
-        return pkt[6 .. 6 + dcid_len];
-    } else {
-        // Short header: DCID at byte 1, but we don't know the length.
-        // Use the client's known CID length — typically 8 bytes for our implementation.
-        const dcid_len: usize = @min(8, pkt.len - 1);
-        return pkt[1 .. 1 + dcid_len];
-    }
+/// The connection ID `datagram` is for, or null if it has none that QUIC allows.
+/// A short header doesn't say how long its own is: that is `short_len`.
+fn destinationCid(datagram: []const u8, short_len: usize) ?[]const u8 {
+    if (datagram.len < 6) return null;
+    const start: usize, const len: usize = if (datagram[0] & 0x80 != 0) .{ 6, datagram[5] } else .{ 1, short_len };
+    if (len > quic.packet.CONNECTION_ID_MAX_SIZE or datagram.len - start < len) return null;
+    return datagram[start..][0..len];
 }
 
 fn findClientByCid(mappings: []ClientMapping, dcid: []const u8) ?*ClientMapping {
@@ -461,4 +436,12 @@ fn sockaddrEql(a: *const posix.sockaddr.storage, b: *const posix.sockaddr.storag
         return sa.port == sb.port and std.mem.eql(u8, &sa.addr, &sb.addr);
     }
     return false;
+}
+
+test "a connection ID longer than QUIC allows is refused" {
+    var datagram: [1200]u8 = @splat(0xc0);
+    for ([_]u8{ 250, 255, 21 }) |len| {
+        datagram[5] = len;
+        try std.testing.expectEqual(null, destinationCid(&datagram, 9));
+    }
 }
