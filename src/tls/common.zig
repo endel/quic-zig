@@ -172,6 +172,15 @@ pub const TrafficKeys = struct {
     }
 };
 
+/// An emptied buffer keeps up to this much capacity, so a stream of messages
+/// doesn't free and regrow it for each: what 256 KiB at a time grows it to.
+pub const keep_capacity = 512 * 1024;
+
+/// Empties `list`, and frees it where a large message grew it.
+pub fn emptied(gpa: Allocator, list: *std.ArrayList(u8)) void {
+    if (list.capacity > keep_capacity) list.clearAndFree(gpa) else list.clearRetainingCapacity();
+}
+
 /// The records in what a socket gives: each where it arrived, but for one
 /// whose rest came later, which is put together first.
 pub const Records = struct {
@@ -181,6 +190,13 @@ pub const Records = struct {
 
     pub fn deinit(self: *Records, gpa: Allocator) void {
         self.part.deinit(gpa);
+    }
+
+    /// Frees `part` unless a record is on its way into it.
+    pub fn release(self: *Records, gpa: Allocator) void {
+        if (!self.returned and self.part.items.len > 0) return;
+        self.part.clearAndFree(gpa);
+        self.returned = false;
     }
 
     /// The next record of `data`, header included, with `data` moved past

@@ -259,7 +259,7 @@ pub const Conn = struct {
         @memcpy(buf[0..n], avail[0..n]);
         self.app_in_pos += n;
         if (self.app_in_pos == self.app_in.items.len) {
-            self.app_in.clearRetainingCapacity();
+            common.emptied(self.allocator, &self.app_in);
             self.app_in_pos = 0;
         }
         return n;
@@ -289,9 +289,17 @@ pub const Conn = struct {
         std.debug.assert(n <= self.out.items.len - self.out_pos);
         self.out_pos += n;
         if (self.out_pos == self.out.items.len) {
-            self.out.clearRetainingCapacity();
+            common.emptied(self.allocator, &self.out);
             self.out_pos = 0;
         }
+    }
+
+    /// Frees the buffers that hold nothing. Each otherwise keeps up to
+    /// 512 KiB for what comes next: call it on a connection gone quiet.
+    pub fn releaseBuffers(self: *Conn) void {
+        if (self.app_in.items.len == 0) self.app_in.clearAndFree(self.allocator);
+        if (self.out.items.len == 0) self.out.clearAndFree(self.allocator);
+        self.records.release(self.allocator);
     }
 
     /// Queues a close_notify alert; data written before the handshake
@@ -490,6 +498,11 @@ pub const Conn = struct {
             const rest = self.hs_in.items.len - pos;
             @memmove(self.hs_in.items[0..rest], self.hs_in.items[pos..]);
             self.hs_in.shrinkRetainingCapacity(rest);
+            // Only tickets and KeyUpdates follow.
+            if (self.state == .connected and rest == 0) {
+                self.hs_in.clearAndFree(self.allocator);
+                self.hs_out.clearAndFree(self.allocator);
+            }
         }
         while (self.hs_in.items.len - pos >= 4) {
             const len = mem.readInt(u24, self.hs_in.items[pos + 1 ..][0..3], .big);
@@ -1246,6 +1259,57 @@ test "a write that runs out of memory queues nothing, and goes out whole when tr
         try p.pump();
         var buf: [data.len + 1]u8 = undefined;
         try testing.expectEqualSlices(u8, &data, if (comptime mem.eql(u8, name, "client")) p.serverRead(&buf) else p.clientRead(&buf));
+    }
+}
+
+test "a large message's room goes with it, a quiet connection's all, and nothing that's still needed" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const server_config: tls_server.Config = .{ .certs = &certs.entries };
+    var p = try Pair.init(&.{ .server_name = "localhost", .skip_cert_verify = true }, &server_config);
+    defer p.deinit();
+    try p.pump();
+
+    const gpa = testing.allocator;
+    const msg = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(msg);
+    @memset(msg, 'm');
+    const buf = try gpa.alloc(u8, msg.len + 1);
+    defer gpa.free(buf);
+    try p.client.write(msg);
+    try p.pump();
+    try testing.expectEqualSlices(u8, msg, p.serverRead(buf));
+    try p.server.write(msg);
+    try p.pump();
+    try testing.expectEqualSlices(u8, msg, p.clientRead(buf));
+
+    inline for (.{ "client", "server" }) |end| {
+        const conn = &@field(p, end);
+        inline for (.{ "hs_in", "hs_out", "app_in", "out" }, .{ 0, 0, common.keep_capacity, common.keep_capacity }) |name, most| {
+            const held = @field(conn, name).capacity;
+            errdefer std.debug.print("{s}'s {s} keeps {d} bytes\n", .{ end, name, held });
+            try testing.expect(held <= most);
+        }
+    }
+
+    inline for (.{ .{ &p.client, &p.server }, .{ &p.server, &p.client } }) |ends| {
+        const from, const to = ends;
+        try from.write("one, ");
+        try from.write("two");
+        const n = from.pendingOutput().len;
+        // One is in but not read, two is short of a byte, and that byte not sent.
+        try to.feed(from.pendingOutput()[0 .. n - 1]);
+        from.consumeOutput(n - 1);
+        from.releaseBuffers();
+        to.releaseBuffers();
+        try to.feed(from.pendingOutput());
+        from.consumeOutput(1);
+        try testing.expectEqualStrings("one, two", buf[0..to.read(buf)]);
+
+        from.releaseBuffers();
+        to.releaseBuffers();
+        try testing.expectEqual(@as(usize, 0), from.out.capacity);
+        try testing.expectEqual(@as(usize, 0), to.app_in.capacity + to.records.part.capacity);
     }
 }
 

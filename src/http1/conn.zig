@@ -44,6 +44,9 @@ const keep_input_capacity = 256 * 1024;
 const file_chunk = 16 * 1024;
 /// Messages up to this size go out as one write (one TLS record).
 const coalesce_limit = 16 * 1024;
+/// Sealed at once, in whole records: TLS's buffer needn't hold all of a
+/// large message.
+const tls_piece = 128 * 1024;
 
 const Phase = enum {
     /// Waiting for a request head (and, first, the TLS handshake).
@@ -823,8 +826,11 @@ pub const Conn = struct {
     fn output(self: *Conn, bytes: []const u8) void {
         if (bytes.len == 0) return;
         if (self.tls) |t| {
-            t.write(bytes) catch return self.sock.abort();
-            self.flushTls();
+            var pieces = std.mem.window(u8, bytes, tls_piece, tls_piece);
+            while (pieces.next()) |piece| {
+                t.write(piece) catch return self.sock.abort();
+                self.flushTls();
+            }
         } else {
             self.sock.write(bytes);
         }
@@ -834,10 +840,13 @@ pub const Conn = struct {
     /// takes both: a send each is the dearest thing a small answer does.
     fn outputBoth(self: *Conn, head: []const u8, body: []const u8) void {
         if (self.tls == null) return self.sock.writeVec(&.{ head, body });
+        // Corked, all of a large body would gather in the send queue.
+        const first = @min(body.len, tls_piece);
         self.sock.cork();
         self.output(head);
-        self.output(body);
+        self.output(body[0..first]);
         self.sock.uncork();
+        self.output(body[first..]);
     }
 
     fn flushTls(self: *Conn) void {
@@ -1418,6 +1427,8 @@ pub const Conn = struct {
             self.ws.ping_outstanding = true;
             // Quiet for an interval: give back what large messages grew.
             if (self.in.items.len == self.in_pos) self.in.clearAndFree(self.server.alloc);
+            if (self.tls) |t| t.releaseBuffers();
+            self.sock.releaseBuffers();
         }
         self.server.timers.set(&self.deadline, interval);
     }

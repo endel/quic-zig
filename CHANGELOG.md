@@ -101,6 +101,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `ticket_key` no longer costs every client its session.
 - `RawConn.peerClosed`: false in `onRawEnd` when a TLS connection was cut off,
   ending without the peer's close_notify.
+- `releaseBuffers` on `tls_server.Conn` and `tls_client.Conn` frees what their
+  buffers keep for the next message, for a connection that has gone quiet.
 
 ### Changed
 
@@ -554,6 +556,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `tls_client` and `tls_server`: when the peer closes before the handshake is
   done, `feed` fails with `error.PeerAlert`. `peerClosed()` turned true, as if a
   peer you had verified was done sending.
+- HTTP/1.1 and WebSocket connections give back the memory a large message or
+  answer took. Echoing 1 MB over TLS left a connection holding 3 MB until it
+  closed.
 
 ## 0.6.0
 

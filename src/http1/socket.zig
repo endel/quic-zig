@@ -82,6 +82,9 @@ const send_flags: c_int = if (builtin.target.os.tag == .linux) std.posix.MSG.NOS
 /// Owners stop producing output above this.
 pub const high_water = 256 * 1024;
 pub const low_water = 64 * 1024;
+/// A send buffer that has all gone keeps up to this much capacity: what
+/// output held at `high_water` grows it to, not what a large backlog does.
+const keep_capacity = 2 * high_water;
 
 pub fn Socket(comptime Owner: type) type {
     return struct {
@@ -406,8 +409,7 @@ pub fn Socket(comptime Owner: type) type {
             if (self.writing or self.held() or self.corked or self.batched) return;
             if (self.state == .closing or self.state == .closed or self.state == .lingering) return;
             if (self.active_off >= self.active.items.len) {
-                self.active.clearRetainingCapacity();
-                self.active_off = 0;
+                self.activeGone();
                 if (self.pending.items.len == 0) {
                     if (self.state == .flushing) self.finishFlush();
                     return;
@@ -421,6 +423,17 @@ pub fn Socket(comptime Owner: type) type {
                 return;
             }
             self.tcp.write(self.loop, &self.write_c, .{ .slice = self.active.items[self.active_off..] }, Self, self, onWrite);
+        }
+
+        fn activeGone(self: *Self) void {
+            if (self.active.capacity > keep_capacity) self.active.clearAndFree(self.alloc) else self.active.clearRetainingCapacity();
+            self.active_off = 0;
+        }
+
+        /// Frees the send buffers of a connection gone quiet, if they hold
+        /// nothing.
+        pub fn releaseBuffers(self: *Self) void {
+            if (self.buffered() == 0) self.dropOutput();
         }
 
         fn onWrite(ud: ?*Self, _: *xev.Loop, _: *xev.Completion, _: xev.TCP, _: xev.WriteBuffer, r: xev.WriteError!usize) xev.CallbackAction {
@@ -454,10 +467,7 @@ pub fn Socket(comptime Owner: type) type {
             };
             self.active_off += n;
             self.drained += n;
-            if (self.active_off >= self.active.items.len) {
-                self.active.clearRetainingCapacity();
-                self.active_off = 0;
-            }
+            if (self.active_off >= self.active.items.len) self.activeGone();
             self.kickWrite();
             Owner.onSocketSent(self.owner);
             if (self.state == .open and self.buffered() < low_water) Owner.onSocketWritable(self.owner);

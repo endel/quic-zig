@@ -286,7 +286,7 @@ pub const Conn = struct {
         std.debug.assert(n <= self.app_in.items.len - self.app_in_pos);
         self.app_in_pos += n;
         if (self.app_in_pos == self.app_in.items.len) {
-            self.app_in.clearRetainingCapacity();
+            common.emptied(self.allocator, &self.app_in);
             self.app_in_pos = 0;
         }
     }
@@ -314,9 +314,17 @@ pub const Conn = struct {
         std.debug.assert(n <= self.out.items.len - self.out_pos);
         self.out_pos += n;
         if (self.out_pos == self.out.items.len) {
-            self.out.clearRetainingCapacity();
+            common.emptied(self.allocator, &self.out);
             self.out_pos = 0;
         }
+    }
+
+    /// Frees the buffers that hold nothing. Each otherwise keeps up to
+    /// 512 KiB for what comes next: call it on a connection gone quiet.
+    pub fn releaseBuffers(self: *Conn) void {
+        if (self.app_in.items.len == 0) self.app_in.clearAndFree(self.allocator);
+        if (self.out.items.len == 0) self.out.clearAndFree(self.allocator);
+        self.records.release(self.allocator);
     }
 
     /// Queues a close_notify alert. Reading may continue until the peer
@@ -572,6 +580,11 @@ pub const Conn = struct {
             const rest = self.hs_in.items.len - pos;
             @memmove(self.hs_in.items[0..rest], self.hs_in.items[pos..]);
             self.hs_in.shrinkRetainingCapacity(rest);
+            // Only KeyUpdates follow.
+            if (self.state == .connected and rest == 0) {
+                self.hs_in.clearAndFree(self.allocator);
+                self.hs_out.clearAndFree(self.allocator);
+            }
         }
         while (self.hs_in.items.len - pos >= 4) {
             const len = mem.readInt(u24, self.hs_in.items[pos + 1 ..][0..3], .big);

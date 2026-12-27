@@ -1012,6 +1012,60 @@ test "ws: a client that only listens is kept while it reads a backlog, and dropp
     try testing.expect(!clients[0].eof and clients[1].eof);
 }
 
+/// The room `conn` holds for input and output, used or not.
+fn roomOf(conn: anytype) usize {
+    var n = conn.in.capacity + conn.sock.active.capacity + conn.sock.pending.capacity;
+    if (conn.tls) |t| n += t.app_in.capacity + t.out.capacity + t.hs_in.capacity + t.hs_out.capacity + t.records.part.capacity;
+    return n;
+}
+
+fn quietHoldsNothing(port: u16, tls: bool) !void {
+    var h: Harness = undefined;
+    try h.init(port, .{ .tls = tls, .websocket = .{ .ping_interval_ms = 200 } });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try h.upgrade(&c, "/", tls);
+    const conn = h.server.http1_server.?.conns.?;
+
+    const gpa = testing.allocator;
+    const msg = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(msg);
+    @memset(msg, 'm');
+    const buf = try gpa.alloc(u8, msg.len + 14);
+    defer gpa.free(buf);
+    const framed = maskedFrame(buf, .binary, msg);
+    conn.onSocketData(if (tls) try sealed(&c, framed) else framed);
+    if (c.tls) |*t| t.consumeOutput(t.pendingOutput().len);
+    try testing.expectEqualSlices(u8, msg, (try h.frame(&c)).payload);
+
+    try testing.expectEqual(websocket.Opcode.ping, (try h.frame(&c)).opcode);
+    try testing.expectEqual(@as(usize, 0), roomOf(conn));
+    try c.sendFrame(.binary, true, "still here");
+    try testing.expectEqualStrings("still here", (try h.frame(&c)).payload);
+}
+
+test "ws: a quiet connection holds nothing of the large message it carried, plain and over TLS" {
+    try quietHoldsNothing(29764, false);
+    try quietHoldsNothing(29765, true);
+}
+
+test "ws: a backlog's room goes once its client has read it" {
+    var h: Harness = undefined;
+    try h.init(29766, .{ .tls = false });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try h.upgrade(&c, "/", false);
+    try c.sendFrame(.binary, true, "flood");
+    try h.spinUntil(&h, flooded);
+    const conn = h.server.http1_server.?.conns.?;
+    try testing.expect(conn.sock.buffered() > 3 << 20);
+    for (0..h.handler.flood_sent) |_| _ = try h.frame(&c);
+    try testing.expectEqual(@as(usize, 0), conn.sock.buffered());
+    try testing.expect(roomOf(conn) <= 1 << 20);
+}
+
 test "http1: a client that sends but never reads cannot grow the send queue without end" {
     // Pipelined requests were all answered as they came, so a client that
     // never read queued responses until the server ran out of memory.

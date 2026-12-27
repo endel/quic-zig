@@ -171,6 +171,10 @@ config table.
 - **The send buffer is bounded.** `WsConn.send` refuses to queue more than
   `max_send_buffer` bytes (`error.SendBufferFull`) and queues nothing when
   it refuses. What to do with a slow peer is the application's decision.
+- **A large message's memory goes with it.** A buffer is freed when it empties
+  past 256 KiB (plain input) or 512 KiB (TLS's, and the send queue). Smaller
+  ones are kept for the next message until a ping timer finds the connection
+  quiet; with `ping_interval_ms = 0`, until it closes.
 - **A peer that doesn't read stops being read.** Past 256 KiB of queued
   output, a connection stops reading and answering (pipelined requests,
   pings) until the queue drains below 64 KiB.
