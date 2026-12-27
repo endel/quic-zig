@@ -1869,6 +1869,108 @@ test "http1: an exchange over TLS, answered after its callback" {
     try testing.expectEqualStrings("ok", try h.bytes(&c, 2));
 }
 
+/// A client that sends `bytes` over and over, as its socket takes them.
+const Flood = struct {
+    c: *TestClient,
+    bytes: []const u8,
+    off: usize = 0,
+
+    fn more(self: *Flood) !void {
+        const rest = if (self.c.tls) |*t| blk: {
+            if (t.pendingOutput().len == 0) try t.write(self.bytes);
+            break :blk t.pendingOutput();
+        } else self.bytes[self.off..];
+        const rc = std.c.send(self.c.fd, rest.ptr, rest.len, 0);
+        if (rc <= 0) return;
+        const n: usize = @intCast(rc);
+        if (self.c.tls) |*t| t.consumeOutput(n) else self.off = (self.off + n) % self.bytes.len;
+    }
+};
+
+fn heldBehindExchange(port: u16, h1: event_loop.Http1Config, use_tls: bool) !void {
+    var h: ExchangeHarness = undefined;
+    try h.init(port, h1);
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, use_tls);
+    if (use_tls) try h.handshake(&c);
+
+    const one = "GET /wait HTTP/1.1\r\nHost: x\r\n\r\n";
+    var many: [512][one.len]u8 = @splat(one.*);
+    var flood: Flood = .{ .c = &c, .bytes = std.mem.asBytes(&many) };
+    try flood.more();
+    try h.spinUntil(&h, exchangePending);
+    const conn = h.server.http1_server.?.conns.?;
+    // 64 KiB, and the read that went past it, however many are answered.
+    for (0..200) |_| {
+        for (0..5) |_| {
+            try flood.more();
+            try h.loop.run(.no_wait);
+        }
+        const held = if (conn.tls) |t| t.unread().len else conn.in.items.len;
+        try testing.expect(held <= 64 * 1024 + socket.read_buffer_size);
+        const ex = h.handler.pending.?;
+        h.handler.pending = null;
+        ex.respond(200, "", "");
+        try testing.expect(h.handler.pending != null); // the next was here already
+    }
+}
+
+test "http1: requests behind an unanswered exchange are read only so far, plain and over TLS" {
+    try heldBehindExchange(29720, .{ .tls = false }, false);
+    try heldBehindExchange(29721, .{}, true);
+}
+
+test "http1: an exchange passed with input held back behind it reaches the raw handler whole" {
+    var h: ExchangeHarness = undefined;
+    try h.init(29722, .{ .tls = false });
+    defer h.deinit();
+    defer h.handler.raw_received.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+
+    const head = "POST /later HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc";
+    const sent = try testing.allocator.alloc(u8, head.len + (4 << 20));
+    defer testing.allocator.free(sent);
+    @memcpy(sent[0..head.len], head);
+    for (sent[head.len..], 0..) |*b, i| b.* = @truncate(i *% 31);
+    var off: usize = 0;
+    const deadline = sys.nanoTimestamp() + 30 * std.time.ns_per_s;
+    while (h.handler.raw_received.items.len < sent.len) {
+        if (sys.nanoTimestamp() > deadline) return error.Timeout;
+        const rc = std.c.send(c.fd, sent[off..].ptr, sent.len - off, 0);
+        if (rc > 0) off += @intCast(rc);
+        try h.loop.run(.no_wait);
+        const ex = h.handler.pending orelse continue;
+        if (!h.server.http1_server.?.conns.?.sock.read_paused) continue;
+        h.handler.pending = null;
+        ex.pass();
+    }
+    try testing.expectEqualSlices(u8, sent, h.handler.raw_received.items);
+}
+
+test "http1: behind an exchange of the largest size, the client's end is still noticed" {
+    var h: ExchangeHarness = undefined;
+    try h.init(29723, .{ .tls = false });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    try c.send(std.fmt.comptimePrint("POST /half HTTP/1.1\r\nHost: x\r\nContent-Length: {d}\r\n\r\n", .{http1.max_exchange_body}));
+    const body: [http1.max_exchange_body]u8 = @splat('b');
+    try c.send(&body);
+    c.halfClose();
+    try h.spinUntil(&h, exchangePending);
+    for (0..20) |_| try h.step();
+    h.handler.pending.?.respond(200, "", "late");
+    h.handler.pending = null;
+    try testing.expect(std.mem.indexOf(u8, try h.head(&c), "Connection: close\r\n") != null);
+    try testing.expectEqualStrings("late", try h.bytes(&c, 4));
+    try h.eof(&c);
+}
+
 /// Takes requests at their head (`onHttpHead`), each body streamed in.
 const HeadHandler = struct {
     pub const protocol: event_loop.Protocol = .webtransport;

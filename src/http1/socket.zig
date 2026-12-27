@@ -185,12 +185,6 @@ pub fn Socket(comptime Owner: type) type {
             self.read_paused = true;
         }
 
-        pub fn resumeRead(self: *Self) void {
-            if (!self.read_paused) return;
-            self.read_paused = false;
-            self.startReading();
-        }
-
         fn onRead(ud: ?*Self, _: *xev.Loop, _: *xev.Completion, _: xev.TCP, _: xev.ReadBuffer, r: xev.ReadError!usize) xev.CallbackAction {
             const self = ud.?;
             const n = r catch return self.readEnded();

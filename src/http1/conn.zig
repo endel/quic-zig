@@ -332,9 +332,10 @@ pub const max_exchange_body = 64 * 1024;
 /// A request the handler answers when it's ready, `onHttpExchange`'s: its
 /// head and body have all arrived when it's offered. The handler calls
 /// `respond`, or `pass` to have it served as if never offered: by the raw
-/// handler when there is one. Until then nothing more is read from the
-/// connection. Valid until one of those, or until `onHttpExchangeGone`
-/// says the connection closed first; use it only on the loop's thread.
+/// handler when there is one. Until then what the client sends after it
+/// waits, 64 KiB of it here and the rest with the kernel. Valid until one of
+/// those, or until `onHttpExchangeGone` says the connection closed first; use
+/// it only on the loop's thread.
 pub const HttpExchange = struct {
     exchange_id: u64 = 0,
     pending: bool = false,
@@ -399,7 +400,7 @@ pub const HttpExchange = struct {
         if (self.offering) return;
         // Parsed again from the input, which still holds it whole.
         c.skip_exchange = true;
-        c.process();
+        c.takeInput();
     }
 };
 
@@ -740,10 +741,17 @@ pub const Conn = struct {
     /// Reading stopped while output drained: answer what was left buffered,
     /// then read on.
     fn readAgain(self: *Conn) void {
-        if (!self.sock.read_paused) return;
+        if (self.sock.read_paused) self.takeInput();
+    }
+
+    /// Handles what is buffered, then reads on if that had stopped. Started
+    /// first, a read would bring more in for each request answered, however
+    /// much waits here already.
+    fn takeInput(self: *Conn) void {
+        const paused = self.sock.read_paused;
         self.sock.read_paused = false;
         if (self.unreadLen() > 0) self.process();
-        self.sock.startReading();
+        if (paused) self.sock.startReading();
     }
 
     /// A WebSocket handed over has its socket off the loop: it leaves for
@@ -924,7 +932,13 @@ pub const Conn = struct {
     }
 
     fn afterInput(self: *Conn) void {
-        if ((self.phase == .static_body or self.phase == .stream) and self.unreadLen() > max_pipelined_input) self.sock.pauseRead();
+        const waiting = switch (self.phase) {
+            .static_body, .stream => self.unreadLen(),
+            // Its request stays in front of what waits for the answer.
+            .exchange => self.unreadLen() - self.exchange.len,
+            else => 0,
+        };
+        if (waiting > max_pipelined_input) self.sock.pauseRead();
         // Resumed by onSocketWritable once the output drains.
         if (self.sock.buffered() > socket.high_water) self.sock.pauseRead();
     }
@@ -1582,9 +1596,7 @@ pub const Conn = struct {
         if (!self.keep_alive or self.server.stopping) return self.enterClosing(.graceful);
         self.phase = .head;
         self.server.timers.set(&self.deadline, self.server.config.keepalive_timeout_ms);
-        self.sock.resumeRead();
-        // Pipelined requests already buffered.
-        if (self.unreadLen() > 0) self.process();
+        self.takeInput(); // what was pipelined behind it
     }
 };
 

@@ -119,8 +119,9 @@ pub fn onHttpExchangeGone(self: *H, ex: *event_loop.HttpExchange) void
   then or later: header lines end in `\r\n`, Content-Length is added, and
   the response leaves in one send. `pass()` serves it as if never offered,
   from the request line: the raw handler gets its bytes, untouched.
-- Until one of those, nothing more is read on the connection; what the
-  peer pipelined waits. A peer's FIN still gets the answer, then the
+- Until one of those, what the peer sends behind it waits: 64 KiB is read
+  ahead (and at most one read past that), the rest stays with the kernel,
+  which holds the peer back. A peer's FIN still gets the answer, then the
   connection ends. `onHttpExchangeGone` fires if the connection closes
   first (a failed write, `Server.stop()`), never from inside an
   `HttpExchange` method.
