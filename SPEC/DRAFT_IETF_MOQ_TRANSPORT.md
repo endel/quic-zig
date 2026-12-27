@@ -382,6 +382,7 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   namespace's publisher; LARGEST_OBJECT is the larger of what the publisher
   reported and what the relay has received, as §9.20.17 asks.
 - The relay reads moxygen's private SUBSCRIBE filter type 250 (LargestGroup) as Largest Object rather than closing the session; the codec's default is still the PROTOCOL_VIOLATION §5.1.2 asks for.
+- A track has one publisher, the last to PUBLISH it. A SUBSCRIBE of the relay's own for that track, answered or not, is cancelled before the PUBLISH_OK (draft-18 §5.1), and the subscribers waiting on it are answered from the PUBLISH.
 - The relay's own upstream subscription is not told FORWARD=0 when no subscriber wants objects; they are dropped at the relay instead.
 - The upstream SUBSCRIBE carries the first downstream subscriber's filter and NEW_GROUP_REQUEST. Each subscriber then gets only what its own filter passes: whole groups on live streams, and object by object when the relay replays its cache. A live stream that opens inside a subscriber's start group is forwarded whole, and a draft-22 Absolute Range's end object is not cut on live streams. A subscriber past its range's end gets PUBLISH_DONE (SUBSCRIPTION_ENDED).
 - Output streams are ranked by subscriber priority, then publisher priority, then group in the subscription's group order, as negative send orders: below every stream without one, so control and request streams are never queued behind objects. FETCH and fill streams have none, so they go ahead of live data.

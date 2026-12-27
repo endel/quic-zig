@@ -2701,14 +2701,7 @@ const RelayHandler = struct {
                         tr.pub_alias = ok.track_alias;
                         tr.upstream_largest = ok.largest;
                         std.debug.print("[relay] SUBSCRIBE_OK ← publisher client {d} alias={d}\n", .{ ci, ok.track_alias });
-                        for (tr.subs[0..tr.sub_count]) |*sub| {
-                            if (sub.answered) continue;
-                            sub.answered = true;
-                            sub.joined_at = tr.largest();
-                            sub.setRange();
-                            self.sendSubscribeOk(sub);
-                            self.startDelivery(tr, sub);
-                        }
+                        self.answerWaiting(tr);
                         self.retryHeld(ci);
                     } else |e| {
                         std.debug.print("[relay] undecodable upstream SUBSCRIBE_OK client={d}: {t}\n", .{ ci, e });
@@ -2734,6 +2727,19 @@ const RelayHandler = struct {
             };
 
             c.consume(stream_id, parsed.consumed);
+        }
+    }
+
+    /// The track has its publisher now: the subscribers that waited for one
+    /// are answered, and get what it is known to have.
+    fn answerWaiting(self: *RelayHandler, t: *Track) void {
+        for (t.subs[0..t.sub_count]) |*sub| {
+            if (sub.answered) continue;
+            sub.answered = true;
+            sub.joined_at = t.largest();
+            sub.setRange();
+            self.sendSubscribeOk(sub);
+            self.startDelivery(t, sub);
         }
     }
 
@@ -3078,6 +3084,14 @@ const RelayHandler = struct {
         t.namespace_len = ns_len;
         @memcpy(t.name_buf[0..pub_msg.track_name.len], pub_msg.track_name);
         t.name_len = pub_msg.track_name.len;
+        // §5.1: a subscription of the relay's own to the track, answered or
+        // not, has ended by the time the PUBLISH is accepted.
+        const waiting = t.upstream_pending;
+        if (t.upstream_idx) |owner| {
+            if (t.pub_stream_id) |sid| self.cancelRequest(owner, sid);
+            t.upstream_idx = null;
+            t.upstream_pending = false;
+        }
         // A different publisher taking the track over makes everything the
         // last one left behind stale — it belongs to a broadcast that is no
         // longer this one. Dropping it only when the old publisher's session
@@ -3103,6 +3117,7 @@ const RelayHandler = struct {
         moq_msg.writePublishOk(&fbs, .{}, self.clients[ci].draft) catch return;
         self.sendOnStream(session, stream_id, buf[0..fbs.seek]);
         std.debug.print("[relay] PUBLISH_OK → client {d} (track {d}, {d} subs)\n", .{ ci, ti, t.sub_count });
+        if (waiting) self.answerWaiting(t);
 
         // A held subscriber may be waiting on this track (§9.3.4); it takes
         // the SUBSCRIBE it sent, not a PUBLISH as well.
@@ -3750,6 +3765,66 @@ test "an upstream subscription gives its stream slot back when it ends" {
     const finished = t.pub_stream_id.?;
     r.onStreamData(&publisher, finished, "", true);
     try std.testing.expect(r.clients[0].slotOf(finished) == null);
+}
+
+test "a PUBLISH ends the relay's own SUBSCRIBE for its track" {
+    // The PUBLISH's stream number was taken for one of that SUBSCRIBE's
+    // publisher: dropping the subscription reset whatever they had there.
+    for ([_]bool{ false, true }) |answered| for ([_]usize{ 0, 1 }) |by| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        const r = tr.r;
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+        try sendRequest(&tr, 0, 12, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "live", .track_alias = 6 });
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "x" });
+        const t = &r.tracks[r.findTrack("ns/", "x").?];
+        const ours = t.pub_stream_id.?;
+        if (answered) {
+            var buf: [64]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 7 });
+            var owner = tr.session(0);
+            r.onStreamData(&owner, ours, buf[0..fbs.seek], false);
+        }
+
+        const pub_sid: u64 = if (by == 0) 16 else 12;
+        try sendRequest(&tr, by, pub_sid, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "x", .track_alias = 8 });
+        const st = tr.conns[0].streams.getStream(ours).?;
+        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.send.reset_err);
+        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.recv.stop_sending_err);
+        var types: [4]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_SUBSCRIBE_OK}, sentTypes(tr.conns[1], 8, &types));
+
+        // The last subscriber leaves, and both publications stand.
+        var subscriber = tr.session(1);
+        r.onStreamReset(&subscriber, 0, 8, 0);
+        for ([_]usize{ 0, by }, [_]u64{ 12, pub_sid }) |ci, sid| {
+            const theirs = tr.conns[ci].streams.getStream(sid).?;
+            try std.testing.expectEqual(@as(?u64, null), theirs.send.reset_err);
+            try std.testing.expectEqual(@as(?u64, null), theirs.recv.stop_sending_err);
+            try std.testing.expect(r.clients[ci].slotOf(sid) != null);
+        }
+        try std.testing.expectEqual(@as(?usize, by), t.publisher_idx);
+    };
+}
+
+test "a track published by another client outlives the one the relay had asked for it" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    const r = tr.r;
+    try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "x" });
+    try sendRequest(&tr, 1, 12, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "x", .track_alias = 1 });
+
+    var gone = tr.session(0);
+    r.onConnectionClosed(&gone);
+    const t = &r.tracks[r.findTrack("ns/", "x") orelse return error.TrackGone];
+    try std.testing.expectEqual(@as(?usize, 1), t.publisher_idx);
+    try std.testing.expectEqual(@as(usize, 1), t.sub_count);
 }
 
 test "a track with no publisher and no subscribers gives its slot back" {
