@@ -397,6 +397,7 @@ pub const H3Connection = struct {
         }
         const stream = try self.quic_conn.openStream();
         const stream_id = stream.stream_id;
+        errdefer self.cancelRequest(stream_id, @backingInt(H3Error.request_cancelled));
 
         try self.writeHeadersFrame(&stream.send, headers);
         if (body) |b| try writeDataFrame(&stream.send, b);
@@ -431,6 +432,7 @@ pub const H3Connection = struct {
         defer self.allocator.free(all_headers);
 
         const stream = try self.quic_conn.openStream();
+        errdefer self.cancelRequest(stream.stream_id, @backingInt(H3Error.request_cancelled));
         try self.writeHeadersFrame(&stream.send, all_headers);
         return stream.stream_id;
     }
@@ -451,8 +453,9 @@ pub const H3Connection = struct {
         });
         defer self.allocator.free(all_headers);
 
+        try self.response_states.ensureUnusedCapacity(self.allocator, 1);
         try self.writeHeadersFrame(&stream.send, all_headers);
-        try self.response_states.put(self.allocator, stream_id, .final);
+        self.response_states.putAssumeCapacity(stream_id, .final);
 
         // Do NOT close the stream — session stays open
     }
@@ -561,22 +564,23 @@ pub const H3Connection = struct {
         defer if (block_buf.ptr != &stack_buf) self.allocator.free(block_buf);
 
         const block_len = try self.qpack_encoder.encode(headers, block_buf);
-        try writeFrameHeader(send, 0x01, block_len);
-        try send.writeData(block_buf[0..block_len]);
+        try writeFrame(send, .headers, block_buf[0..block_len]);
     }
 
-    fn writeDataFrame(send: *stream_mod.SendStream, data: []const u8) !void {
+    pub fn writeDataFrame(send: *stream_mod.SendStream, data: []const u8) !void {
         if (data.len == 0) return;
-        try writeFrameHeader(send, 0x00, data.len);
-        try send.writeData(data);
+        try writeFrame(send, .data, data);
     }
 
-    fn writeFrameHeader(send: *stream_mod.SendStream, frame_type: u64, len: usize) !void {
+    /// The whole frame or, failing, none of it.
+    fn writeFrame(send: *stream_mod.SendStream, frame_type: h3_frame.H3FrameType, payload: []const u8) !void {
         var hdr_buf: [16]u8 = undefined;
         var fbs = io.fixedBufferStream(&hdr_buf);
-        packet.writeVarInt(&fbs, frame_type) catch unreachable;
-        packet.writeVarInt(&fbs, len) catch unreachable;
+        packet.writeVarInt(&fbs, @backingInt(frame_type)) catch unreachable;
+        packet.writeVarInt(&fbs, payload.len) catch unreachable;
+        try send.ensureRoom(fbs.buffered().len + payload.len);
         try send.writeData(fbs.buffered());
+        try send.writeData(payload);
     }
 
     /// Ask for one `.writable` event on request stream `stream_id` once
@@ -820,9 +824,19 @@ pub const H3Connection = struct {
     }
 
     /// Poll for the next HTTP/3 event.
-    /// Processes incoming QUIC stream data and returns H3 events.
+    /// Processes incoming QUIC stream data and returns H3 events. An error
+    /// has closed the connection.
     pub fn poll(self: *H3Connection) !?H3Event {
         if (self.failed) return null;
+        return self.nextEvent() catch |err| {
+            // Out of memory, that is, with a frame half read: read on, its
+            // body would pass for frames.
+            if (!self.failed) self.closeWithError(.internal_error, "internal error");
+            return err;
+        };
+    }
+
+    fn nextEvent(self: *H3Connection) !?H3Event {
         // Check for critical stream closure (RFC 9114 §6.2.1, RFC 9204 §4.2)
         if (self.checkCriticalStreams()) |err| return err;
 
@@ -994,6 +1008,7 @@ pub const H3Connection = struct {
                 // If there's remaining data, buffer it for SETTINGS parsing
                 if (remaining.len > 0) {
                     var buf: StreamBuffer = .{};
+                    errdefer buf.deinit(self.allocator);
                     try buf.list.appendSlice(self.allocator, remaining);
                     try self.stream_bufs.put(stream_id, buf);
                 }
@@ -3947,6 +3962,120 @@ fn writeFrameHeaderBytes(buf: []u8, frame_type: u64, len: u64) []const u8 {
     packet.writeVarInt(&fbs, frame_type) catch unreachable;
     packet.writeVarInt(&fbs, len) catch unreachable;
     return fbs.buffered();
+}
+
+test "H3: out of memory a request ends its connection, and is never misread" {
+    // The header of a frame went before the allocation that failed, and its
+    // body was then read as frames.
+    const body = "eleven more bytes";
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        errdefer std.debug.print("allocation {d} failed\n", .{k});
+        var quic_conn = createTestQuicConn(true);
+        defer quic_conn.deinit();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var h3 = H3Connection.init(failing.allocator(), &quic_conn, true);
+        defer h3.deinit();
+        try h3.initConnection();
+        failing.fail_index = failing.alloc_index + k;
+
+        var ctrl: [64]u8 = undefined;
+        try injectUniStreamData(&quic_conn, 2, ctrl[0..buildControlStreamPayload(&ctrl)], false);
+        var req: [512]u8 = undefined;
+        var n = buildGetRequestFrame(&req);
+        n += buildDataFrame(req[n..], body[0..6]);
+        n += writeFrameHeaderBytes(req[n..][0..16], 0x21, 40).len; // reserved: skipped
+        @memset(req[n..][0..40], 0x01);
+        n += 40;
+        n += buildDataFrame(req[n..], body[6..]);
+        try injectBidiStreamData(&quic_conn, 0, req[0..n], true);
+
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        var polls: usize = 0;
+        const whole = while (true) : (polls += 1) {
+            try testing.expect(polls < 100);
+            const ev = h3.poll() catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                failing.fail_index = std.math.maxInt(usize);
+                continue;
+            } orelse break false;
+            switch (ev) {
+                .data => |d| try got.appendSlice(testing.allocator, h3.takeBody(d.len)),
+                .finished => break true,
+                .settings, .headers => {},
+                else => return error.UnexpectedEvent,
+            }
+        };
+        if (whole) {
+            try testing.expectEqualStrings(body, got.items);
+        } else {
+            try testing.expectEqual(@backingInt(H3Error.internal_error), quic_conn.local_err.?.code);
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(k > 5);
+}
+
+test "H3: a frame there is no memory for is not begun" {
+    const body: [5000]u8 = @splat('b');
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        errdefer std.debug.print("allocation {d} failed\n", .{k});
+        var quic_conn = createTestQuicConn(true);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+        defer h3.deinit();
+        try setupRequestStream(&quic_conn, &h3, true);
+        const send = &quic_conn.streams.getStream(0).?.send;
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        send.allocator = failing.allocator();
+
+        const status = [_]qpack.Header{.{ .name = ":status", .value = "200" }};
+        h3.sendResponseHeaders(0, &status) catch {
+            failing.fail_index = std.math.maxInt(usize);
+            try h3.sendResponseHeaders(0, &status);
+        };
+        for (0..2) |_| h3.sendResponseData(0, &body) catch {
+            failing.fail_index = std.math.maxInt(usize);
+            try h3.sendResponseData(0, &body);
+        };
+
+        var types: [8]std.meta.Tag(h3_frame.H3Frame) = undefined;
+        const count = try writtenFrameTypes(send, &types);
+        try testing.expectEqualSlices(std.meta.Tag(h3_frame.H3Frame), &.{ .headers, .data, .data }, types[0..count]);
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(k > 1);
+}
+
+test "H3: a request there is no memory for leaves no stream open" {
+    const headers = [_]qpack.Header{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "example.com" },
+        .{ .name = ":path", .value = "/" },
+    };
+    for ([_]bool{ false, true }) |connect| {
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("allocation {d} failed, CONNECT: {}\n", .{ k, connect });
+            var quic_conn = createTestQuicConn(false);
+            defer quic_conn.deinit();
+            var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
+            defer h3.deinit();
+            try h3.initConnection();
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+            quic_conn.streams.allocator = failing.allocator();
+            defer quic_conn.streams.allocator = testing.allocator;
+
+            const sent = if (connect) h3.sendConnectRequest("webtransport", "example.com", "/") else h3.sendRequest(&headers, "a body");
+            var it = quic_conn.streams.streams.valueIterator();
+            while (it.next()) |st| try testing.expectEqual(st.*.send.resetRequested(), std.meta.isError(sent));
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(k > 1);
+    }
 }
 
 test "H3: a huge DATA frame is surfaced as it arrives and held to the stream window" {

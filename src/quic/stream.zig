@@ -968,6 +968,11 @@ pub const SendStream = struct {
         return self.room(extra, true);
     }
 
+    /// Room for the next `extra` bytes written, which then can't fail.
+    pub fn ensureRoom(self: *SendStream, extra: usize) !void {
+        return self.room(extra, false);
+    }
+
     /// `exact` grows to the size asked and no further; a stream written
     /// as it goes grows ahead of its writes instead.
     fn room(self: *SendStream, extra: usize, exact: bool) !void {
