@@ -454,6 +454,9 @@ pub const Shared = struct {
                 c.sock.onWriteReady();
                 w.settle();
             };
+            if (b & want.end != 0) if (seat.conn) |c| {
+                c.sock.end_told = true;
+            };
             if (b & want.read != 0) if (seat.conn) |c| {
                 c.sock.onReadReady(w.readBuf());
                 w.settle();

@@ -3419,6 +3419,37 @@ fn awaitCount(v: *const std.atomic.Value(u32), n: u32) !void {
     }
 }
 
+test "shared: a client's end is seen behind its request, not a keep-alive later" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.create(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    var clients: [6]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    // Both are there before a worker looks, so one event tells of them.
+    for (clients[0..3]) |*c| {
+        try c.connect(h.pool.port(), false);
+        try c.send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+        c.halfClose();
+    }
+    try h.start();
+    // More than one read's worth.
+    const body = try testing.allocator.alloc(u8, socket.read_buffer_size + 100);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    for (clients[3..]) |*c| {
+        try c.connect(h.pool.port(), false);
+        var buf: [100]u8 = undefined;
+        try c.send(try std.fmt.bufPrint(&buf, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: {d}\r\n\r\n", .{body.len}));
+        try c.send(body);
+        c.halfClose();
+    }
+    for (&clients) |*c| {
+        try testing.expect(std.mem.startsWith(u8, (try nextAnswer(c)).head, "HTTP/1.1 200 OK\r\n"));
+        try awaitEof(c, 3000);
+    }
+}
+
 test "shared: requests answered by whichever worker is free, kept alive and pipelined in order" {
     if (comptime !http1.Shared.supported) return error.SkipZigTest;
     var h: QueueHarness(QueueHandler) = undefined;

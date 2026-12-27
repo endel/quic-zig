@@ -106,6 +106,9 @@ pub fn Socket(comptime Owner: type) type {
         writing: bool = false,
         /// Leaving this loop: nothing more is armed on it while open.
         parked: bool = false,
+        /// A queue's event told of the peer's end, and won't again: read on
+        /// until it comes.
+        end_told: bool = false,
         /// A read or a write failed: the peer is gone, not only at its end.
         broken: bool = false,
         /// Writes only queue until `uncork`, which sends them in one go.
@@ -216,9 +219,13 @@ pub fn Socket(comptime Owner: type) type {
                 if (err != error.WouldBlock) _ = self.readFailed();
                 return;
             };
-            _ = if (n == 0) self.readEnded() else self.afterRead(buf[0..n]);
+            if (n == 0) {
+                _ = self.readEnded();
+                return;
+            }
+            _ = self.afterRead(buf[0..n]);
             // A full buffer may have left more, which no event will tell of.
-            if (n == buf.len) self.startReading();
+            if (n == buf.len or self.end_told) self.startReading();
         }
 
         fn readFailed(self: *Self) xev.CallbackAction {

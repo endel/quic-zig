@@ -83,6 +83,8 @@ pub const want = struct {
     pub const post: u8 = 1 << 3;
     pub const drain: u8 = 1 << 4;
     pub const stop: u8 = 1 << 5;
+    /// The peer's end is behind the input `read` tells of.
+    pub const end: u8 = 1 << 6;
 };
 
 /// What the queue's events name. It outlives what it stands for, so an
@@ -226,6 +228,7 @@ pub const Queue = struct {
             const failed = linux.EPOLL.ERR | linux.EPOLL.HUP;
             if (e.events & (linux.EPOLL.IN | linux.EPOLL.RDHUP | failed) != 0) bits |= want.read;
             if (e.events & (linux.EPOLL.OUT | failed) != 0) bits |= want.write;
+            if (e.events & (linux.EPOLL.RDHUP | failed) != 0) bits |= want.end;
             return .{ .cell = .{ .cell = @ptrFromInt(e.data.ptr), .want = bits } };
         }
         var evs: [1]c.Kevent = undefined;
@@ -236,7 +239,10 @@ pub const Queue = struct {
         return switch (e.filter) {
             c.EVFILT.USER => .wake,
             c.EVFILT.TIMER => .tick,
-            c.EVFILT.READ => .{ .cell = .{ .cell = @ptrFromInt(e.udata), .want = want.read } },
+            c.EVFILT.READ => .{ .cell = .{
+                .cell = @ptrFromInt(e.udata),
+                .want = want.read | if (e.flags & c.EV.EOF != 0) want.end else 0,
+            } },
             c.EVFILT.WRITE => .{ .cell = .{ .cell = @ptrFromInt(e.udata), .want = want.write } },
             else => .none,
         };
