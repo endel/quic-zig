@@ -161,6 +161,7 @@ pub const CApiHandler = struct {
     fn getOrAssignClientId(self: *CApiHandler, entry: *ConnEntry) !u64 {
         if (self.entry_to_client.get(entry)) |id| return id;
         // All or nothing: the host can't act on a client it knows by half.
+        try self.reserve();
         try self.entry_to_client.ensureUnusedCapacity(self.allocator, 1);
         try self.client_to_entry.ensureUnusedCapacity(self.allocator, 1);
         try self.backlogs.ensureUnusedCapacity(self.allocator, 1);
@@ -179,14 +180,26 @@ pub const CApiHandler = struct {
         wtc.h3.closeWithError(.internal_error, "out of memory");
     }
 
-    /// Queues `ev`, owning its data whether or not it fits.
-    fn push(self: *CApiHandler, ev: QueuedEvent) void {
-        var owned = ev;
-        self.event_queue.ensureUnusedCapacity(self.allocator, 1) catch return owned.deinit(self.allocator);
+    /// A slot for one more event, and for what every client ends with: a
+    /// SESSION_CLOSED each session and a CLIENT_DISCONNECTED, which the host
+    /// has to hear whatever there is no memory for.
+    fn reserve(self: *CApiHandler) !void {
+        const clients = self.client_to_entry.count() + 1; // or one about to be
+        try self.event_queue.ensureUnusedCapacity(self.allocator, 1 + clients * (quic.webtransport.MAX_SESSIONS + 1));
+    }
+
+    /// Queues `ev`, whose data it owns. Without a slot for it, the
+    /// connection ends.
+    fn push(self: *CApiHandler, session: *event_loop.Session, ev: QueuedEvent) void {
+        self.reserve() catch {
+            var owned = ev;
+            owned.deinit(self.allocator);
+            return outOfMemory(session);
+        };
         self.append(ev);
     }
 
-    /// Queues `ev`, which there is a slot for.
+    /// Queues `ev` in a slot kept by `reserve`.
     fn append(self: *CApiHandler, ev: QueuedEvent) void {
         self.event_queue.pushBackAssumeCapacity(ev);
         self.backlogs.getPtr(ev.client_id).?.bytes += ev.cost();
@@ -315,7 +328,7 @@ pub const CApiHandler = struct {
         if (self.queued >= max_backlog) return error.QueueFull;
         const path_copy = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_copy);
-        try self.event_queue.ensureUnusedCapacity(self.allocator, 1);
+        try self.reserve();
         const client_id = try self.getOrAssignClientId(session.entry);
         self.append(.{
             .event_type = .connect_request,
@@ -328,7 +341,7 @@ pub const CApiHandler = struct {
 
     pub fn onSessionReady(self: *CApiHandler, session: *event_loop.Session, session_id: u64) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
-        self.push(.{
+        self.push(session, .{
             .event_type = .session_ready,
             .client_id = client_id,
             .id1 = session_id,
@@ -347,8 +360,8 @@ pub const CApiHandler = struct {
             break :blk 0;
         };
 
-        const data_copy = self.allocator.dupe(u8, data) catch return;
-        self.push(.{
+        const data_copy = self.allocator.dupe(u8, data) catch return outOfMemory(session);
+        self.push(session, .{
             .event_type = .stream_data,
             .flags = if (fin) 1 else 0,
             .client_id = client_id,
@@ -362,9 +375,10 @@ pub const CApiHandler = struct {
     pub fn onDatagram(self: *CApiHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return;
         if (!self.hasRoom(client_id, data.len)) return;
-        // Datagram data is freed by event_loop after this callback — copy only
+        // Out of memory it is dropped, as the network might have.
+        self.reserve() catch return;
         const data_copy = self.allocator.dupe(u8, data) catch return;
-        self.push(.{
+        self.append(.{
             .event_type = .datagram,
             .client_id = client_id,
             .id1 = session_id,
@@ -375,7 +389,7 @@ pub const CApiHandler = struct {
     pub fn onSessionClosed(self: *CApiHandler, session: *event_loop.Session, session_id: u64, error_code: u32, reason: []const u8, abrupt: bool) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
         const reason_copy: ?[]u8 = if (reason.len > 0) (self.allocator.dupe(u8, reason) catch null) else null;
-        self.push(.{
+        self.append(.{
             .event_type = .session_closed,
             .flags = if (abrupt) 1 else 0,
             .client_id = client_id,
@@ -390,13 +404,13 @@ pub const CApiHandler = struct {
     pub fn onConnectionClosed(self: *CApiHandler, session: *event_loop.Session) void {
         const kv = self.entry_to_client.fetchRemove(session.entry) orelse return;
         _ = self.client_to_entry.remove(kv.value);
-        self.push(.{ .event_type = .client_disconnected, .client_id = kv.value });
+        self.append(.{ .event_type = .client_disconnected, .client_id = kv.value });
         _ = self.backlogs.remove(kv.value);
     }
 
     pub fn onSessionDraining(self: *CApiHandler, session: *event_loop.Session, session_id: u64) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
-        self.push(.{
+        self.push(session, .{
             .event_type = .session_draining,
             .client_id = client_id,
             .id1 = session_id,
@@ -405,7 +419,7 @@ pub const CApiHandler = struct {
 
     pub fn onBidiStream(self: *CApiHandler, session: *event_loop.Session, session_id: u64, stream_id: u64) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
-        self.push(.{
+        self.push(session, .{
             .event_type = .bidi_stream,
             .client_id = client_id,
             .id1 = session_id,
@@ -417,7 +431,7 @@ pub const CApiHandler = struct {
 
     pub fn onUniStream(self: *CApiHandler, session: *event_loop.Session, session_id: u64, stream_id: u64) void {
         const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
-        self.push(.{
+        self.push(session, .{
             .event_type = .uni_stream,
             .client_id = client_id,
             .id1 = session_id,
@@ -805,6 +819,16 @@ const TestClient = struct {
         return .{ .entry = &self.entry };
     }
 
+    /// The end of its connection, as the event loop reports it.
+    fn leave(self: *TestClient, h: *CApiHandler) void {
+        var s = self.session();
+        while (self.wt.nextLostSession()) |ev| {
+            const c = ev.session_closed;
+            h.onSessionClosed(&s, c.session_id, c.error_code, c.reason, c.abrupt);
+        }
+        h.onConnectionClosed(&s);
+    }
+
     /// The session is over, and its CONNECT was answered.
     fn refused(self: *TestClient, id: u64) bool {
         return self.wt.getSession(id) == null and self.conn.streams.getStream(id).?.send.fin_queued;
@@ -968,6 +992,73 @@ test "c_api: a session there is no memory to announce is refused" {
         try testing.expectEqual(@as(u32, 0), qz_server_connection_count(&ws));
     }
     try testing.expect(allocations > 3);
+}
+
+test "c_api: a client whose event there is no memory for is cut off, and the host told" {
+    var allocations: usize = 0;
+    while (true) : (allocations += 1) {
+        var ws: WtServer = undefined;
+        testServer(&ws);
+        const h = &ws.handler;
+        defer h.deinit();
+        var c: TestClient = undefined;
+        try c.init(.active);
+        defer c.deinit();
+        for (1..quic.webtransport.MAX_SESSIONS) |i| try c.open(4 * i, .active);
+        var s = c.session();
+        for (0..quic.webtransport.MAX_SESSIONS) |i| h.onConnectRequest(&s, 4 * i, "/");
+
+        // Bytes that count up, and then no memory for good.
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = allocations });
+        h.allocator = failing.allocator();
+        var sent: u8 = 0;
+        while (sent < 200 and !c.h3.failed) : (sent += 1) h.onStreamData(&s, 2, &.{sent}, false);
+        c.leave(h);
+        h.allocator = testing.allocator;
+        try testing.expectEqual(failing.has_induced_failure, c.h3.failed);
+
+        // The host gets all that came before, then each session's end and the client's.
+        var buf: [64]u8 = undefined;
+        var got: u8 = 0;
+        var closed: u64 = 0;
+        while (qz_server_poll(&ws, &buf, buf.len) > 0) switch (@as(EventType, @fromBackingInt(@intCast(buf[0])))) {
+            .stream_data => {
+                try testing.expectEqual(got, buf[HEADER_SIZE + 8]);
+                got += 1;
+            },
+            .session_closed => closed += 1,
+            .client_disconnected => break,
+            else => {},
+        } else return error.NeverToldOfTheEnd;
+        try testing.expectEqual(quic.webtransport.MAX_SESSIONS, closed);
+        try testing.expectEqual(sent - @intFromBool(c.h3.failed), got);
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(allocations > 200);
+}
+
+test "c_api: a datagram there is no memory for is dropped, and nothing else" {
+    var ws: WtServer = undefined;
+    testServer(&ws);
+    const h = &ws.handler;
+    defer h.deinit();
+    var c: TestClient = undefined;
+    try c.init(.active);
+    defer c.deinit();
+    var s = c.session();
+    h.onConnectRequest(&s, 0, "/");
+
+    // Without a slot for it, then without room for its payload.
+    for (1..3) |queued| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        h.allocator = failing.allocator();
+        h.onDatagram(&s, 0, "lost");
+        h.allocator = testing.allocator;
+        try testing.expect(failing.has_induced_failure);
+        try testing.expect(!c.h3.failed);
+        try testing.expectEqual(queued, h.event_queue.len);
+        h.onDatagram(&s, 0, "kept");
+    }
 }
 
 test "c_api: an event too big for the host's buffer doesn't stall the queue" {
