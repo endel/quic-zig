@@ -2473,6 +2473,8 @@ pub fn Server(comptime Handler: type) type {
                     wtc.drainDisposalQueue(); // chains to its H3 layer
                 } else if (entry.h3_conn) |h3c| {
                     h3c.drainDisposalQueue();
+                } else if (entry.h0_conn) |h0c| {
+                    h0c.drainDisposalQueue();
                 }
                 for (conn.streams.disposal_queue.items) |id| {
                     _ = entry.finished_streams.swapRemove(id);

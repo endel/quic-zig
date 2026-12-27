@@ -158,6 +158,15 @@ pub const H0Connection = struct {
         self.answerNothing(stream_id);
     }
 
+    /// Let go of what is kept for streams about to be removed. Before
+    /// `StreamsMap.drainDisposalQueue`, which empties the queue.
+    pub fn drainDisposalQueue(self: *H0Connection) void {
+        for (self.quic_conn.streams.disposal_queue.items) |id| {
+            _ = self.finished_streams.remove(id);
+            self.dropRequestBuf(id);
+        }
+    }
+
     fn dropRequestBuf(self: *H0Connection, stream_id: u64) void {
         if (self.stream_bufs.fetchRemove(stream_id)) |kv| {
             var buf = kv.value;
@@ -338,4 +347,39 @@ test "resolvePath on Windows: no backslash or drive leads out of the root" {
         try testing.expect(resolvePathOn(.linux, &buf, "/www", path) != null);
     }
     try testing.expectEqualStrings("C:/www/a/b.txt", resolvePathOn(.windows, &buf, "C:/www", "/a/b.txt").?);
+}
+
+/// A server's connection, its peer free to open streams.
+fn testServer(conn: *quic_connection.Connection) !void {
+    try quic_connection.connectInto(conn, testing.allocator, "example.com", .{}, null, null);
+    conn.is_server = true;
+    conn.streams.is_server = true;
+    conn.streams.next_peer_bidi_to_open = 0;
+    conn.streams.next_peer_uni_to_open = 2;
+}
+
+test "a request leaves nothing behind once its stream is gone" {
+    const conn = try testing.allocator.create(quic_connection.Connection);
+    defer testing.allocator.destroy(conn);
+    try testServer(conn);
+    defer conn.deinit();
+    var h0 = H0Connection.init(testing.allocator, conn, true);
+    defer h0.deinit();
+    // One the server answers, and one that ends before its line does.
+    for ([_][]const u8{ "GET /x\r\n", "GET /x" }, 0..) |request, i| {
+        const id = 4 * i;
+        conn.streams.setMaxIncomingStreams(10, 10);
+        const s = try conn.streams.getOrCreateStream(id);
+        try s.recv.handleStreamFrame(0, request, true);
+        while (try h0.poll()) |_| {}
+        s.send.close();
+        _ = s.send.popStreamFrame(100);
+        s.send.fin_acked = true;
+        conn.streams.closeIfDone(s);
+        h0.drainDisposalQueue();
+        conn.streams.drainDisposalQueue();
+        try testing.expectEqual(null, conn.streams.getStream(id));
+        try testing.expectEqual(@as(u32, 0), h0.finished_streams.count());
+        try testing.expectEqual(@as(u32, 0), h0.stream_bufs.count());
+    }
 }
