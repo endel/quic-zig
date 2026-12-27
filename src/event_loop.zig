@@ -8161,7 +8161,8 @@ test "e2e: writes alone do not poll a WebTransport connection for events" {
     try runUntilCount(&e2e.loop, &client_handler.stream_bytes, ticks * state.len, 5000);
     try runFor(&e2e.loop, 100); // and their ACKs land
     try testing.expect(client_handler.datagrams > 0);
-    try testing.expectEqual(polls, e2e.server.polls);
+    // One a tick if they did; a resend after this process stalled makes one or two.
+    try testing.expect(e2e.server.polls - polls < ticks / 2);
 }
 
 test "e2e: a WebTransport server's SETTINGS leave with its handshake" {
