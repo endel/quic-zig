@@ -757,23 +757,27 @@ pub fn randomInt(comptime T: type) T {
 /// Windows.
 pub fn randomBytes(buf: []u8) void {
     switch (builtin.target.os.tag) {
-        .linux => {
-            var off: usize = 0;
-            while (off < buf.len) {
-                const rc = std.os.linux.getrandom(buf[off..].ptr, buf.len - off, 0);
-                switch (posix.errno(@as(isize, @bitCast(rc)))) {
-                    .SUCCESS => off += rc,
-                    .INTR => continue,
-                    else => @panic("getrandom failed"),
-                }
-            }
-        },
+        .linux => fillRandom(std.os.linux.getrandom, buf) catch @panic("getrandom failed"),
         .macos, .ios, .watchos, .tvos, .visionos, .freebsd, .openbsd => {
             // arc4random_buf is always available and never fails on BSD/Darwin.
             c_arc4random_buf(buf.ptr, buf.len);
         },
         .windows => windows.randomBytes(buf),
         else => @compileError("sys.randomBytes: unsupported OS"),
+    }
+}
+
+/// `getrandom` is the raw system call, or a test's stand-in.
+fn fillRandom(getrandom: *const fn ([*]u8, usize, u32) usize, buf: []u8) error{GetrandomFailed}!void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = getrandom(buf[off..].ptr, buf.len - off, 0);
+        // `posix.errno` reads libc's results, where a failure is -1.
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => off += rc,
+            .INTR => continue,
+            else => return error.GetrandomFailed,
+        }
     }
 }
 
@@ -1300,4 +1304,28 @@ fn settled(sock: socket_t) !ConnectState {
         sleepNs(std.time.ns_per_ms);
     }
     return error.Timeout;
+}
+
+test "randomBytes: a getrandom that fails is no success" {
+    // The system call's own result: libc's -1 and errno aren't in it.
+    const Fake = struct {
+        var results: []const std.os.linux.E = &.{};
+
+        fn getrandom(buf: [*]u8, len: usize, _: u32) usize {
+            const e = results[0];
+            results = results[1..];
+            if (e != .SUCCESS) return @bitCast(-@as(isize, @backingInt(e)));
+            const n = @min(len, 3);
+            @memset(buf[0..n], 'r');
+            return n;
+        }
+    };
+    var buf: [5]u8 = undefined;
+    Fake.results = &.{ .INTR, .SUCCESS, .INTR, .SUCCESS };
+    try fillRandom(Fake.getrandom, &buf);
+    try std.testing.expectEqualStrings("rrrrr", &buf);
+    for ([_]std.os.linux.E{ .NOSYS, .PERM }) |e| {
+        Fake.results = &.{e};
+        try std.testing.expectError(error.GetrandomFailed, fillRandom(Fake.getrandom, &buf));
+    }
 }
