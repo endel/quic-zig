@@ -558,6 +558,11 @@ const Client = struct {
     fn fwdState(self: *Client, sid: u64) ?*FwdState {
         return if (self.findOrAddSlot(sid)) |sl| &sl.fwd else null;
     }
+    /// Drops `n` bytes from the front of a stream's buffer, if its slot is
+    /// still there: handling them can free it.
+    fn consume(self: *Client, sid: u64, n: usize) void {
+        if (self.slotOf(sid)) |sl| sl.buf.consume(n);
+    }
     fn clearSlot(self: *Client, sid: u64) void {
         const kv = self.streams.fetchSwapRemove(sid) orelse return;
         kv.value.deinit(self.alloc);
@@ -1310,12 +1315,13 @@ const RelayHandler = struct {
     }
 
     fn tryParseRequest(self: *RelayHandler, ci: usize, session: *event_loop.Session, stream_id: u64) void {
-        const buf = self.clients[ci].buffer(stream_id) orelse return;
+        const c = &self.clients[ci];
         // A peer may coalesce a request with the update that follows it.
-        while (buf.len() >= 3) {
-            const parsed = moq_msg.parseEnvelope(buf.slice()) catch return;
+        // Looked up for each: handling one can free the slot.
+        while (c.slotOf(stream_id)) |sl| {
+            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
             self.handleRequest(ci, session, stream_id, parsed.env);
-            buf.consume(parsed.consumed);
+            c.consume(stream_id, parsed.consumed);
         }
     }
 
@@ -1978,9 +1984,9 @@ const RelayHandler = struct {
 
     /// The watcher's answer to a PUBLISH the relay offered it.
     fn tryParseOffer(self: *RelayHandler, ci: usize, stream_id: u64) void {
-        const buf = self.clients[ci].buffer(stream_id) orelse return;
-        while (true) {
-            const parsed = moq_msg.parseEnvelope(buf.slice()) catch return;
+        const c = &self.clients[ci];
+        while (c.slotOf(stream_id)) |sl| { // looked up for each: see tryParseRequest
+            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
             const ok_type: u64 = if (moq_version.Rules.of(self.clients[ci].draft).publish_ok_is_own_message)
                 moq_codes.MSG_PUBLISH_OK
             else
@@ -2004,7 +2010,7 @@ const RelayHandler = struct {
             } else {
                 std.debug.print("[relay] offer client {d} type=0x{x}\n", .{ ci, parsed.env.type });
             }
-            buf.consume(parsed.consumed);
+            c.consume(stream_id, parsed.consumed);
         }
     }
 
@@ -2446,9 +2452,9 @@ const RelayHandler = struct {
 
     /// The namespace publisher's answer to a SUBSCRIBE the relay sent it.
     fn tryParseUpstream(self: *RelayHandler, ci: usize, stream_id: u64) void {
-        const buf = self.clients[ci].buffer(stream_id) orelse return;
-        while (true) {
-            const parsed = moq_msg.parseEnvelope(buf.slice()) catch return;
+        const c = &self.clients[ci];
+        while (c.slotOf(stream_id)) |sl| { // looked up for each: see tryParseRequest
+            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
             const t = for (self.tracks[0..self.track_count]) |*t| {
                 if (t.active and t.upstream_idx == ci and t.pub_stream_id == stream_id) break t;
             } else null;
@@ -2493,7 +2499,7 @@ const RelayHandler = struct {
                 else => std.debug.print("[relay] upstream client {d} type=0x{x}\n", .{ ci, parsed.env.type }),
             };
 
-            buf.consume(parsed.consumed);
+            c.consume(stream_id, parsed.consumed);
         }
     }
 
@@ -4473,6 +4479,43 @@ test "a stream that outgrows its buffer is refused, not cut short" {
     try std.testing.expectEqual(StreamRole.answered, tr.r.clients[0].getRole(2));
     tr.r.onStreamData(&publisher, 2, "more", true);
     try std.testing.expect(tr.r.clients[0].slotOf(2) == null);
+}
+
+test "a message whose handling frees its stream's slot is the last one read there" {
+    // It names an alias, and the group held for that alias is past the range
+    // of the only subscriber: the relay's own subscription ends with that
+    // one, and the slot goes while its buffer is still being read.
+    for ([_]bool{ false, true }) |by_publish| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        const r = tr.r;
+        const t = namedTrack(&tr);
+        t.dropPublisherState(r.alloc);
+        try testSub(r, t, .{ .client_idx = 1, .stream_id = 4, .answered = false, .filter = .{
+            .type = .absolute_range,
+            .start = .{ .group = 0, .object = 0 },
+            .end_group_delta = 0,
+        } });
+        try std.testing.expect(r.subscribeUpstream(t, 0, .{}));
+        const upstream = t.pub_stream_id.?;
+
+        try publishGroup(&tr, 2, 1, &.{"held"}, false); // under alias 5
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = if (by_publish) 6 else 5 });
+        var publisher = tr.session(0);
+        r.onStreamData(&publisher, upstream, buf[0..fbs.seek], false);
+        if (by_publish) try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .track_alias = 5,
+        });
+
+        const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
+        try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
+    }
 }
 
 test "a group too large to cache is forwarded but not cached" {
