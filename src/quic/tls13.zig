@@ -2005,6 +2005,9 @@ pub const Tls13Handshake = struct {
             shared_secret = X25519.scalarmult(self.x25519_secret, self.peer_x25519_public) catch return error.KeyScheduleError;
         }
 
+        // The server took no ticket: it starts from no PSK, and so do we.
+        if (!self.using_psk) self.key_schedule = KeySchedule.init();
+
         // Derive handshake secrets
         const transcript_hash = self.transcript.current();
         self.key_schedule.deriveHandshakeSecrets(&shared_secret, transcript_hash);
@@ -6179,6 +6182,34 @@ test "loopback handshake through a HelloRetryRequest, fresh and resumed" {
     try std.testing.expect(client2.using_psk and server2.using_psk);
     try std.testing.expect(!r.server_early);
     try std.testing.expect(!client2.zero_rtt_accepted);
+}
+
+test "loopback handshake: a client whose ticket is declined gets a full one, through a HelloRetryRequest too" {
+    // A server restarted with another ticket key, and one that takes none.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var server_config: TlsConfig = .{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(1),
+    };
+    const ticket = try issueTicket(server_config);
+    var client_config = test_client_config;
+    client_config.session_ticket = &ticket;
+    for ([_]?[16]u8{ @splat(2), null }) |ticket_key| {
+        server_config.ticket_key = ticket_key;
+        for ([_][]const tls.NamedGroup{ &.{.x25519}, &.{} }) |shares| {
+            client_config.key_share_groups = shares;
+            var server = Tls13Handshake.initServer(server_config, .{});
+            var client = Tls13Handshake.initClient(client_config, .{});
+            const r = try runLoopback(&client, &server);
+            try std.testing.expect(!client.using_psk and !server.using_psk);
+            try std.testing.expect(!client.zero_rtt_accepted and !r.server_early);
+        }
+    }
 }
 
 test "client: a HelloRetryRequest for P-256 gets a share made for it" {
