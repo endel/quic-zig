@@ -1785,7 +1785,6 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
     var server_tls = serverTls();
     server_tls.ticket_key = @splat(7);
     const ticket = try ticketFrom(server_tls);
-    server_tls.ticket_key = @splat(8);
     var client_tls = clientTls();
     client_tls.session_ticket = &ticket;
     const less: connection.ConnectionConfig = .{
@@ -1793,11 +1792,17 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
         .initial_max_stream_data_bidi_remote = 1000,
         .initial_max_streams_bidi = 1,
     };
-    for ([_]connection.ConnectionConfig{ .{}, less }) |config| {
+    const T = struct { key: u8, config: connection.ConnectionConfig };
+    for ([_]T{
+        .{ .key = 8, .config = .{} },
+        .{ .key = 8, .config = less },
+        .{ .key = 7, .config = less }, // resumed, without its 0-RTT
+    }) |t| {
         sys.test_clock = 1_000 * std.time.ns_per_s;
         defer sys.test_clock = null;
+        server_tls.ticket_key = @splat(t.key);
         var p: Pair = undefined;
-        try p.start(server_tls, config, .{}, client_tls);
+        try p.start(server_tls, t.config, .{}, client_tls);
         defer p.deinit();
         const request: [1500]u8 = @splat('r');
         var sent: [4]*@import("stream.zig").Stream = undefined;
@@ -1819,6 +1824,7 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
         }
         try testing.expectEqual(3, answered);
         try testing.expect(!p.client.isClosed());
+        try testing.expectEqual(t.key == 7, p.client.tls13_hs.?.using_psk);
         try testing.expectEqual(0, p.client.getStats().packets_lost);
     }
 }

@@ -69,6 +69,13 @@ switchVersion(new_version):
   4. Update TLS config.quic_version (for correct HKDF labels in handshake/app keys)
 ```
 
+### Session tickets (§5)
+
+A ticket belongs to the version of the connection it came on, the negotiated
+one, and is declined on a connection that begins with the other. Our client
+always begins with v1, so after one that moved to v2 its next handshake is a
+full one.
+
 ## Testing
 
 Self-interop test: `TESTCASE=v2` with interop server + client confirms:

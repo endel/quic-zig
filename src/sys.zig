@@ -676,11 +676,15 @@ pub fn sleepNs(ns: u64) void {
 /// written into something another host will read back. `nanoTimestamp` is
 /// monotonic, so its zero is the last boot.
 pub fn realtimeSeconds() i64 {
+    if (builtin.is_test) if (test_date) |t| return t;
     if (is_windows) return windows.realtimeSeconds();
     var ts: timespec = undefined;
     if (c.clock_gettime(posix.CLOCK.REALTIME, &ts) != 0) return 0;
     return @intCast(ts.sec);
 }
+
+/// Tests set this to what `realtimeSeconds` is to say, for things that expire.
+pub var test_date: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {};
 
 /// Tests set this to run connections on a virtual clock, so a simulated
 /// network is deterministic and seconds of loss recovery take none.

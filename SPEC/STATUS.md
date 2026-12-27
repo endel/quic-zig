@@ -40,7 +40,7 @@
 | 7.2 | Negotiating Connection IDs | ✅ Done | Client→Server DCID swap |
 | 7.3 | Authenticating Connection IDs | ✅ Done | ODCID + retry_scid validation via transport params |
 | 7.4 | Transport Parameters | ✅ Done | All parameters encode/decode |
-| 7.4.1 | Values of Transport Parameters for 0-RTT | ✅ Done | Session ticket stores 7 params; client restores on 0-RTT, and refuses a server that took its 0-RTT and reduces one. A server that refused it may: every stream then starts over as 1-RTT data under the new limits, and those past the new stream limit wait for MAX_STREAMS |
+| 7.4.1 | Values of Transport Parameters for 0-RTT | ✅ Done | Session ticket stores 7 params; client restores on 0-RTT, and refuses a server that took its 0-RTT and reduces one. A server that has reduced one since the ticket refuses the 0-RTT: every stream then starts over as 1-RTT data under the new limits, and those past the new stream limit wait for MAX_STREAMS — see [RFC9001_4.6.md](RFC9001_4.6.md) |
 | 7.4.2 | New Transport Parameters | ✅ Done | Unknown params skipped per spec |
 | 7.5 | Cryptographic Message Buffering | ✅ Done | CryptoStreamManager per encryption level; CRYPTO data more than 16 KiB past what TLS has consumed is CRYPTO_BUFFER_EXCEEDED — see [RFC9000_21.7.md](RFC9000_21.7.md) |
 | **8** | **Address Validation** | | |
@@ -196,8 +196,8 @@
 | 4.2 | TLS Version | ✅ Done | TLS 1.3 only |
 | 4.3 | ClientHello Size | ✅ Done | Initial packet padded to 1200 bytes (RFC 9001 requires packet padding, not CH padding) |
 | 4.4 | Peer Authentication | ✅ Done | Chain validation, hostname verify, trust anchors via `ClientConfig.ca`; asks for client certificates per SNI entry (`ClientAuth`: required or optional, CA bundle, no tickets while it applies) and presents one as a client. The client verifies ECDSA P-256 and P-384, Ed25519 and RSA-PSS. The server signs with ECDSA P-256, Ed25519 or RSA-PSS, picking the scheme (and, among certificates for the same name, the certificate) from the client's `signature_algorithms`; `handshake_failure` when nothing fits. See [RFC5280_CHAIN_VALIDATION.md](RFC5280_CHAIN_VALIDATION.md) for what is still not checked |
-| 4.5 | Session Resumption | ✅ Done | PSK/tickets, binder, NewSessionTicket. A ticket the server declines, as after a restart, costs a full handshake |
-| 4.6 | 0-RTT | ✅ Done | Early key install, 0-RTT packing; `early_data` answered in EncryptedExtensions only when the ClientHello offered it (RFC 8446 §4.2.10). A server's handler hears 0-RTT data once the client's Finished is in, on native QUIC as on HTTP/3: until then it may be a replay (§9.2) |
+| 4.5 | Session Resumption | ✅ Done | PSK/tickets, binder, NewSessionTicket. A ticket resumes for 7 days, under the server name and QUIC version it was given for; one that the server declines, as after a restart, costs a full handshake — see [RFC9001_4.6.md](RFC9001_4.6.md) |
+| 4.6 | 0-RTT | ✅ Done | Early key install, 0-RTT packing; `early_data` answered in EncryptedExtensions only when the ClientHello offered it (RFC 8446 §4.2.10). A server's handler hears 0-RTT data once the client's Finished is in, on native QUIC as on HTTP/3: until then it may be a replay (§9.2). A server takes it only as it is sent, in the ticket's cipher suite and protocol — see [RFC9001_4.6.md](RFC9001_4.6.md) |
 | 4.7 | Cryptographic Message Buffering | ✅ Done | CryptoStreamManager |
 | 4.8 | TLS Errors | ✅ Done | Maps HandshakeError to CRYPTO_ERROR (0x100 + TLS alert) with CONNECTION_CLOSE |
 | 4.9 | Discarding Unused Keys | ✅ Done | Initial/Handshake keys cleared post-handshake |

@@ -1131,6 +1131,86 @@ pub const SessionTicket = struct {
     }
 };
 
+/// As long as RFC 8446 §4.6.1 allows.
+const ticket_lifetime_s = std.time.s_per_week;
+/// How far a client's word for its ticket's age may be from ours for 0-RTT:
+/// what RFC 8446 §8.3 suggests for clients on the Internet.
+const early_data_window_ms = 10 * std.time.ms_per_s;
+
+/// What a server gives a client to keep: the session's PSK, and what has to
+/// be the same for the session, or its 0-RTT, to go on.
+const SealedSession = extern struct {
+    /// Sealed as it lies in memory: this tells a ticket of another version
+    /// of the struct, or from a machine of the other byte order.
+    layout: u32 = current_layout,
+    quic_version: u32,
+    issued_s: i64,
+    limits: EarlyDataLimits,
+    age_add: u32,
+    cipher_suite: u16,
+    alpn_len: u16,
+    alpn: [32]u8 = @splat(0),
+    server_name: [32]u8, // `hashServerName`
+    psk: [32]u8,
+
+    comptime {
+        // No padding, which would be sealed unset.
+        var fields: usize = 0;
+        for (@typeInfo(SealedSession).@"struct".field_types) |T| fields += @sizeOf(T);
+        std.debug.assert(fields == @sizeOf(SealedSession));
+    }
+
+    const current_layout = 1;
+    const purpose = "quic-zig QUIC ticket";
+    const nonce_len = Aes128Gcm.nonce_length;
+    const sealed_len = nonce_len + @sizeOf(SealedSession) + Aes128Gcm.tag_length;
+
+    fn seal(self: *const SealedSession, key: [16]u8) [sealed_len]u8 {
+        var out: [sealed_len]u8 = undefined;
+        // The key outlives this connection, so every ticket needs its own nonce.
+        sys.randomBytes(out[0..nonce_len]);
+        const tag_at = nonce_len + @sizeOf(SealedSession);
+        Aes128Gcm.encrypt(out[nonce_len..tag_at], out[tag_at..], std.mem.asBytes(self), purpose, out[0..nonce_len].*, key);
+        return out;
+    }
+
+    /// Null for anything we didn't seal.
+    fn open(ticket: []const u8, key: [16]u8) ?SealedSession {
+        if (ticket.len != sealed_len) return null;
+        const tag_at = nonce_len + @sizeOf(SealedSession);
+        var self: SealedSession = undefined;
+        Aes128Gcm.decrypt(std.mem.asBytes(&self), ticket[nonce_len..tag_at], ticket[tag_at..][0..Aes128Gcm.tag_length].*, purpose, ticket[0..nonce_len].*, key) catch return null;
+        return if (self.layout == current_layout) self else null;
+    }
+};
+
+/// The transport parameters that bound what a client sends in 0-RTT, going by
+/// what they were when it got its ticket. A server that takes the 0-RTT can't
+/// have lowered one (RFC 9000 §7.4.1, RFC 9221 §3, and for the last
+/// draft-ietf-quic-reliable-stream-reset §3).
+const EarlyDataLimits = [9]u64;
+
+fn earlyDataLimits(tp: *const transport_params.TransportParams) EarlyDataLimits {
+    return .{
+        tp.initial_max_data,
+        tp.initial_max_stream_data_bidi_local,
+        tp.initial_max_stream_data_bidi_remote,
+        tp.initial_max_stream_data_uni,
+        tp.initial_max_streams_bidi,
+        tp.initial_max_streams_uni,
+        tp.active_connection_id_limit,
+        tp.max_datagram_frame_size orelse 0,
+        @intFromBool(tp.reset_stream_at),
+    };
+}
+
+/// A server name to keep and compare, whatever its length and case.
+fn hashServerName(name: []const u8) [32]u8 {
+    var h: Sha256 = .init(.{});
+    for (name) |c| h.update(&.{std.ascii.toLower(c)});
+    return h.finalResult();
+}
+
 // ─── Server certificates / SNI ───────────────────────────────────────
 
 /// A certificate chain and the private key for its leaf.
@@ -1517,6 +1597,8 @@ pub const Tls13Handshake = struct {
     selected_alpn: [32]u8 = @splat(0),
     selected_alpn_len: usize = 0,
 
+    /// Server: `hashServerName` of the ClientHello's SNI, "" without one.
+    client_sni: [32]u8 = undefined,
     /// Server: the certificate we present — the config's single one, or the
     /// `config.certs` entry the ClientHello's SNI selected.
     server_cert: ServerCertificate = undefined,
@@ -2484,6 +2566,7 @@ pub const Tls13Handshake = struct {
         // RFC 9001 §8.1, also for a client that names none.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
+        self.client_sni = hashServerName(sni orelse "");
         self.client_auth = self.config.client_auth;
         if (self.config.certs.len > 0) {
             const entry = selectCertificateFor(self.config.certs, sni, sig_algs).?.entry;
@@ -2531,9 +2614,7 @@ pub const Tls13Handshake = struct {
         self.transcript.update(msg);
         std.log.debug("transcript after CH: {f}", .{&self.transcript});
 
-        // If PSK accepted, derive early data secret for 0-RTT decryption.
-        // Not after a retry: that rejected 0-RTT (RFC 8446 4.2.10).
-        if (self.using_psk and !self.hrr_seen) {
+        if (self.zero_rtt_accepted) {
             const transcript_hash = self.transcript.current();
             self.key_schedule.deriveEarlyDataSecret(transcript_hash);
             self.pending_install_early = true;
@@ -2879,15 +2960,6 @@ pub const Tls13Handshake = struct {
 
     // ─── Server: Send NewSessionTicket ──────────────────────────────
 
-    /// Ticket plaintext: psk(32) || creation_time(8) || alpn_len(1) || alpn(<=16).
-    const ticket_plain_min = 32 + 8 + 1;
-    const ticket_plain_max = ticket_plain_min + 16;
-    /// Sealed ticket: nonce(12) || ciphertext || tag(16). The PSK identity a
-    /// client offers back must fall within these bounds.
-    const ticket_overhead = Aes128Gcm.nonce_length + Aes128Gcm.tag_length;
-    const ticket_sealed_min = ticket_overhead + ticket_plain_min;
-    const ticket_sealed_max = ticket_overhead + ticket_plain_max;
-
     fn serverSendTicket(self: *Tls13Handshake) !Action {
         const ticket_key = self.config.ticket_key orelse return error.InternalError;
 
@@ -2908,39 +2980,27 @@ pub const Tls13Handshake = struct {
         sys.randomBytes(&ticket_age_add_bytes);
         const ticket_age_add = std.mem.readInt(u32, &ticket_age_add_bytes, .big);
 
-        // Build ticket plaintext: psk(32) || creation_time(8) || alpn_len(1) || alpn
-        var ticket_plain: [ticket_plain_max]u8 = @splat(0);
-        @memcpy(ticket_plain[0..32], &psk);
-        const now_sec = sys.realtimeSeconds();
-        std.mem.writeInt(i64, ticket_plain[32..40], now_sec, .big);
-        const alpn_bytes = self.negotiatedAlpn();
-        const alpn_copy_len: u8 = @intCast(@min(alpn_bytes.len, 16));
-        ticket_plain[40] = alpn_copy_len;
-        @memcpy(ticket_plain[41..][0..alpn_copy_len], alpn_bytes[0..alpn_copy_len]);
-        const plaintext_len = 41 + @as(usize, alpn_copy_len);
-
-        // The key outlives this connection, so every ticket needs its own nonce.
-        var encrypted_ticket: [ticket_sealed_max]u8 = undefined;
-        const nonce = encrypted_ticket[0..Aes128Gcm.nonce_length];
-        sys.randomBytes(nonce);
-        Aes128Gcm.encrypt(
-            encrypted_ticket[Aes128Gcm.nonce_length..][0..plaintext_len],
-            encrypted_ticket[Aes128Gcm.nonce_length + plaintext_len ..][0..Aes128Gcm.tag_length],
-            ticket_plain[0..plaintext_len],
-            "",
-            nonce.*,
-            ticket_key,
-        );
-        const encrypted_len = ticket_overhead + plaintext_len;
+        const agreed = self.negotiatedAlpn();
+        var session: SealedSession = .{
+            .quic_version = self.config.quic_version,
+            .issued_s = sys.realtimeSeconds(),
+            .limits = earlyDataLimits(&self.local_transport_params),
+            .age_add = ticket_age_add,
+            .cipher_suite = @backingInt(self.negotiated_cipher_suite),
+            .alpn_len = @intCast(agreed.len),
+            .server_name = self.client_sni,
+            .psk = psk,
+        };
+        @memcpy(session.alpn[0..agreed.len], agreed);
+        const ticket = session.seal(ticket_key);
 
         // Build NewSessionTicket message (RFC 8446 §4.6.1):
         // type(1) + length(3) + lifetime(4) + ticket_age_add(4) + nonce_len(1) + nonce(4) +
         // ticket_len(2) + ticket(N) + extensions_len(2) + early_data_ext(type=42, len=2+4, max=0xffffffff)
-        const lifetime: u32 = 7 * 24 * 3600; // 7 days
         const ext_data_len: u16 = 4 + 4; // type(2) + len(2) + max_early_data(4)
-        const nst_body_len: u24 = @intCast(4 + 4 + 1 + 4 + 2 + encrypted_len + 2 + ext_data_len);
+        const nst_body_len: u24 = 4 + 4 + 1 + 4 + 2 + ticket.len + 2 + ext_data_len;
 
-        var nst: [256]u8 = undefined;
+        var nst: [4 + nst_body_len]u8 = undefined;
         var nst_pos: usize = 0;
 
         nst[0] = @backingInt(tls.HandshakeType.new_session_ticket);
@@ -2950,7 +3010,7 @@ pub const Tls13Handshake = struct {
         nst_pos = 4;
 
         // lifetime
-        std.mem.writeInt(u32, nst[nst_pos..][0..4], lifetime, .big);
+        std.mem.writeInt(u32, nst[nst_pos..][0..4], ticket_lifetime_s, .big);
         nst_pos += 4;
 
         // ticket_age_add
@@ -2964,10 +3024,10 @@ pub const Tls13Handshake = struct {
         nst_pos += 4;
 
         // ticket
-        writeU16(nst[nst_pos..], @intCast(encrypted_len));
+        writeU16(nst[nst_pos..], ticket.len);
         nst_pos += 2;
-        @memcpy(nst[nst_pos..][0..encrypted_len], encrypted_ticket[0..encrypted_len]);
-        nst_pos += encrypted_len;
+        @memcpy(nst[nst_pos..][0..ticket.len], &ticket);
+        nst_pos += ticket.len;
 
         // extensions: early_data with max_early_data_size = 0xffffffff
         writeU16(nst[nst_pos..], ext_data_len);
@@ -3016,6 +3076,7 @@ pub const Tls13Handshake = struct {
         id_pos += 2;
         if (id_pos + identity_len + 4 > 2 + identities_len) return;
         const identity = psk_data[id_pos..][0..identity_len];
+        const obfuscated_age = std.mem.readInt(u32, psk_data[id_pos + identity_len ..][0..4], .big);
 
         // Parse binders list (after identities)
         var binders_start: usize = 2 + identities_len;
@@ -3031,23 +3092,17 @@ pub const Tls13Handshake = struct {
         if (binders_start + 1 + 32 > psk_ext_len) return;
         const received_binder = psk_data[binders_start + 1 ..][0..32];
 
-        // Decrypt ticket identity to get PSK
-        if (identity_len < ticket_sealed_min or identity_len > ticket_sealed_max) return;
-        const ciphertext_len = identity_len - ticket_overhead;
-        var decrypted: [ticket_plain_max]u8 = undefined;
-        Aes128Gcm.decrypt(
-            decrypted[0..ciphertext_len],
-            identity[Aes128Gcm.nonce_length..][0..ciphertext_len],
-            identity[Aes128Gcm.nonce_length + ciphertext_len ..][0..Aes128Gcm.tag_length].*,
-            "",
-            identity[0..Aes128Gcm.nonce_length].*,
-            ticket_key,
-        ) catch return;
-        const found_psk: [32]u8 = decrypted[0..32].*;
+        // One of ours, for this name and QUIC version, and neither past its
+        // time nor from before our clock was set back?
+        const session = SealedSession.open(identity, ticket_key) orelse return;
+        const age_s = sys.realtimeSeconds() - session.issued_s;
+        if (age_s < 0 or age_s > ticket_lifetime_s) return;
+        if (session.quic_version != self.config.quic_version) return; // RFC 9369 §5
+        if (!std.mem.eql(u8, &session.server_name, &self.client_sni)) return;
 
         // Compute binder key from PSK WITHOUT modifying self.key_schedule yet
         // (if binder fails, we must leave key_schedule untouched)
-        const temp_ks = KeySchedule.initWithPsk(found_psk);
+        const temp_ks = KeySchedule.initWithPsk(session.psk);
 
         // Verify binder
         // binder_key = Derive-Secret(early_secret, "res binder", Hash(""))
@@ -3078,10 +3133,27 @@ pub const Tls13Handshake = struct {
         // Binder verified — now safe to install PSK key schedule
         self.key_schedule = temp_ks;
         self.using_psk = true;
-        self.zero_rtt_accepted = self.early_data_offered;
+        self.zero_rtt_accepted = self.early_data_offered and self.takesEarlyData(&session, obfuscated_age);
         std.log.debug("PSK resumption accepted (0-RTT {s})", .{
-            if (self.zero_rtt_accepted) @as([]const u8, "enabled") else "not offered",
+            if (self.zero_rtt_accepted) @as([]const u8, "accepted") else if (self.early_data_offered) "refused" else "not offered",
         });
+    }
+
+    /// Whether what a client resuming `session` sends in 0-RTT means the same
+    /// here: in the session's cipher suite, for its protocol (RFC 8446
+    /// §4.2.10), and with no limit lowered since (RFC 9000 §7.4.1). And only
+    /// as it is sent: a ClientHello that was held back, or is a copy, tells an
+    /// age for its ticket that is behind ours (RFC 8446 §8.3).
+    fn takesEarlyData(self: *const Tls13Handshake, session: *const SealedSession, obfuscated_age: u32) bool {
+        if (self.tp_external) return false; // limits we don't know
+        if (session.cipher_suite != @backingInt(self.negotiated_cipher_suite)) return false;
+        if (!std.mem.eql(u8, session.alpn[0..session.alpn_len], self.negotiatedAlpn())) return false;
+        for (session.limits, earlyDataLimits(&self.local_transport_params)) |then, now| {
+            if (now < then) return false;
+        }
+        const told_ms: i64 = obfuscated_age -% session.age_add;
+        const age_ms = (sys.realtimeSeconds() - session.issued_s) * std.time.ms_per_s;
+        return @abs(age_ms - told_ms) <= early_data_window_ms;
     }
 
     // ─── Client: Parse NewSessionTicket ──────────────────────────────
@@ -4654,9 +4726,16 @@ test "client: a pre_shared_key it never offered is refused, not taken as resumpt
     try std.testing.expect(resumed.using_psk);
 }
 
-/// Runs a full handshake and returns the ticket the client took from it.
+const test_ticket_params: transport_params.TransportParams = .{
+    .initial_max_data = 1 << 20,
+    .initial_max_streams_bidi = 10,
+    .max_datagram_frame_size = 1200,
+};
+
+/// Runs a full handshake with a server under `test_ticket_params`, and
+/// returns the ticket the client took from it.
 fn issueTicket(server_config: TlsConfig) !SessionTicket {
-    const tp = transport_params.TransportParams{ .initial_max_data = 1 << 20, .initial_max_streams_bidi = 10 };
+    const tp = test_ticket_params;
     var server = Tls13Handshake.initServer(server_config, tp);
     var client = Tls13Handshake.initClient(.{
         .cert_chain_der = &.{},
@@ -4685,6 +4764,108 @@ fn issueTicket(server_config: TlsConfig) !SessionTicket {
         _ = try client.step();
     }
     return error.TestUnexpectedResult;
+}
+
+test "server: a ticket past its time, or of another name or QUIC version, gets a full handshake" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const server_config: TlsConfig = .{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+    };
+    const issued = sys.realtimeSeconds();
+    sys.test_date = issued;
+    defer sys.test_date = null;
+    const ticket = try issueTicket(server_config); // for "localhost", over v1
+    const week = std.time.s_per_week;
+    const T = struct { age: i64 = 0, name: []const u8 = "localhost", version: u32 = protocol.QUIC_V1, resumed: bool };
+    for ([_]T{
+        .{ .age = week, .resumed = true },
+        .{ .age = week + 1, .resumed = false },
+        .{ .age = -1, .resumed = false }, // the clock was set back
+        .{ .name = "LocalHost", .resumed = true },
+        .{ .name = "other.test", .resumed = false },
+        .{ .version = protocol.QUIC_V2, .resumed = false }, // RFC 9369 §5
+    }) |t| {
+        sys.test_date = issued + t.age;
+        var client_config = test_client_config;
+        client_config.session_ticket = &ticket;
+        client_config.server_name = t.name;
+        client_config.quic_version = t.version;
+        var client = Tls13Handshake.initClient(client_config, .{});
+        var on_version = server_config;
+        on_version.quic_version = t.version;
+        var server = Tls13Handshake.initServer(on_version, .{});
+        _ = try runLoopback(&client, &server);
+        try std.testing.expectEqual(t.resumed, server.using_psk);
+    }
+}
+
+test "server: 0-RTT is taken only as it is sent, in the ticket's suite and protocol, with no limit lowered" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var server_config: TlsConfig = .{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+        .cipher_suite_only = .aes_128_gcm_sha256,
+    };
+    const issued = sys.realtimeSeconds();
+    sys.test_date = issued;
+    defer sys.test_date = null;
+    const ticket = try issueTicket(server_config); // under test_ticket_params
+    var client_config = test_client_config;
+    client_config.session_ticket = &ticket;
+    client_config.alpn = &.{ "h3", "moqt-22" };
+    const T = struct {
+        late: i64 = 0, // seconds the ClientHello was under way
+        alpn: []const u8 = "h3",
+        suite: quic_crypto.CipherSuite = .aes_128_gcm_sha256,
+        max_data: u64 = test_ticket_params.initial_max_data,
+        max_datagram: ?u64 = null,
+        external: bool = false, // its limits are the transport's to know
+        taken: bool,
+    };
+    for ([_]T{
+        .{ .taken = true },
+        .{ .late = 10, .taken = true },
+        .{ .late = 12, .taken = false }, // held back, or sent again
+        .{ .late = -12, .taken = false },
+        .{ .alpn = "moqt-22", .taken = false },
+        .{ .suite = .chacha20_poly1305_sha256, .taken = false },
+        .{ .max_data = test_ticket_params.initial_max_data + 1, .taken = true },
+        .{ .max_data = test_ticket_params.initial_max_data - 1, .taken = false },
+        .{ .max_datagram = test_ticket_params.max_datagram_frame_size.? - 1, .taken = false },
+        .{ .external = true, .taken = false },
+    }) |t| {
+        sys.test_date = issued + 3600;
+        var client = Tls13Handshake.initClient(client_config, .{});
+        const hello = (try client.step()).send_data.data;
+        sys.test_date.? += t.late;
+        server_config.alpn = &.{t.alpn};
+        server_config.cipher_suite_only = t.suite;
+        var params = test_ticket_params;
+        params.initial_max_data = t.max_data;
+        if (t.max_datagram) |n| params.max_datagram_frame_size = n;
+        var server = Tls13Handshake.initServer(server_config, params);
+        if (t.external) try server.setRawTransportParams("");
+        server.provideData(hello);
+        var keys = false;
+        while (server.state != .server_wait_client_finished) switch (try server.step()) {
+            .install_keys => |ik| keys = keys or ik.level == .early_data,
+            else => {},
+        };
+        try std.testing.expect(server.using_psk);
+        try std.testing.expectEqual(t.taken, server.zero_rtt_accepted);
+        try std.testing.expectEqual(t.taken, keys);
+    }
 }
 
 test "server: tickets from one key never share a keystream" {
