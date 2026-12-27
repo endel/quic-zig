@@ -240,9 +240,10 @@ pub const H3Connection = struct {
     /// Streams reclaimed since the per-stream maps' tombstones were cleared.
     removed_since_rehash: usize = 0,
 
-    /// Slot in the QUIC streams map of the stream that gave poll() its last
-    /// request-stream event: where `pollBidiStreams` starts next time.
-    bidi_cursor: usize = 0,
+    /// Over the request streams, and over the peer's uni streams until they
+    /// have said what they are.
+    bidi_walk: stream_mod.Walk = .{},
+    uni_walk: stream_mod.Walk = .{},
 
     /// Request streams whose body the application has paused. poll() leaves
     /// their data in QUIC, so the peer is held back by the stream's flow
@@ -817,9 +818,7 @@ pub const H3Connection = struct {
         if (self.checkCriticalStreams()) |err| return err;
 
         // First, identify any new peer uni streams
-        if (try self.identifyPeerUniStreams()) |event| {
-            return event;
-        }
+        try self.identifyPeerUniStreams();
 
         // Check control stream for SETTINGS/GOAWAY
         if (try self.pollControlStream()) |event| {
@@ -924,9 +923,11 @@ pub const H3Connection = struct {
     }
 
     /// Identify peer-initiated unidirectional streams by reading their type byte.
-    fn identifyPeerUniStreams(self: *H3Connection) !?H3Event {
-        var recv_it = self.quic_conn.streams.recv_streams.iterator();
-        while (recv_it.next()) |entry| {
+    fn identifyPeerUniStreams(self: *H3Connection) !void {
+        const arrivals = self.quic_conn.streams.arrivals();
+        if (self.uni_walk.idle_at == arrivals) return;
+        var round = self.uni_walk.round(&self.quic_conn.streams.recv_streams);
+        while (round.next()) |entry| {
             const stream_id = entry.key_ptr.*;
             const recv_stream = entry.value_ptr.*;
 
@@ -954,8 +955,7 @@ pub const H3Connection = struct {
 
             try self.adoptUniStream(stream_id, data);
         }
-
-        return null;
+        self.uni_walk.idle_at = arrivals;
     }
 
     /// Claim a peer uni stream by its type byte, and take whatever followed it.
@@ -1312,29 +1312,10 @@ pub const H3Connection = struct {
         // Can't parse more frames while a body read is pending
         if (self.pending_body != null) return null;
 
-        // Round the map from where the last event came from, and wrap once.
-        // Starting from the top each time, a pass that surfaces one event per
-        // poll() visited every stream once per event: with 16 requests in
-        // flight on a connection, ~190 hash lookups per request, the largest
-        // cost of serving them.
-        const map = &self.quic_conn.streams.streams.unmanaged;
-        const cap = map.capacity();
-        if (cap == 0) return null;
-        const start: @TypeOf(cap) = @intCast(self.bidi_cursor % cap);
-        var it: @TypeOf(map.*).Iterator = .{ .hm = map, .index = start };
-        var wrapped = false;
-        while (true) {
-            const entry = it.next() orelse {
-                if (wrapped or start == 0) break;
-                wrapped = true;
-                it = .{ .hm = map, .index = 0 };
-                continue;
-            };
-            const slot = it.index - 1;
-            if (wrapped and slot >= start) break;
+        var round = self.bidi_walk.round(&self.quic_conn.streams.streams);
+        while (round.next()) |entry| {
             if (try self.pollBidiStream(entry.key_ptr.*, entry.value_ptr.*)) |ev| {
-                // This stream may have more to say: start with it next time.
-                self.bidi_cursor = slot;
+                round.found();
                 return ev;
             }
         }
@@ -2487,6 +2468,32 @@ test "H3 integration: an unknown uni stream is abandoned, not re-read for a type
     try testing.expectEqual(@as(?u64, @backingInt(H3Error.stream_creation_error)), rs.stop_sending_err);
 }
 
+test "H3: the peer's uni streams aren't looked at again for every event" {
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3);
+
+    // Half a type each: they have yet to say what they are.
+    const unis = 50;
+    for (0..unis) |i| try injectUniStreamData(&quic_conn, 6 + 4 * i, "\x40", false);
+    var buf: [1024]u8 = undefined;
+    var pos = buildGetRequestFrame(&buf);
+    for (0..100) |_| pos += buildDataFrame(buf[pos..], "x");
+    try injectBidiStreamData(&quic_conn, 0, buf[0..pos], false);
+
+    var tags: [128]std.meta.Tag(H3Event) = undefined;
+    try testing.expectEqual(101, (try pollTags(&h3, &tags)).len);
+    try testing.expect(h3.uni_walk.examined < 3 * unis);
+
+    // The rest of one type is seen when it comes.
+    try quic_conn.streams.recv_streams.get(6 + 4 * 30).?.handleStreamFrame(1, "\x02", false);
+    try testing.expectEqual(@as(?H3Event, null), try h3.poll());
+    try testing.expectEqual(@as(?u64, 6 + 4 * 30), h3.peer_qpack_enc_stream_id);
+}
+
 test "H3: a peer's uni stream we have no use for is freed, however it ends" {
     const Frame = @import("../quic/frame.zig").Frame;
     var type_ = [_]u8{0x21}; // reserved, RFC 9114 §6.2.3
@@ -3575,8 +3582,7 @@ test "H3 streaming: STOP_SENDING on a response is reported once" {
 
     // What the transport does on STOP_SENDING.
     const stream = quic_conn.streams.getStream(0).?;
-    stream.send.reset(@backingInt(H3Error.request_cancelled));
-    stream.send.peer_stop_sending = @backingInt(H3Error.request_cancelled);
+    stream.send.peerStopped(@backingInt(H3Error.request_cancelled));
 
     const ev = (try h3.poll()).?;
     try testing.expectEqual(@as(u64, 0), ev.request_cancelled.stream_id);
@@ -3593,8 +3599,7 @@ test "H3 streaming: RESET_STREAM on a request is reported once" {
 
     const stream = quic_conn.streams.getStream(0).?;
     try stream.recv.handleResetStream(@backingInt(H3Error.request_cancelled), stream.recv.sorter.highestReceived());
-    stream.send.reset(@backingInt(H3Error.request_cancelled));
-    stream.send.peer_stop_sending = @backingInt(H3Error.request_cancelled);
+    stream.send.peerStopped(@backingInt(H3Error.request_cancelled));
 
     const ev = (try h3.poll()).?;
     try testing.expectEqual(@as(u64, 0), ev.request_cancelled.stream_id);

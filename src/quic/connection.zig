@@ -2300,10 +2300,7 @@ pub const Connection = struct {
                     &s.send
                 else
                     self.streams.send_streams.get(ss.stream_id);
-                if (sender) |snd| {
-                    snd.reset(ss.error_code);
-                    snd.peer_stop_sending = ss.error_code;
-                }
+                if (sender) |snd| snd.peerStopped(ss.error_code);
             },
 
             .crypto => |crypto_frame| {

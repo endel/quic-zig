@@ -552,6 +552,7 @@ pub const ReceiveStream = struct {
 
     /// Handle an incoming STREAM frame.
     pub fn handleStreamFrame(self: *ReceiveStream, offset: u64, data: []const u8, fin: bool) !void {
+        if (self.ledger) |l| l.arrivals += 1;
         if (offset + data.len > self.receive_window) return error.FlowControlError;
         if (self.reset_err != null) return; // Ignore data after reset
         if (fin) self.fin_received = true;
@@ -568,6 +569,7 @@ pub const ReceiveStream = struct {
     /// a reset that still delivers the first `reliable_size` bytes. It takes
     /// effect once those are read, and at once when they already were.
     pub fn handleResetStreamAt(self: *ReceiveStream, error_code: u64, final_size: u64, reliable_size: u64) !void {
+        if (self.ledger) |l| l.arrivals += 1;
         // RFC 9000 §4.5: final size cannot change once known
         if (self.sorter.fin_offset) |existing| {
             if (existing != final_size) return error.FinalSizeError;
@@ -591,6 +593,7 @@ pub const ReceiveStream = struct {
     fn resetNow(self: *ReceiveStream, error_code: u64) void {
         self.reset_at = null;
         self.reset_err = error_code;
+        if (self.ledger) |l| l.arrivals += 1;
         // Never read now, and its connection credit is handed back at once.
         self.sorter.discard();
         self.creditDue();
@@ -749,6 +752,10 @@ pub const SendLedger = struct {
     /// a loss or a wider window, lowered by a packer walk that finds nothing
     /// to send.
     send_due: bool = false,
+    /// What the peer has sent for its streams and ours, counted: STREAM,
+    /// RESET_STREAM and STOP_SENDING frames, and resets that took effect with
+    /// the last byte before them read. See `Walk.idle_at`.
+    arrivals: u64 = 0,
     /// Send buffers that streams drained or finished with, for the next one
     /// to grow past `SPARE_MIN`. Most allocators hand out a buffer that size
     /// straight from the kernel (std's smp_allocator maps anything of 64 KiB
@@ -1095,6 +1102,13 @@ pub const SendStream = struct {
     pub fn reset(self: *SendStream, error_code: u64) void {
         self.reliable_size = 0;
         self.resetNow(error_code);
+    }
+
+    /// The peer wants no more of it (STOP_SENDING): reset with the code it gave.
+    pub fn peerStopped(self: *SendStream, error_code: u64) void {
+        self.reset(error_code);
+        self.peer_stop_sending = error_code;
+        if (self.ledger) |l| l.arrivals += 1;
     }
 
     /// Reset, still delivering the first `reliable` bytes (RESET_STREAM_AT,
@@ -1510,6 +1524,54 @@ pub const Stream = struct {
 };
 
 /// Manages all streams for a connection.
+/// Looks round a map of streams for one that has something to report, and
+/// stops there. It goes on from that stream the next time: started from the
+/// top each time, a pass that finds something on each of n streams looks at
+/// n² of them.
+pub const Walk = struct {
+    /// Slot of the stream to look at first.
+    cursor: usize = 0,
+    /// `StreamsMap.arrivals` when it last came round without a find, which
+    /// makes another round pointless until that moves. Null to look anyway,
+    /// for what doesn't come from the peer.
+    idle_at: ?u64 = null,
+    /// Streams looked at so far.
+    examined: u64 = 0,
+
+    pub fn round(self: *Walk, map: anytype) Round(@TypeOf(map.unmanaged)) {
+        const cap = map.unmanaged.capacity();
+        const start = if (cap == 0) 0 else self.cursor % cap;
+        return .{ .walk = self, .start = start, .it = .{ .hm = &map.unmanaged, .index = @intCast(start) } };
+    }
+
+    pub fn Round(comptime Map: type) type {
+        return struct {
+            walk: *Walk,
+            it: Map.Iterator,
+            start: usize,
+            wrapped: bool = false,
+
+            /// Every stream once.
+            pub fn next(self: *@This()) ?Map.Entry {
+                const entry = self.it.next() orelse blk: {
+                    if (self.wrapped or self.start == 0) return null;
+                    self.wrapped = true;
+                    self.it.index = 0;
+                    break :blk self.it.next() orelse return null;
+                };
+                if (self.wrapped and self.it.index > self.start) return null;
+                self.walk.examined += 1;
+                return entry;
+            }
+
+            /// `next` gave a find, and that stream may have more to say.
+            pub fn found(self: *const @This()) void {
+                self.walk.cursor = self.it.index - 1;
+            }
+        };
+    }
+};
+
 pub const StreamsMap = struct {
     allocator: Allocator,
     is_server: bool,
@@ -1891,6 +1953,11 @@ pub const StreamsMap = struct {
     pub fn getRecvStream(self: *const StreamsMap, stream_id: u64) ?*ReceiveStream {
         if (self.streams.get(stream_id)) |s| return &s.recv;
         return self.recv_streams.get(stream_id);
+    }
+
+    /// See `SendLedger.arrivals`.
+    pub fn arrivals(self: *const StreamsMap) u64 {
+        return if (self.send_ledger) |l| l.arrivals else 0;
     }
 
     /// Bytes written to every stream that will spend connection credit.
@@ -2319,6 +2386,38 @@ fn sortSendStreamsBySendOrder(streams: []*SendStream) void {
 }
 
 // Tests
+
+test "Walk: goes on from the last find, and round every stream once" {
+    var map = std.AutoHashMap(u64, bool).init(testing.allocator);
+    defer map.deinit();
+    var walk: Walk = .{};
+    var empty = walk.round(&map);
+    try testing.expectEqual(null, empty.next());
+
+    const count = 100;
+    for (0..count) |i| try map.put(4 * i, true);
+    var finds: usize = 0;
+    while (true) {
+        var round = walk.round(&map);
+        const has = while (round.next()) |entry| {
+            if (entry.value_ptr.*) break entry.value_ptr;
+        } else break;
+        has.* = false;
+        round.found();
+        finds += 1;
+    }
+    try testing.expectEqual(count, finds);
+    // Once for each find, once more to go on from it, and the round without one.
+    try testing.expectEqual(3 * count - 1, walk.examined);
+
+    // From the middle: each once, those before the start too.
+    var seen = std.AutoHashMap(u64, void).init(testing.allocator);
+    defer seen.deinit();
+    walk.cursor = map.unmanaged.capacity() / 2;
+    var round = walk.round(&map);
+    while (round.next()) |entry| try seen.putNoClobber(entry.key_ptr.*, {});
+    try testing.expectEqual(count, seen.count());
+}
 
 test "FrameSorter: in-order data" {
     var sorter = FrameSorter.init(testing.allocator);
