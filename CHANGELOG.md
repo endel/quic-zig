@@ -129,6 +129,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - The MoQ relay allocates as traffic needs: it starts at 7 MB resident instead
   of 318 MB, and its binary is 8.7 MB instead of 177 MB. It takes 256
   clients, 1024 tracks and 1024 subscribers per track.
+- The MoQ relay drops a subscriber with 8 MiB waiting in all, not only one
+  1 MiB behind on a group, and resets a FETCH it passes on at the same
+  point. On drafts 17 and 18 it refuses a client's second subscription to a
+  track with DUPLICATE_SUBSCRIPTION, as they ask.
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.

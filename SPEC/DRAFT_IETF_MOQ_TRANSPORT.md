@@ -245,6 +245,10 @@ SHOULD reset, §6.1 allows either for namespace subscriptions, and moq-net,
 moq-rs, libquicr and quiche all treat the FIN as a withdrawal. draft-19 (#1698)
 makes a FIN mean only "nothing more to send".
 
+Another is **one subscription to a track at a time**
+(`one_subscription_per_track`, §5.1): the relay refuses a client's second with
+DUPLICATE_SUBSCRIPTION. draft-19 (#1775) allows several.
+
 Values the draft makes session-fatal are decoded as
 `message.Error.ProtocolViolation` rather than `MalformedMessage`, and both
 relays answer them by closing the session with `PROTOCOL_VIOLATION`
@@ -290,6 +294,8 @@ code-point tables, rather than trusting the changelog, gives a short list:
   (0x0A), TRACK_NAMESPACE_PREFIX (0x34).
 - **A FIN is not a withdrawal** (draft-19, #1698): `fin_withdraws_request`
   is false, so only a reset cancels a request.
+- **Several subscriptions to one track** (draft-19, #1775), each fed by
+  itself; the relay counts what waits for all of them against one limit.
 - GOAWAY loses the Request ID we never wrote; PUBLISH_BLOCKED (0xF) is
   renamed PUBLISH_SKIPPED with the same shape; SUBSCRIPTION_ENDED and
   VERSION_NEGOTIATION_FAILED are gone, TOO_MANY_REQUEST_UPDATES is new.
@@ -337,10 +343,19 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
 - The relay's limits: 256 clients (the event loop's connection cap), 1024
   tracks, namespaces and subscribers per track, 512 streams per client
   (above the 100 + 100 a peer may hold open), 1 MiB waiting on one stream,
-  1 MiB per cached group. Past any of them a request gets EXCESSIVE_LOAD or
-  a stream STOP_SENDING; nothing is dropped where the peer can't see it. A
-  group too large to cache is still forwarded. There is no relay-wide cache
-  budget yet.
+  8 MiB waiting for one client, 1 MiB per cached group. Past any of them a
+  request gets EXCESSIVE_LOAD or a stream STOP_SENDING; nothing is dropped
+  where the peer can't see it. A group too large to cache is still
+  forwarded. There is no relay-wide cache budget yet.
+- What waits for a client is every byte its connection can't send yet, and
+  1 KiB for each stream's own state. With 4 MiB waiting, its FETCHes and
+  SUBSCRIBE_NAMESPACEs are refused, a fill's stream is reset, and a new
+  subscription starts without the groups the relay holds. At 8 MiB the
+  subscription whose data comes next is dropped (TOO_FAR_BEHIND, its streams
+  reset), as one 1 MiB behind on a single group is; a FETCH passed on from
+  the publisher is reset, since nothing slows the publisher down to its
+  requester's pace; and a namespace subscription is reset (§4.2.2). A client
+  that goes on asking without reading the answers loses its session.
 - The relay's FETCH is served from a cache of two finished groups and the
   one arriving. Within a range it holds the start of, a gap it can't vouch
   for is sent as End of Unknown Range, never left for a FIN to call absent;

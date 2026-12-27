@@ -515,6 +515,66 @@ test "uni streams: one a message gets through a lossy link, no more held than th
     }
 }
 
+fn unsentByStream(c: *const connection.Connection) u64 {
+    var total: u64 = 0;
+    var bidi = c.streams.streams.valueIterator();
+    while (bidi.next()) |s| total += s.*.send.unsent();
+    var uni = c.streams.send_streams.valueIterator();
+    while (uni.next()) |ss| total += ss.*.unsent();
+    return total;
+}
+
+test "sendBufferedBytes: its counters agree with the streams through loss, resets and stops" {
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var w: Wire = undefined;
+    // Small windows, so that there is always something held back.
+    try w.init(.{ .initial_max_data = 32 << 10, .initial_max_stream_data_uni = 8 << 10, .initial_max_stream_data_bidi_remote = 8 << 10 }, 10 * ms, .{ .periodic = .{ .period = 20, .burst = 3 } });
+    defer w.deinit();
+    const client = w.pair.client;
+    const server = w.server();
+    var prng = std.Random.DefaultPrng.init(36);
+    const rand = prng.random();
+
+    var most: u64 = 0;
+    for (0..3000) |_| {
+        const id: ?u64 = switch (rand.uintLessThan(u8, 8)) {
+            0 => if (client.openUniStream()) |ss| ss.stream_id else |_| null,
+            1 => if (client.openStream()) |s| s.stream_id else |_| null,
+            else => null,
+        };
+        if (id) |new| {
+            const ss = client.streams.getSendStream(new).?;
+            try ss.writeData((&@as([20_000]u8, @splat('m')))[0..rand.uintLessThan(usize, 20_000)]);
+            switch (rand.uintLessThan(u8, 4)) {
+                0 => ss.reset(1),
+                1 => ss.resetAt(1, rand.uintLessThan(u64, 20_000)),
+                2 => {},
+                else => ss.close(),
+            }
+        }
+        var uni = server.streams.recv_streams.valueIterator();
+        while (uni.next()) |rs| {
+            while (rs.*.read()) |d| testing.allocator.free(d);
+            if (rand.uintLessThan(u8, 200) == 0) rs.*.stopSending(2);
+            if (rs.*.finished or rs.*.reset_err != null) server.streams.releaseRecvStream(rs.*.stream_id);
+        }
+        var bidi = server.streams.streams.valueIterator();
+        while (bidi.next()) |s| {
+            while (s.*.recv.read()) |d| testing.allocator.free(d);
+            if (!s.*.send.fin_queued) {
+                try s.*.send.writeData("answer");
+                s.*.send.close();
+            }
+        }
+        for ([_]*connection.Connection{ client, server }) |c| c.streams.drainDisposalQueue();
+        try w.step();
+        for ([_]*connection.Connection{ client, server }) |c| try testing.expectEqual(unsentByStream(c), c.sendBufferedBytes());
+        most = @max(most, client.sendBufferedBytes());
+    }
+    try testing.expect(most > 100_000);
+}
+
 /// Answers each request that is all in, and reads the answers.
 fn serveRequests(client: *connection.Connection, server: *connection.Connection) !usize {
     var answered: usize = 0;

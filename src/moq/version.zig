@@ -89,6 +89,9 @@ pub const Rules = struct {
     /// Before, the end was "the last Object plus 1, or 0 for the whole
     /// Group", in FETCH and FETCH_OK alike.
     fetch_range_in_filter: bool,
+    /// A second subscription to a track is refused, with
+    /// DUPLICATE_SUBSCRIPTION. draft-19 (#1775) allows several at once.
+    one_subscription_per_track: bool,
 
     pub fn of(draft: Draft) Rules {
         return switch (draft) {
@@ -105,6 +108,7 @@ pub const Rules = struct {
                 .publish_ok_sets_forward = true,
                 .fetch_id_deltas = false,
                 .fetch_range_in_filter = false,
+                .one_subscription_per_track = true,
             },
             .draft_18 => .{
                 .required_request_id_delta = false,
@@ -119,6 +123,7 @@ pub const Rules = struct {
                 .publish_ok_sets_forward = true,
                 .fetch_id_deltas = true,
                 .fetch_range_in_filter = false,
+                .one_subscription_per_track = true,
             },
             // 19 to 21 are skipped: no peer registered with the runner
             // speaks them.
@@ -135,6 +140,7 @@ pub const Rules = struct {
                 .publish_ok_sets_forward = false,
                 .fetch_id_deltas = true,
                 .fetch_range_in_filter = true,
+                .one_subscription_per_track = false,
             },
         };
     }

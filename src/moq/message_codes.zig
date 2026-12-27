@@ -155,3 +155,5 @@ pub const STREAM_RESET_CANCELLED: u64 = 0x1;
 pub const STREAM_RESET_DELIVERY_TIMEOUT: u64 = 0x2;
 /// The subscription outran the publisher's resource limits and is ending.
 pub const STREAM_RESET_TOO_FAR_BEHIND: u64 = 0x5;
+/// The endpoint is overloaded, and resets this stream only.
+pub const STREAM_RESET_EXCESSIVE_LOAD: u64 = 0x9;

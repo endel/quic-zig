@@ -4514,19 +4514,15 @@ pub const Connection = struct {
     }
 
     /// `streamBufferedBytes` over every stream: what a peer that withholds
-    /// flow control has us holding.
+    /// flow control has us holding. Two counters' difference, so it can be
+    /// asked before each write, however many streams there are.
     pub fn sendBufferedBytes(self: *const Connection) u64 {
-        var total: u64 = 0;
-        var bidi = self.streams.streams.valueIterator();
-        while (bidi.next()) |s| total += s.*.send.unsent();
-        var uni = self.streams.send_streams.valueIterator();
-        while (uni.next()) |ss| total += ss.*.unsent();
-        return total;
+        return self.streams.committedSendBytes() -| self.conn_flow_ctrl.base.bytes_sent;
     }
 
-    /// Whether `sendBufferedBytes` is over zero, without a look at each stream.
+    /// Whether `sendBufferedBytes` is over zero.
     pub fn hasUnsentData(self: *const Connection) bool {
-        return self.streams.committedSendBytes() > self.conn_flow_ctrl.base.bytes_sent;
+        return self.sendBufferedBytes() > 0;
     }
 
     pub fn isDatagramSendQueueFull(self: *const Connection) bool {
