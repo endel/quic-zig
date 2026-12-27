@@ -811,14 +811,15 @@ pub const Session = struct {
         return self.entry.conn.streamSendCapacity(stream_id);
     }
 
-    /// One `onWritable` once `min_bytes` fit.
+    /// One `onWritable` once `min_bytes` more fit the peer's credit and fewer
+    /// than `min_bytes` still wait unsent.
     ///
     /// On a WebTransport stream or session, see
     /// `WebTransportConnection.notifyWritable`. On an HTTP/3 request stream
     /// (`.h3`, or an ordinary request on a WebTransport server) `stream_id` is
-    /// required, `session_id` is ignored, and `onWritable` receives the
-    /// stream id as both; see `H3Connection.notifyWritable` — it also waits
-    /// for the stream's unsent backlog to fall below `min_bytes`.
+    /// required, and `onWritable` receives the stream id as both; see
+    /// `H3Connection.notifyWritable`. `session_id` counts only without a
+    /// `stream_id`: a stream has the session it is of.
     pub fn notifyWritable(self: *Session, session_id: u64, stream_id: ?u64, min_bytes: u64) !void {
         defer self.entry.repoll(); // an already-met wait fires on a poll pass
         if (stream_id) |sid| {
@@ -4216,7 +4217,8 @@ pub const ClientSession = struct {
         return self.conn.streamSendCapacity(stream_id);
     }
 
-    /// One `onWritable` once `min_bytes` fit; see
+    /// One `onWritable` once `min_bytes` more fit the peer's credit and fewer
+    /// than `min_bytes` still wait unsent; see
     /// `WebTransportConnection.notifyWritable`.
     pub fn notifyWritable(self: *ClientSession, session_id: u64, stream_id: ?u64, min_bytes: u64) !void {
         defer self.repoll(); // an already-met wait fires on a poll pass

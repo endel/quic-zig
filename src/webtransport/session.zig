@@ -647,9 +647,13 @@ pub const WebTransportConnection = struct {
         return @min(quic_cap, sess.fc.sendCredit());
     }
 
-    /// Ask for one `writable` event once `min_bytes` fit: on `stream_id`, or
-    /// anywhere in the session when it is null. The session form is for an
-    /// application that opens a stream per message and so has none to wait on.
+    /// Ask for one `writable` event once `min_bytes` more fit the peer's
+    /// credit and fewer than `min_bytes` still wait unsent — room for the next
+    /// chunk without queueing more than one behind it. That is on `stream_id`,
+    /// for which `session_id` is ignored, or over the whole session when it is
+    /// null: for an application that opens a stream per message and so has
+    /// none to wait on. What a stream the peer doesn't read has left counts
+    /// there too, until it is reset.
     ///
     /// Checked every poll, so a wait that is already met fires on the next
     /// one. A second call for the same target replaces the first. A wait on a
@@ -657,13 +661,14 @@ pub const WebTransportConnection = struct {
     /// is dropped without an event — `stream_stop_sending` and `session_closed`
     /// say why. A `min_bytes` larger than the peer's window never fires.
     pub fn notifyWritable(self: *WebTransportConnection, session_id: u64, stream_id: ?u64, min_bytes: u64) !void {
+        const of_stream = if (stream_id) |id| self.wt_bidi_streams.get(id) orelse self.wt_uni_streams.get(id) else null;
         const wait: WritableWait = .{
-            .session_id = session_id,
+            .session_id = of_stream orelse session_id,
             .stream_id = stream_id,
             .min_bytes = @max(min_bytes, 1),
         };
         for (self.writable_waits.items) |*w| {
-            if (w.session_id == session_id and std.meta.eql(w.stream_id, stream_id)) {
+            if (w.session_id == wait.session_id and std.meta.eql(w.stream_id, stream_id)) {
                 w.* = wait;
                 return;
             }
@@ -1909,17 +1914,17 @@ pub const WebTransportConnection = struct {
         return null;
     }
 
-    /// The first `notifyWritable` wait the peer's credit now meets, as an
-    /// event. Waits that can no longer be met are dropped on the way.
+    /// The first `notifyWritable` wait now met, as an event. Waits that can
+    /// no longer be met are dropped on the way.
     fn pollWritable(self: *WebTransportConnection) ?WtEvent {
         var i: usize = 0;
         while (i < self.writable_waits.items.len) {
             const w = self.writable_waits.items[i];
-            const cap = self.waitCapacity(w) orelse {
+            const met = self.waitMet(w) orelse {
                 _ = self.writable_waits.swapRemove(i);
                 continue;
             };
-            if (cap >= w.min_bytes) {
+            if (met) {
                 _ = self.writable_waits.swapRemove(i);
                 return .{ .writable = .{ .session_id = w.session_id, .stream_id = w.stream_id } };
             }
@@ -1928,14 +1933,31 @@ pub const WebTransportConnection = struct {
         return null;
     }
 
-    /// What a wait is measured against, or null once it can never be met.
-    fn waitCapacity(self: *WebTransportConnection, w: WritableWait) ?u64 {
+    /// Whether a wait is met, or null once it never can be.
+    fn waitMet(self: *WebTransportConnection, w: WritableWait) ?bool {
         const sess = self.getSession(w.session_id) orelse return null;
         if (sess.state != .active and sess.state != .connecting) return null;
-        const stream_id = w.stream_id orelse return self.sendCapacity(w.session_id);
+        const stream_id = w.stream_id orelse
+            return self.sendCapacity(w.session_id) >= w.min_bytes and !self.sessionHolds(w.session_id, w.min_bytes);
         const ss = self.quic.streams.getSendStream(stream_id) orelse return null;
         if (ss.resetRequested() or ss.fin_queued) return null;
-        return self.streamSendCapacity(stream_id);
+        return self.streamSendCapacity(stream_id).? >= w.min_bytes and ss.unsent() < w.min_bytes;
+    }
+
+    /// Whether `n` bytes or more of the session's streams are still unsent.
+    fn sessionHolds(self: *WebTransportConnection, session_id: u64, n: u64) bool {
+        if (self.quic.sendBufferedBytes() < n) return false; // nor on any stream: mostly so
+        var unsent: u64 = 0;
+        for ([_]*std.AutoHashMap(u64, u64){ &self.wt_bidi_streams, &self.wt_uni_streams }) |map| {
+            var it = map.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != session_id) continue;
+                const ss = self.quic.streams.getSendStream(entry.key_ptr.*) orelse continue;
+                unsent += ss.unsent();
+                if (unsent >= n) return true;
+            }
+        }
+        return false;
     }
 
     /// The extended CONNECT tokens that open a session: draft-13's
@@ -5236,9 +5258,10 @@ test "WT backpressure: sendCapacity follows MAX_DATA, and a session wait fires w
     try setup.wt.notifyWritable(session_id, null, 50);
     try testing.expectError(error.EventNotSeen, pollFor(&setup.wt, .writable));
 
-    // Enough to cover the backlog, not yet the 50 bytes asked for.
+    // Enough to cover the backlog, which goes out, not yet the 50 bytes asked for.
     const committed = setup.quic_conn.streams.committedSendBytes();
     fc.updateSendWindow(committed + 49);
+    try ackEverything(&setup.quic_conn);
     try testing.expectError(error.EventNotSeen, pollFor(&setup.wt, .writable));
 
     fc.updateSendWindow(committed + 50);
@@ -5259,6 +5282,7 @@ test "WT backpressure: a stream wait fires when MAX_STREAM_DATA rises" {
     ss.send_window = ss.write_offset + 10;
     try setup.wt.sendStreamData(stream_id, "0123456789");
     try testing.expectEqual(@as(?u64, 0), setup.wt.streamSendCapacity(stream_id));
+    try ackEverything(&setup.quic_conn); // it goes out
 
     try setup.wt.notifyWritable(session_id, stream_id, 4);
     try testing.expectError(error.EventNotSeen, pollFor(&setup.wt, .writable));
@@ -5266,6 +5290,56 @@ test "WT backpressure: a stream wait fires when MAX_STREAM_DATA rises" {
     ss.updateSendWindow(ss.write_offset + 4);
     const ev = try pollFor(&setup.wt, .writable);
     try testing.expectEqual(@as(?u64, stream_id), ev.writable.stream_id);
+}
+
+test "WT backpressure: a stream's wait isn't met while as much is still unsent, whatever the credit" {
+    // An application that writes by it would otherwise queue without end for
+    // a peer that grants plenty and takes little.
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+    setup.quic_conn.conn_flow_ctrl.base.send_window = 1 << 30;
+    const stream_id = try setup.wt.openUniStream(session_id, null);
+    try setup.wt.sendStreamData(stream_id, &@as([100]u8, @splat('x')));
+
+    try setup.wt.notifyWritable(99, stream_id, 50); // whose session it is, it says itself
+    const out = setup.quic_conn.streams.getSendStream(stream_id).?;
+    out.send_offset = out.write_offset - 50;
+    try testing.expectError(error.EventNotSeen, pollFor(&setup.wt, .writable));
+    out.send_offset += 1;
+    const ev = try pollFor(&setup.wt, .writable);
+    try testing.expectEqual(session_id, ev.writable.session_id);
+    try testing.expectEqual(stream_id, ev.writable.stream_id.?);
+}
+
+test "WT backpressure: a session's wait counts what its streams have unsent, and nobody else's" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+    setup.quic_conn.conn_flow_ctrl.base.send_window = 1 << 30;
+
+    // Another session of a client that pools, and a download beside them.
+    try injectConnect(&setup, 4);
+    try setup.wt.acceptSession(4);
+    const filler: [1000]u8 = @splat('x');
+    try setup.wt.sendStreamData(try setup.wt.openUniStream(4, null), &filler);
+    try (try setup.quic_conn.streams.getOrCreateStream(8)).send.writeData(&filler);
+
+    const uni_id = try setup.wt.openUniStream(session_id, null);
+    const bidi_id = try setup.wt.openBidiStream(session_id, null);
+    for ([_]u64{ uni_id, bidi_id }) |id| try setup.wt.sendStreamData(id, &filler);
+    const uni = setup.quic_conn.streams.getSendStream(uni_id).?;
+    const bidi = setup.quic_conn.streams.getSendStream(bidi_id).?;
+    try setup.wt.notifyWritable(session_id, null, 50);
+    for ([_][2]u64{ .{ 50, 0 }, .{ 0, 50 }, .{ 25, 25 } }) |unsent| {
+        uni.send_offset = uni.write_offset - unsent[0];
+        bidi.send_offset = bidi.write_offset - unsent[1];
+        try testing.expectError(error.EventNotSeen, pollFor(&setup.wt, .writable));
+    }
+    uni.send_offset += 1;
+    const ev = try pollFor(&setup.wt, .writable);
+    try testing.expectEqual(session_id, ev.writable.session_id);
+    try testing.expectEqual(null, ev.writable.stream_id);
 }
 
 test "WT backpressure: a wait on a stream the peer stopped is dropped, not fired" {
@@ -5300,6 +5374,7 @@ test "WT backpressure: WT_MAX_DATA narrows the capacity, and raising it wakes th
     try setup.wt.sendStreamData(stream_id, "abcd");
     try testing.expectEqual(@as(u64, 0), setup.wt.sendCapacity(session_id));
     try testing.expectEqual(@as(?u64, 0), setup.wt.streamSendCapacity(stream_id));
+    try ackEverything(&setup.quic_conn); // it goes out
 
     try setup.wt.notifyWritable(session_id, null, 4);
     var wire: [64]u8 = undefined;

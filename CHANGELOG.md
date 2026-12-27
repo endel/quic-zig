@@ -341,6 +341,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   the `local_settings` of an `H3Connection` you drive: a CONNECT past it is
   reset with `H3_REQUEST_REJECTED`. A client could always have 4 sessions. 0
   turns WebTransport off; more than 4, all there are, is offered as 4.
+- `notifyWritable` on a WebTransport stream or session waits for the unsent
+  backlog to fall below `min_bytes` too, as on an HTTP/3 stream: on credit
+  alone, an application that wrote by it queued without end for a slow client.
+  For a stream, its `session_id` is ignored.
 
 ### Fixed
 

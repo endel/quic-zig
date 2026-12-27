@@ -95,12 +95,9 @@ const MyHandler = struct {
     pub fn onStreamData(_: *MyHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
         session.sendStreamData(stream_id, data) catch return session.resetStream(stream_id, 0); // echo
         if (fin) return session.closeStream(stream_id);
-        // A client may send and never read. With this much waiting to go back
-        // to it, take nothing more from it until that has gone.
-        if ((session.streamBufferedBytes(stream_id) orelse 0) < 64 * 1024) return;
+        // A client may send and never read: take no more until this has gone.
         session.pauseStream(stream_id) catch return session.resetStream(stream_id, 0);
-        // HTTP/3's waits for the stream to empty, `session.notifyWritable` for credit alone.
-        session.entry.h3_conn.?.notifyWritable(stream_id, 1) catch session.resetStream(stream_id, 0);
+        session.notifyWritable(0, stream_id, 1) catch session.resetStream(stream_id, 0);
     }
 
     pub fn onWritable(_: *MyHandler, session: *event_loop.Session, _: u64, stream_id: ?u64) void {
@@ -408,7 +405,7 @@ Handler callbacks (all optional):
 | `onUniStream(session, session_id, stream_id)` | Incoming uni stream opened |
 | `onStreamReset(session, session_id, stream_id, error_code)` | Peer reset a stream — the `WebTransportError.streamErrorCode` equivalent |
 | `onStopSending(session, session_id, stream_id, error_code)` | Peer asked us to stop sending on a stream |
-| `onWritable(session, session_id, stream_id)` | The peer's credit now fits what `notifyWritable` asked for — the `writer.ready` equivalent. `stream_id` is null for a session-wide wait |
+| `onWritable(session, session_id, stream_id)` | There is room now for what `notifyWritable` asked for — the `writer.ready` equivalent. `stream_id` is null for a session-wide wait |
 | `onSessionClosed(session, session_id, error_code, reason[, abrupt])` | Session closed: the code and reason of a close capsule (ours or the peer's), or 0 and `""` for a bare FIN on the CONNECT stream. `abrupt` is true when the peer reset or stopped that stream instead, or sent a malformed capsule — what makes a browser reject `closed` |
 | `onSessionDraining(session, session_id)` | Session draining |
 | `onPollComplete(session)` | Called each poll cycle |
@@ -418,9 +415,10 @@ Writes are not refused for want of QUIC credit: `sendStreamData` buffers, so a
 handler that writes what it reads has to stop reading as well, as the server
 example does. Check `sendCapacity(session_id)` or
 `streamSendCapacity(stream_id)` before writing much, and call
-`notifyWritable(session_id, stream_id, n)` to hear when `n` bytes fit — the
-session form (`stream_id = null`) is for opening a stream per message. Where
-both ends allow several sessions on a connection, each has a limit of its own
+`notifyWritable(session_id, stream_id, n)` to hear when `n` more bytes fit and
+fewer than `n` wait unsent. With a stream, `session_id` is ignored; the session
+form (`stream_id = null`) is for opening a stream per message. Where both ends
+allow several sessions on a connection, each has a limit of its own
 (WT_MAX_DATA), and a write past that fails with `error.WtDataLimitReached`.
 
 ### Low-level API (direct connection control)
