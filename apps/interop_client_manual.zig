@@ -13,6 +13,7 @@ const posix = std.posix;
 const mem = std.mem;
 
 const lib = @import("quic");
+const manual_loop = @import("manual_loop.zig");
 const sys = lib.sys;
 const net = lib.sockaddr;
 const connection = lib.connection;
@@ -252,10 +253,9 @@ fn downloadAll(
     var conn = try connection.connect(alloc, host, .{ .enable_v2 = enable_v2, .disable_pmtud = true, .qlog_dir = qlog_dir_param }, tls_config, null);
     defer conn.deinit();
 
-    var remote_addr = connection.sockaddrToStorage(&server_addr.any);
+    var server = connection.sockaddrToStorage(&server_addr.any);
     // Convert IPv4 to IPv4-mapped IPv6 for dual-stack socket compatibility
-    mapV4ToV6(&remote_addr);
-    var addr_size: posix.socklen_t = connection.sockaddrLen(&remote_addr);
+    mapV4ToV6(&server);
     var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
 
     // Send 0-RTT early data if we have a session ticket (before handshake completes)
@@ -288,8 +288,7 @@ fn downloadAll(
             while (sc < 10) : (sc += 1) {
                 const bytes_written = conn.send(&out) catch break;
                 if (bytes_written == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(&remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, &conn, &server, out[0..bytes_written]) catch {};
                 sent_any = true;
             }
         }
@@ -300,12 +299,10 @@ fn downloadAll(
             var bytes: [8192]u8 = undefined;
             const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch break;
             received_any = true;
-            remote_addr = recv_result.from_addr;
-            addr_size = recv_result.addr_len;
 
             conn.handleDatagram(bytes[0..recv_result.bytes_read], .{
                 .to = connection.sockaddrToStorage(&local_addr.any),
-                .from = remote_addr,
+                .from = recv_result.from_addr,
                 .ecn = recv_result.ecn,
                 .datagram_size = recv_result.bytes_read,
             });
@@ -328,19 +325,13 @@ fn downloadAll(
     // Send pending handshake packets
     const hs_bytes = conn.send(&out) catch 0;
     if (hs_bytes > 0) {
-        ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-        _ = sys.sendto(sockfd, out[0..hs_bytes], 0, @ptrCast(&remote_addr), addr_size) catch {};
+        manual_loop.sendToServer(sockfd, &conn, &server, out[0..hs_bytes]) catch {};
     }
 
-    // Sync remote_addr from active path (may have changed due to preferred_address migration)
-    remote_addr = conn.peerAddress().*;
-    mapV4ToV6(&remote_addr);
-    addr_size = connection.sockaddrLen(&remote_addr);
-
     if (use_h3) {
-        try downloadH3(alloc, &conn, sockfd, &remote_addr, addr_size, local_addr, urls, download_dir, force_key_update);
+        try downloadH3(alloc, &conn, sockfd, &server, local_addr, urls, download_dir, force_key_update);
     } else {
-        try downloadH0(alloc, &conn, sockfd, &remote_addr, addr_size, local_addr, urls, download_dir, force_key_update, early_data_sent);
+        try downloadH0(alloc, &conn, sockfd, &server, local_addr, urls, download_dir, force_key_update, early_data_sent);
     }
 
     // Wait for NewSessionTicket if we don't have one yet.
@@ -348,10 +339,10 @@ fn downloadAll(
         var ticket_iter: usize = 0;
         while (conn.session_ticket == null and ticket_iter < 100) : (ticket_iter += 1) {
             sys.sleepNs(5 * std.time.ns_per_ms);
-            drainRecv(&conn, sockfd, local_addr, &remote_addr, &addr_size);
+            drainRecv(&conn, sockfd, local_addr);
             const more = conn.send(&out) catch 0;
             if (more > 0) {
-                _ = sys.sendto(sockfd, out[0..more], 0, @ptrCast(&remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, &conn, &server, out[0..more]) catch {};
             }
         }
     }
@@ -363,7 +354,7 @@ fn downloadAll(
     conn.close(0, "done");
     const final_bytes = conn.send(&out) catch 0;
     if (final_bytes > 0) {
-        _ = sys.sendto(sockfd, out[0..final_bytes], 0, @ptrCast(&remote_addr), addr_size) catch {};
+        manual_loop.sendToServer(sockfd, &conn, &server, out[0..final_bytes]) catch {};
     }
 
     if (!skip_ticket_and_drain) {
@@ -372,10 +363,10 @@ fn downloadAll(
         while (!conn.isClosed() and drain_iter < 10) : (drain_iter += 1) {
             sys.sleepNs(5 * std.time.ns_per_ms);
             conn.onTimeout() catch break;
-            drainRecv(&conn, sockfd, local_addr, &remote_addr, &addr_size);
+            drainRecv(&conn, sockfd, local_addr);
             const retransmit_bytes = conn.send(&out) catch 0;
             if (retransmit_bytes > 0) {
-                _ = sys.sendto(sockfd, out[0..retransmit_bytes], 0, @ptrCast(&remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, &conn, &server, out[0..retransmit_bytes]) catch {};
             }
         }
     }
@@ -387,8 +378,7 @@ fn downloadH0(
     alloc: std.mem.Allocator,
     conn: *connection.Connection,
     sockfd: posix.fd_t,
-    remote_addr: *posix.sockaddr.storage,
-    addr_size: posix.socklen_t,
+    server: *const posix.sockaddr.storage,
     local_addr: net.Address,
     urls: []const ParsedUrl,
     download_dir: []const u8,
@@ -442,8 +432,7 @@ fn downloadH0(
         while (flush_count < 10) : (flush_count += 1) {
             const more = conn.send(&out) catch break;
             if (more == 0) break;
-            ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-            _ = sys.sendto(sockfd, out[0..more], 0, @ptrCast(remote_addr), addr_size) catch break;
+            manual_loop.sendToServer(sockfd, conn, server, out[0..more]) catch break;
         }
     }
 
@@ -507,8 +496,7 @@ fn downloadH0(
             while (sc < 10) : (sc += 1) {
                 const ack_bytes = conn.send(&out) catch break;
                 if (ack_bytes == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                _ = sys.sendto(sockfd, out[0..ack_bytes], 0, @ptrCast(remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, conn, server, out[0..ack_bytes]) catch {};
             }
         }
 
@@ -558,8 +546,7 @@ fn downloadH3(
     alloc: std.mem.Allocator,
     conn: *connection.Connection,
     sockfd: posix.fd_t,
-    remote_addr: *posix.sockaddr.storage,
-    addr_size: posix.socklen_t,
+    server: *const posix.sockaddr.storage,
     local_addr: net.Address,
     urls: []const ParsedUrl,
     download_dir: []const u8,
@@ -605,8 +592,7 @@ fn downloadH3(
     while (flush_count < 10) : (flush_count += 1) {
         const more = conn.send(&out) catch break;
         if (more == 0) break;
-        ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-        _ = sys.sendto(sockfd, out[0..more], 0, @ptrCast(remote_addr), addr_size) catch break;
+        manual_loop.sendToServer(sockfd, conn, server, out[0..more]) catch break;
     }
 
     // Read responses — use time-based timeout (60s)
@@ -660,8 +646,7 @@ fn downloadH3(
             while (sc < 10) : (sc += 1) {
                 const ack_bytes = conn.send(&out) catch break;
                 if (ack_bytes == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                _ = sys.sendto(sockfd, out[0..ack_bytes], 0, @ptrCast(remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, conn, server, out[0..ack_bytes]) catch {};
             }
         }
 
@@ -732,14 +717,10 @@ fn drainRecv(
     conn: *connection.Connection,
     sockfd: posix.fd_t,
     local_addr: net.Address,
-    remote_addr: *posix.sockaddr.storage,
-    addr_size: *posix.socklen_t,
 ) void {
     while (true) {
         var bytes: [8192]u8 = undefined;
         const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch break;
-        remote_addr.* = recv_result.from_addr;
-        addr_size.* = recv_result.addr_len;
         conn.handleDatagram(bytes[0..recv_result.bytes_read], .{
             .to = connection.sockaddrToStorage(&local_addr.any),
             .from = recv_result.from_addr,

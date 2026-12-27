@@ -1718,7 +1718,7 @@ pub fn Server(comptime Handler: type) type {
                 while (send_count < 1000) : (send_count += 1) {
                     const bytes_written = conn.send(batch.reserve()) catch break;
                     if (bytes_written == 0) break;
-                    commitPacket(batch, sock, conn, bytes_written);
+                    self.commitPacket(batch, sock, conn, bytes_written);
                 }
                 // What it sent armed timers rescheduleTimer reads from the cache.
                 self.conn_mgr.setDeadline(entry, entryDeadline(entry, sys.nanoTimestamp()));
@@ -2308,10 +2308,11 @@ pub fn Server(comptime Handler: type) type {
 
         /// The packet just written into `batch`'s slot: out on `sock`, the
         /// connection's own and connected to where its packets go now, or
-        /// without one on the batch's.
-        fn commitPacket(batch: *ecn_socket.SendBatch, sock: ?*conn_socket.Socket, conn: *connection.Connection, len: usize) void {
+        /// without one on the batch's. One that asks whether the peer is
+        /// elsewhere goes there, from the address of ours it was seen at.
+        fn commitPacket(self: *Self, batch: *ecn_socket.SendBatch, sock: ?*conn_socket.Socket, conn: *connection.Connection, len: usize) void {
             const ecn = conn.getEcnMark();
-            if (sock) |s| {
+            if (if (conn.probed_path == null) sock else null) |s| {
                 if (s.ecn != ecn) {
                     // The mark is the socket's: what is queued leaves with the old one.
                     batch.flushReserved(len);
@@ -2320,7 +2321,9 @@ pub fn Server(comptime Handler: type) type {
                 return batch.commitOn(s.fd, len, ecn);
             }
             const to = conn.peerAddress();
-            batch.commit(len, @ptrCast(to), connection.sockaddrLen(to), ecn);
+            const out = self.batchForConn(conn);
+            if (out == batch) return batch.commit(len, @ptrCast(to), connection.sockaddrLen(to), ecn);
+            out.add(batch.reserve()[0..len], @ptrCast(to), connection.sockaddrLen(to), ecn);
         }
 
         fn dispatchDatagram(self: *Self, bytes: []u8, recv_result: *const ecn_socket.RecvResult, local_addr: posix.sockaddr.storage, replies: *ecn_socket.SendBatch) void {
@@ -2402,9 +2405,9 @@ pub fn Server(comptime Handler: type) type {
             self.armWake();
         }
 
-        /// Pick the correct SendBatch for a connection based on its local port.
-        /// After preferred_address migration, the connection's local_addr will
-        /// have the preferred port, so we send from the preferred socket.
+        /// Pick the correct SendBatch for a connection based on its local port:
+        /// what goes to a client at our preferred_address, or asks one there,
+        /// leaves from the preferred socket.
         fn batchForConn(self: *Self, conn: *connection.Connection) *ecn_socket.SendBatch {
             if (self.preferred) |*p| {
                 if (connection.sockaddrPort(conn.localAddress()) == p.port) return &p.batch;
@@ -3286,7 +3289,7 @@ pub fn Server(comptime Handler: type) type {
                     clock_uses += 1;
                     const bytes_written = conn.sendAt(buf, now_ns) catch break;
                     if (bytes_written == 0) break;
-                    commitPacket(batch, sock, conn, bytes_written);
+                    self.commitPacket(batch, sock, conn, bytes_written);
                 }
 
                 if (entry.answers_due) |t| entry.answers_due = if (conn.hasUnsentData()) @min(t, pass_now_ns + sweep_every_ns) else null;
@@ -4723,17 +4726,13 @@ pub fn Client(comptime Handler: type) type {
             const conn = self.conn;
             if (conn.isClosed()) return;
             self.unsent = false;
-            const send_addr: *const posix.sockaddr.storage = if (conn.isEstablished())
-                conn.peerAddress()
-            else
-                &self.remote_addr;
             var send_count: usize = 0;
             conn.beginBurst();
             defer conn.endBurst();
             while (send_count < 1000) : (send_count += 1) {
                 const bytes_written = conn.send(self.batch.reserve()) catch break;
                 if (bytes_written == 0) break;
-                self.commitPacket(bytes_written, send_addr);
+                self.commitPacket(bytes_written);
             }
             self.flushBatch();
             self.rescheduleTimer();
@@ -5247,12 +5246,6 @@ pub fn Client(comptime Handler: type) type {
 
             if (self.wt_close_after_sessions) if (self.wt_conn) |wtc| wtc.closeIfUnused();
 
-            // Use remote_addr for pre-handshake, peer address after connection established
-            const send_addr: *const posix.sockaddr.storage = if (conn.isEstablished())
-                conn.peerAddress()
-            else
-                &self.remote_addr;
-
             const max_burst_packets = 1000;
             var send_count: usize = 0;
             var now_ns: i64 = undefined;
@@ -5263,7 +5256,7 @@ pub fn Client(comptime Handler: type) type {
                 if (send_count % packets_per_clock_read == 0 or self.batch.count == 0) now_ns = sys.nanoTimestamp();
                 const bytes_written = conn.sendAt(buf, now_ns) catch break;
                 if (bytes_written == 0) break;
-                self.commitPacket(bytes_written, send_addr);
+                self.commitPacket(bytes_written);
             }
             self.flushBatch();
         }
@@ -5274,10 +5267,17 @@ pub fn Client(comptime Handler: type) type {
             shared.flushSoon();
         }
 
-        /// The packet just written into the batch's slot, on its way to `to`.
-        fn commitPacket(self: *Self, len: usize, to: *const posix.sockaddr.storage) void {
+        /// The packet just written into the batch's slot, on its way.
+        fn commitPacket(self: *Self, len: usize) void {
             const ecn = self.conn.getEcnMark();
-            if (self.socket) |shared| return shared.commit(len, ecn);
+            if (self.socket) |shared| {
+                // Connected for all of them: no other address can be asked,
+                // so the connection stays where it is.
+                if (self.conn.probed_path == null) shared.commit(len, ecn);
+                return;
+            }
+            // Until then nothing says it is the server that answers.
+            const to = if (self.conn.handshake_confirmed) self.conn.peerAddress() else &self.remote_addr;
             if (self.connected) {
                 if (connection.sockaddrEql(to, &self.remote_addr)) {
                     if (self.sock_ecn != ecn) {
@@ -5288,8 +5288,7 @@ pub fn Client(comptime Handler: type) type {
                     }
                     return self.batch.commitOn(self.sockfd, len, ecn);
                 }
-                // The server moved us (preferred_address): its new address
-                // has to be heard too.
+                // The server's preferred_address: it has to be heard too.
                 self.batch.flushReserved(len);
                 sys.disconnect(self.sockfd);
                 self.connected = false;
@@ -6067,6 +6066,67 @@ test "e2e: a server on a shared loop streams 1 MiB under backpressure" {
     // It had to wait: the body is far bigger than one flight.
     try testing.expect(server_handler.writable_count > 0);
     try testing.expectEqual(@as(u32, 0), server_handler.wrong_writable);
+}
+
+test "e2e: a client moves to the server's preferred address in the middle of a download" {
+    // RFC 9000 §9.6. Each end asks the new path first, from the socket that
+    // path is on: from any other, the answer would be about another path.
+    const port: u16 = 29740;
+    const preferred: u16 = 29741;
+    for ([_]bool{ false, true }) |connected_sockets| {
+        errdefer std.debug.print("connected_sockets={}\n", .{connected_sockets});
+        var client_handler = CheckingClient{ .patterned = true };
+        var server_handler = StreamingServer{ .loop = undefined };
+        var e2e: E2e(StreamingServer, CheckingClient) = undefined;
+        try e2e.initServer(port, &server_handler, &client_handler, .{
+            .preferred_port = preferred,
+            .connected_sockets = connected_sockets,
+            .conn_config = .{ .preferred_address = .{ .ipv4_addr = .{ 127, 0, 0, 1 }, .ipv4_port = preferred } },
+        }, null);
+        server_handler.loop = &e2e.loop;
+        defer e2e.deinit();
+
+        try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 20_000);
+        try testing.expectEqual(E2E_BODY, client_handler.received);
+        try testing.expectEqual(@as(usize, 0), client_handler.mismatches);
+        const client = e2e.client.conn;
+        const server = e2e.server.conn_mgr.entries.items[0].conn;
+        try testing.expectEqual(preferred, connection.sockaddrPort(client.peerAddress()));
+        try testing.expectEqual(preferred, connection.sockaddrPort(server.localAddress()));
+        try testing.expectEqual(@as(u64, 1), client.dcid_seq);
+    }
+}
+
+test "e2e: the server answers for its preferred address from there" {
+    // RFC 9000 §9.6.2. From its other port, the answer says nothing of whether
+    // the client can be reached from this one.
+    const port: u16 = 29742;
+    const preferred: u16 = 29743;
+    for ([_]bool{ false, true }) |connected_sockets| {
+        errdefer std.debug.print("connected_sockets={}\n", .{connected_sockets});
+        var handler = EarlySink{};
+        var loop = try xev.Loop.init(.{});
+        defer loop.deinit();
+        var server = try Server(EarlySink).init(testing.allocator, &handler, .{
+            .port = port,
+            .preferred_port = preferred,
+            .connected_sockets = connected_sockets,
+            .conn_config = .{ .preferred_address = .{ .ipv4_addr = .{ 127, 0, 0, 1 }, .ipv4_port = preferred } },
+            .tls_config = makeTestTlsConfig(),
+            .loop = &loop,
+        });
+        defer server.deinit();
+        server.start();
+        defer {
+            server.stop();
+            runUntil(&loop, &server, Server(EarlySink).isStopped, 5000) catch @panic("did not stop");
+        }
+        var client: HandClient = undefined;
+        try client.init(port, null);
+        defer client.deinit();
+        try runUntil(&loop, &client, HandClient.moved, 5000);
+        try testing.expect(client.from_elsewhere > 0);
+    }
 }
 
 test "e2e: onConnectionClosed fires once, before the entry goes" {
@@ -7171,6 +7231,8 @@ const OnOneSocket = struct {
     loop: xev.Loop = undefined,
     server_handler: WtEchoServer = .{},
     server: S = undefined,
+    /// A port the server would rather have its clients at.
+    preferred: ?u16 = null,
     socket: *ClientSocket = undefined,
     handlers: [3]WtEchoClient = .{ .{ .tag = 'a' }, .{ .tag = 'b' }, .{ .tag = 'c' } },
     clients: [3]C = undefined,
@@ -7179,7 +7241,11 @@ const OnOneSocket = struct {
 
     /// In place: everything on the loop points into it.
     fn init(self: *OnOneSocket, port: u16) !void {
-        self.* = .{};
+        return self.initPreferring(port, null);
+    }
+
+    fn initPreferring(self: *OnOneSocket, port: u16, preferred: ?u16) !void {
+        self.* = .{ .preferred = preferred };
         self.loop = try .init(.{});
         self.server = try self.serve(port);
         self.server.start();
@@ -7196,6 +7262,11 @@ const OnOneSocket = struct {
             .port = port,
             .tls_config = makeTestTlsConfig(),
             .static_reset_key = @splat(0x5e),
+            .preferred_port = self.preferred,
+            .conn_config = if (self.preferred) |at| .{
+                .max_datagram_frame_size = 1200,
+                .preferred_address = .{ .ipv4_addr = .{ 127, 0, 0, 1 }, .ipv4_port = at },
+            } else null,
         });
     }
 
@@ -7299,6 +7370,20 @@ test "e2e: what a client on a ClientSocket sends from onDatagram leaves" {
     try o.sendEach();
     try o.runUntil(OnOneSocket.rallied, 3000);
     for (&o.handlers) |*h| try testing.expectEqual(@as(u32, 0), h.others);
+}
+
+test "e2e: clients on one ClientSocket stay at the address it is connected to" {
+    // None other can be asked from there, the server's preferred one either.
+    var o: OnOneSocket = undefined;
+    try o.initPreferring(29744, 29745);
+    defer o.deinit();
+    for (&o.handlers) |*h| h.returns = 5;
+    try o.sendEach();
+    try o.runUntil(OnOneSocket.rallied, 3000);
+    for (&o.clients) |*c| {
+        try testing.expect(c.conn.paths[1].validator.state == .pending);
+        try testing.expectEqual(@as(u16, 29744), connection.sockaddrPort(c.conn.peerAddress()));
+    }
 }
 
 test "e2e: an empty datagram on a ClientSocket is passed over" {
@@ -8340,9 +8425,13 @@ const HandClient = struct {
     conn: connection.Connection,
     sock: posix.socket_t,
     server: net.Address,
+    /// Datagrams from another address of the server's while we were still at
+    /// `server`.
+    from_elsewhere: usize = 0,
 
     /// In place: the connection keeps pointers into itself.
     fn init(self: *HandClient, port: u16, ticket: ?*const tls13.SessionTicket) !void {
+        self.from_elsewhere = 0;
         self.server = try net.Address.parseIp4("127.0.0.1", port);
         self.sock = try bindUdp(try net.Address.parseIp4("127.0.0.1", 0), .{});
         errdefer sys.close(self.sock);
@@ -8369,16 +8458,31 @@ const HandClient = struct {
         while (true) {
             const n = try self.conn.send(&buf);
             if (n == 0) return;
-            _ = try sys.sendto(self.sock, buf[0..n], 0, &self.server.any, self.server.getOsSockLen());
+            const to = self.conn.peerAddress();
+            _ = try sys.sendto(self.sock, buf[0..n], 0, @ptrCast(to), connection.sockaddrLen(to));
         }
     }
 
     fn receive(self: *HandClient) void {
         var buf: [2048]u8 = undefined;
-        const path = self.conn.paths[0];
-        while (sys.recvfrom(self.sock, &buf, 0, null, null)) |n| {
-            self.conn.handleDatagram(buf[0..n], .{ .to = path.local_addr, .from = path.peer_addr, .datagram_size = n });
-        } else |_| {}
+        const here = self.conn.paths[0].local_addr;
+        while (true) {
+            var from: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+            var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+            const n = sys.recvfrom(self.sock, &buf, 0, @ptrCast(&from), &len) catch return;
+            if (!self.hasMoved() and connection.sockaddrPort(&from) != self.server.getPort()) self.from_elsewhere += 1;
+            self.conn.handleDatagram(buf[0..n], .{ .to = here, .from = from, .datagram_size = n });
+        }
+    }
+
+    fn hasMoved(self: *const HandClient) bool {
+        return connection.sockaddrPort(self.conn.peerAddress()) != self.server.getPort();
+    }
+
+    fn moved(self: *HandClient) bool {
+        self.receive();
+        self.send() catch return false;
+        return self.hasMoved();
     }
 
     fn connected(self: *HandClient) bool {

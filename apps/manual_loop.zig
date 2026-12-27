@@ -1,8 +1,12 @@
-//! What the servers that drive `ConnectionManager` themselves, without the
-//! event loop, have to get right alike.
+//! What the samples that drive connections themselves, without the event
+//! loop, have to get right alike.
 
 const std = @import("std");
+const posix = std.posix;
 const quic = @import("quic");
+const sys = quic.sys;
+const connection = quic.connection;
+const ecn_socket = quic.ecn_socket;
 const relay_test = @import("relay_test.zig");
 const connection_manager = quic.connection_manager;
 const ConnectionManager = connection_manager.ConnectionManager;
@@ -44,6 +48,15 @@ pub fn setUpFailed(mgr: *ConnectionManager, entry: *ConnEntry, err: anyerror) vo
     entry.conn.close(@backingInt(code), "protocol setup failed");
 }
 
+/// Client: sends the datagram `conn.send` has just written. Each says where it
+/// goes, as one may ask the server's preferred address whether it is there.
+/// Until the handshake is done that is `server`, whoever answers.
+pub fn sendToServer(fd: posix.socket_t, conn: *const connection.Connection, server: *const posix.sockaddr.storage, datagram: []const u8) !void {
+    const to = if (conn.handshake_confirmed) conn.peerAddress() else server;
+    ecn_socket.setEcnMark(fd, conn.getEcnMark()) catch {};
+    _ = try sys.sendto(fd, datagram, 0, @ptrCast(to), connection.sockaddrLen(to));
+}
+
 fn testManager() ConnectionManager {
     return .init(testing.allocator, .{
         .cert_chain_der = &.{},
@@ -63,6 +76,48 @@ fn connect(mgr: *ConnectionManager, heard: i64) !*ConnEntry {
     entry.* = .{ .conn = conn };
     try mgr.entries.append(mgr.allocator, entry);
     return entry;
+}
+
+/// A socket of its own on this machine, and where it is.
+fn localSocket(at: *posix.sockaddr.storage) !posix.socket_t {
+    const any = try quic.sockaddr.Address.parseIp4("127.0.0.1", 0);
+    const fd = try sys.udpSocket(posix.AF.INET, .{});
+    errdefer sys.close(fd);
+    try sys.bind(fd, &any.any, any.getOsSockLen());
+    at.* = std.mem.zeroes(posix.sockaddr.storage);
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    try sys.getsockname(fd, @ptrCast(at), &len);
+    return fd;
+}
+
+test "a client's datagram goes where the connection says, once its handshake is done" {
+    var at: [3]posix.sockaddr.storage = undefined;
+    var fds: [3]posix.socket_t = undefined;
+    for (&fds, &at, 0..) |*fd, *a, i| {
+        errdefer for (fds[0..i]) |open| sys.close(open);
+        fd.* = try localSocket(a);
+    }
+    defer for (fds) |fd| sys.close(fd);
+    const conn = try relay_test.conn();
+    defer relay_test.free(conn);
+    conn.paths[0].peer_addr = at[1];
+    conn.paths[1].peer_addr = at[2];
+
+    try sendToServer(fds[2], conn, &at[0], "a");
+    conn.handshake_confirmed = true;
+    try sendToServer(fds[2], conn, &at[0], "b");
+    conn.probed_path = 1;
+    try sendToServer(fds[0], conn, &at[0], "c");
+    for (fds, "abc") |fd, want| {
+        var buf: [8]u8 = undefined;
+        const n = for (0..1000) |_| {
+            break sys.recvfrom(fd, &buf, 0, null, null) catch {
+                sys.sleepNs(std.time.ns_per_ms);
+                continue;
+            };
+        } else return error.NothingCame;
+        try testing.expectEqualStrings(&.{want}, buf[0..n]);
+    }
 }
 
 test "a pass gives every connection a turn, and frees those that have timed out" {

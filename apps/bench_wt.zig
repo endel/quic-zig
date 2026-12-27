@@ -17,6 +17,7 @@ pub const std_options: std.Options = .{
 };
 
 const quic = @import("quic");
+const manual_loop = @import("manual_loop.zig");
 const sys = quic.sys;
 const connection = quic.connection;
 const Connection = connection.Connection;
@@ -74,31 +75,26 @@ fn recvAll(
     fd: posix.socket_t,
     conn: *Connection,
     local: net.Address,
-    remote: *posix.sockaddr.storage,
-    asz: *posix.socklen_t,
 ) void {
     while (true) {
         var buf: [8192]u8 = undefined;
         const r = ecn_socket.recvmsgEcn(fd, &buf) catch break;
-        remote.* = r.from_addr;
-        asz.* = r.addr_len;
         conn.handleDatagram(buf[0..r.bytes_read], .{
             .to = connection.sockaddrToStorage(&local.any),
-            .from = remote.*,
+            .from = r.from_addr,
             .ecn = r.ecn,
             .datagram_size = r.bytes_read,
         });
     }
 }
 
-fn flushSend(fd: posix.socket_t, conn: *Connection, remote: *const posix.sockaddr.storage, asz: posix.socklen_t) void {
+fn flushSend(fd: posix.socket_t, conn: *Connection, server: *const posix.sockaddr.storage) void {
     var out: [MAX_UDP]u8 = undefined;
     var i: usize = 0;
     while (i < 50) : (i += 1) {
         const n = conn.send(&out) catch break;
         if (n == 0) break;
-        ecn_socket.setEcnMark(fd, conn.getEcnMark()) catch {};
-        _ = sys.sendto(fd, out[0..n], 0, @ptrCast(remote), asz) catch break;
+        manual_loop.sendToServer(fd, conn, server, out[0..n]) catch break;
     }
 }
 
@@ -106,12 +102,11 @@ fn ioTick(
     fd: posix.socket_t,
     conn: *Connection,
     local: net.Address,
-    remote: *posix.sockaddr.storage,
-    asz: *posix.socklen_t,
+    server: *posix.sockaddr.storage,
 ) void {
-    recvAll(fd, conn, local, remote, asz);
+    recvAll(fd, conn, local);
     conn.onTimeout() catch {};
-    flushSend(fd, conn, remote, asz.*);
+    flushSend(fd, conn, server);
 }
 
 // ════════════════════════════════════════════════════════
@@ -127,12 +122,10 @@ fn establishSession(
     wtc: *wt.WebTransportConnection,
     fd: posix.socket_t,
     local: net.Address,
-    remote: *posix.sockaddr.storage,
-    asz: *posix.socklen_t,
+    server: *posix.sockaddr.storage,
 ) !u64 {
     const server_addr = try net.Address.parseIp4("127.0.0.1", port);
-    remote.* = connection.sockaddrToStorage(&server_addr.any);
-    asz.* = server_addr.getOsSockLen();
+    server.* = connection.sockaddrToStorage(&server_addr.any);
 
     try connection.connectInto(conn, alloc, "localhost", .{
         .max_datagram_frame_size = 65536,
@@ -142,20 +135,19 @@ fn establishSession(
     var iter: usize = 0;
     while (conn.state != .connected and iter < 500) : (iter += 1) {
         conn.onTimeout() catch {};
-        flushSend(fd, conn, remote, asz.*);
-        recvAll(fd, conn, local, remote, asz);
+        flushSend(fd, conn, server);
+        recvAll(fd, conn, local);
         if (conn.state == .connected) break;
         sys.sleepNs(200 * std.time.ns_per_us);
     }
     if (conn.state != .connected) return error.HandshakeFailed;
 
     // Post-handshake flush
-    flushSend(fd, conn, remote, asz.*);
+    flushSend(fd, conn, server);
     sys.sleepNs(2 * std.time.ns_per_ms);
-    recvAll(fd, conn, local, remote, asz);
+    recvAll(fd, conn, local);
     conn.onTimeout() catch {};
-    flushSend(fd, conn, remote, asz.*);
-    remote.* = conn.peerAddress().*;
+    flushSend(fd, conn, server);
 
     // H3 init
     h3c.* = h3.H3Connection.init(alloc, conn, false);
@@ -174,14 +166,14 @@ fn establishSession(
     // Flush CONNECT request
     var f: usize = 0;
     while (f < 10) : (f += 1) {
-        flushSend(fd, conn, remote, asz.*);
+        flushSend(fd, conn, server);
     }
 
     // Wait for session_ready
     iter = 0;
     while (iter < 500) : (iter += 1) {
         sys.sleepNs(1 * std.time.ns_per_ms);
-        ioTick(fd, conn, local, remote, asz);
+        ioTick(fd, conn, local, server);
 
         while (true) {
             const ev = wtc.poll() catch break;
@@ -229,14 +221,13 @@ fn benchHandshake(alloc: std.mem.Allocator, config: Config) !void {
         var conn: Connection = undefined;
         var h3c: h3.H3Connection = undefined;
         var wtc: wt.WebTransportConnection = undefined;
-        var remote: posix.sockaddr.storage = undefined;
-        var asz: posix.socklen_t = 0;
+        var server: posix.sockaddr.storage = undefined;
 
-        if (establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &remote, &asz)) |_| {
+        if (establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &server)) |_| {
             latencies[ok] = timestamp() - start;
             ok += 1;
             conn.close(0, "done");
-            flushSend(sock.fd, &conn, &remote, asz);
+            flushSend(sock.fd, &conn, &server);
         } else |_| {
             fail += 1;
         }
@@ -285,10 +276,9 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
     var conn: Connection = undefined;
     var h3c: h3.H3Connection = undefined;
     var wtc: wt.WebTransportConnection = undefined;
-    var remote: posix.sockaddr.storage = undefined;
-    var asz: posix.socklen_t = 0;
+    var server: posix.sockaddr.storage = undefined;
 
-    const sid = try establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &remote, &asz);
+    const sid = try establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &server);
 
     const payload = try alloc.alloc(u8, config.stream_payload);
     @memset(payload, 'x');
@@ -304,14 +294,14 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
     while (round < config.stream_rounds) : (round += 1) {
         try wtc.sendStreamData(stream_id, payload);
         bytes_sent += payload.len;
-        flushSend(sock.fd, &conn, &remote, asz);
+        flushSend(sock.fd, &conn, &server);
 
         // Wait for echo (total received >= total sent)
         var spin: usize = 0;
         while (total_received < bytes_sent and spin < 20000) : (spin += 1) {
-            recvAll(sock.fd, &conn, sock.addr, &remote, &asz);
+            recvAll(sock.fd, &conn, sock.addr);
             conn.onTimeout() catch {};
-            flushSend(sock.fd, &conn, &remote, asz);
+            flushSend(sock.fd, &conn, &server);
 
             while (true) {
                 const ev = wtc.poll() catch break;
@@ -344,7 +334,7 @@ fn benchStream(alloc: std.mem.Allocator, config: Config) !void {
     }
 
     conn.close(0, "done");
-    flushSend(sock.fd, &conn, &remote, asz);
+    flushSend(sock.fd, &conn, &server);
 }
 
 // ════════════════════════════════════════════════════════
@@ -370,10 +360,9 @@ fn benchDatagram(alloc: std.mem.Allocator, config: Config) !void {
     var conn: Connection = undefined;
     var h3c: h3.H3Connection = undefined;
     var wtc: wt.WebTransportConnection = undefined;
-    var remote: posix.sockaddr.storage = undefined;
-    var asz: posix.socklen_t = 0;
+    var server: posix.sockaddr.storage = undefined;
 
-    const sid = try establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &remote, &asz);
+    const sid = try establishSession(alloc, config.port, tls_config, &conn, &h3c, &wtc, sock.fd, sock.addr, &server);
 
     var payload: [100]u8 = undefined;
     @memset(&payload, 'd');
@@ -396,10 +385,10 @@ fn benchDatagram(alloc: std.mem.Allocator, config: Config) !void {
         }
 
         // I/O cycle
-        flushSend(sock.fd, &conn, &remote, asz);
-        recvAll(sock.fd, &conn, sock.addr, &remote, &asz);
+        flushSend(sock.fd, &conn, &server);
+        recvAll(sock.fd, &conn, sock.addr);
         conn.onTimeout() catch {};
-        flushSend(sock.fd, &conn, &remote, asz);
+        flushSend(sock.fd, &conn, &server);
 
         // Drain received datagrams
         while (true) {
@@ -429,7 +418,7 @@ fn benchDatagram(alloc: std.mem.Allocator, config: Config) !void {
     }
 
     conn.close(0, "done");
-    flushSend(sock.fd, &conn, &remote, asz);
+    flushSend(sock.fd, &conn, &server);
 }
 
 // ════════════════════════════════════════════════════════

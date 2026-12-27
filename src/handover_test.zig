@@ -648,6 +648,11 @@ test "handover: a connection that starts closing before its pass ends stays and 
     try testing.expectEqual(@as(usize, 0), f.group.moved.count());
 }
 
+fn followedByTwo(f: *Fixture) bool {
+    f.group.call(2, Worker.record);
+    return f.relay.upstreamPort(1) == f.group.workers[1].peer_port.load(.acquire);
+}
+
 test "handover: after a NAT rebinding onto the old server, the new one validates the path and carries on" {
     var f: Fixture = undefined;
     try f.init(29640, 0);
@@ -665,8 +670,7 @@ test "handover: after a NAT rebinding onto the old server, the new one validates
     try f.stream(64 * 1024, std.math.maxInt(usize), 20_000);
     try testing.expect(!f.handler.corrupt);
 
-    f.group.call(2, Worker.record);
-    try testing.expectEqual(f.relay.upstreamPort(1), f.group.workers[1].peer_port.load(.acquire));
+    try f.runUntil(followedByTwo, &f, 5_000); // the port has to answer first
     try testing.expectEqual(@as(usize, 0), f.group.connections(1));
 }
 

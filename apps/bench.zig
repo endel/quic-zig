@@ -5,6 +5,7 @@ const net = @import("quic").sockaddr;
 pub const std_options: std.Options = .{ .log_level = .err };
 
 const quic = @import("quic");
+const manual_loop = @import("manual_loop.zig");
 const sys = quic.sys;
 const connection = quic.connection;
 const tls13 = quic.tls13;
@@ -25,8 +26,7 @@ const ConnState = struct {
     conn: connection.Connection,
     sockfd: posix.socket_t,
     local_addr: net.Address,
-    remote_addr: posix.sockaddr.storage,
-    addr_size: posix.socklen_t,
+    server: posix.sockaddr.storage,
     out: [MAX_DATAGRAM_SIZE]u8 = undefined,
     handshake_start: i64 = 0,
     handshake_end: i64 = 0,
@@ -36,11 +36,9 @@ fn recvAll(cs: *ConnState) void {
     while (true) {
         var bytes: [8192]u8 = undefined;
         const recv_result = ecn_socket.recvmsgEcn(cs.sockfd, &bytes) catch break;
-        cs.remote_addr = recv_result.from_addr;
-        cs.addr_size = recv_result.addr_len;
         cs.conn.handleDatagram(bytes[0..recv_result.bytes_read], .{
             .to = connection.sockaddrToStorage(&cs.local_addr.any),
-            .from = cs.remote_addr,
+            .from = recv_result.from_addr,
             .ecn = recv_result.ecn,
             .datagram_size = recv_result.bytes_read,
         });
@@ -52,8 +50,7 @@ fn sendAll(cs: *ConnState) void {
     while (count < 50) : (count += 1) {
         const n = cs.conn.send(&cs.out) catch break;
         if (n == 0) break;
-        ecn_socket.setEcnMark(cs.sockfd, cs.conn.getEcnMark()) catch {};
-        _ = sys.sendto(cs.sockfd, cs.out[0..n], 0, @ptrCast(&cs.remote_addr), cs.addr_size) catch break;
+        manual_loop.sendToServer(cs.sockfd, &cs.conn, &cs.server, cs.out[0..n]) catch break;
     }
 }
 
@@ -79,7 +76,6 @@ fn flushPostHandshake(cs: *ConnState) void {
     recvAll(cs);
     cs.conn.onTimeout() catch {};
     sendAll(cs);
-    cs.remote_addr = cs.conn.peerAddress().*;
 }
 
 fn doRequests(
@@ -246,8 +242,7 @@ fn runBench(alloc: std.mem.Allocator, config: BenchConfig) !void {
             .conn = try connection.connect(alloc, "localhost", .{}, warmup_tls, null),
             .sockfd = sockfd,
             .local_addr = local_addr,
-            .remote_addr = connection.sockaddrToStorage(&server_addr.any),
-            .addr_size = server_addr.getOsSockLen(),
+            .server = connection.sockaddrToStorage(&server_addr.any),
         };
 
         if (!doHandshake(&cs)) {
@@ -302,8 +297,7 @@ fn runBench(alloc: std.mem.Allocator, config: BenchConfig) !void {
             .conn = try connection.connect(alloc, "localhost", .{}, tls_config, null),
             .sockfd = sockfd,
             .local_addr = local_addr,
-            .remote_addr = connection.sockaddrToStorage(&server_addr.any),
-            .addr_size = server_addr.getOsSockLen(),
+            .server = connection.sockaddrToStorage(&server_addr.any),
             .handshake_start = timestamp(),
         };
 

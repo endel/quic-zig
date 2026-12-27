@@ -358,6 +358,10 @@ pub const SentPacketTracker = struct {
     /// When this space's PTO last fired. Its deadline counts from here too
     /// until a probe goes out: at the backoff cap a fire no longer moves it.
     pto_fired_at: ?i64 = null,
+    /// The last packets sent on another path than the others. Their ACKs say
+    /// nothing of what is still on its way on this one (RFC 9000 §9.4).
+    path_probes: [8]u64 = @splat(std.math.maxInt(u64)),
+    next_path_probe: u3 = 0,
 
     pub fn init(allocator: Allocator) SentPacketTracker {
         return .{ .allocator = allocator };
@@ -410,17 +414,21 @@ pub const SentPacketTracker = struct {
         result.reset();
         result.owner = self;
 
-        if (self.largest_acked == null or largest_ack > self.largest_acked.?) {
-            self.largest_acked = largest_ack;
-        }
+        const is_path_probe = std.mem.indexOfScalar(u64, &self.path_probes, largest_ack) != null;
+        if (!is_path_probe) self.raiseLargestAcked(largest_ack);
 
         try self.takeAcked(largest_ack -| first_ack_range, largest_ack, largest_ack, ack_delay_ns, rtt_stats, now, result);
         for (ack_ranges) |range| {
             try self.takeAcked(range.start, range.end, largest_ack, ack_delay_ns, rtt_stats, now, result);
         }
+        if (is_path_probe) for (result.acked.constSlice()) |pkt| self.raiseLargestAcked(pkt.pn);
 
         // Detect lost packets
         try self.detectLostPackets(rtt_stats, now, result);
+    }
+
+    fn raiseLargestAcked(self: *SentPacketTracker, pn: u64) void {
+        self.largest_acked = @max(self.largest_acked orelse pn, pn);
     }
 
     /// Move the packets numbered `start` to `end` from flight to `result`.
@@ -848,6 +856,13 @@ pub const PacketHandler = struct {
         }
     }
 
+    /// A 1-RTT packet that keeps no record, sent on another path.
+    pub fn onPathProbeSent(self: *PacketHandler, pn: u64) void {
+        const tracker = &self.sent[@backingInt(EncLevel.application)];
+        tracker.path_probes[tracker.next_path_probe] = pn;
+        tracker.next_path_probe +%= 1;
+    }
+
     pub fn onPacketReceived(self: *PacketHandler, level: EncLevel, pn: u64, ack_eliciting: bool, now: i64, ecn: u2, payload_len: usize) !void {
         const idx = @backingInt(level);
         try self.recv[idx].onPacketReceived(pn, ack_eliciting, now, ecn, payload_len);
@@ -1058,6 +1073,27 @@ pub const PacketHandler = struct {
         self.sent[idx].clear();
     }
 
+    /// Take all that is in flight at `level` for lost, whatever its age: where
+    /// it went is where the peer was. Timers start over.
+    pub fn loseAll(self: *PacketHandler, level: EncLevel, result: *AckResult) !void {
+        const tracker = &self.sent[@backingInt(level)];
+        const q = &tracker.sent_packets;
+        result.reset();
+        try result.lost.items.ensureUnusedCapacity(self.allocator, q.count());
+        result.owner = tracker;
+        for (q.head..q.entries.items.len) |i| {
+            if (q.entries.items[i].pkt == null) continue;
+            const pkt = q.takeAt(i);
+            self.bytes_in_flight -|= pkt.size;
+            result.lost.items.appendAssumeCapacity(pkt);
+        }
+        tracker.ack_eliciting_in_flight = 0;
+        tracker.loss_time = null;
+        tracker.pto_count = 0;
+        tracker.pto_fired_at = null;
+        self.pto_count = 0;
+    }
+
     pub fn dropSpace(self: *PacketHandler, level: EncLevel) void {
         const idx = @backingInt(level);
         self.forgetSent(level);
@@ -1095,6 +1131,30 @@ test "SentPacketTracker: basic send and ack" {
     try testing.expectEqual(@as(u64, 0), result.acked.constSlice()[0].pn);
     try testing.expectEqual(@as(u32, 0), tracker.ack_eliciting_in_flight);
     try testing.expect(rtt_stats.has_measurement);
+}
+
+test "PacketHandler: a path probe's ACK finds nothing lost on the path in use" {
+    // RFC 9000 §9.4: a faster path's ACK overtook packets still on their way
+    // on this one, and halved its window for them.
+    var handler = PacketHandler.init(testing.allocator);
+    defer handler.deinit();
+    handler.skip_pn = std.math.maxInt(u64);
+    var result: AckResult = .{};
+    defer result.deinit(testing.allocator);
+    for (0..10) |i| {
+        const pn = handler.nextPacketNumber(.application);
+        const is_probe = i == 9;
+        try handler.onPacketSent(.{ .pn = pn, .time_sent = 1000, .size = 1200, .ack_eliciting = true, .in_flight = !is_probe, .enc_level = .application });
+        if (is_probe) handler.onPathProbeSent(pn);
+    }
+    try handler.onAckReceived(.application, 9, 0, 3, &.{}, 0, 2000, &result);
+    try testing.expectEqual(@as(usize, 0), result.acked.count() + result.lost.count());
+
+    // Acknowledged along with one that did arrive here, that one counts.
+    try handler.onAckReceived(.application, 9, 0, 3, &.{.{ .start = 5, .end = 5 }}, 0, 2000, &result);
+    try testing.expectEqual(@as(usize, 1), result.acked.count());
+    try testing.expectEqual(@as(usize, 3), result.lost.count());
+    try testing.expectEqual(@as(?u64, 5), handler.getLargestAcked(.application));
 }
 
 test "ReceivedPacketTracker: a packet past a gap is acknowledged at once" {

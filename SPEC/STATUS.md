@@ -49,23 +49,23 @@
 | 8.1.2 | Address Validation Using Retry Packets | ✅ Done | Retry send + client handling; always, past `retry_threshold` live connections, past `max_handshakes` half-open ones (a quarter of `max_connections` by default), or via `setRequireRetry`. A new client's first Initial must decrypt before it gets any state. One source (IPv4 address, IPv6 /64) holds at most `max_handshakes_per_source` handshakes on a proven address |
 | 8.1.3 | Address Validation for Future Connections | ✅ Done | NEW_TOKEN issuance + client reuse |
 | 8.1.4 | Address Validation Token Integrity | ✅ Done | AES-128-GCM + timestamp validation; a Retry token is valid only on an Initial to the SCID its Retry gave |
-| 8.2 | Path Validation | ✅ Done | PATH_CHALLENGE/RESPONSE state machine |
-| 8.2.1 | Initiating Path Validation | ✅ Done | 3 retries with PTO backoff |
+| 8.2 | Path Validation | ✅ Done | A new address is asked before anything else goes there, and either end moves to it only once it has answered. RFC 9000 §9.3 has a server send there at once; waiting costs a peer behind a rebound NAT about a round trip, and a forwarded packet nothing |
+| 8.2.1 | Initiating Path Validation | ✅ Done | 1200 bytes where the 3x limit allows; asked again after a PTO (999 ms at least for another host), then after twice as long each time, with the same data, so that an answer to any copy will do (§13.3 has new data in each). Not done: a second, full-size challenge after one that the limit kept small |
 | 8.2.2 | Path Validation Responses | ✅ Done | Echoes 8-byte data. Sent past the congestion window, like receiver credit: by at most two datagrams on a validated path; to a new one the 3x limit bounds it |
-| 8.2.3 | Successful Path Validation | ✅ Done | Updates active path |
-| 8.2.4 | Failed Path Validation | ✅ Done | Reverts to previous path |
+| 8.2.3 | Successful Path Validation | ✅ Done | Validates the path the challenge went by, whichever way the answer comes |
+| 8.2.4 | Failed Path Validation | ✅ Done | Given up after 3 times the PTO, or 999 ms where that is longer. The connection is still where it was |
 | **9** | **Connection Migration** | | |
-| 9.1 | Probing a New Path | ✅ Done | PATH_CHALLENGE on new path |
-| 9.2 | Initiating Connection Migration | ✅ Done | Client sends from new address |
-| 9.3 | Responding to Connection Migration | ✅ Done | Server detects + validates new path |
+| 9.1 | Probing a New Path | ✅ Done | A peer's probe is answered, and its path asked, from there; nothing else moves. Of its own our client probes only a server's preferred address |
+| 9.2 | Initiating Connection Migration | ✅ Done | The client sends from its new address after `initiateClientMigration` |
+| 9.3 | Responding to Connection Migration | ✅ Done | The server follows the highest-numbered non-probing packet, once its address has answered (see 8.2). What was in flight to the old one is then sent again at once |
 | 9.3.1 | Peer Address Spoofing | ✅ Done | Path validation + amplification limits prevent spoofed address attacks |
 | 9.3.2 | On-Path Address Spoofing | ✅ Done | Path validation detects on-path spoofing per spec |
-| 9.3.3 | Off-Path Packet Forwarding | ✅ Done | Path validation + non-probing frame detection |
-| 9.4 | Loss Detection and Congestion Control | ✅ Done | CC/RTT reset on IP change, the preferred address's included; the peer's max_ack_delay is kept |
-| 9.5 | Privacy Implications of Connection Migration | ✅ Done | Fresh CID consumed on migration |
+| 9.3.3 | Off-Path Packet Forwarding | ✅ Done | The address that forwards has to answer for itself, and the client is asked where it was too: what it sends from there calls the move off |
+| 9.4 | Loss Detection and Congestion Control | ✅ Done | CC/RTT/MTU/ECN reset on IP change, the preferred address's included, not for another port; the peer's max_ack_delay is kept. Probes of another path aren't recorded, and their ACKs find nothing lost |
+| 9.5 | Privacy Implications of Connection Migration | ✅ Done | Each path asked has a CID of its own, while the peer has given us one to spare; those of paths left behind are retired |
 | 9.6 | Server's Preferred Address | ✅ Done | PreferredAddress struct, encode/decode, client migration |
 | 9.6.1 | Communicating a Preferred Address | ✅ Done | Server sends via transport params (ConnectionConfig.preferred_address) |
-| 9.6.2 | Migration to a Preferred Address | ✅ Done | Client migrates post-handshake with PATH_CHALLENGE |
+| 9.6.2 | Migration to a Preferred Address | ✅ Done | The client asks it once the handshake is confirmed, from the same socket, in the family in use if it has one there, and goes once it has answered. Not from a server that sent `disable_active_migration`, which §18.2 would allow, nor from a shared `ClientSocket` |
 | 9.6.3 | Interaction of Client Migration and Preferred Address | ✅ Done | Reuses existing migration infrastructure |
 | 9.7 | Use of IPv6 Flow Label and Migration | ❌ N/A | Not applicable (IPv6 flow label is OS-level) |
 | **10** | **Connection Termination** | | |

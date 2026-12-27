@@ -3,6 +3,7 @@ const posix = std.posix;
 const net = @import("quic").sockaddr;
 
 const quic = @import("quic");
+const manual_loop = @import("manual_loop.zig");
 const sys = quic.sys;
 const connection = quic.connection;
 const tls13 = quic.tls13;
@@ -13,28 +14,25 @@ const Certificate = std.crypto.Certificate;
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
 
-fn recvAll(sockfd: posix.socket_t, conn: *connection.Connection, local_addr: *const net.Address, remote_addr: *posix.sockaddr.storage, addr_size: *posix.socklen_t) void {
+fn recvAll(sockfd: posix.socket_t, conn: *connection.Connection, local_addr: *const net.Address) void {
     while (true) {
         var bytes: [8192]u8 = undefined;
         const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch break;
-        remote_addr.* = recv_result.from_addr;
-        addr_size.* = recv_result.addr_len;
         conn.handleDatagram(bytes[0..recv_result.bytes_read], .{
             .to = connection.sockaddrToStorage(&local_addr.any),
-            .from = remote_addr.*,
+            .from = recv_result.from_addr,
             .ecn = recv_result.ecn,
             .datagram_size = recv_result.bytes_read,
         });
     }
 }
 
-fn sendAll(sockfd: posix.socket_t, conn: *connection.Connection, out: []u8, remote_addr: *const posix.sockaddr.storage, addr_size: posix.socklen_t) void {
+fn sendAll(sockfd: posix.socket_t, conn: *connection.Connection, out: []u8, server: *const posix.sockaddr.storage) void {
     var count: usize = 0;
     while (count < 20) : (count += 1) {
         const n = conn.send(out) catch break;
         if (n == 0) break;
-        ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-        _ = sys.sendto(sockfd, out[0..n], 0, @ptrCast(remote_addr), addr_size) catch break;
+        manual_loop.sendToServer(sockfd, conn, server, out[0..n]) catch break;
     }
 }
 
@@ -93,16 +91,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
         null, // no NEW_TOKEN from previous connection
     );
 
-    var remote_addr = connection.sockaddrToStorage(&server_addr.any);
-    var addr_size: posix.socklen_t = connection.sockaddrLen(&remote_addr);
+    const server = connection.sockaddrToStorage(&server_addr.any);
     var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
 
     // === Handshake ===
     var iteration: usize = 0;
     while (conn.state != .connected and iteration < 1000) : (iteration += 1) {
         conn.onTimeout() catch {};
-        sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
-        recvAll(sockfd, &conn, &local_addr, &remote_addr, &addr_size);
+        sendAll(sockfd, &conn, &out, &server);
+        recvAll(sockfd, &conn, &local_addr);
         if (conn.state == .connected) break;
         sys.sleepNs(1 * std.time.ns_per_ms);
     }
@@ -114,14 +111,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.log.info("handshake complete, connection active", .{});
 
     // Send handshake completion packets (Finished, ACKs) and let server process them
-    sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
+    sendAll(sockfd, &conn, &out, &server);
     sys.sleepNs(5 * std.time.ns_per_ms);
-    recvAll(sockfd, &conn, &local_addr, &remote_addr, &addr_size);
+    recvAll(sockfd, &conn, &local_addr);
     conn.onTimeout() catch {};
-    sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
-
-    // Sync remote_addr from active path (may have changed due to preferred address migration)
-    remote_addr = conn.peerAddress().*;
+    sendAll(sockfd, &conn, &out, &server);
 
     // === HTTP/3 request ===
     var h3_conn = h3.H3Connection.init(alloc, &conn, false);
@@ -139,16 +133,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.log.info("H3: sent GET / request on stream {d}", .{req_stream_id});
 
     // Flush all pending data (H3 control streams + request)
-    sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
+    sendAll(sockfd, &conn, &out, &server);
 
     // === Read response ===
     var got_response = false;
     var response_iteration: usize = 0;
 
     while (!got_response and response_iteration < 200) : (response_iteration += 1) {
-        recvAll(sockfd, &conn, &local_addr, &remote_addr, &addr_size);
+        recvAll(sockfd, &conn, &local_addr);
         conn.onTimeout() catch {};
-        sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
+        sendAll(sockfd, &conn, &out, &server);
 
         if (conn.state == .draining) break;
 
@@ -206,7 +200,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // === Close connection ===
     conn.close(0, "done");
-    sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
+    sendAll(sockfd, &conn, &out, &server);
 
     // Drain: wait for connection to terminate (3×PTO)
     var drain_iter: usize = 0;
@@ -214,8 +208,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         sys.sleepNs(5 * std.time.ns_per_ms);
         conn.onTimeout() catch break;
 
-        recvAll(sockfd, &conn, &local_addr, &remote_addr, &addr_size);
-        sendAll(sockfd, &conn, &out, &remote_addr, addr_size);
+        recvAll(sockfd, &conn, &local_addr);
+        sendAll(sockfd, &conn, &out, &server);
     }
     std.log.info("connection closed cleanly", .{});
 }

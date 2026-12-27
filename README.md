@@ -435,7 +435,8 @@ defer conn.deinit();
 // Send/receive loop
 var out: [1500]u8 = undefined;
 const n = conn.send(&out) catch 0;
-// sendto(sockfd, out[0..n], ...)
+// sendto(sockfd, out[0..n], ...): to the server's address, and once
+// conn.handshake_confirmed to conn.peerAddress(), asked after every send
 // recvfrom(...) -> buf
 conn.handleDatagram(buf[0..len], recv_info);
 ```

@@ -1115,7 +1115,7 @@ test "ACK_FREQUENCY: a server asks its client for fewer ACKs; a client never ask
 fn settledPair(p: *Pair, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig) !*connection.Connection {
     try p.initWith(server_config, client_config);
     errdefer p.deinit();
-    sys.test_clock.? += 25 * std.time.ns_per_ms;
+    sys.test_clock.? += @as(i64, @intCast(@max(server_config.max_ack_delay, client_config.max_ack_delay))) * std.time.ns_per_ms;
     while (p.exchange()) {}
     const sconn = p.mgr.entries.items[0].conn;
     sconn.pkt_handler.skip_pn = std.math.maxInt(u64);
@@ -1547,49 +1547,356 @@ test "migration: a new address gets its PATH_CHALLENGE with the old path's packe
     try testing.expect(answered);
 }
 
-test "migration: a new IP starts the RTT over but keeps the peer's max_ack_delay" {
-    // RFC 9000 9.4 resets the RTT estimator, not the peer's transport
-    // parameter: back at the 25 ms default, a peer at 60 drew spurious PTOs.
+/// A network with addresses between a Pair's ends: a datagram arrives where
+/// it is sent to, if the other end is there, and comes from where it was sent.
+const Net = struct {
+    p: *Pair,
+    /// Where the client is, as the server sees it.
+    client: posix.sockaddr.storage,
+    /// Where the server can be reached.
+    server: []const posix.sockaddr.storage,
+    /// What the server sent somewhere the client isn't.
+    astray: usize = 0,
+    astray_bytes: usize = 0,
+    /// The same of the client's.
+    unreached: usize = 0,
+    /// Bytes the server was sent from where the client isn't.
+    copied_bytes: usize = 0,
+
+    fn serverConn(self: *Net) *connection.Connection {
+        return self.p.mgr.entries.items[0].conn;
+    }
+
+    /// One datagram from the client, or null if it has none.
+    fn fromClient(self: *Net, buf: *[MAX_DGRAM]u8) !?[]u8 {
+        const n = try self.p.client.send(buf);
+        return if (n == 0) null else buf[0..n];
+    }
+
+    fn deliver(self: *Net, bytes: []u8, from: posix.sockaddr.storage, to: posix.sockaddr.storage) void {
+        var resp: [MAX_DGRAM]u8 = undefined;
+        _ = self.p.mgr.recvDatagram(bytes, from, to, 0, &resp);
+    }
+
+    /// The client's PING, sent to where it takes the server to be.
+    fn ping(self: *Net) !void {
+        var buf: [MAX_DGRAM]u8 = undefined;
+        self.p.client.pending_frames.push(.ping);
+        while (try self.fromClient(&buf)) |d| self.deliver(d, self.client, self.p.client.peerAddress().*);
+    }
+
+    /// A packet of the client's from `from`, `frame` alone in it: it doesn't
+    /// move the connection.
+    fn probe(self: *Net, frame: frame_mod.Frame, from: posix.sockaddr.storage) !void {
+        const c = self.p.client;
+        var buf: [MAX_DGRAM]u8 = undefined;
+        const seal = &c.pkt_num_spaces[2].crypto_seal.?;
+        const n = try c.packer.packPathProbe(&buf, 1200, c.dcid[0..c.dcid_len], &.{frame}, &c.pkt_handler, seal, sys.test_clock.?);
+        self.deliver(buf[0..n], from, self.p.s_addr);
+    }
+
+    /// Its PING, and a copy that somebody at `from` sent on and that came first.
+    fn pingCopied(self: *Net, from: posix.sockaddr.storage) !void {
+        var buf: [MAX_DGRAM]u8 = undefined;
+        self.p.client.pending_frames.push(.ping);
+        while (try self.fromClient(&buf)) |d| {
+            var copy: [MAX_DGRAM]u8 = undefined;
+            @memcpy(copy[0..d.len], d);
+            self.copied_bytes += d.len;
+            self.deliver(copy[0..d.len], from, self.p.client.peerAddress().*);
+            self.deliver(d, self.client, self.p.client.peerAddress().*);
+        }
+    }
+
+    /// Both ends send all they have. False once neither had anything.
+    fn round(self: *Net) !bool {
+        var buf: [MAX_DGRAM]u8 = undefined;
+        var any = false;
+        while (try self.fromClient(&buf)) |d| {
+            any = true;
+            const to = self.p.client.peerAddress().*;
+            for (self.server) |at| {
+                if (connection.sockaddrEql(&at, &to)) break self.deliver(d, self.client, to);
+            } else self.unreached += 1;
+        }
+        const s = self.serverConn();
+        while (true) {
+            const n = try s.send(&buf);
+            if (n == 0) break;
+            any = true;
+            if (connection.sockaddrEql(s.peerAddress(), &self.client)) {
+                self.p.client.handleDatagram(buf[0..n], .{ .to = self.client, .from = s.localAddress().*, .datagram_size = n });
+            } else {
+                self.astray += 1;
+                self.astray_bytes += n;
+            }
+        }
+        return any;
+    }
+
+    fn settle(self: *Net) !void {
+        var rounds: usize = 0;
+        while (try self.round()) : (rounds += 1) try testing.expect(rounds < 5000);
+    }
+
+    /// `settle`, with the clock going on from timer to timer for `ns`.
+    fn run(self: *Net, ns: i64) !void {
+        const end = sys.test_clock.? + ns;
+        while (true) {
+            try self.settle();
+            var next = end;
+            for ([_]*connection.Connection{ self.p.client, self.serverConn() }) |c| {
+                if (c.nextTimeoutNs()) |t| next = @min(next, t);
+            }
+            // A timer already due that fired without effect must not spin.
+            sys.test_clock = @max(sys.test_clock.? + std.time.ns_per_us, next);
+            if (sys.test_clock.? >= end) return;
+            for ([_]*connection.Connection{ self.p.client, self.serverConn() }) |c| {
+                if (c.nextTimeoutNs()) |t| if (t <= sys.test_clock.?) try c.onTimeout();
+            }
+        }
+    }
+};
+
+fn addrAt(ip: u32, port: u16) posix.sockaddr.storage {
+    var st = addr(port);
+    const in: *posix.sockaddr.in = @ptrCast(@alignCast(&st));
+    in.addr = std.mem.nativeToBig(u32, ip);
+    return st;
+}
+
+/// Has the server send `len` bytes on a stream of its own.
+fn serverStream(net: *Net, len: usize) !u64 {
+    const s = try net.serverConn().openUniStream();
+    const data = try testing.allocator.alloc(u8, len);
+    defer testing.allocator.free(data);
+    @memset(data, 'x');
+    try s.writeData(data);
+    s.close();
+    return s.stream_id;
+}
+
+/// How much of stream `id` the client has, once it has it all.
+fn clientHas(net: *Net, id: u64) usize {
+    const rs = net.p.client.streams.recv_streams.get(id) orelse return 0;
+    var n: usize = 0;
+    while (rs.read()) |d| {
+        n += d.len;
+        testing.allocator.free(d);
+    }
+    return n;
+}
+
+test "migration: a client's packet sent on from elsewhere doesn't take its connection away" {
+    // RFC 9000 §9.3.3. One copy that came before the packet itself moved the
+    // server there for good, whether or not anyone answered: the client heard
+    // nothing more.
+    for ([_]u32{ 0x7f000001, 0x7f000009 }) |ip| {
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var p: Pair = undefined;
+        _ = try settledPair(&p, .{}, .{});
+        defer p.deinit();
+        var net: Net = .{ .p = &p, .client = p.c_addr, .server = &.{p.s_addr} };
+        const s = net.serverConn();
+
+        const elsewhere = addrAt(ip, 6000);
+        try net.pingCopied(elsewhere);
+        const id = try serverStream(&net, 200 << 10);
+        try net.run(std.time.ns_per_s);
+        try testing.expectEqual(@as(usize, 200 << 10), clientHas(&net, id));
+        try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+
+        // Nobody answers there, and it isn't asked for ever.
+        try net.run(20 * std.time.ns_per_s);
+        try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+        try testing.expect(net.astray > 1 and net.astray < 10);
+        try testing.expect(net.astray_bytes <= 3 * net.copied_bytes);
+        const before = net.astray;
+        try net.run(5 * std.time.ns_per_s);
+        try testing.expectEqual(before, net.astray);
+        const more = try serverStream(&net, 5000);
+        try net.run(std.time.ns_per_s);
+        try testing.expectEqual(@as(usize, 5000), clientHas(&net, more));
+    }
+}
+
+test "migration: only the address asked can answer for itself" {
+    // RFC 9000 §8.2. The question for the address left behind went to where
+    // the client was, and its answer lifted the 3x limit for the other: bytes
+    // for whoever is there.
     sys.test_clock = 1_000 * std.time.ns_per_s;
     defer sys.test_clock = null;
     var p: Pair = undefined;
-    try p.initWith(.{}, .{ .max_ack_delay = 60 });
+    _ = try settledPair(&p, .{}, .{});
     defer p.deinit();
-    const sconn = p.mgr.entries.items[0].conn;
-    try testing.expectEqual(60 * ms, sconn.pkt_handler.rtt_stats.max_ack_delay);
-
-    var moved = addr(40000);
-    const in: *posix.sockaddr.in = @ptrCast(@alignCast(&moved));
-    in.addr = std.mem.nativeToBig(u32, 0x7f000002);
-    var buf: [MAX_DGRAM]u8 = undefined;
-    var resp: [MAX_DGRAM]u8 = undefined;
-    p.client.pending_frames.push(.ping);
-    const n = try p.client.send(&buf);
-    _ = p.mgr.recvDatagram(buf[0..n], moved, p.s_addr, 0, &resp);
-    try testing.expect(!sconn.pkt_handler.rtt_stats.has_measurement);
-    try testing.expectEqual(60 * ms, sconn.pkt_handler.rtt_stats.max_ack_delay);
+    var net: Net = .{ .p = &p, .client = p.c_addr, .server = &.{p.s_addr} };
+    const s = net.serverConn();
+    const victim = addrAt(0xc6336409, 6000);
+    try net.pingCopied(victim);
+    for (0..10) |_| {
+        try net.ping();
+        try net.run(500 * ms);
+        try s.onTimeout();
+    }
+    for (&s.paths) |*path| try testing.expect(!path.is_validated or !connection.sockaddrEql(&victim, &path.peer_addr));
 }
 
-test "migration: a client moving to the server's preferred address keeps its max_ack_delay" {
-    // RFC 9000 9.6: the move starts the RTT over, as 9.4 has it, right after
-    // the server's transport parameters set max_ack_delay. Pair.init would
-    // wait for a confirmation that never comes here: the harness delivers
-    // the server's packets from its old address, which the moved client drops.
-    var pref: transport_params.PreferredAddress = .{ .ipv4_addr = .{ 127, 0, 0, 2 }, .ipv4_port = 4434, .cid_len = 8 };
-    @memcpy(pref.cid_buf[0..8], "prefcid1");
-    var p: Pair = .{
-        .mgr = connection_manager.ConnectionManager.init(testing.allocator, serverTls(), .{ .max_ack_delay = 60, .preferred_address = pref }, @splat(1), @splat(2)),
-        .client = try testing.allocator.create(connection.Connection),
-    };
-    try connection.connectInto(p.client, testing.allocator, "localhost", .{}, clientTls(), null);
+test "migration: an address that has the client answer for it gets nothing" {
+    // RFC 9000 §9.3.3. The answer comes from where the client is, and with it
+    // goes the claim that it has moved.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    const s = try settledPair(&p, .{}, .{});
     defer p.deinit();
-    p.client.paths[0].peer_addr = p.s_addr;
-    p.client.paths[0].local_addr = p.c_addr;
-    while (p.client.peer_params == null and p.exchange()) {}
+    var net: Net = .{ .p = &p, .client = p.c_addr, .server = &.{p.s_addr} };
+    const elsewhere = addrAt(0x7f000009, 6000);
+    try net.pingCopied(elsewhere);
+    var buf: [MAX_DGRAM]u8 = undefined;
+    const n = try s.send(&buf);
+    try testing.expect(connection.sockaddrEql(&elsewhere, s.peerAddress()));
+    p.client.handleDatagram(buf[0..n], .{ .to = p.c_addr, .from = p.s_addr, .datagram_size = n });
+    try net.run(5 * std.time.ns_per_s);
+    try testing.expect(s.paths[1 - s.active_path_idx].is_validated);
+    try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+    try testing.expectEqual(@as(usize, 0), net.astray);
+}
 
-    const path = &p.client.paths[p.client.active_path_idx].peer_addr;
-    try testing.expectEqual(@as(u16, 4434), std.mem.bigToNative(u16, @as(*const posix.sockaddr.in, @ptrCast(@alignCast(path))).port));
-    try testing.expectEqual(60 * ms, p.client.pkt_handler.rtt_stats.max_ack_delay);
+test "migration: packets sent on from many addresses leave connection IDs for a real move" {
+    // RFC 9000 §5.1.2, §9.5. Every address asked takes one of the few IDs the
+    // client has given us, which has to go back to it for others to come.
+    for ([_]i64{ 0, 10 * ms }) |gap| {
+        errdefer std.debug.print("gap={d}\n", .{gap});
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var p: Pair = undefined;
+        const s = try settledPair(&p, .{}, .{});
+        defer p.deinit();
+        var net: Net = .{ .p = &p, .client = p.c_addr, .server = &.{p.s_addr} };
+        for (0..100) |i| {
+            try net.pingCopied(addrAt(0x0a000000 + @as(u32, @intCast(i)), 6000));
+            if (gap > 0) try net.run(gap);
+        }
+        try net.run(5 * std.time.ns_per_s);
+        try testing.expect(s.isEstablished() and p.client.isEstablished());
+        try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+
+        const before = s.dcid_seq;
+        net.client = addrAt(0x7f000009, 6000);
+        try net.ping();
+        try net.run(std.time.ns_per_s);
+        try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+        try testing.expect(s.dcid_seq != before);
+        try testing.expectEqual(@as(usize, 0), s.retiring_cids.items.len);
+    }
+}
+
+test "migration: a client that only asks is answered and asked, and goes there later at once" {
+    // RFC 9000 §9.1, §9.5: with an ID of that path's own, and nothing moves.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    const s = try settledPair(&p, .{}, .{});
+    defer p.deinit();
+    var net: Net = .{ .p = &p, .client = p.c_addr, .server = &.{p.s_addr} };
+    const elsewhere = addrAt(0x7f000009, 6000);
+    const asking = &p.client.paths[1 - p.client.active_path_idx].validator;
+    asking.* = .{ .state = .pending, .challenge_data = "question".* };
+
+    try net.probe(.{ .path_challenge = "question".* }, elsewhere);
+    var buf: [MAX_DGRAM]u8 = undefined;
+    const n = try s.send(&buf);
+    try testing.expect(connection.sockaddrEql(&elsewhere, s.peerAddress()));
+    try testing.expectEqual(@as(usize, 1200), n);
+    var id: [20]u8 = undefined;
+    @memcpy(id[0..s.dcid_len], buf[1..][0..s.dcid_len]);
+    try testing.expect(!std.mem.eql(u8, id[0..s.dcid_len], s.dcid[0..s.dcid_len]));
+    p.client.handleDatagram(buf[0..n], .{ .to = elsewhere, .from = p.s_addr, .datagram_size = n });
+    try testing.expectEqual(connection.PathValidationState.validated, asking.state);
+    const answer = for (p.client.pending_frames.queued()) |f| {
+        if (f == .path_response) break f.path_response;
+    } else return error.NotAsked;
+
+    try net.probe(.{ .path_response = answer }, elsewhere);
+    try testing.expect(s.paths[1 - s.active_path_idx].is_validated);
+    try net.run(std.time.ns_per_s);
+    try testing.expect(connection.sockaddrEql(&p.c_addr, s.peerAddress()));
+
+    net.client = elsewhere;
+    try net.ping();
+    try testing.expect(connection.sockaddrEql(&elsewhere, s.peerAddress()));
+    try testing.expectEqualSlices(u8, id[0..s.dcid_len], s.dcid[0..s.dcid_len]);
+}
+
+test "migration: a client that moved is followed once it has answered from there" {
+    // RFC 9000 §9.3. What was in flight to where it was is sent again at once,
+    // not when a PTO finds it missing.
+    for ([_]u32{ 0x7f000001, 0x7f000009 }) |ip| {
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var p: Pair = undefined;
+        const s = try settledPair(&p, .{}, .{ .max_ack_delay = 60 });
+        defer p.deinit();
+        var net: Net = .{ .p = &p, .client = p.c_addr, .server = &.{p.s_addr} };
+        s.pkt_handler.rtt_stats.updateRtt(40 * ms, 0, true);
+        const window = 20_000;
+        s.cc.congestion_window = window;
+
+        net.client = addrAt(ip, 6000);
+        const id = try serverStream(&net, 20_000);
+        _ = try net.round();
+        try testing.expect(net.astray_bytes > 10_000); // the server knows of no move yet
+        const pto = s.pkt_handler.rtt_stats.pto();
+
+        // The question comes first, and nothing else goes there before the answer.
+        try net.ping();
+        var buf: [MAX_DGRAM]u8 = undefined;
+        const n = try s.send(&buf);
+        try testing.expect(n > 0);
+        try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+        var rest: [MAX_DGRAM]u8 = undefined;
+        while (try s.send(&rest) > 0) try testing.expect(connection.sockaddrEql(&p.c_addr, s.peerAddress()));
+        p.client.handleDatagram(buf[0..n], .{ .to = net.client, .from = p.s_addr, .datagram_size = n });
+        while (try net.fromClient(&buf)) |d| net.deliver(d, net.client, p.s_addr);
+
+        try testing.expect(connection.sockaddrEql(&net.client, s.peerAddress()));
+        // Another port of the same host is the same path, for all that is known of it (§9.4).
+        const same_host = ip == 0x7f000001;
+        try testing.expectEqual(same_host, s.pkt_handler.rtt_stats.has_measurement);
+        try testing.expectEqual(if (same_host) window else congestion.Cubic.init().sendWindow(), s.cc.sendWindow());
+        try testing.expectEqual(60 * ms, s.pkt_handler.rtt_stats.max_ack_delay); // the peer's, not the path's
+
+        try net.run(pto - ms);
+        try testing.expectEqual(@as(usize, 20_000), clientHas(&net, id));
+    }
+}
+
+test "migration: a client goes to the server's preferred address once that has answered" {
+    // RFC 9000 §9.6.2. It went there as soon as it had the address: with a
+    // firewall in between, that was the end of the connection.
+    for ([_]bool{ true, false }) |reachable| {
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var p: Pair = undefined;
+        try p.start(serverTls(), .{ .max_ack_delay = 60, .preferred_address = .{ .ipv4_addr = .{ 127, 0, 0, 2 }, .ipv4_port = 4434 } }, .{}, clientTls());
+        defer p.deinit();
+        const preferred = addrAt(0x7f000002, 4434);
+        var net: Net = .{ .p = &p, .client = p.c_addr, .server = if (reachable) &.{ p.s_addr, preferred } else &.{p.s_addr} };
+        try net.run(20 * std.time.ns_per_s);
+
+        errdefer std.debug.print("reachable: {any}\n", .{reachable});
+        const at: *const posix.sockaddr.storage = if (reachable) &preferred else &p.s_addr;
+        try testing.expect(connection.sockaddrEql(at, p.client.peerAddress()));
+        try testing.expect(connection.sockaddrEql(at, net.serverConn().localAddress()));
+        try testing.expectEqual(@as(u64, @intFromBool(reachable)), p.client.dcid_seq);
+        try testing.expectEqual(60 * ms, p.client.pkt_handler.rtt_stats.max_ack_delay);
+        if (!reachable) try testing.expect(net.unreached > 1 and net.unreached < 10);
+
+        const id = try serverStream(&net, 100 << 10);
+        try net.run(std.time.ns_per_s);
+        try testing.expectEqual(@as(usize, 100 << 10), clientHas(&net, id));
+    }
 }
 
 test "qlog: every packet the server sends is traced once, as its own type" {

@@ -18,6 +18,7 @@ const net = @import("quic").sockaddr;
 const mem = std.mem;
 
 const lib = @import("quic");
+const manual_loop = @import("manual_loop.zig");
 const io_compat = lib.io_compat;
 const sys = lib.sys;
 const connection = lib.connection;
@@ -265,9 +266,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }, tls_config, null);
     defer conn.deinit();
 
-    var remote_addr = resolved_storage;
-    ecn_socket.mapV4ToV6(&remote_addr);
-    var addr_size: posix.socklen_t = connection.sockaddrLen(&remote_addr);
+    var server = resolved_storage;
+    ecn_socket.mapV4ToV6(&server);
     var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
 
     // ---- Handshake phase ----
@@ -280,8 +280,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             while (sc < 10) : (sc += 1) {
                 const bw = conn.send(&out) catch break;
                 if (bw == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                _ = sys.sendto(sockfd, out[0..bw], 0, @ptrCast(&remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, &conn, &server, out[0..bw]) catch {};
             }
         }
         var received_any = false;
@@ -289,11 +288,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var bytes: [8192]u8 = undefined;
             const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch break;
             received_any = true;
-            remote_addr = recv_result.from_addr;
-            addr_size = recv_result.addr_len;
             conn.handleDatagram(bytes[0..recv_result.bytes_read], .{
                 .to = connection.sockaddrToStorage(&local_addr.any),
-                .from = remote_addr,
+                .from = recv_result.from_addr,
                 .ecn = recv_result.ecn,
                 .datagram_size = recv_result.bytes_read,
             });
@@ -304,8 +301,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             while (fc < 10) : (fc += 1) {
                 const fb = conn.send(&out) catch break;
                 if (fb == 0) break;
-                ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-                _ = sys.sendto(sockfd, out[0..fb], 0, @ptrCast(&remote_addr), addr_size) catch {};
+                manual_loop.sendToServer(sockfd, &conn, &server, out[0..fb]) catch {};
             }
         }
         if (!received_any) sys.sleepNs(1 * std.time.ns_per_ms);
@@ -323,15 +319,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         while (fc < 10) : (fc += 1) {
             const bw = conn.send(&out) catch break;
             if (bw == 0) break;
-            ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-            _ = sys.sendto(sockfd, out[0..bw], 0, @ptrCast(&remote_addr), addr_size) catch {};
+            manual_loop.sendToServer(sockfd, &conn, &server, out[0..bw]) catch {};
         }
     }
-
-    // Sync remote_addr from active path
-    remote_addr = conn.peerAddress().*;
-    ecn_socket.mapV4ToV6(&remote_addr);
-    addr_size = connection.sockaddrLen(&remote_addr);
 
     // ---- Initialize H3 + WT ----
     var h3c = h3.H3Connection.init(alloc, &conn, false);
@@ -346,16 +336,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer wt.deinit();
 
     // Flush H3 control streams
-    burstSend(&conn, sockfd, &out, &remote_addr, addr_size);
+    burstSend(&conn, sockfd, &out, &server);
 
     // Wait for server's SETTINGS before opening sessions (need to know if WT is enabled)
     {
         const settings_start = sys.nanoTimestamp();
         while (!h3c.peer_settings_received and (sys.nanoTimestamp() - settings_start) < 10 * std.time.ns_per_s) {
-            drainRecv(&conn, sockfd, local_addr, &remote_addr, &addr_size);
+            drainRecv(&conn, sockfd, local_addr);
             conn.onTimeout() catch {};
             _ = wt.poll() catch {};
-            burstSend(&conn, sockfd, &out, &remote_addr, addr_size);
+            burstSend(&conn, sockfd, &out, &server);
             sys.sleepNs(1 * std.time.ns_per_ms);
         }
         if (!h3c.peer_settings_received) {
@@ -410,7 +400,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.log.info("opened WT session {d} to {s} ({d} files)", .{ session_id, group.endpoint, group.files.items.len });
     }
 
-    burstSend(&conn, sockfd, &out, &remote_addr, addr_size);
+    burstSend(&conn, sockfd, &out, &server);
 
     // ---- Main event loop ----
     const start_time = sys.nanoTimestamp();
@@ -471,16 +461,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         // Burst send
-        burstSend(&conn, sockfd, &out, &remote_addr, addr_size);
+        burstSend(&conn, sockfd, &out, &server);
 
         if (packets_received == 0) sys.sleepNs(200 * std.time.ns_per_us);
     }
 
     if (done) {
         // Final flush
-        burstSend(&conn, sockfd, &out, &remote_addr, addr_size);
+        burstSend(&conn, sockfd, &out, &server);
         sys.sleepNs(100 * std.time.ns_per_ms);
-        burstSend(&conn, sockfd, &out, &remote_addr, addr_size);
+        burstSend(&conn, sockfd, &out, &server);
         std.log.info("interop wt client: test complete", .{});
         std.process.exit(0);
     }
@@ -845,13 +835,12 @@ fn sendPendingDgramReplies(
     }
 }
 
-fn burstSend(conn: *connection.Connection, sockfd: posix.fd_t, out: *[MAX_DATAGRAM_SIZE]u8, remote_addr: *posix.sockaddr.storage, addr_size: posix.socklen_t) void {
+fn burstSend(conn: *connection.Connection, sockfd: posix.fd_t, out: *[MAX_DATAGRAM_SIZE]u8, server: *const posix.sockaddr.storage) void {
     var sc: usize = 0;
     while (sc < 100) : (sc += 1) {
         const bw = conn.send(out) catch break;
         if (bw == 0) break;
-        ecn_socket.setEcnMark(sockfd, conn.getEcnMark()) catch {};
-        _ = sys.sendto(sockfd, out[0..bw], 0, @ptrCast(remote_addr), addr_size) catch {};
+        manual_loop.sendToServer(sockfd, conn, server, out[0..bw]) catch {};
     }
 }
 
@@ -859,14 +848,10 @@ fn drainRecv(
     conn: *connection.Connection,
     sockfd: posix.fd_t,
     local_addr: net.Address,
-    remote_addr: *posix.sockaddr.storage,
-    addr_size: *posix.socklen_t,
 ) void {
     while (true) {
         var bytes: [8192]u8 = undefined;
         const recv_result = ecn_socket.recvmsgEcn(sockfd, &bytes) catch break;
-        remote_addr.* = recv_result.from_addr;
-        addr_size.* = recv_result.addr_len;
         conn.handleDatagram(bytes[0..recv_result.bytes_read], .{
             .to = connection.sockaddrToStorage(&local_addr.any),
             .from = recv_result.from_addr,

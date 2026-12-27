@@ -818,11 +818,12 @@ pub const PacketPacker = struct {
         pkt_handler: *ack_handler.PacketHandler,
         seal: *const crypto_mod.Seal,
         now: i64,
-    ) !Ping {
-        return self.packPing(buf, target_size, pkt_handler, seal, now, true);
+    ) !Probe {
+        // In flight, but its loss is the caller's to handle.
+        return self.packProbe(buf, target_size, self.getDcid(), &.{.ping}, pkt_handler, seal, now, true);
     }
 
-    pub const Ping = struct { bytes_written: usize, pn: u64 };
+    pub const Probe = struct { bytes_written: usize, pn: u64 };
 
     /// A small 1-RTT PING that keeps no loss-recovery record: not in flight,
     /// so nothing waits for its ACK. The probe at the record limit.
@@ -833,73 +834,67 @@ pub const PacketPacker = struct {
         seal: *const crypto_mod.Seal,
         now: i64,
     ) !usize {
-        return (try self.packPing(buf, 64, pkt_handler, seal, now, false)).bytes_written;
+        return (try self.packProbe(buf, 64, self.getDcid(), &.{.ping}, pkt_handler, seal, now, false)).bytes_written;
     }
 
-    /// A 1-RTT PING padded to `target_size`.
-    fn packPing(
+    /// `frames` for a path other than the one in use, reached with `dcid`, and
+    /// at least `min_size` long. Keeps no loss-recovery record either.
+    pub fn packPathProbe(
         self: *PacketPacker,
         buf: []u8,
-        target_size: usize,
+        min_size: usize,
+        dcid: []const u8,
+        frames: []const Frame,
+        pkt_handler: *ack_handler.PacketHandler,
+        seal: *const crypto_mod.Seal,
+        now: i64,
+    ) !usize {
+        const probe = try self.packProbe(buf, min_size, dcid, frames, pkt_handler, seal, now, false);
+        if (probe.bytes_written > 0) pkt_handler.onPathProbeSent(probe.pn);
+        return probe.bytes_written;
+    }
+
+    /// A 1-RTT packet of nothing but `frames`, padded to `min_size`. Nothing,
+    /// and no packet number used, if `buf` is too small for it.
+    fn packProbe(
+        self: *PacketPacker,
+        buf: []u8,
+        min_size: usize,
+        dcid: []const u8,
+        frames: []const Frame,
         pkt_handler: *ack_handler.PacketHandler,
         seal: *const crypto_mod.Seal,
         now: i64,
         in_flight: bool,
-    ) !Ping {
-        if (buf.len < target_size or target_size < 64) return .{ .bytes_written = 0, .pn = 0 };
-
-        var tmp: [ABSOLUTE_MAX_PACKET_SIZE]u8 = undefined;
-        const effective_max = @min(target_size, tmp.len);
-        var fbs = io.fixedBufferStream(tmp[0..effective_max]);
-        const writer = &fbs;
+    ) !Probe {
+        var payload: [ABSOLUTE_MAX_PACKET_SIZE]u8 = undefined;
+        var fbs = io.fixedBufferStream(&payload);
+        for (frames) |frame| try frame.write(&fbs);
+        const longest = 1 + dcid.len + MAX_PN_LEN + fbs.seek + AEAD_TAG_LEN;
+        if (buf.len < @max(longest, min_size)) return .{ .bytes_written = 0, .pn = 0 };
 
         const pn = pkt_handler.nextPacketNumber(.application);
-        const largest_acked = pkt_handler.getLargestAcked(.application);
-        var pn_buf: [4]u8 = undefined;
-        const pn_len = crypto_mod.encodePacketNumber(pn, largest_acked, &pn_buf);
+        var pn_buf: [MAX_PN_LEN]u8 = undefined;
+        const pn_len = crypto_mod.encodePacketNumber(pn, pkt_handler.getLargestAcked(.application), &pn_buf);
 
         // Short header (1-RTT)
-        var first_byte: u8 = packet_mod.FIXED_BIT;
-        if (self.key_phase) first_byte |= packet_mod.KEY_PHASE_BIT;
-        if (self.spin_bit) first_byte |= packet_mod.PACKET_SPIN_BIT;
-        first_byte |= @as(u8, @intCast(pn_len - 1));
-        try writer.writeByte(first_byte);
-        try writer.writeAll(self.getDcid());
-
-        const pn_offset = fbs.seek;
-        try writer.writeAll(pn_buf[0..pn_len]);
-
-        const payload_start = fbs.seek;
-
-        // PING frame (makes it ACK-eliciting)
-        try packet_mod.writeVarInt(writer, 0x01);
-
-        // Fill remaining space with PADDING to reach target_size
-        const overhead = payload_start + AEAD_TAG_LEN;
-        if (target_size > overhead) {
-            const pad_needed = target_size - overhead - (fbs.seek - payload_start);
-            @memset(tmp[fbs.seek..][0..pad_needed], 0x00);
-            fbs.seek += pad_needed;
-        }
-
-        const plaintext_payload = tmp[payload_start..fbs.seek];
-        const header_bytes = tmp[0..payload_start];
-
-        // Copy header
-        @memcpy(buf[0..header_bytes.len], header_bytes);
+        buf[0] = packet_mod.FIXED_BIT | @as(u8, @intCast(pn_len - 1));
+        if (self.key_phase) buf[0] |= packet_mod.KEY_PHASE_BIT;
+        if (self.spin_bit) buf[0] |= packet_mod.PACKET_SPIN_BIT;
+        @memcpy(buf[1..][0..dcid.len], dcid);
+        const pn_offset = 1 + dcid.len;
         @memcpy(buf[pn_offset..][0..pn_len], pn_buf[0..pn_len]);
+        const header_len = pn_offset + pn_len;
 
-        // Encrypt
-        const encrypted_start = pn_offset + pn_len;
-        const ad = buf[0..(pn_offset + pn_len)];
-        const encrypted_len = seal.encryptPayload(pn, ad, plaintext_payload, buf[encrypted_start..]);
-        const total_len = encrypted_start + encrypted_len;
-
-        // Apply header protection (uses cached AES HP context when available)
+        const payload_len = @max(fbs.seek, @min(min_size, payload.len) -| (header_len + AEAD_TAG_LEN));
+        @memset(payload[fbs.seek..payload_len], 0); // PADDING
+        const total_len = header_len + seal.encryptPayload(pn, buf[0..header_len], payload[0..payload_len], buf[header_len..]);
         seal.applyHeaderProtection(buf[0..total_len], pn_offset, pn_len);
 
-        if (self.qlog_writer) |ql| ql.packetSent(now, "1RTT", pn, total_len, "{\"frame_type\":\"ping\"}");
-        // An MTU probe is in flight, but its loss is the caller's to handle.
+        if (self.qlog_writer) |ql| {
+            var frames_buf: [256]u8 = undefined;
+            ql.packetSent(now, "1RTT", pn, total_len, frames_buf[0..qlog.QlogWriter.serializeFrames(frames, &frames_buf)]);
+        }
         try pkt_handler.onPacketSent(.{
             .pn = pn,
             .time_sent = now,
@@ -908,7 +903,6 @@ pub const PacketPacker = struct {
             .in_flight = in_flight,
             .enc_level = .application,
         });
-
         return .{ .bytes_written = total_len, .pn = pn };
     }
 };

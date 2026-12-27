@@ -46,51 +46,53 @@ pub const PathValidationState = enum {
     failed,
 };
 
+/// RFC 9002 §6.2.2's PTO before an RTT is known: what to allow a path that
+/// nothing is known of.
+const UNKNOWN_PATH_PTO_NS: i64 = 3 * 333 * std.time.ns_per_ms;
+
+/// Asks whether the peer is at the other end of a path (RFC 9000 §8.2).
 pub const PathValidator = struct {
+    /// The same each time it goes out, so an answer to any copy will do.
     challenge_data: [8]u8 = @splat(0),
     state: PathValidationState = .idle,
-    challenge_sent_time: i64 = 0,
-    retries: u8 = 0,
+    /// The challenge is to go out, for the first time or again.
+    due: bool = false,
+    /// Until the next copy; twice as long after each.
+    wait_ns: i64 = 0,
+    next_at: i64 = 0,
+    give_up_at: i64 = 0,
 
-    const MAX_RETRIES: u8 = 3;
-
-    pub fn startChallenge(self: *PathValidator) [8]u8 {
+    pub fn start(self: *PathValidator, first_wait_ns: i64, give_up_at: i64) void {
+        self.* = .{ .state = .pending, .due = true, .wait_ns = first_wait_ns, .give_up_at = give_up_at };
         sys.randomBytes(&self.challenge_data);
-        self.state = .pending;
-        self.challenge_sent_time = @intCast(sys.nanoTimestamp());
-        self.retries = 0;
-        return self.challenge_data;
+    }
+
+    pub fn onSent(self: *PathValidator, now: i64) void {
+        self.due = false;
+        self.next_at = now +| self.wait_ns;
+        self.wait_ns *|= 2;
     }
 
     pub fn handleResponse(self: *PathValidator, data: [8]u8) bool {
-        if (self.state != .pending) return false;
-        if (std.mem.eql(u8, &data, &self.challenge_data)) {
-            self.state = .validated;
-            return true;
-        }
-        return false;
+        if (self.state != .pending or !std.mem.eql(u8, &data, &self.challenge_data)) return false;
+        self.state = .validated;
+        self.due = false;
+        return true;
     }
 
-    pub fn checkTimeout(self: *PathValidator, now: i64, pto_ns: i64) void {
+    pub fn onTimer(self: *PathValidator, now: i64) void {
         if (self.state != .pending) return;
-        if (self.retries >= MAX_RETRIES) {
-            const elapsed = now - self.challenge_sent_time;
-            if (elapsed > pto_ns) {
-                self.state = .failed;
-            }
-        }
+        if (now >= self.give_up_at) {
+            self.state = .failed;
+            self.due = false;
+        } else if (now >= self.next_at) self.due = true;
     }
 
-    pub fn needsRetry(self: *const PathValidator, now: i64, pto_ns: i64) bool {
-        if (self.state != .pending) return false;
-        if (self.retries >= MAX_RETRIES) return false;
-        const elapsed = now - self.challenge_sent_time;
-        return elapsed > pto_ns;
-    }
-
-    pub fn retry(self: *PathValidator) void {
-        self.retries += 1;
-        self.challenge_sent_time = @intCast(sys.nanoTimestamp());
+    /// When `onTimer` has something to do. A challenge that is due but may
+    /// not go out yet waits for the peer, not for a timer.
+    pub fn deadline(self: *const PathValidator) ?i64 {
+        if (self.state != .pending) return null;
+        return if (self.due) self.give_up_at else @min(self.next_at, self.give_up_at);
     }
 };
 
@@ -105,11 +107,20 @@ pub const NetworkPath = struct {
     /// Bytes sent on this path.
     bytes_sent: u64 = 0,
 
-    /// Whether the path has been validated (e.g., by Retry or handshake completion).
+    /// The peer is known to be at `peer_addr` (e.g., by Retry or handshake
+    /// completion): the amplification limit is off.
     is_validated: bool = false,
 
     /// Path validation state machine.
     validator: PathValidator = .{},
+
+    // Of the candidate alone, the path not in use:
+    /// The connection goes here once the path has answered.
+    wanted: bool = false,
+    /// A PATH_CHALLENGE that came this way, to be answered the same way.
+    response: ?[8]u8 = null,
+    /// Sequence number of the peer's connection ID that what goes here carries.
+    dcid_seq: ?u64 = null,
 
     pub fn init(
         local_addr: posix.sockaddr.storage,
@@ -123,10 +134,14 @@ pub const NetworkPath = struct {
         };
     }
 
-    /// Check if we can send `size` bytes without exceeding the amplification limit.
-    /// Before address validation, servers can only send 3x what they've received.
-    pub fn canSend(self: *const NetworkPath, size: u64) bool {
-        return self.is_validated or (self.bytes_sent + size) <= 3 * self.bytes_received;
+    /// `buf` cut to what the 3x anti-amplification limit still allows a server
+    /// here (RFC 9000 §8.1): smaller packets rather than none, so every byte
+    /// of it is used. Null once it is spent.
+    pub fn room(self: *const NetworkPath, buf: []u8) ?[]u8 {
+        if (self.is_validated) return buf;
+        const left = 3 * self.bytes_received -| self.bytes_sent;
+        if (left == 0) return null;
+        return buf[0..@intCast(@min(left, buf.len))];
     }
 };
 
@@ -158,6 +173,8 @@ pub const ConnectionIdPool = struct {
     /// Bumped whenever the entries or their use changes, so an index of reset
     /// tokens knows when to resync.
     generation: u32 = 0,
+    /// The highest sequence number used so far.
+    highest_used: u64 = 0,
 
     /// The handshake's, in use from the start: sequence number 0 (RFC 9000
     /// §5.1.1). Another takes its place while the handshake settles it.
@@ -197,6 +214,7 @@ pub const ConnectionIdPool = struct {
 
     fn markUsed(self: *ConnectionIdPool, entry: *ConnectionIdEntry) void {
         entry.in_use = true;
+        self.highest_used = @max(self.highest_used, entry.seq_num);
         self.generation +%= 1;
     }
 
@@ -209,11 +227,15 @@ pub const ConnectionIdPool = struct {
         }
     }
 
-    pub fn contains(self: *const ConnectionIdPool, seq: u64) bool {
+    pub fn get(self: *const ConnectionIdPool, seq: u64) ?*const ConnectionIdEntry {
         for (&self.entries) |*entry| {
-            if (entry.occupied and entry.seq_num == seq) return true;
+            if (entry.occupied and entry.seq_num == seq) return entry;
         }
-        return false;
+        return null;
+    }
+
+    pub fn contains(self: *const ConnectionIdPool, seq: u64) bool {
+        return self.get(seq) != null;
     }
 
     pub fn removeBySeq(self: *ConnectionIdPool, seq: u64) void {
@@ -780,10 +802,18 @@ pub const Connection = struct {
     client_auth: ?*const tls13.ClientAuth = null,
     fp: ?ja4.Ja4 = null,
 
-    // Network paths (active + candidate for migration)
+    // Network paths: the one in use, and a candidate, which may be none: all
+    // zeroes. What is sent to that is what it takes to know whether the peer
+    // is there, and only once it has answered do we go there.
     paths: [2]NetworkPath = .{ std.mem.zeroes(NetworkPath), std.mem.zeroes(NetworkPath) },
     active_path_idx: u8 = 0,
     path_initialized: bool = false,
+    /// The path the datagram `send` has just returned goes by, if it is not
+    /// the active one. See `peerAddress`.
+    probed_path: ?u8 = null,
+    /// What paths since replaced had sent and received, for `getStats`.
+    past_bytes_sent: u64 = 0,
+    past_bytes_received: u64 = 0,
 
     // Packet number spaces and crypto
     pkt_num_spaces: [3]packet.PacketNumSpace = .{
@@ -1430,6 +1460,7 @@ pub const Connection = struct {
         // Process 0-RTT frames (STREAM, DATAGRAM etc. - no CRYPTO or HANDSHAKE_DONE)
         var remaining = payload;
         var ack_eliciting = false;
+        var challenge: ?[8]u8 = null;
         while (remaining.len > 0) {
             if (remaining[0] == 0x00) {
                 remaining = remaining[frame_mod.paddingLen(remaining)..];
@@ -1446,10 +1477,12 @@ pub const Connection = struct {
                 return error.ProtocolViolation;
             }
             if (frame.isAckEliciting()) ack_eliciting = true;
+            if (frame == .path_challenge) challenge = frame.path_challenge;
             try self.processFrame(&frame, .application, now);
             if (self.state == .closing) break; // as in `recv`
             remaining = remaining[frame_len..];
         }
+        try self.followPeer(&info, false, challenge, now);
         try self.pkt_handler.onPacketReceived(.application, header.packet_number, ack_eliciting, now, info.ecn, payload.len);
         if (header.packet_number + 1 > self.pkt_num_spaces[2].next_packet_number) {
             self.pkt_num_spaces[2].next_packet_number = header.packet_number + 1;
@@ -1513,13 +1546,22 @@ pub const Connection = struct {
         }
     }
 
+    /// The path a datagram came by, if we have one there. A client's own
+    /// address can change without its knowing: only the server's tells.
+    fn pathOf(self: *Connection, info: *const RecvInfo) ?*NetworkPath {
+        for ([_]u8{ self.active_path_idx, 1 - self.active_path_idx }) |i| {
+            const path = &self.paths[i];
+            if (!sockaddrEql(&info.from, &path.peer_addr)) continue;
+            if (!self.is_server or sockaddrEql(&info.to, &path.local_addr)) return path;
+        }
+        return null;
+    }
+
     /// Count a datagram for the address it came from, if we have a path there:
     /// RFC 9000 §8.1 counts every one meant for this connection, whatever is
     /// in it, before it proves anything.
     fn creditPath(self: *Connection, info: RecvInfo) void {
-        for (&self.paths) |*p| {
-            if (sockaddrEql(&info.from, &p.peer_addr)) p.bytes_received += info.datagram_size;
-        }
+        if (self.pathOf(&info)) |path| path.bytes_received += info.datagram_size;
     }
 
     /// Close for want of memory: something the peer sent, or must hear, is
@@ -1531,6 +1573,7 @@ pub const Connection = struct {
 
     /// Process a received packet.
     pub fn recv(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo) !void {
+        self.probed_path = null;
         self.recvPacket(header, fbs, info) catch |err| {
             if (err == error.OutOfMemory) self.outOfMemory();
             return err;
@@ -1553,9 +1596,8 @@ pub const Connection = struct {
         }
 
         // RFC 9000 §9: a client initiates every migration, so a packet from a
-        // server address other than the one it is using is not the server's.
-        if (!self.is_server and self.path_initialized and
-            !sockaddrEql(&info.from, &self.paths[self.active_path_idx].peer_addr)) return;
+        // server address it isn't using or asking is not the server's.
+        if (!self.is_server and self.path_initialized and self.pathOf(&info) == null) return;
 
         // Intercept Retry packets before normal processing (client only)
         if (header.packet_type == .retry) {
@@ -1746,6 +1788,7 @@ pub const Connection = struct {
         // Process all frames from the decrypted payload
         var ack_eliciting = false;
         var has_non_probing = false;
+        var challenge: ?[8]u8 = null;
         var remaining = payload;
 
         // Collect frames for QLOG
@@ -1785,6 +1828,7 @@ pub const Connection = struct {
             if (!frame.isProbing()) {
                 has_non_probing = true;
             }
+            if (frame == .path_challenge) challenge = frame.path_challenge;
 
             // Track frames for QLOG
             if (self.qlog_writer != null and qlog_frame_count < qlog_frames.len) {
@@ -1829,26 +1873,10 @@ pub const Connection = struct {
             self.creditPath(info);
         }
 
-        // Detect connection migration (RFC 9000 Section 9)
-        // Only for 1-RTT packets after handshake is confirmed, with non-probing frames
         // RFC 9000 §9.3: only the highest-numbered packet moves the path, so a
         // reordered one from the old address does not move it back.
-        if (epoch == .application and self.handshake_confirmed and has_non_probing and
-            self.largest_pn_received == header.packet_number)
-        {
-            const active_path = &self.paths[self.active_path_idx];
-            if (!sockaddrEql(&info.from, &active_path.peer_addr)) {
-                std.log.info("connection migration detected from new peer address", .{});
-                self.handleMigration(info.from, info.to, now);
-                self.creditPath(info);
-            } else if (!sockaddrEql(&info.to, &active_path.local_addr)) {
-                // Local address changed (e.g., client migrated to our preferred_address port).
-                // Treat as a path change: update local_addr and send PATH_CHALLENGE.
-                std.log.info("preferred_address migration: local address changed", .{});
-                active_path.local_addr = info.to;
-                const challenge = active_path.validator.startChallenge();
-                self.pending_frames.push(.{ .path_challenge = challenge });
-            }
+        if (epoch == .application) {
+            try self.followPeer(&info, has_non_probing and self.largest_pn_received == header.packet_number, challenge, now);
         }
 
         // Update connection state
@@ -2091,7 +2119,7 @@ pub const Connection = struct {
                     ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
                 }
 
-                self.maybeConfirmHandshake(enc_level, result.acked.count());
+                self.maybeConfirmHandshake(enc_level, result.acked.count(), now);
 
                 // Update pacer
                 self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
@@ -2209,7 +2237,7 @@ pub const Connection = struct {
                 self.peer_ecn_ect1[space_idx] = ack.ecn_ect1;
                 self.peer_ecn_ce[space_idx] = ack.ecn_ce;
 
-                self.maybeConfirmHandshake(enc_level, result.acked.count());
+                self.maybeConfirmHandshake(enc_level, result.acked.count(), now);
 
                 // Update pacer
                 self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
@@ -2436,8 +2464,10 @@ pub const Connection = struct {
                 }
 
                 // RFC 9000 19.15: a CID arriving already below Retire Prior To
-                // is retired straight away, never used.
-                if (ncid.seq_num < self.active_cid_seq) {
+                // is retired straight away, never used. So is one that we have
+                // retired, or passed over: a late copy, or one out of order.
+                const pool = &self.peer_cid_pool;
+                if (ncid.seq_num < self.active_cid_seq or (ncid.seq_num <= pool.highest_used and !pool.contains(ncid.seq_num))) {
                     try self.retirePeerCid(ncid.seq_num);
                     return;
                 }
@@ -2493,18 +2523,12 @@ pub const Connection = struct {
                 }
             },
 
-            .path_challenge => |data| {
-                self.pending_frames.push(.{ .path_response = data });
-            },
+            .path_challenge => {}, // `followPeer` answers, knowing where it came from
 
             .path_response => |data| {
-                for (&self.paths) |*path| {
-                    if (path.validator.handleResponse(data)) {
-                        path.is_validated = true;
-                        std.log.debug("path validated via PATH_RESPONSE", .{});
-                        break;
-                    }
-                }
+                // Whichever way it comes back (RFC 9000 §8.2.3).
+                const candidate = &self.paths[1 - self.active_path_idx];
+                if (candidate.validator.handleResponse(data)) candidate.is_validated = true;
             },
 
             .connection_close => |cc| {
@@ -2531,7 +2555,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.handshake_done), "server received HANDSHAKE_DONE");
                     return error.ProtocolViolation;
                 }
-                self.handshake_confirmed = true;
+                self.confirmHandshake(now);
                 if (!self.hasEnded()) self.state = .connected;
                 self.ecn_validator.start();
 
@@ -2876,58 +2900,8 @@ pub const Connection = struct {
                         std.log.debug("KeyUpdateManager initialized for 1-RTT key rotation", .{});
                     }
 
-                    if (self.peer_params) |peer_tp| {
-                        // draft-ietf-quic-ack-frequency, if the peer supports it
-                        if (self.ack_freq_wanted) self.requestAckFrequency();
-
-                        // Client: migrate to server's preferred address (RFC 9000 §9.6)
-                        if (!self.is_server) {
-                            if (peer_tp.preferred_address) |pref| {
-                                if (!peer_tp.disable_active_migration) {
-                                    // Store preferred CID + reset token in peer CID pool
-                                    self.peer_cid_pool.addPeerCid(1, pref.getCid(), pref.stateless_reset_token);
-
-                                    // Pick preferred address of the OTHER family to ensure a real path change.
-                                    // Detects IPv4-mapped IPv6 (::ffff:x.x.x.x) as effectively IPv4.
-                                    const current_is_v4 = isEffectivelyV4(&self.paths[self.active_path_idx].peer_addr);
-                                    const pref_addr = if (current_is_v4)
-                                        (if (pref.hasIpv6()) pref.toSockaddrV6() else pref.toSockaddrV4())
-                                    else
-                                        (if (pref.hasIpv4()) pref.toSockaddrV4() else pref.toSockaddrV6());
-
-                                    // Set up candidate path
-                                    const candidate_idx: u8 = 1 - self.active_path_idx;
-                                    self.paths[candidate_idx] = NetworkPath.init(
-                                        self.paths[self.active_path_idx].local_addr,
-                                        pref_addr,
-                                        false,
-                                    );
-
-                                    // Switch active path
-                                    self.active_path_idx = candidate_idx;
-
-                                    // Update packer DCID to preferred CID
-                                    if (self.peer_cid_pool.consumeUnused()) |entry| {
-                                        self.useDcid(entry);
-                                        std.log.info("preferred_address: using CID seq={d}", .{entry.seq_num});
-                                    }
-
-                                    // Start PATH_CHALLENGE
-                                    const challenge = self.paths[candidate_idx].validator.startChallenge();
-                                    self.pending_frames.push(.{ .path_challenge = challenge });
-
-                                    self.resetPathEstimates();
-
-                                    const migrating_to_v4 = !current_is_v4 and pref.hasIpv4();
-                                    std.log.info("preferred_address: migrating from {s} to {s} port {d}", .{
-                                        if (current_is_v4) "IPv4" else "IPv6",
-                                        if (migrating_to_v4) "IPv4" else "IPv6",
-                                        if (migrating_to_v4) pref.ipv4_port else pref.ipv6_port,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    // draft-ietf-quic-ack-frequency, if the peer supports it
+                    if (self.ack_freq_wanted) self.requestAckFrequency();
 
                     // Issue NEW_CONNECTION_ID frames up to peer's active_connection_id_limit (RFC 9000 §5.1)
                     while (self.local_cid_pool.liveCount() < self.wantedLocalCids()) {
@@ -2995,6 +2969,10 @@ pub const Connection = struct {
         // The server's, for the connection ID of its handshake (RFC 9000 §18.2).
         self.peer_cid_pool.entries[0].stateless_reset_token = peer_tp.stateless_reset_token;
         self.peer_cid_pool.generation +%= 1;
+        // The next one it issued (§5.1.1), to go to its preferred address with.
+        if (peer_tp.preferred_address) |*pref| {
+            if (!self.peer_cid_pool.contains(1)) self.peer_cid_pool.addPeerCid(1, pref.getCid(), pref.stateless_reset_token);
+        }
 
         std.log.debug("applied peer transport params: max_bidi={d}, max_uni={d}, max_data={d}, max_datagram={?d}", .{
             peer_tp.initial_max_streams_bidi,
@@ -3176,6 +3154,7 @@ pub const Connection = struct {
 
     pub fn endBurst(self: *Connection) void {
         self.burst = .off;
+        self.probed_path = null;
     }
 
     /// Frames that found the queue full last time, while there is room.
@@ -3445,6 +3424,21 @@ pub const Connection = struct {
     fn onRetireCidAcked(self: *Connection, seq: u64) void {
         if (std.mem.indexOfScalar(u64, self.retiring_cids.items, seq)) |i| {
             _ = self.retiring_cids.swapRemove(i);
+            self.retireLeftCids();
+        }
+    }
+
+    /// Give back the peer's connection IDs that no path uses any more
+    /// (RFC 9000 §5.1.2), for it to issue others. No more at a time than it
+    /// had us hold: the rest follow as those are acknowledged.
+    fn retireLeftCids(self: *Connection) void {
+        const kept = self.paths[1 - self.active_path_idx].dcid_seq;
+        for (&self.peer_cid_pool.entries) |*entry| {
+            const seq = entry.seq_num;
+            if (!entry.occupied or !entry.in_use or seq == self.dcid_seq or seq == kept) continue;
+            if (self.retiring_cids.items.len >= self.local_params.active_connection_id_limit) return;
+            self.retirePeerCid(seq) catch return; // out of memory, and closing for it
+            self.peer_cid_pool.removeBySeq(seq);
         }
     }
 
@@ -3547,20 +3541,19 @@ pub const Connection = struct {
         return if (self.pkt_num_spaces[space_idx].crypto_seal) |*s| s else null;
     }
 
-    /// `out_buf` cut to what the 3x anti-amplification limit still allows a
-    /// server on an unvalidated path (RFC 9000 §8.1): smaller packets rather
-    /// than none, so every byte of it is used. Null once it is spent.
-    fn amplificationLimit(self: *Connection, out_buf: []u8) ?[]u8 {
-        if (!self.is_server) return out_buf;
-        const path = &self.paths[self.active_path_idx];
-        if (path.is_validated) return out_buf;
-        const budget = 3 * path.bytes_received;
-        if (path.bytes_sent >= budget) return null;
-        const remaining = budget - path.bytes_sent;
-        return if (remaining < out_buf.len) out_buf[0..@intCast(remaining)] else out_buf;
+    /// `out_buf` cut to what may still be sent on `path`; null for nothing.
+    fn roomOn(self: *const Connection, path: *const NetworkPath, out_buf: []u8) ?[]u8 {
+        return if (self.is_server) path.room(out_buf) else out_buf;
     }
 
-    /// Build and send outgoing packets.
+    fn amplificationLimit(self: *const Connection, out_buf: []u8) ?[]u8 {
+        return self.roomOn(&self.paths[self.active_path_idx], out_buf);
+    }
+
+    /// Write the next datagram there is to send into `out_buf` and return its
+    /// length, 0 for none. It goes to `peerAddress()`, which has to be asked
+    /// after each call: one that asks another path whether the peer is there
+    /// proves nothing if it goes anywhere else.
     pub fn send(self: *Connection, out_buf: []u8) !usize {
         return self.sendAt(out_buf, @intCast(sys.nanoTimestamp()));
     }
@@ -3568,6 +3561,7 @@ pub const Connection = struct {
     /// `send` at `now`, a `sys.nanoTimestamp()` the caller read: packets of one
     /// burst can share it rather than each paying for a clock read.
     pub fn sendAt(self: *Connection, out_buf: []u8, now: i64) !usize {
+        self.probed_path = null;
         if (self.streams.send_ledger) |l| if (l.short_of_memory) self.outOfMemory();
         return self.sendPacket(out_buf, now) catch |err| {
             if (err != error.OutOfMemory or self.state == .closing) return err;
@@ -3639,6 +3633,9 @@ pub const Connection = struct {
             }
             return 0;
         }
+
+        const probe_len = try self.sendPathProbe(out_buf, now);
+        if (probe_len > 0) return probe_len;
 
         // Before the window can hold them back: that wait is what the age counts.
         if (self.datagram_send_queue.count > 0) self.datagram_send_queue.stamp(now, self.defaultDatagramMaxAge());
@@ -3845,12 +3842,9 @@ pub const Connection = struct {
         const send_buf = self.amplificationLimit(out_buf) orelse return 0;
 
         // Path probes and credit may overrun the window, but only by this
-        // much: a peer acknowledging nothing never brings it back down. To a
-        // path not yet validated the 3x limit bounds them instead, and the
-        // fresh window there is still full of the old path's packets.
+        // much: a peer acknowledging nothing never brings it back down.
         self.packer.urgent_allowed = !self.trackedFull() and
-            (!self.paths[self.active_path_idx].is_validated or
-                self.pkt_handler.bytes_in_flight < self.cc.sendWindow() + 2 * self.cc.max_datagram_size);
+            self.pkt_handler.bytes_in_flight < self.cc.sendWindow() + 2 * self.cc.max_datagram_size;
 
         // Gather seals at all encryption levels
         const initial_seal = self.levelSeal(0);
@@ -3882,49 +3876,159 @@ pub const Connection = struct {
         return bytes_written;
     }
 
-    /// Handle connection migration (RFC 9000 Section 9).
-    /// Called when a 1-RTT packet with non-probing frames arrives from a different address.
-    fn handleMigration(self: *Connection, new_peer_addr: posix.sockaddr.storage, local_addr: posix.sockaddr.storage, now: i64) void {
-        // RFC 9000 §18.2: disable_active_migration is what we promised not to
-        // follow. The peer's own says nothing about its address changing.
-        if (self.local_params.disable_active_migration) {
-            std.log.info("migration: we disabled active migration, ignoring", .{});
-            return;
+    /// What the candidate path is owed: our question, and the answer to the
+    /// peer's (RFC 9000 §8.2). Loss recovery, which is about the active path,
+    /// hears nothing of it: either side asks again until it is answered.
+    fn sendPathProbe(self: *Connection, out_buf: []u8, now: i64) !usize {
+        const idx = 1 - self.active_path_idx;
+        const path = &self.paths[idx];
+        if (!path.validator.due and path.response == null) return 0;
+        const seal = self.probeSeal() orelse return 0;
+        const room = self.roomOn(path, out_buf) orelse return 0;
+        const dcid = self.candidateCid(path) orelse return 0;
+
+        var frames: [2]Frame = undefined;
+        var count: usize = 0;
+        if (path.response) |data| {
+            frames[count] = .{ .path_response = data };
+            count += 1;
         }
-
-        // Set up candidate path at the alternate index
-        const candidate_idx: u8 = 1 - self.active_path_idx;
-        self.paths[candidate_idx] = NetworkPath.init(local_addr, new_peer_addr, false);
-
-        // Try to consume a fresh CID for the new path
-        if (self.peer_cid_pool.consumeUnused()) |entry| {
-            self.useDcid(entry);
-            std.log.info("migration: switched to new peer CID seq={d}", .{entry.seq_num});
+        if (path.validator.due) {
+            frames[count] = .{ .path_challenge = path.validator.challenge_data };
+            count += 1;
         }
+        // Full-size, which shows that the path takes such datagrams, or else as
+        // small as can be, so that the 3x limit leaves room for another.
+        const min_size: usize = if (room.len >= mtu_mod.BASE_PLPMTU) mtu_mod.BASE_PLPMTU else 0;
+        const n = try self.packer.packPathProbe(room, min_size, dcid, frames[0..count], &self.pkt_handler, seal, now);
+        if (n == 0) return 0;
+        path.response = null;
+        if (path.validator.due) path.validator.onSent(now);
+        path.bytes_sent += n;
+        self.total_packets_sent += 1;
+        self.probed_path = idx;
+        return n;
+    }
 
-        // Switch active path
-        self.active_path_idx = candidate_idx;
+    /// The connection ID for what goes to the candidate `path`: one of its own
+    /// (RFC 9000 §9.5), as long as the peer has given us any to spare. A peer
+    /// that moved gets the one in use otherwise, as NATs move it unasked.
+    fn candidateCid(self: *Connection, path: *NetworkPath) ?[]const u8 {
+        const pool = &self.peer_cid_pool;
+        if (path.dcid_seq) |seq| {
+            if (pool.get(seq)) |entry| return entry.getCid();
+        }
+        const entry = pool.consumeUnused() orelse {
+            path.dcid_seq = null;
+            return if (self.is_server) self.dcid[0..self.dcid_len] else null;
+        };
+        path.dcid_seq = entry.seq_num;
+        return entry.getCid();
+    }
 
-        // Start path validation via PATH_CHALLENGE
-        const challenge = self.paths[candidate_idx].validator.startChallenge();
-        self.pending_frames.push(.{ .path_challenge = challenge });
-
-        // Reset CC/RTT/MTU/ECN if IP address changed (not just port — NAT rebinding preserves CC)
-        const old_path = &self.paths[1 - candidate_idx];
-        const same_ip = sockaddrSameIp(&new_peer_addr, &old_path.peer_addr);
-        if (!same_ip) {
-            self.resetPathEstimates();
-            std.log.info("migration: IP changed, reset CC, RTT, MTU and ECN", .{});
+    /// See what the 1-RTT packet just processed says of where the peer is
+    /// (RFC 9000 §9). `moves`: it is the peer's newest, and not just a probe.
+    /// A peer that shows up elsewhere is followed there only once it has
+    /// answered from there: anyone on the way can send on one of its packets
+    /// and have it come first (§9.3.3). `challenge` is the data of the
+    /// packet's PATH_CHALLENGE, if it had one.
+    fn followPeer(self: *Connection, info: *const RecvInfo, moves: bool, challenge: ?[8]u8, now: i64) !void {
+        const active = &self.paths[self.active_path_idx];
+        const candidate = &self.paths[1 - self.active_path_idx];
+        const path = self.pathOf(info);
+        if (path == active) {
+            if (!self.is_server) active.local_addr = info.to;
+            if (challenge) |data| self.pending_frames.push(.{ .path_response = data });
+            if (moves and self.is_server) candidate.wanted = false;
         } else {
-            // NAT rebinding (port-only change): keep CC and MTU, but the new
-            // port is validated like any new address (RFC 9000 §9.3) — until
-            // then the 3x limit covers what goes to it.
-            // Mark current time as congestion recovery start so that loss detection
-            // for pre-migration packets (sent to old port) won't reduce CWND —
-            // these are path losses, not congestion losses.
-            self.cc.enterRecoveryForMigration(now);
-            std.log.info("migration: port-only change (NAT rebinding), preserving CC", .{});
+            if (!self.handshake_confirmed) return;
+            // RFC 9000 §18.2: disable_active_migration is what we promised not to
+            // follow. The peer's own says nothing about its address changing.
+            if (self.is_server and self.local_params.disable_active_migration and !sockaddrEql(&info.from, &active.peer_addr)) return;
+            if (path == null) {
+                // The newest takes the place, unless it only asks and the other is where the peer went.
+                if (!moves and (challenge == null or candidate.wanted)) return;
+                self.replacePath(candidate, .init(info.to, info.from, false));
+                candidate.bytes_received = info.datagram_size;
+            }
+            if (challenge) |data| candidate.response = data;
+            if (self.is_server) {
+                if (moves) candidate.wanted = true;
+                if (candidate.validator.state == .idle and (moves or challenge != null)) {
+                    self.askCandidate(now);
+                    // §9.3.3: if it never left, this has it say so, from where it is.
+                    if (moves) {
+                        var data: [8]u8 = undefined;
+                        sys.randomBytes(&data);
+                        self.pending_frames.push(.{ .path_challenge = data });
+                    }
+                }
+            }
         }
+        if (candidate.wanted and candidate.validator.state == .validated) try self.switchPath(now);
+    }
+
+    /// Start validating the candidate path. It has three times the PTO to
+    /// answer in, its own being unknown (RFC 9000 §8.2.4).
+    fn askCandidate(self: *Connection, now: i64) void {
+        const active = &self.paths[self.active_path_idx];
+        const candidate = &self.paths[1 - self.active_path_idx];
+        const pto = self.pkt_handler.rtt_stats.pto();
+        const unknown = @max(pto, UNKNOWN_PATH_PTO_NS);
+        const first_wait = if (sockaddrSameIp(&candidate.peer_addr, &active.peer_addr)) pto else unknown;
+        candidate.validator.start(first_wait, now +| 3 *| unknown);
+    }
+
+    /// Put `next` where `path` was, and give back the connection ID it had.
+    fn replacePath(self: *Connection, path: *NetworkPath, next: NetworkPath) void {
+        self.past_bytes_sent += path.bytes_sent;
+        self.past_bytes_received += path.bytes_received;
+        path.* = next;
+        self.retireLeftCids();
+    }
+
+    /// Go over to the candidate path, which has answered.
+    fn switchPath(self: *Connection, now: i64) !void {
+        const left = &self.paths[self.active_path_idx];
+        self.active_path_idx = 1 - self.active_path_idx;
+        const path = &self.paths[self.active_path_idx];
+        // RFC 9000 §9.4: another port of the same host is most often a NAT's
+        // doing, and what is known of the path holds.
+        const same_host = sockaddrSameIp(&left.peer_addr, &path.peer_addr) and sockaddrSameIp(&left.local_addr, &path.local_addr);
+        std.log.debug("moved to another path, same_host={}", .{same_host});
+
+        if (path.dcid_seq) |seq| {
+            if (self.peer_cid_pool.get(seq)) |entry| self.useDcid(entry);
+        }
+        if (path.response) |data| self.pending_frames.push(.{ .path_response = data });
+        path.dcid_seq = null;
+        path.response = null;
+        path.wanted = false;
+        const back: NetworkPath = .init(left.local_addr, left.peer_addr, false);
+        self.replacePath(left, back);
+
+        // What was on its way to where we were is sent again now, rather than
+        // as a PTO finds it missing, and says nothing of the way there is now.
+        defer self.ack_result.release(self.allocator);
+        try self.pkt_handler.loseAll(.application, &self.ack_result);
+        for (self.ack_result.lost.constSlice()) |pkt| _ = self.resendLost(pkt, now);
+        self.pto_probe_pending = 0;
+        if (!same_host) self.resetPathEstimates();
+        self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
+    }
+
+    /// Client: ask the server's preferred address, if it has given one, and go
+    /// there once it has answered (RFC 9000 §9.6).
+    fn tryPreferredAddress(self: *Connection, now: i64) void {
+        const tp = if (self.peer_params) |*tp| tp else return;
+        const pref = if (tp.preferred_address) |*pref| pref else return;
+        if (tp.disable_active_migration) return;
+        const active = &self.paths[self.active_path_idx];
+        const to = preferredFrom(pref, &active.peer_addr) orelse return;
+        const candidate = &self.paths[1 - self.active_path_idx];
+        self.replacePath(candidate, .init(active.local_addr, to, false));
+        candidate.wanted = true;
+        self.askCandidate(now);
     }
 
     /// A new peer IP: congestion control, RTT, MTU and ECN start over (RFC
@@ -3956,6 +4060,7 @@ pub const Connection = struct {
 
     /// Check for timeouts and maintenance tasks.
     pub fn onTimeout(self: *Connection) !void {
+        self.probed_path = null;
         self.runTimers() catch |err| {
             if (err == error.OutOfMemory) self.outOfMemory();
             return err;
@@ -4189,17 +4294,10 @@ pub const Connection = struct {
             }
         }
 
-        // Check path validation timeouts
-        {
-            const pto_ns = self.pkt_handler.rtt_stats.pto();
-            for (&self.paths) |*path| {
-                if (path.validator.needsRetry(now, pto_ns)) {
-                    path.validator.retry();
-                    self.pending_frames.push(.{ .path_challenge = path.validator.challenge_data });
-                }
-                path.validator.checkTimeout(now, pto_ns);
-            }
-        }
+        // A candidate that never answered is forgotten.
+        const candidate = &self.paths[1 - self.active_path_idx];
+        candidate.validator.onTimer(now);
+        if (candidate.validator.state == .failed) self.replacePath(candidate, std.mem.zeroes(NetworkPath));
     }
 
     /// `close(error_code, "")` once `deadline_ns` (`sys.nanoTimestamp()`)
@@ -4723,6 +4821,10 @@ pub const Connection = struct {
             }
         }
 
+        if (self.paths[1 - self.active_path_idx].validator.deadline()) |at| {
+            if (earliest == null or at < earliest.?) earliest = at;
+        }
+
         // Loss detection timer — must fire immediately, no clamping
         for (self.pkt_handler.sent) |tracker| {
             if (tracker.loss_time) |lt| {
@@ -4776,15 +4878,18 @@ pub const Connection = struct {
         return calls;
     }
 
-    /// Drop Initial and Handshake encryption keys (RFC 9001 §4.9).
-    /// Called automatically for server in advanceHandshake, and for client
-    /// after the Handshake Finished has been sent. Applications should not
-    /// need to call this directly.
+    /// A client's handshake is confirmed: it may use other paths from now on.
+    fn confirmHandshake(self: *Connection, now: i64) void {
+        if (self.handshake_confirmed) return;
+        self.handshake_confirmed = true;
+        self.tryPreferredAddress(now);
+    }
+
     /// RFC 9001 §4.1.2: At the client, the handshake is considered confirmed
     /// when it receives an acknowledgment for a 1-RTT packet.
-    fn maybeConfirmHandshake(self: *Connection, enc_level: ack_handler.EncLevel, acked_count: usize) void {
+    fn maybeConfirmHandshake(self: *Connection, enc_level: ack_handler.EncLevel, acked_count: usize, now: i64) void {
         if (!self.is_server and !self.handshake_confirmed and enc_level == .application and acked_count > 0) {
-            self.handshake_confirmed = true;
+            self.confirmHandshake(now);
             // RFC 9001 §4.9.2: Do NOT drop Handshake keys here — they must be kept
             // until the client's Handshake packets (Finished) have been acknowledged.
             // In 0-RTT scenarios, the server may send 1-RTT ACKs (for 0-RTT data)
@@ -4795,6 +4900,10 @@ pub const Connection = struct {
         }
     }
 
+    /// Drop Initial and Handshake encryption keys (RFC 9001 §4.9).
+    /// Called automatically for server in advanceHandshake, and for client
+    /// after the Handshake Finished has been sent. Applications should not
+    /// need to call this directly.
     pub fn dropHandshakeKeys(self: *Connection) void {
         if (self.qlog_writer) |*ql| {
             const now_ql: i64 = @intCast(sys.nanoTimestamp());
@@ -4855,8 +4964,8 @@ pub const Connection = struct {
 
     pub fn getStats(self: *const Connection) Stats {
         // Aggregate bytes across all paths
-        var bytes_sent: u64 = 0;
-        var bytes_received: u64 = 0;
+        var bytes_sent = self.past_bytes_sent;
+        var bytes_received = self.past_bytes_received;
         for (&self.paths) |*p| {
             bytes_sent += p.bytes_sent;
             bytes_received += p.bytes_received;
@@ -4885,24 +4994,20 @@ pub const Connection = struct {
     }
 
     /// Return the ECN codepoint to mark on outgoing packets.
-    /// Returns ECT(0) if ECN validation allows it, else Not-ECT.
+    /// Returns ECT(0) if ECN validation allows it, else Not-ECT. As
+    /// `peerAddress`, to be asked after each `send`.
     pub fn getEcnMark(self: *const Connection) u2 {
+        if (self.probed_path != null) return ECN_NOT_ECT; // not among those validation counts
         return if (self.ecn_validator.shouldMark()) ECN_ECT0 else ECN_NOT_ECT;
     }
 
-    /// Initiate a client-side connection migration (RFC 9000 Section 9).
-    /// Consumes a fresh DCID from the peer CID pool and queues PATH_CHALLENGE.
-    /// The caller is responsible for actually sending from a new local address.
-    /// Returns true if migration was initiated, false if no unused CID is available.
-    /// Moves off a DCID the peer retired, onto the lowest CID it still allows.
+    /// Moves off a DCID the peer retired, onto one it still allows: the
+    /// candidate's only if there is no other.
     fn replaceRetiredDcid(self: *Connection) void {
-        var best: ?*ConnectionIdEntry = null;
-        for (&self.peer_cid_pool.entries) |*e| {
-            if (!e.occupied or e.seq_num < self.active_cid_seq) continue;
-            if (best == null or e.seq_num < best.?.seq_num) best = e;
-        }
-        const entry = best orelse return; // replacement not here yet
-        self.peer_cid_pool.markUsed(entry);
+        const pool = &self.peer_cid_pool;
+        const entry: *const ConnectionIdEntry = pool.consumeUnused() orelse for (&pool.entries) |*e| {
+            if (e.occupied) break e;
+        } else return; // replacement not here yet
         self.useDcid(entry);
         std.log.debug("updated DCID to seq={d}, the previous one was retired", .{entry.seq_num});
     }
@@ -4920,22 +5025,30 @@ pub const Connection = struct {
         self.dcid_seq = entry.seq_num;
     }
 
+    /// Client: get ready to go on from another local address (RFC 9000 §9.2),
+    /// which is the caller's to do, as soon as this returns true. What is sent
+    /// from now on carries a connection ID not used before (§9.5); false if
+    /// the server has yet to issue one.
     pub fn initiateClientMigration(self: *Connection) bool {
         const entry = self.peer_cid_pool.consumeUnused() orelse return false;
         self.useDcid(entry);
+        self.retireLeftCids();
         std.log.info("client migration: switched to new DCID seq={d}", .{entry.seq_num});
         return true;
     }
 
-    /// Return the peer address on the active path.
-    /// This may change after connection migration or preferred address selection.
+    /// Where the peer is. Right after `send`, where the datagram it returned
+    /// goes, which is another address for one that asks whether the peer is
+    /// there: a loop of one's own asks after each `send`, not once ahead of
+    /// them all. That lasts until the next call that sends, receives or runs
+    /// timers, or `endBurst`.
     pub fn peerAddress(self: *const Connection) *const posix.sockaddr.storage {
-        return &self.paths[self.active_path_idx].peer_addr;
+        return &self.paths[self.probed_path orelse self.active_path_idx].peer_addr;
     }
 
-    /// Return the local address on the active path.
+    /// The local address that goes with `peerAddress`.
     pub fn localAddress(self: *const Connection) *const posix.sockaddr.storage {
-        return &self.paths[self.active_path_idx].local_addr;
+        return &self.paths[self.probed_path orelse self.active_path_idx].local_addr;
     }
 
     // Get the NEW_TOKEN received from the server (for reuse in future connections).
@@ -5029,6 +5142,21 @@ pub fn isV4Mapped(addr: *const posix.sockaddr.storage) bool {
 /// Check if an address is effectively IPv4 (AF_INET or IPv4-mapped AF_INET6).
 pub fn isEffectivelyV4(addr: *const posix.sockaddr.storage) bool {
     return addr.family == posix.AF.INET or isV4Mapped(addr);
+}
+
+/// The preferred address to go to from `current`, on the same socket, or null
+/// if there is no other one it reaches. The family in use is known to work.
+fn preferredFrom(pref: *const transport_params.PreferredAddress, current: *const posix.sockaddr.storage) ?posix.sockaddr.storage {
+    const v6_socket = current.family == posix.AF.INET6;
+    var v4: ?posix.sockaddr.storage = null;
+    if (pref.hasIpv4()) v4 = if (v6_socket) pref.toSockaddrV4Mapped() else pref.toSockaddrV4();
+    const v6: ?posix.sockaddr.storage = if (v6_socket and pref.hasIpv6()) pref.toSockaddrV6() else null;
+    const in_order: [2]?posix.sockaddr.storage = if (isEffectivelyV4(current)) .{ v4, v6 } else .{ v6, v4 };
+    for (in_order) |addr| {
+        const to = addr orelse continue;
+        if (!sockaddrEql(&to, current)) return to;
+    }
+    return null;
 }
 
 pub fn sockaddrEql(a: *const posix.sockaddr.storage, b: *const posix.sockaddr.storage) bool {
@@ -5394,36 +5522,43 @@ test "ConnectionIdPool: pool full" {
 }
 
 // PathValidator tests
-test "PathValidator: challenge and response" {
-    var validator = PathValidator{};
-    const challenge = validator.startChallenge();
+test "PathValidator: asks again, less and less often, then gives up" {
+    var validator: PathValidator = .{};
+    validator.start(100, 1000);
+    const data = validator.challenge_data;
+    var now: i64 = 0;
+    for ([_]i64{ 0, 100, 300, 700 }) |at| {
+        try std.testing.expect(validator.due);
+        try std.testing.expectEqual(at, now);
+        validator.onSent(now);
+        try std.testing.expect(!validator.due);
+        now = validator.deadline().?;
+        validator.onTimer(now - 1);
+        try std.testing.expect(!validator.due and validator.state == .pending);
+        validator.onTimer(now);
+        try std.testing.expectEqual(data, validator.challenge_data);
+    }
+    try std.testing.expectEqual(@as(i64, 1000), now);
+    try std.testing.expectEqual(PathValidationState.failed, validator.state);
+    try std.testing.expectEqual(@as(?i64, null), validator.deadline());
+    try std.testing.expect(!validator.handleResponse(data));
+}
 
+test "PathValidator: one it can't send is no reason to wake up early" {
+    var validator: PathValidator = .{};
+    validator.start(100, 1000);
+    try std.testing.expectEqual(@as(?i64, 1000), validator.deadline());
+}
+
+test "PathValidator: only its own data answers it" {
+    var validator: PathValidator = .{};
+    try std.testing.expect(!validator.handleResponse(validator.challenge_data));
+    validator.start(100, 1000);
+    try std.testing.expect(!validator.handleResponse(@splat(0xFF)));
     try std.testing.expectEqual(PathValidationState.pending, validator.state);
-    try std.testing.expect(validator.handleResponse(challenge));
+    try std.testing.expect(validator.handleResponse(validator.challenge_data));
     try std.testing.expectEqual(PathValidationState.validated, validator.state);
-}
-
-test "PathValidator: wrong response" {
-    var validator = PathValidator{};
-    _ = validator.startChallenge();
-
-    const wrong_data: [8]u8 = @splat(0xFF);
-    try std.testing.expect(!validator.handleResponse(wrong_data));
-    try std.testing.expectEqual(PathValidationState.pending, validator.state);
-}
-
-test "PathValidator: needs retry" {
-    var validator = PathValidator{};
-    _ = validator.startChallenge();
-    // Simulate time passing by setting challenge_sent_time far in the past
-    validator.challenge_sent_time = 0;
-
-    const now: i64 = 1_000_000_000; // 1s
-    const pto: i64 = 100_000_000; // 100ms
-    try std.testing.expect(validator.needsRetry(now, pto));
-
-    validator.retry();
-    try std.testing.expectEqual(@as(u8, 1), validator.retries);
+    try std.testing.expect(!validator.due);
 }
 
 // LocalCidPool tests
@@ -6374,21 +6509,6 @@ test "accept: a client may choose a zero-length SCID" {
     );
 }
 
-test "PathValidator: checkTimeout after max retries" {
-    var validator = PathValidator{};
-    _ = validator.startChallenge();
-
-    // Exhaust retries
-    validator.retries = PathValidator.MAX_RETRIES;
-    validator.challenge_sent_time = 0;
-
-    const now: i64 = 1_000_000_000;
-    const pto: i64 = 100_000_000;
-    validator.checkTimeout(now, pto);
-
-    try std.testing.expectEqual(PathValidationState.failed, validator.state);
-}
-
 test "NetworkPath: amplification limit" {
     var path = NetworkPath.init(
         makeIpv4Addr(0, 0, 0, 0, 443),
@@ -6397,16 +6517,20 @@ test "NetworkPath: amplification limit" {
     );
 
     // Not validated — 3x amplification limit applies
+    var buf: [1000]u8 = undefined;
     try std.testing.expect(!path.is_validated);
-    try std.testing.expect(!path.canSend(1)); // 0 received * 3 = 0 budget
+    try std.testing.expectEqual(@as(?[]u8, null), path.room(&buf)); // 0 received * 3 = 0 budget
 
     path.bytes_received = 100;
-    try std.testing.expect(path.canSend(300)); // 300 <= 300
-    try std.testing.expect(!path.canSend(301)); // 301 > 300
+    try std.testing.expectEqual(@as(usize, 300), path.room(&buf).?.len);
+    path.bytes_sent = 290;
+    try std.testing.expectEqual(@as(usize, 10), path.room(&buf).?.len);
+    path.bytes_sent = 300;
+    try std.testing.expectEqual(@as(?[]u8, null), path.room(&buf));
 
     // After validation, no limit
     path.is_validated = true;
-    try std.testing.expect(path.canSend(1_000_000));
+    try std.testing.expectEqual(buf.len, path.room(&buf).?.len);
 }
 
 // Keep-alive tests
@@ -7342,7 +7466,45 @@ test "migration: a client drops packets from a server address it does not know" 
     try std.testing.expectEqual(@as(?u64, null), conn.pkt_handler.recv[2].largest_received);
 }
 
-test "migration: our disable_active_migration holds, and a new port is validated" {
+test "a preferred address is one the socket reaches, and not where the server is already" {
+    // RFC 9000 §9.6. The IPv6 one had no family, and a socket for both took
+    // no plain IPv4 one: nothing sent to either ever left.
+    const zeroes: [10]u8 = @splat(0);
+    const both: transport_params.PreferredAddress = .{
+        .ipv4_addr = .{ 203, 0, 113, 5 },
+        .ipv4_port = 4433,
+        .ipv6_addr = .{ 0x20, 0x01, 0x0d, 0xb8, 0 } ++ zeroes ++ .{5},
+        .ipv6_port = 4434,
+    };
+    var only_v6 = both;
+    only_v6.ipv4_addr = @splat(0);
+    only_v6.ipv4_port = 0;
+    const v4 = makeIpv4Addr(203, 0, 113, 5, 4433);
+    const mapped = makeIpv6Addr(zeroes ++ .{ 0xff, 0xff, 203, 0, 113, 5 }, 4433);
+    const v6 = makeIpv6Addr(both.ipv6_addr, 4434);
+    const other_v4 = makeIpv4Addr(192, 0, 2, 1, 443);
+    const other_mapped = makeIpv6Addr(zeroes ++ .{ 0xff, 0xff, 192, 0, 2, 1 }, 443);
+    const other_v6 = makeIpv6Addr(.{ 0x20, 0x01, 0x0d, 0xb8, 0 } ++ zeroes ++ .{9}, 443);
+
+    const Case = struct { pref: *const transport_params.PreferredAddress = &both, from: posix.sockaddr.storage, to: ?posix.sockaddr.storage };
+    for ([_]Case{
+        .{ .from = other_v4, .to = v4 },
+        .{ .from = other_v6, .to = v6 },
+        .{ .from = other_mapped, .to = mapped },
+        .{ .from = v4, .to = null },
+        .{ .from = v6, .to = mapped },
+        .{ .from = mapped, .to = v6 },
+        .{ .pref = &only_v6, .from = other_v4, .to = null },
+        .{ .pref = &only_v6, .from = other_mapped, .to = v6 },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const got = preferredFrom(c.pref, &c.from);
+        try std.testing.expectEqual(c.to == null, got == null);
+        if (got) |*g| try std.testing.expect(sockaddrEql(&c.to.?, g));
+    }
+}
+
+test "migration: our disable_active_migration holds, and a new port is asked first" {
     var buf: [1500]u8 = undefined;
     const client = makeIpv4Addr(192, 0, 2, 7, 5000);
     // We said no migration: a packet from a new address moves nothing.
@@ -7354,7 +7516,8 @@ test "migration: our disable_active_migration holds, and a new port is validated
         conn.local_params.disable_active_migration = true;
         const n = try testPingToward(&conn, &buf);
         conn.handleDatagram(buf[0..n], .{ .to = conn.paths[0].local_addr, .from = makeIpv4Addr(203, 0, 113, 5, 6000), .datagram_size = n });
-        try std.testing.expect(sockaddrEql(&client, &conn.paths[conn.active_path_idx].peer_addr));
+        try std.testing.expect(sockaddrEql(&client, conn.peerAddress()));
+        try std.testing.expect(!conn.paths[1].wanted and !conn.paths[1].validator.due);
     }
     // A port change is a new address too (RFC 9000 9.3): not trusted unchecked.
     {
@@ -7364,8 +7527,15 @@ test "migration: our disable_active_migration holds, and a new port is validated
         conn.path_initialized = true;
         conn.paths[0].is_validated = true;
         const n = try testPingToward(&conn, &buf);
-        conn.handleDatagram(buf[0..n], .{ .to = conn.paths[0].local_addr, .from = makeIpv4Addr(192, 0, 2, 7, 5001), .datagram_size = n });
-        try std.testing.expect(!conn.paths[conn.active_path_idx].is_validated);
+        const new_port = makeIpv4Addr(192, 0, 2, 7, 5001);
+        conn.handleDatagram(buf[0..n], .{ .to = conn.paths[0].local_addr, .from = new_port, .datagram_size = n });
+        try std.testing.expect(sockaddrEql(&client, conn.peerAddress()));
+        const candidate = &conn.paths[1];
+        try std.testing.expect(sockaddrEql(&new_port, &candidate.peer_addr));
+        try std.testing.expect(candidate.wanted and candidate.validator.due and !candidate.is_validated);
+        // One that only asks doesn't take its place.
+        try conn.followPeer(&.{ .to = conn.paths[0].local_addr, .from = makeIpv4Addr(192, 0, 2, 7, 5002), .datagram_size = 1200 }, false, @splat(1), 0);
+        try std.testing.expect(sockaddrEql(&new_port, &candidate.peer_addr));
     }
 }
 
@@ -7414,16 +7584,20 @@ test "a datagram counts for the address it came from, and only there" {
         try std.testing.expectEqual(n, conn.paths[0].bytes_received);
     }
 
-    // The one that moves the connection counts for where it moved.
+    // One that says the peer has moved counts for where it says it is.
     var conn = testConnection(std.testing.allocator);
     defer conn.deinit();
     conn.paths[0] = NetworkPath.init(here, client, true);
     conn.path_initialized = true;
     const n = try testPingToward(&conn, &buf);
     conn.handleDatagram(buf[0..n], .{ .to = here, .from = other, .datagram_size = n });
-    try std.testing.expect(sockaddrEql(&other, &conn.paths[conn.active_path_idx].peer_addr));
-    try std.testing.expectEqual(n, conn.paths[conn.active_path_idx].bytes_received);
-    try std.testing.expectEqual(@as(u64, 0), conn.paths[1 - conn.active_path_idx].bytes_received);
+    try std.testing.expect(sockaddrEql(&other, &conn.paths[1].peer_addr));
+    try std.testing.expectEqual(n, conn.paths[1].bytes_received);
+    try std.testing.expectEqual(@as(u64, 0), conn.paths[0].bytes_received);
+    try std.testing.expectEqual(n, conn.getStats().bytes_received);
+    // Counted still, once another takes that path's place.
+    conn.replacePath(&conn.paths[1], std.mem.zeroes(NetworkPath));
+    try std.testing.expectEqual(n, conn.getStats().bytes_received);
 }
 
 test "a packet held for its keys keeps the address it came from" {
@@ -7478,7 +7652,7 @@ test "a PATH_CHALLENGE flood takes one queue slot, and DATA_BLOCKED is still ans
     for (0..300) |i| {
         var data: [8]u8 = @splat(0);
         std.mem.writeInt(u64, &data, i, .big);
-        try conn.processFrame(&.{ .path_challenge = data }, .application, 0);
+        try conn.followPeer(&.{ .to = conn.paths[0].local_addr, .from = conn.paths[0].peer_addr, .datagram_size = 0 }, false, data, 0);
     }
     try std.testing.expect(conn.pending_frames.len <= 1);
     try std.testing.expect(conn.pending_frames.hasRoomFor(8));
@@ -8547,6 +8721,26 @@ test "NEW_CONNECTION_ID: a new CID does not replace the DCID in use" {
     try conn.processFrame(&.{ .new_connection_id = .{ .seq_num = 2, .retire_prior_to = 1, .conn_id = &cid2, .stateless_reset_token = @splat(0) } }, .application, 0);
     try std.testing.expectEqualSlices(u8, &cid, conn.packer.dcid_buf[0..conn.packer.dcid_len]);
     try std.testing.expectEqual(@as(u64, 1), conn.dcid_seq);
+}
+
+test "NEW_CONNECTION_ID: a late copy of one given back is given back again" {
+    // RFC 9000 §19.15. Back in the pool, it would be used after the peer had
+    // forgotten it.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    var cid: [8]u8 = @splat(0xab);
+    const frame: Frame = .{ .new_connection_id = .{ .seq_num = 1, .retire_prior_to = 0, .conn_id = &cid, .stateless_reset_token = @splat(0) } };
+    try conn.processFrame(&frame, .application, 0);
+    // The ID of a path that came to nothing.
+    conn.paths[1].dcid_seq = conn.peer_cid_pool.consumeUnused().?.seq_num;
+    conn.replacePath(&conn.paths[1], std.mem.zeroes(NetworkPath));
+    for (0..2) |_| {
+        try std.testing.expectEqualSlices(u64, &.{1}, conn.retiring_cids.items);
+        try std.testing.expect(!conn.peer_cid_pool.contains(1));
+        conn.onRetireCidAcked(1);
+        try conn.processFrame(&frame, .application, 0);
+    }
+    try std.testing.expect(conn.local_err == null);
 }
 
 test "NEW_CONNECTION_ID: a huge Retire Prior To retires only the CIDs we hold" {

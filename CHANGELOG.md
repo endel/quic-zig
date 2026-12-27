@@ -98,6 +98,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Changed
 
+- A peer whose address changes is followed there once it has answered from it,
+  a round trip later than before. A send loop of your own has to ask
+  `Connection.peerAddress()`, `localAddress()` and `getEcnMark()` after every
+  `send`, no longer once ahead of them all: a datagram may go to an address
+  the connection isn't at yet.
 - An HTTP/3 client hears of a malformed response through `onRequestCancelled`,
   with `H3_MESSAGE_ERROR`: a `:status` that isn't three digits, no final header
   section, a body that isn't as long as its content-length. A response cut
@@ -281,6 +286,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A client whose packets somebody sends on from another address keeps its
+  connection: the first copy to arrive before the original took it away.
+- A client goes to a server's `preferred_address` once that has answered, and
+  stays where it is if it doesn't. It went there unasked, even where nothing
+  answers, and could never reach an IPv6 one.
 - A slow client of the HTTP/1.1 listener gets its whole answer. It was cut off
   after `keepalive_timeout_ms`, or 5 s with `Connection: close`; now only one
   that takes nothing for `stall_timeout_ms` is. `drain()` waits for these

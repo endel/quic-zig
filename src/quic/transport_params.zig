@@ -68,10 +68,21 @@ pub const PreferredAddress = struct {
     }
 
     pub fn toSockaddrV6(self: *const PreferredAddress) posix.sockaddr.storage {
+        return sockaddrV6(self.ipv6_addr, self.ipv6_port);
+    }
+
+    /// The IPv4 address as a dual-stack IPv6 socket sends to it.
+    pub fn toSockaddrV4Mapped(self: *const PreferredAddress) posix.sockaddr.storage {
+        var mapped: [16]u8 = @splat(0);
+        mapped[10..12].* = .{ 0xff, 0xff };
+        mapped[12..16].* = self.ipv4_addr;
+        return sockaddrV6(mapped, self.ipv4_port);
+    }
+
+    fn sockaddrV6(addr: [16]u8, port: u16) posix.sockaddr.storage {
         var storage: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
-        const addr_in6: *posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
-        addr_in6.port = std.mem.nativeToBig(u16, self.ipv6_port);
-        addr_in6.addr = self.ipv6_addr;
+        const in6: *posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
+        in6.* = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = addr, .scope_id = 0 };
         return storage;
     }
 };
