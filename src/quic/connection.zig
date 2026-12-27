@@ -144,11 +144,11 @@ pub const ConnectionIdEntry = struct {
 };
 
 pub const ConnectionIdPool = struct {
-    const MAX_POOL_SIZE: usize = 8;
+    pub const MAX_POOL_SIZE: usize = 8;
 
     entries: [MAX_POOL_SIZE]ConnectionIdEntry = @splat(ConnectionIdEntry{}),
-    /// Bumped whenever the set of entries changes, so the server's reset
-    /// token index knows when to resync.
+    /// Bumped whenever the set of entries changes, so an index of reset
+    /// tokens knows when to resync.
     generation: u32 = 0,
 
     pub fn addPeerCid(self: *ConnectionIdPool, seq_num: u64, cid: []const u8, reset_token: [16]u8) void {
@@ -239,8 +239,8 @@ pub const LocalCidPool = struct {
     entries: [MAX_POOL_SIZE]LocalCidEntry = @splat(LocalCidEntry{}),
     next_seq_num: u64 = 1,
     retire_prior_to: u64 = 0,
-    /// Bumped whenever the set of entries changes, so the server's routing
-    /// map knows when to resync.
+    /// Bumped whenever the set of entries changes, so a routing map knows
+    /// when to resync.
     generation: u32 = 0,
 
     /// Register the initial SCID as sequence number 0.

@@ -37,6 +37,13 @@ pub const CidKey = struct {
 /// cannot time-leak token bytes (RFC 9000 §10.3.1).
 pub const ResetKey = [16]u8;
 
+/// `lookup_key` is random and secret, one per map.
+pub fn resetKey(lookup_key: *const [16]u8, token: *const [stateless_reset.TOKEN_LEN]u8) ResetKey {
+    var out: ResetKey = undefined;
+    std.crypto.auth.siphash.SipHash128(1, 3).create(&out, token, lookup_key);
+    return out;
+}
+
 fn randomSeed() u64 {
     var b: [8]u8 = undefined;
     sys.randomBytes(&b);
@@ -615,16 +622,10 @@ pub const ConnectionManager = struct {
         self.handovers.deinit(self.allocator);
     }
 
-    fn resetKey(self: *const ConnectionManager, token: *const [16]u8) ResetKey {
-        var out: ResetKey = undefined;
-        std.crypto.auth.siphash.SipHash128(1, 3).create(&out, token, &self.reset_lookup_key);
-        return out;
-    }
-
     /// The connection whose peer issued the reset token `datagram` ends in.
     pub fn findByResetToken(self: *ConnectionManager, datagram: []const u8) ?*ConnEntry {
         if (datagram.len < stateless_reset.MIN_PACKET_LEN) return null;
-        const key = self.resetKey(datagram[datagram.len - stateless_reset.TOKEN_LEN ..][0..stateless_reset.TOKEN_LEN]);
+        const key = resetKey(&self.reset_lookup_key, datagram[datagram.len - stateless_reset.TOKEN_LEN ..][0..stateless_reset.TOKEN_LEN]);
         return self.reset_token_map.get(key);
     }
 
@@ -661,7 +662,7 @@ pub const ConnectionManager = struct {
         self.dropResetKeys(entry);
         for (&pool.entries) |*e| {
             if (!e.occupied) continue;
-            const key = self.resetKey(&e.stateless_reset_token);
+            const key = resetKey(&self.reset_lookup_key, &e.stateless_reset_token);
             self.reset_token_map.put(self.allocator, key, entry) catch continue;
             entry.reset_keys[entry.reset_key_count] = key;
             entry.reset_key_count += 1;

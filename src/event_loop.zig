@@ -3586,9 +3586,14 @@ pub const ClientSocket = struct {
     batch: ecn_socket.SendBatch,
     recv_batch: ecn_socket.RecvBatch,
     members: std.ArrayList(*Member) = .empty,
-    /// The connection IDs the server has used so far, and whose they are.
+    /// Whose each connection ID is, of those the clients answer to now.
     routes: std.HashMapUnmanaged(connection_manager.CidKey, *Member, connection_manager.CidKeyContext, 80) = .empty,
     routes_ctx: connection_manager.CidKeyContext,
+    /// Whose connection each reset token ends, of those the server has given.
+    resets: std.AutoHashMapUnmanaged(connection_manager.ResetKey, *Member) = .empty,
+    reset_lookup_key: [16]u8,
+    /// Keys taken out of the two since they were last rehashed.
+    removed: usize = 0,
     /// Members with a packet in this read. Null once one has left.
     touched: std.ArrayList(?*Member) = .empty,
     reading: bool = false,
@@ -3606,6 +3611,14 @@ pub const ClientSocket = struct {
         pass: *const fn (ctx: *anyopaque) void = undefined,
         joined: bool = false,
         touched: bool = false,
+        /// Its keys in `routes` and `resets`, and the `generation` of the
+        /// pools they were taken from.
+        cids: [connection.LocalCidPool.MAX_POOL_SIZE]connection_manager.CidKey = undefined,
+        cid_count: u8 = 0,
+        cid_gen: ?u32 = null,
+        tokens: [connection.ConnectionIdPool.MAX_POOL_SIZE]connection_manager.ResetKey = undefined,
+        token_count: u8 = 0,
+        token_gen: ?u32 = null,
     };
 
     /// SO_RCVBUF / SO_SNDBUF, as in `Config`. What a server sends every
@@ -3632,6 +3645,8 @@ pub const ClientSocket = struct {
         errdefer recv_batch.deinit(gpa);
         var seed: [8]u8 = undefined;
         sys.randomBytes(&seed);
+        var reset_lookup_key: [16]u8 = undefined;
+        sys.randomBytes(&reset_lookup_key);
         const timer = try xev.Timer.init();
         const self = try gpa.create(ClientSocket);
         self.* = .{
@@ -3644,6 +3659,7 @@ pub const ClientSocket = struct {
             .batch = .init(fd),
             .recv_batch = recv_batch,
             .routes_ctx = .{ .seed = std.mem.readInt(u64, &seed, .little) },
+            .reset_lookup_key = reset_lookup_key,
         };
         self.file.poll(loop, &self.poll_completion, .read, ClientSocket, self, onReadable);
         return self;
@@ -3672,13 +3688,19 @@ pub const ClientSocket = struct {
         self.recv_batch.deinit(self.gpa);
         self.members.deinit(self.gpa);
         self.routes.deinit(self.gpa);
+        self.resets.deinit(self.gpa);
         self.touched.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
     fn join(self: *ClientSocket, m: *Member) !void {
+        // Room for all each can have at once, so that `sync` never allocates.
+        const count: u32 = @intCast(self.members.items.len + 1);
+        try self.routes.ensureTotalCapacityContext(self.gpa, count * @as(u32, m.cids.len), self.routes_ctx);
+        try self.resets.ensureTotalCapacity(self.gpa, count * @as(u32, m.tokens.len));
         try self.members.append(self.gpa, m);
         m.joined = true;
+        self.sync(m);
     }
 
     fn leave(self: *ClientSocket, m: *Member) void {
@@ -3691,11 +3713,52 @@ pub const ClientSocket = struct {
         for (self.touched.items) |*t| {
             if (t.* == m) t.* = null;
         }
-        // By value: an ID it has retired since is no longer in its pool.
-        var it = self.routes.iterator();
-        while (it.next()) |r| {
-            if (r.value_ptr.* == m) self.routes.removeByPtr(r.key_ptr);
+        self.unroute(m);
+    }
+
+    /// Follows the connection IDs `m` issues and retires, and the tokens its
+    /// server may reset it with. Called once `m` has sent, as each of its
+    /// passes does: an ID is no use before the packet that issues it leaves.
+    fn sync(self: *ClientSocket, m: *Member) void {
+        if (!m.joined) return;
+        const own = &m.conn.local_cid_pool;
+        const peer = &m.conn.peer_cid_pool;
+        if (m.cid_gen == own.generation and m.token_gen == peer.generation) return;
+        self.unroute(m);
+        for (&own.entries) |*e| {
+            if (!e.occupied) continue;
+            const key: connection_manager.CidKey = .fromSlice(e.getCid());
+            self.routes.putAssumeCapacityContext(key, m, self.routes_ctx);
+            m.cids[m.cid_count] = key;
+            m.cid_count += 1;
         }
+        for (&peer.entries) |*e| {
+            if (!e.occupied) continue;
+            const key = connection_manager.resetKey(&self.reset_lookup_key, &e.stateless_reset_token);
+            self.resets.putAssumeCapacity(key, m);
+            m.tokens[m.token_count] = key;
+            m.token_count += 1;
+        }
+        m.cid_gen = own.generation;
+        m.token_gen = peer.generation;
+    }
+
+    fn unroute(self: *ClientSocket, m: *Member) void {
+        for (m.cids[0..m.cid_count]) |key| {
+            if (self.routes.getContext(key, self.routes_ctx) == m) _ = self.routes.removeContext(key, self.routes_ctx);
+        }
+        for (m.tokens[0..m.token_count]) |key| {
+            if (self.resets.get(key) == m) _ = self.resets.remove(key);
+        }
+        self.removed += m.cid_count + m.token_count;
+        m.cid_count = 0;
+        m.token_count = 0;
+        // As `ConnectionManager.noteRemovals`: lookups probe through what
+        // removals leave behind.
+        if (self.removed <= (self.routes.capacity() + self.resets.capacity()) / 4) return;
+        self.removed = 0;
+        self.routes.rehash(self.routes_ctx);
+        self.resets.rehash(std.hash_map.AutoContext(connection_manager.ResetKey){});
     }
 
     /// Whose datagram it is, by the connection ID it was sent to.
@@ -3705,23 +3768,15 @@ pub const ClientSocket = struct {
         const at: usize = if (long) 6 else 1;
         const len: usize = if (long) bytes[5] else client_cid_len;
         if (len > 20 or bytes.len < at + len) return null;
-        const cid = bytes[at..][0..len];
-        const key: connection_manager.CidKey = .fromSlice(cid);
-        if (self.routes.getContext(key, self.routes_ctx)) |m| return m;
-        for (self.members.items) |m| for (&m.conn.local_cid_pool.entries) |*e| {
-            if (!e.occupied or !std.mem.eql(u8, e.getCid(), cid)) continue;
-            self.routes.putContext(self.gpa, key, m, self.routes_ctx) catch {};
-            return m;
-        };
-        return null;
+        return self.routes.getContext(.fromSlice(bytes[at..][0..len]), self.routes_ctx);
     }
 
     /// Whose connection a stateless reset ends. It names no connection ID:
     /// only its last bytes, a token the server gave one client, say.
     fn resetFor(self: *ClientSocket, bytes: []const u8) ?*Member {
         if (bytes.len < stateless_reset.MIN_PACKET_LEN or bytes[0] & 0x80 != 0) return null;
-        for (self.members.items) |m| if (m.conn.matchesStatelessReset(bytes)) return m;
-        return null;
+        const token = bytes[bytes.len - stateless_reset.TOKEN_LEN ..][0..stateless_reset.TOKEN_LEN];
+        return self.resets.get(connection_manager.resetKey(&self.reset_lookup_key, token));
     }
 
     fn onReadable(
@@ -5150,7 +5205,9 @@ pub fn Client(comptime Handler: type) type {
         }
 
         fn flushBatch(self: *Self) void {
-            if (self.socket) |shared| shared.flushSoon() else self.batch.flush();
+            const shared = self.socket orelse return self.batch.flush();
+            shared.sync(&self.member);
+            shared.flushSoon();
         }
 
         /// The packet just written into the batch's slot, on its way to `to`.
@@ -6834,8 +6891,28 @@ const OnOneSocket = struct {
         return self.server.isStopped() and self.socket.isClosed();
     }
     fn allReset(self: *OnOneSocket) bool {
-        for (&self.clients) |*c| if (!c.conn.received_stateless_reset) return false;
+        for (self.clients[3 - self.live ..]) |*c| if (!c.conn.received_stateless_reset) return false;
         return true;
+    }
+    /// Each end has retired the IDs the other wanted retired.
+    fn rotated(self: *OnOneSocket) bool {
+        for (self.clients[3 - self.live ..]) |*c| if (!settled(&c.conn.local_cid_pool)) return false;
+        for (self.server.conn_mgr.entries.items) |e| if (!settled(&e.conn.local_cid_pool)) return false;
+        return true;
+    }
+    fn settled(pool: *const connection.LocalCidPool) bool {
+        return pool.activeCount() == pool.liveCount();
+    }
+
+    fn expectRoutes(self: *OnOneSocket) !void {
+        var ids: usize = 0;
+        var tokens: usize = 0;
+        for (self.clients[3 - self.live ..]) |*c| {
+            ids += c.conn.local_cid_pool.activeCount();
+            tokens += c.conn.peer_cid_pool.count();
+        }
+        try testing.expectEqual(ids, self.socket.routes.count());
+        try testing.expectEqual(tokens, self.socket.resets.count());
     }
 };
 
@@ -6893,6 +6970,64 @@ test "e2e: a restarted server's stateless resets each reach their client on a sh
 
     try o.sendEach();
     try o.runUntil(OnOneSocket.allReset, 3000);
+}
+
+test "e2e: a ClientSocket follows its clients' connection IDs and reset tokens as they change" {
+    var o: OnOneSocket = undefined;
+    try o.init(29578);
+    defer o.deinit();
+    for (0..3) |_| {
+        for (&o.clients) |*c| {
+            try testing.expect(c.conn.rotateLocalCids(null));
+            c.flush();
+        }
+        for (o.server.conn_mgr.entries.items) |entry| {
+            try testing.expect(entry.conn.rotateLocalCids(null));
+            o.server.conn_mgr.syncCids(entry);
+            entry.wake();
+        }
+        try o.runUntil(OnOneSocket.rotated, 3000);
+        for (&o.handlers) |*h| h.mine = 0;
+        try o.sendEach();
+        try o.runUntil(OnOneSocket.answered, 3000);
+        try o.expectRoutes();
+    }
+
+    o.clients[0].stop();
+    try o.runUntil(OnOneSocket.firstStopped, 5000);
+    o.clients[0].deinit();
+    o.live = 2;
+    try o.expectRoutes();
+
+    // Restarted: its resets carry tokens issued since the clients joined.
+    o.server.deinit();
+    o.server = try o.serve(29578);
+    o.server.start();
+    try o.sendEach();
+    try o.runUntil(OnOneSocket.allReset, 3000);
+}
+
+test "ClientSocket: a datagram for nobody is passed over without a look at any client" {
+    const gpa = testing.allocator;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    const socket = try ClientSocket.create(gpa, &loop, "127.0.0.1", 29579, false, .{});
+    defer socket.destroy();
+    const conn = try gpa.create(connection.Connection);
+    defer gpa.destroy(conn);
+    try connection.connectInto(conn, gpa, "localhost", .{}, null, null);
+    defer conn.deinit();
+    var m: ClientSocket.Member = .{ .conn = conn };
+    try socket.join(&m);
+
+    m.conn = undefined; // looking crashes
+    const stray: [64]u8 = @splat(0x41);
+    try testing.expectEqual(null, socket.memberFor(&stray));
+    try testing.expectEqual(null, socket.resetFor(&stray));
+
+    socket.leave(&m);
+    socket.close();
+    while (!socket.isClosed()) try loop.run(.no_wait);
 }
 
 const DRIP_CHUNK: usize = 1000;
