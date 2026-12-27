@@ -164,6 +164,8 @@ pub const Conn = struct {
     /// Our key share; empty until generated for `group`.
     key_public: [65]u8 = undefined,
     key_public_len: usize = 0,
+    /// Both stay the same after a HelloRetryRequest (RFC 8446 §4.1.2).
+    random: [32]u8 = undefined,
     session_id: [32]u8 = undefined,
     /// The first ClientHello, until the ServerHello names the transcript hash.
     client_hello: std.ArrayList(u8) = .empty,
@@ -215,6 +217,7 @@ pub const Conn = struct {
             error.LoadFailed => return error.NoTrustAnchors,
         };
         errdefer self.deinit();
+        sys.randomBytes(&self.random);
         sys.randomBytes(&self.session_id);
         try self.sendClientHello(null);
         return self;
@@ -547,9 +550,7 @@ pub const Conn = struct {
         try b.u8_(hs_client_hello);
         const msg = try b.begin(u24);
         try b.u16_(0x0303);
-        var random: [32]u8 = undefined;
-        sys.randomBytes(&random);
-        try b.bytes(&random);
+        try b.bytes(&self.random);
         // A session id makes this middlebox compatibility mode (RFC 8446 §D.4).
         try b.u8_(self.session_id.len);
         try b.bytes(&self.session_id);
@@ -1072,6 +1073,25 @@ test "a handshake with tls_server for every suite and group, HelloRetryRequest i
             try testing.expectEqual(g == .secp256r1, p.client.hrr_seen);
         }
     }
+}
+
+test "the ClientHello after a HelloRetryRequest is the first with another share" {
+    // RFC 8446 §4.1.2.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const server_config: tls_server.Config = .{ .certs = &certs.entries, .groups = &.{.secp256r1} };
+    const config: Config = .{ .server_name = "localhost", .skip_cert_verify = true, .alpn = &.{"http/1.1"} };
+    var p = try Pair.init(&config, &server_config);
+    defer p.deinit();
+
+    const header = tls.record_header_len + 4;
+    const first = try tls13.keptOnRetry(p.client.pendingOutput()[header..]);
+    try p.server.feed(p.client.pendingOutput());
+    p.client.consumeOutput(p.client.pendingOutput().len);
+    try p.client.feed(p.server.pendingOutput());
+    try testing.expect(p.client.hrr_seen);
+    const ccs = tls.record_header_len + 1;
+    try testing.expectEqual(first, try tls13.keptOnRetry(p.client.pendingOutput()[ccs + header ..]));
 }
 
 test "the certificate is verified against the CA bundle, P-256 and Ed25519" {

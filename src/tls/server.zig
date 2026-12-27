@@ -193,6 +193,8 @@ pub const Conn = struct {
     out_pos: usize = 0,
 
     hrr_group: ?Group = null,
+    /// What the first ClientHello said that the second has to repeat, hashed.
+    first_hello: [32]u8 = @splat(0),
     ccs_sent: bool = false,
     early_data_skip: usize = 0,
     peer_closed: bool = false,
@@ -602,8 +604,8 @@ pub const Conn = struct {
         if (ch.compression_methods.len != 1 or ch.compression_methods[0] != 0) return error.IllegalParameter;
 
         if (retry) {
-            // RFC 8446 §4.1.4: the suite in the HelloRetryRequest stands.
-            if (!containsU16(ch.cipher_suites, @backingInt(self.suite))) return error.IllegalParameter;
+            // RFC 8446 §4.1.2: and the suite we chose from it stands.
+            if (!mem.eql(u8, &try tls13.keptOnRetry(msg[4..]), &self.first_hello)) return error.IllegalParameter;
             if (ch.cookie) return error.IllegalParameter; // we never send one
         } else {
             self.suite = for (config.cipher_suites) |cs| {
@@ -618,7 +620,6 @@ pub const Conn = struct {
         } else self.server_name_len = null;
         const selection = tls13.selectCertificateFor(config.certs, ch.server_name, ch.signature_algorithms) orelse return error.InternalError;
         const cert = &selection.entry.cert;
-        // The selection can change across a HelloRetryRequest; this one stands.
         self.client_auth = selection.entry.client_auth;
 
         self.selected_alpn = null;
@@ -812,6 +813,7 @@ pub const Conn = struct {
         self.ccs_sent = true;
 
         self.hrr_group = group;
+        self.first_hello = try tls13.keptOnRetry(ch_msg[4..]);
         if (ch.early_data) self.early_data_skip = early_data_skip_budget;
         self.state = .wait_client_hello_retry;
     }
@@ -1503,6 +1505,7 @@ const MiniClient = struct {
     corrupt_binder: bool = false,
     omit_psk_modes: bool = false,
 
+    random: [32]u8 = undefined,
     x25519: X25519.KeyPair = undefined,
     p256: EcdsaP256Sha256.KeyPair = undefined,
     ch1: std.ArrayList(u8) = .empty,
@@ -1538,6 +1541,7 @@ const MiniClient = struct {
         c.x25519 = X25519.KeyPair.generateDeterministic(seed);
         sys.randomBytes(&seed);
         c.p256 = EcdsaP256Sha256.KeyPair.generateDeterministic(seed) catch unreachable;
+        sys.randomBytes(&c.random);
     }
 
     fn clientHello(c: *MiniClient, list: *std.ArrayList(u8), only_group: ?u16) !void {
@@ -1546,9 +1550,7 @@ const MiniClient = struct {
         try b.u8_(hs_client_hello);
         const msg = try b.begin(u24);
         try b.u16_(0x0303);
-        var random: [32]u8 = undefined;
-        sys.randomBytes(&random);
-        try b.bytes(&random);
+        try b.bytes(&c.random);
         try b.u8_(32);
         try b.bytes(&@as([32]u8, @splat(0xab)));
         const cs = try b.begin(u16);
@@ -1961,6 +1963,38 @@ test "a second ClientHello with the wrong key share is rejected" {
     try testing.expectError(error.IllegalParameter, client.handshake(&conn));
     try expectAlert(&conn, .illegal_parameter);
     try testing.expectError(error.ConnectionFailed, conn.feed("x"));
+}
+
+test "a second ClientHello that isn't the first with another share is rejected" {
+    // RFC 8446 §4.1.2.
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries, .groups = &.{.secp256r1} };
+    for ([_]enum { nothing, random, name, suites, groups, alpn }{ .nothing, .random, .name, .suites, .groups, .alpn }) |changed| {
+        errdefer std.debug.print("changed: {t}\n", .{changed});
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator, .sni = "localhost" };
+        defer client.deinit();
+        client.generateKeys();
+        try client.clientHello(&client.ch1, null);
+        try client.sendPlain(&conn, ct_handshake, client.ch1.items);
+        switch (changed) {
+            .nothing => {},
+            .random => client.random[31] ^= 1,
+            .name => client.sni = "www.example.com",
+            .suites => client.suites = &.{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256 },
+            .groups => client.groups = &.{@backingInt(Group.secp256r1)},
+            .alpn => client.alpn = &.{"h2"},
+        }
+        if (changed == .nothing) {
+            try client.pump(&conn);
+            try testing.expect(conn.handshakeComplete());
+        } else {
+            try testing.expectError(error.IllegalParameter, client.pump(&conn));
+            try expectAlert(&conn, .illegal_parameter);
+        }
+    }
 }
 
 test "no group in common is a handshake_failure" {
