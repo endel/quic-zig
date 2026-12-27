@@ -1339,7 +1339,7 @@ pub const H3Connection = struct {
                 const gop = try self.cancelled_streams.getOrPut(self.allocator, stream_id);
                 if (!gop.found_existing) {
                     if (!self.headers_received_streams.contains(stream_id)) {
-                        try self.dropUnannounced(stream_id, stream);
+                        try self.dropUnannounced(stream_id, stream, .request_incomplete);
                         return null;
                     }
                     try self.finished_streams.put(stream_id, {});
@@ -1363,8 +1363,12 @@ pub const H3Connection = struct {
         if (self.shutdown_state == .going_away_final or self.shutdown_state == .drain_complete) {
             if (self.local_goaway_id) |goaway_id| {
                 if (stream_mod.isClient(stream_id) and stream_mod.isBidi(stream_id) and stream_id >= goaway_id) {
-                    stream.send.reset(@backingInt(H3Error.request_rejected));
-                    return null;
+                    if (!self.headers_received_streams.contains(stream_id)) {
+                        try self.dropUnannounced(stream_id, stream, .request_rejected);
+                        return null;
+                    }
+                    self.rejectRequest(stream_id);
+                    return self.reportCancelled(stream_id, @backingInt(H3Error.request_rejected));
                 }
             }
         }
@@ -1404,7 +1408,7 @@ pub const H3Connection = struct {
         const buf = self.stream_bufs.getPtr(stream_id) orelse {
             if (rs.reset_err == null and !rs.finished) return null;
             if (self.is_server) {
-                try self.dropUnannounced(stream_id, stream);
+                try self.dropUnannounced(stream_id, stream, .request_incomplete);
                 return null;
             }
             // Before a byte of the response, e.g. a request the server
@@ -1416,7 +1420,7 @@ pub const H3Connection = struct {
         // delivered has been; a partial frame never will be.
         if (rs.reset_err) |err_code| {
             if (!unannounced) return self.reportCancelled(stream_id, err_code);
-            try self.dropUnannounced(stream_id, stream);
+            try self.dropUnannounced(stream_id, stream, .request_incomplete);
             return null;
         }
         if (!rs.finished) return null;
@@ -1430,7 +1434,7 @@ pub const H3Connection = struct {
             return error.H3MessageError;
         }
         if (unannounced) {
-            try self.dropUnannounced(stream_id, stream);
+            try self.dropUnannounced(stream_id, stream, .request_incomplete);
             return null;
         }
         return self.reportFinished(stream_id);
@@ -1654,12 +1658,13 @@ pub const H3Connection = struct {
         return true;
     }
 
-    /// Server: a stream over before its request's headers. Nobody was told of
-    /// it, so nobody hears that it ended, and only we would end our half.
-    fn dropUnannounced(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream) !void {
-        try self.finished_streams.put(stream_id, {});
+    /// Server: a stream over, or refused, before its request's headers. Nobody
+    /// was told of it, so nobody hears that it ended, and only we would end
+    /// our half.
+    fn dropUnannounced(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream, code: H3Error) !void {
+        if ((try self.finished_streams.getOrPut(stream_id)).found_existing) return;
         if (self.stream_bufs.getPtr(stream_id)) |buf| self.consumeRequestBytes(&stream.recv, buf, buf.unread().len);
-        self.cancelRequest(stream_id, @backingInt(H3Error.request_incomplete));
+        self.cancelRequest(stream_id, @backingInt(code));
     }
 
     fn reportFinished(self: *H3Connection, stream_id: u64) !?H3Event {
@@ -1731,6 +1736,7 @@ pub const H3Connection = struct {
             self.closeWithError(.excessive_load, "QPACK decoder stream given no credit");
             return error.H3ExcessiveLoad;
         }
+        try dec_stream.writeData(instructions);
     }
 };
 
@@ -3612,6 +3618,46 @@ test "H3 streaming: RESET_STREAM on a request is reported once" {
     try testing.expect(try h3.poll() == null);
 }
 
+test "H3: a request past our GOAWAY is refused once, in both directions" {
+    for ([_]bool{ false, true }) |announced| {
+        var quic_conn = createTestQuicConn(true);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+        defer h3.deinit();
+        try h3.initConnection();
+        try injectPeerControlStream(&quic_conn, &h3);
+
+        var buf: [256]u8 = undefined;
+        const len = buildGetRequestFrame(&buf);
+        const cut = if (announced) len else 5;
+        try injectBidiStreamData(&quic_conn, 0, buf[0..cut], false);
+        try testing.expectEqual(announced, try h3.poll() != null);
+        try h3.sendGoaway(0);
+
+        // Only a handler that has the request hears that it is over.
+        const rejected = @backingInt(H3Error.request_rejected);
+        var told: usize = 0;
+        while (try h3.poll()) |ev| switch (ev) {
+            .request_cancelled => |rc| {
+                told += 1;
+                try testing.expectEqual(rejected, rc.error_code);
+            },
+            .shutdown_complete => {},
+            else => return error.UnexpectedEvent,
+        };
+        try testing.expectEqual(@intFromBool(announced), told);
+        const stream = quic_conn.streams.getStream(0).?;
+        try testing.expectEqual(rejected, stream.send.reset_err.?);
+        try testing.expectEqual(rejected, stream.recv.stop_sending_err.?);
+        try testing.expectEqual(stream.recv.bytes_read, stream.recv.consumed());
+
+        const ledger = quic_conn.streams.send_ledger.?;
+        ledger.frames_due = false;
+        try testing.expectEqual(@as(?H3Event, null), try h3.poll());
+        try testing.expect(!ledger.frames_due);
+    }
+}
+
 test "H3 streaming: a request stream that ends before its headers is reset, and nobody is told" {
     const Frame = @import("../quic/frame.zig").Frame;
     const reset: Frame = .{ .reset_stream = .{ .stream_id = 0, .error_code = 0x10c, .final_size = 9 } };
@@ -4067,44 +4113,6 @@ test "H3: a refused section's dynamic references are released with a Stream Canc
     try testing.expectEqualSlices(u8, &.{ 0x03, 0x40 }, h3.local_qpack_dec_stream.?.write_buffer.items);
 }
 
-test "H3 client: a response past the limit cancels its request, not the connection" {
-    var quic_conn = createTestQuicConn(false);
-    defer quic_conn.deinit();
-    var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
-    defer h3.deinit();
-    try h3.initConnection();
-    try injectPeerControlStream(&quic_conn, &h3);
-    const sid = try h3.sendRequest(get_with_cookie[0..4], null);
-
-    const resp = [_]qpack.Header{
-        .{ .name = ":status", .value = "200" },
-        .{ .name = "set-cookie", .value = get_with_cookie[4].value },
-    };
-    const hf = try allocHeadersFrame(&resp);
-    defer testing.allocator.free(hf);
-    try injectBidiStreamData(&quic_conn, sid, hf, true);
-
-    const ev = (try h3.poll()).?;
-    try testing.expectEqual(sid, ev.request_cancelled.stream_id);
-    try testing.expectEqual(@as(u64, @backingInt(H3Error.excessive_load)), ev.request_cancelled.error_code);
-    try testing.expect(quic_conn.local_err == null);
-    const stream = quic_conn.streams.getStream(sid).?;
-    try testing.expectEqual(@as(?u64, @backingInt(H3Error.excessive_load)), stream.recv.stop_sending_err);
-    try testing.expect((try h3.poll()) == null);
-}
-
-test "H3: our control and QPACK streams outrank requests" {
-    // Packed behind a CONNECT, they reached imquic after it had switched the
-    // connection to WebTransport, which took them for WebTransport streams.
-    var quic_conn = createTestQuicConn(false);
-    defer quic_conn.deinit();
-    var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
-    defer h3.deinit();
-    try h3.initConnection();
-    for ([_]?*stream_mod.SendStream{ h3.local_control_stream, h3.local_qpack_enc_stream, h3.local_qpack_dec_stream }) |s| {
-        try testing.expectEqual(@as(u3, 0), s.?.urgency);
-    }
-}
 test "H3: a peer that takes no QPACK acknowledgements can't have us keep them" {
     var quic_conn = createTestQuicConn(true);
     defer quic_conn.deinit();
@@ -4147,3 +4155,41 @@ test "H3: a peer that takes no QPACK acknowledgements can't have us keep them" {
     try testing.expect(h3.local_qpack_dec_stream.?.unsent() <= MAX_DECODER_BACKLOG);
 }
 
+test "H3 client: a response past the limit cancels its request, not the connection" {
+    var quic_conn = createTestQuicConn(false);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
+    defer h3.deinit();
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3);
+    const sid = try h3.sendRequest(get_with_cookie[0..4], null);
+
+    const resp = [_]qpack.Header{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "set-cookie", .value = get_with_cookie[4].value },
+    };
+    const hf = try allocHeadersFrame(&resp);
+    defer testing.allocator.free(hf);
+    try injectBidiStreamData(&quic_conn, sid, hf, true);
+
+    const ev = (try h3.poll()).?;
+    try testing.expectEqual(sid, ev.request_cancelled.stream_id);
+    try testing.expectEqual(@as(u64, @backingInt(H3Error.excessive_load)), ev.request_cancelled.error_code);
+    try testing.expect(quic_conn.local_err == null);
+    const stream = quic_conn.streams.getStream(sid).?;
+    try testing.expectEqual(@as(?u64, @backingInt(H3Error.excessive_load)), stream.recv.stop_sending_err);
+    try testing.expect((try h3.poll()) == null);
+}
+
+test "H3: our control and QPACK streams outrank requests" {
+    // Packed behind a CONNECT, they reached imquic after it had switched the
+    // connection to WebTransport, which took them for WebTransport streams.
+    var quic_conn = createTestQuicConn(false);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
+    defer h3.deinit();
+    try h3.initConnection();
+    for ([_]?*stream_mod.SendStream{ h3.local_control_stream, h3.local_qpack_enc_stream, h3.local_qpack_dec_stream }) |s| {
+        try testing.expectEqual(@as(u3, 0), s.?.urgency);
+    }
+}
