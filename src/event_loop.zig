@@ -2797,10 +2797,11 @@ pub fn Server(comptime Handler: type) type {
             } else if (@hasDecl(Handler, "onData")) self.handler.onData(session, stream_id, data);
         }
 
-        const StreamKey = struct { conn: u64, stream: u64 };
+        /// By the entry: ids are only as unique as their servers' `id_base`s.
+        const StreamKey = struct { conn: *const ConnEntry, stream: u64 };
 
         fn h3Stream(self: *Self, session: *const Session, stream_id: u64) ?*H3Stream {
-            return self.h3_streams.get(.{ .conn = session.id(), .stream = stream_id });
+            return self.h3_streams.get(.{ .conn = session.entry, .stream = stream_id });
         }
 
         /// An HTTP/3 request offered at its head (`onHttpHead`). Freed once
@@ -2838,7 +2839,7 @@ pub fn Server(comptime Handler: type) type {
 
             fn release(self: *H3Stream) void {
                 const server = self.server;
-                _ = server.h3_streams.remove(.{ .conn = self.session.id(), .stream = self.stream_id });
+                _ = server.h3_streams.remove(.{ .conn = self.session.entry, .stream = self.stream_id });
                 // As `StreamsMap.clearTombstones`: lookups probe through what
                 // removals leave behind.
                 server.h3_streams_removed += 1;
@@ -2973,7 +2974,7 @@ pub fn Server(comptime Handler: type) type {
                     .vtable = &H3Stream.vtable,
                 },
             };
-            self.h3_streams.put(self.allocator, .{ .conn = session.id(), .stream = stream_id }, st) catch {
+            self.h3_streams.put(self.allocator, .{ .conn = session.entry, .stream = stream_id }, st) catch {
                 self.allocator.destroy(st);
                 return session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
             };
@@ -6653,6 +6654,22 @@ test "a connection's end costs the requests it has open, not all the server has"
     }
     // Milliseconds, or 15 s with a look at them all for each that goes.
     try testing.expect(sys.nanoTimestamp() - began < std.time.ns_per_s);
+}
+
+test "a request is its own connection's, whatever others have the same id" {
+    // As after a handover between servers that weren't given an `id_base`.
+    var handler = UnansweringServer{};
+    var server = try Server(UnansweringServer).init(testing.allocator, &handler, .{ .port = 0, .tls_config = makeTestTlsConfig() });
+    defer server.deinit();
+    var entries: [2]ConnEntry = @splat(.{ .conn = undefined, .id = 1 });
+    var sessions: [2]Session = .{ .{ .entry = &entries[0] }, .{ .entry = &entries[1] } };
+    for (&sessions) |*s| server.startStream(s, 0, &get_request);
+    try testing.expect(server.h3Stream(&sessions[0], 0) != server.h3Stream(&sessions[1], 0));
+    server.endConnection(&sessions[0]);
+    try testing.expectEqual(null, server.h3Stream(&sessions[0], 0));
+    try testing.expect(server.h3Stream(&sessions[1], 0) != null);
+    server.endConnection(&sessions[1]);
+    try testing.expectEqual(@as(usize, 2), handler.gone);
 }
 
 test "requests that came and went leave none to search through" {
