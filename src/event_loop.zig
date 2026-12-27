@@ -398,9 +398,10 @@ pub const Config = struct {
     /// `foreign_datagram`, which carries the moved connections' packets to
     /// their new owner, and `static_reset_key` or `derive_reset_key`: every
     /// server must share the key for a connection's reset tokens to hold
-    /// wherever it goes. The
-    /// servers must also share `tls_config`, whose material a connection
-    /// keeps pointing into.
+    /// wherever it goes. The servers must also share `tls_config`, whose
+    /// material a connection keeps pointing into. So it does with the
+    /// allocator of the server that accepted it, which has to be safe to use
+    /// from every server's thread and outlive them all.
     moved_cids: ?*MovedCids = null,
 
     /// Connection ids this server hands out are `id_base` + 1, + 2, …:
@@ -470,14 +471,8 @@ pub const Handover = struct {
     /// server it was going to stops — without a word to the peer. Its CIDs
     /// leave `MovedCids`, so its next packet draws a stateless reset.
     pub fn discard(self: Handover) void {
-        const entry = self.entry;
-        self.moved.abandon(entry);
-        const alloc = entry.conn.allocator;
-        connection_manager.destroyProtocols(alloc, entry.wt_conn, entry.h3_conn, entry.h0_conn);
-        entry.finished_streams.deinit(alloc);
-        entry.conn.deinit();
-        alloc.destroy(entry.conn);
-        alloc.destroy(entry);
+        self.moved.abandon(self.entry);
+        connection_manager.destroyEntry(self.entry);
     }
 };
 
@@ -882,7 +877,7 @@ pub const Session = struct {
     }
 
     /// What has come on a bidi stream and wasn't read yet, for the caller to
-    /// free with the server's allocator, or null. 0-RTT data waits for the
+    /// free with `entry.conn.allocator`, or null. 0-RTT data waits for the
     /// client's handshake to complete: until then it may be a replay.
     pub fn readStream(self: *Session, stream_id: u64) ?[]const u8 {
         if (!self.entry.conn.handshake_confirmed) return null;
@@ -2692,7 +2687,7 @@ pub fn Server(comptime Handler: type) type {
                     },
                     .stream_data => |sd| {
                         self.dispatchStreamData(&session, sd.stream_id, sd.data, sd.fin);
-                        if (sd.data.len > 0) self.allocator.free(sd.data);
+                        if (sd.data.len > 0) entry.conn.allocator.free(sd.data);
                     },
                     .datagram => |dg| {
                         if (@hasDecl(Handler, "onDatagram")) {
@@ -3232,7 +3227,7 @@ pub fn Server(comptime Handler: type) type {
             var recv_key_it = conn.streams.recv_streams.keyIterator();
             while (recv_key_it.next()) |k| ids.appendAssumeCapacity(k.*);
 
-            entry.finished_streams.ensureUnusedCapacity(self.allocator, count) catch return conn.outOfMemory();
+            entry.finished_streams.ensureUnusedCapacity(conn.allocator, count) catch return conn.outOfMemory();
             // Looked up again each time: the handler may have closed it.
             for (ids.items) |stream_id| {
                 if (entry.handing_over) break;
@@ -3241,7 +3236,7 @@ pub fn Server(comptime Handler: type) type {
                     const fin = rs.finished;
                     if (fin) entry.finished_streams.putAssumeCapacity(stream_id, {});
                     self.dispatchStreamData(&session, stream_id, data, fin);
-                    self.allocator.free(data);
+                    conn.allocator.free(data);
                 }
                 const rs = conn.streams.getRecvStream(stream_id) orelse continue;
                 if (rs.finished and !entry.finished_streams.contains(stream_id)) {
@@ -4113,6 +4108,8 @@ pub const ClientSession = struct {
         if (self.conn.streams.getRecvStream(stream_id)) |rs| rs.stopSending(error_code);
     }
 
+    /// What has come on a stream and wasn't read yet, for the caller to free
+    /// with the client's allocator, or null.
     pub fn readStream(self: *ClientSession, stream_id: u64) ?[]const u8 {
         if (self.conn.streams.getStream(stream_id)) |stream| {
             return stream.recv.read();

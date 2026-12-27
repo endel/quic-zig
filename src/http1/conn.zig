@@ -270,7 +270,7 @@ pub const WsRequest = struct {
             if (!parser.isToken(h.name) or !parser.isFieldValue(h.value)) return error.InvalidHeader;
         }
 
-        const gpa = c.server.alloc;
+        const gpa = c.sock.alloc;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         const accept_key = websocket.acceptKey(self.key);
@@ -707,7 +707,7 @@ pub const Conn = struct {
             return;
         }
         if (self.in.items.len > self.in_pos) {
-            self.in.appendSlice(self.server.alloc, data) catch return self.finish(websocket.CloseCode.abnormal, .abort);
+            self.in.appendSlice(self.sock.alloc, data) catch return self.finish(websocket.CloseCode.abnormal, .abort);
             return self.process();
         }
         // Nothing buffered: parse straight from the read buffer and keep
@@ -716,7 +716,7 @@ pub const Conn = struct {
         self.in_pos = 0;
         const used = self.processBuf(data) orelse 0;
         if (used == data.len or !self.sock.isOpen()) return;
-        self.in.appendSlice(self.server.alloc, data[used..]) catch return self.finish(websocket.CloseCode.abnormal, .abort);
+        self.in.appendSlice(self.sock.alloc, data[used..]) catch return self.finish(websocket.CloseCode.abnormal, .abort);
         self.afterInput();
     }
 
@@ -1030,7 +1030,7 @@ pub const Conn = struct {
         @memmove(self.in.items[0..rest], self.in.items[self.in_pos..]);
         self.in.items.len = rest;
         self.in_pos = 0;
-        if (rest == 0 and self.in.capacity > keep_input_capacity) self.in.clearAndFree(self.server.alloc);
+        if (rest == 0 and self.in.capacity > keep_input_capacity) self.in.clearAndFree(self.sock.alloc);
     }
 
     /// Handles the request head at the start of `buf`, if all of it has
@@ -1432,7 +1432,7 @@ pub const Conn = struct {
     /// returns its length. Event slices point into `buf`, which stays put
     /// until the handler returns.
     fn processFrame(self: *Conn, buf: []u8) ?usize {
-        const step = self.ws.decoder.decode(self.server.alloc, buf) catch |err| {
+        const step = self.ws.decoder.decode(self.sock.alloc, buf) catch |err| {
             self.failWebSocket(websocket.closeCodeFor(err));
             return null;
         };
@@ -1496,7 +1496,7 @@ pub const Conn = struct {
             self.sendFrame(.ping, "");
             self.ws.ping_outstanding = true;
             // Quiet for an interval: give back what large messages grew.
-            if (self.in.items.len == self.in_pos) self.in.clearAndFree(self.server.alloc);
+            if (self.in.items.len == self.in_pos) self.in.clearAndFree(self.sock.alloc);
             if (self.tls) |t| t.releaseBuffers();
             self.sock.releaseBuffers();
         }

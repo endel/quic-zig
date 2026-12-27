@@ -729,7 +729,9 @@ pub const Server = struct {
     /// serve it from here on: messages it sent behind the one that moved
     /// it, and every later one, go to this server's handler, from a later
     /// loop iteration than this call. On this server's loop thread.
-    /// `max_connections` doesn't apply: it was admitted where it began. A
+    /// `max_connections` doesn't apply: it was admitted where it began. Nor
+    /// does this server's allocator: it keeps to the first one's, which has
+    /// to be safe to use from both threads and outlive both servers. A
     /// stopping server discards it (`WsHandover.discard`) and errors.
     pub fn adopt(self: *Server, h: WsHandover) error{Stopping}!*WsConn {
         if (!self.started or self.stopping) {

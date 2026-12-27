@@ -278,6 +278,18 @@ const DeadEntry = struct {
     wt_conn: ?*wt.WebTransportConnection,
 };
 
+/// Frees a connection and its layers. With its own allocator, as is
+/// everything made for it: that of the server that accepted it, which after
+/// a handover isn't the one that has it.
+pub fn destroyEntry(entry: *ConnEntry) void {
+    const alloc = entry.conn.allocator;
+    destroyProtocols(alloc, entry.wt_conn, entry.h3_conn, entry.h0_conn);
+    entry.finished_streams.deinit(alloc);
+    entry.conn.deinit();
+    alloc.destroy(entry.conn);
+    alloc.destroy(entry);
+}
+
 /// WebTransport borrows the H3 connection, so it is torn down first.
 pub fn destroyProtocols(
     allocator: Allocator,
@@ -612,14 +624,7 @@ pub const ConnectionManager = struct {
         self.initial_scratch.deinit(self.allocator);
         // Free deferred-dead entries first
         self.freeDeadEntries();
-        // Clean up all live connections
-        for (self.entries.items) |entry| {
-            destroyProtocols(self.allocator, entry.wt_conn, entry.h3_conn, entry.h0_conn);
-            entry.finished_streams.deinit(self.allocator);
-            entry.conn.deinit();
-            self.allocator.destroy(entry.conn);
-            self.allocator.destroy(entry);
-        }
+        for (self.entries.items) |entry| destroyEntry(entry);
         self.entries.deinit(self.allocator);
         self.dead_entries.deinit(self.allocator);
         self.to_visit.deinit(self.allocator);
@@ -874,23 +879,19 @@ pub const ConnectionManager = struct {
         // Queue for deferred free (entry memory stays valid until freeDeadEntries).
         // Never allocates for an entry acceptConnection made; only one added
         // by hand can hit OOM here, and freeing it now beats leaking it.
-        self.dead_entries.append(self.allocator, dead) catch self.freeDead(dead);
+        self.dead_entries.append(self.allocator, dead) catch freeDead(dead);
     }
 
     /// Free entries that were invalidated by removeConnection.
     /// Call after all event processing is complete for the current cycle.
     pub fn freeDeadEntries(self: *ConnectionManager) void {
-        for (self.dead_entries.items) |dead| self.freeDead(dead);
+        for (self.dead_entries.items) |dead| freeDead(dead);
         self.dead_entries.clearRetainingCapacity();
     }
 
-    fn freeDead(self: *ConnectionManager, dead: DeadEntry) void {
-        destroyProtocols(self.allocator, dead.wt_conn, dead.h3_conn, dead.h0_conn);
-        const entry = dead.entry;
-        entry.finished_streams.deinit(self.allocator);
-        entry.conn.deinit();
-        self.allocator.destroy(entry.conn);
-        self.allocator.destroy(entry);
+    fn freeDead(dead: DeadEntry) void {
+        destroyProtocols(dead.entry.conn.allocator, dead.wt_conn, dead.h3_conn, dead.h0_conn);
+        destroyEntry(dead.entry);
     }
 
     /// A connection on its way to the server with QUIC-LB id `to`.

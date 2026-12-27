@@ -331,11 +331,15 @@ fn HarnessFor(comptime H: type) type {
 const Pair = struct {
     a: Harness,
     b: Harness,
+    /// Of `a`'s connections: `b` frees those it adopts there.
+    memory: std.heap.DebugAllocator(.{}),
     adopted: u32,
 
     fn init(self: *Pair, port: u16, h1: event_loop.Http1Config) !void {
         self.adopted = 0;
+        self.memory = .init;
         try self.a.init(port, h1);
+        self.a.server.http1_server.?.alloc = self.memory.allocator();
         errdefer self.a.deinit();
         try self.b.init(port + 1, h1);
     }
@@ -343,6 +347,7 @@ const Pair = struct {
     fn deinit(self: *Pair) void {
         self.b.deinit();
         self.a.deinit();
+        if (self.memory.deinit() != .ok) @panic("leaked");
     }
 
     fn step(self: *Pair) !void {
@@ -1473,6 +1478,33 @@ test "ws: handed over to a server on another loop, with the message behind the m
         try p.closesOnB(1);
         try testing.expectEqual(@as(u32, 0), p.a.handler.closes);
     }
+}
+
+test "ws: a handover in the middle of a message, what is buffered of it the first server's" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // see the handover test
+    var p: Pair = undefined;
+    try p.init(29825, .{ .tls = false });
+    defer p.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try p.a.upgrade(&c, "/", false);
+    const part: [1000]u8 = @splat('p');
+    try c.sendFrame(.binary, false, part[0..100]);
+    try c.sendFrame(.continuation, true, part[0..100]);
+    try testing.expectEqual(@as(usize, 200), (try p.frame(&c)).payload.len);
+
+    // One frame cut in two, then a message in two frames.
+    var frames: [64]u8 = undefined;
+    var n = maskedFrame(&frames, .binary, "move").len;
+    const cut = n + 10;
+    n += maskedFrame(frames[n..], .binary, "cut in two").len;
+    try c.send(frames[0..cut]);
+    while (p.adopted == 0) try p.step();
+    try c.send(frames[cut..n]);
+    try testing.expectEqualStrings("cut in two", (try p.frame(&c)).payload);
+    try c.sendFrame(.binary, false, &part);
+    try c.sendFrame(.continuation, true, &part);
+    try testing.expectEqual(2 * part.len, (try p.frame(&c)).payload.len);
 }
 
 test "ws: a handover waits out a write in flight, and the new server sends the rest" {

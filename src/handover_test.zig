@@ -813,6 +813,8 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
         moved: MovedCids,
         handlers: [2]Handler = .{ .{}, .{} },
         servers: [2]Server(Handler),
+        /// One each: what the first made for a connection goes back to it.
+        memory: [2]std.heap.DebugAllocator(.{}) = .{ .init, .init },
         client_handler: ClientHandler = .{},
         client: Client(ClientHandler),
         /// The second server's packets that came to the first's socket.
@@ -821,8 +823,8 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
         fn init(self: *Self, port: u16) !void {
             self.* = .{ .loop = try .init(.{}), .moved = .init(gpa), .servers = undefined, .client = undefined };
             const tls = testTlsConfig();
-            for (&self.servers, &self.handlers, 0..) |*s, *h, i| {
-                s.* = try Server(Handler).init(gpa, h, .{
+            for (&self.servers, &self.handlers, &self.memory, 0..) |*s, *h, *m, i| {
+                s.* = try Server(Handler).init(m.allocator(), h, .{
                     .port = port + @as(u16, @intCast(i)),
                     .tls_config = tls,
                     .quic_lb = lbConfig(@intCast(i + 1)),
@@ -850,6 +852,7 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
             self.runUntil(stopped, 5000) catch @panic("did not stop");
             self.client.deinit();
             for (&self.servers) |*s| s.deinit();
+            for (&self.memory) |*m| if (m.deinit() != .ok) @panic("leaked");
             for (self.steered.items) |dg| gpa.free(dg.bytes);
             self.steered.deinit(gpa);
             self.moved.deinit();
