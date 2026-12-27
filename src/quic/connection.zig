@@ -1848,7 +1848,6 @@ pub const Connection = struct {
         }
     }
 
-    /// A fresh NEW_TOKEN for the current peer address (RFC 9000 8.1.3).
     /// Announces one of our CIDs, with the current Retire Prior To.
     fn newConnectionIdFrame(self: *const Connection, e: *const LocalCidEntry) frame_mod.PendingControlFrame {
         return .{ .new_connection_id = .{
@@ -1860,13 +1859,13 @@ pub const Connection = struct {
         } };
     }
 
+    /// A fresh NEW_TOKEN for the current peer address (RFC 9000 8.1.3), which
+    /// it vouches for: null while that is not validated.
     fn newTokenFrame(self: *Connection) ?frame_mod.PendingControlFrame {
+        const path = &self.paths[self.active_path_idx];
+        if (!path.is_validated) return null;
         var nt_buf: [packet.TOKEN_MAX_LEN]u8 = undefined;
-        const nt_len = packet.generateNewToken(
-            &nt_buf,
-            self.paths[self.active_path_idx].peer_addr,
-            self.token_key,
-        ) catch return null;
+        const nt_len = packet.generateNewToken(&nt_buf, path.peer_addr, self.token_key) catch return null;
         var pcf: frame_mod.PendingControlFrame = .{ .new_token = .{} };
         if (nt_len == 0 or nt_len > pcf.new_token.token_buf.len) return null;
         @memcpy(pcf.new_token.token_buf[0..nt_len], nt_buf[0..nt_len]);
@@ -8121,6 +8120,20 @@ test "a lost STOP_SENDING is not resent once the stream's final size is known" {
     try conn.processFrame(&.{ .stream = .{ .stream_id = 0, .offset = 10, .length = 0, .data = &.{}, .fin = true } }, .application, 0);
     try loseControlFrames(&conn, &.{stop});
     while (conn.pending_frames.pop()) |f| try std.testing.expect(f != .stop_sending);
+}
+
+test "a lost NEW_TOKEN is made again only for a validated address" {
+    // Lost while the client sends from someone else's address, it vouched for
+    // that one: 27x what a new connection spoofed from there sent went to it.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    for ([_]bool{ true, false }) |validated| {
+        conn.paths[0].is_validated = validated;
+        try loseControlFrames(&conn, &.{.{ .new_token = .{} }});
+        var tokens: usize = 0;
+        while (conn.pending_frames.pop()) |f| tokens += @intFromBool(f == .new_token);
+        try std.testing.expectEqual(@as(usize, @intFromBool(validated)), tokens);
+    }
 }
 
 test "a RESET_STREAM that finds the queue full is queued on a later pass" {
