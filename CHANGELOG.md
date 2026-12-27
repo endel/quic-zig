@@ -148,6 +148,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   EXCESSIVE_LOAD past that; so does a PUBLISH there is no room for, which got
   no answer. The relay waits a minute at most for a publisher to appear, or
   to answer a FETCH or TRACK_STATUS it passed on.
+- `moq-lite-relay` resets groups for a client with 8 MiB waiting in all, not
+  only for one 1 MiB behind on a group, and lets a client hold at most half
+  of its broadcasts, subscriptions and announce streams. An announce stream
+  it has no room for is reset; it was answered and then heard nothing more.
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.

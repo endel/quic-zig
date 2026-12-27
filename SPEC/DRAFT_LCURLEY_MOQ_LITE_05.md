@@ -210,6 +210,16 @@ so these also cross a version boundary inside the relay.
   subscriber; its buffer bounds the largest frame it can reassemble.
 - `Publisher Max Latency` and the expiration rules in §6.2 are decoded but
   not acted on.
+- The relay's limits: 16 clients, and 128 each of broadcasts, subscriptions,
+  announce streams and groups in flight, of which a client may hold as many
+  as are still free: one alone gets half. A broadcast there is no room for is
+  only logged, since an origin can't be told; the rest is a stream reset.
+- What waits for a client is every byte its connection can't send yet, and
+  1 KiB for each stream's own state. Past 1 MiB on one group or 8 MiB in all
+  that group is reset and the subscription goes on. Past 9 MiB whatever else
+  can't be written has its stream reset: a subscription, or an announce
+  stream, whose end says that its broadcasts have ended (§5.1.1).
+- A second ANNOUNCE_REQUEST on an announce stream resets it.
 - The subscriber never opens a Track stream, so it does not know the
   track's timescale and prints frame timestamps raw. moq-clock's are
   absolute values in its own timescale, which is why they look large.

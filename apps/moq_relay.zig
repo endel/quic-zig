@@ -28,6 +28,8 @@ const moq_version = quic.moq.version;
 const moq_track = quic.moq.track;
 const Location = moq_track.Location;
 const relay_test = @import("relay_test.zig");
+const limits = @import("relay_limits.zig");
+const claim = limits.claim;
 const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
@@ -61,14 +63,12 @@ const CACHE_GROUP_SIZE: usize = 1024 * 1024;
 /// Unsent bytes on one output stream past which its subscriber is too far
 /// behind to go on queueing for (§9.3.3): it loses the subscription.
 const MAX_OUT_BACKLOG: usize = 1024 * 1024;
-/// What may wait for one client (`Link.backlog`): past this its requests get
+/// What may wait for one client (`limits.backlog`): past this its requests get
 /// nothing more from the cache, so no replay, no fill and no FETCH.
 const MAX_SUB_BACKLOG: usize = 4 * 1024 * 1024;
 /// Past this nothing more is forwarded to it either. What one request takes
 /// from the cache, and a group in flight, fit between the two.
 const MAX_CLIENT_BACKLOG: usize = MAX_SUB_BACKLOG + (N_CACHED_GROUPS + 1) * CACHE_GROUP_SIZE + MAX_OUT_BACKLOG;
-/// What a stream counts for in a backlog, beside its bytes: its own state.
-const STREAM_COST: usize = 1024;
 /// How long a data stream naming an alias we don't know yet waits for the
 /// control message that establishes it (§11.4.2: "a brief period").
 const HELD_STREAM_MS: i128 = 2000;
@@ -78,28 +78,6 @@ const MAX_HELD_DATAGRAMS: usize = 64;
 const HELD_DATAGRAM_SIZE: usize = 1500;
 /// How long a draining relay gives its clients to leave after GOAWAY.
 const DRAIN_MS: u64 = 5000;
-
-/// Whether a client with `own` entries of a table all clients share may take
-/// one of the `free` left. It may hold as many as are still free: one alone
-/// gets half, and leaves room for the next whatever it does.
-fn withinShare(own: usize, free: usize) bool {
-    return own < free;
-}
-
-/// A free entry for client `ci`, if that is within its share. `who` is the
-/// field that says whose an entry is.
-fn claim(table: anytype, comptime who: []const u8, ci: usize) ?*std.meta.Elem(@TypeOf(table)) {
-    var entry: ?*std.meta.Elem(@TypeOf(table)) = null;
-    var free: usize = 0;
-    var own: usize = 0;
-    for (table) |*e| {
-        if (!e.active) {
-            free += 1;
-            if (entry == null) entry = e;
-        } else if (@field(e, who) == ci) own += 1;
-    }
-    return if (withinShare(own, free)) entry else null;
-}
 
 /// As `claim`, for a request of client `down` that waits for client `up`: one
 /// that never answers can't hold them all either.
@@ -449,7 +427,7 @@ const Track = struct {
     fn hasShareFor(self: *const Track, ci: usize) bool {
         var own: usize = 0;
         for (self.subs[0..self.sub_count]) |sub| own += @intFromBool(sub.client_idx == ci);
-        return withinShare(own, MAX_SUBS_PER_TRACK - self.sub_count);
+        return limits.withinShare(own, MAX_SUBS_PER_TRACK - self.sub_count);
     }
 
     /// The client whose share the slot comes out of: who pushed the track, or
@@ -580,12 +558,8 @@ const Link = struct {
     raw: bool,
     wt_session_id: u64,
 
-    /// What waits for this client: the bytes it can't be sent yet, and for
-    /// each stream its state, which outweighs a small group.
     fn backlog(self: *const Link) u64 {
-        const conn = self.s.entry.conn;
-        const streams: u64 = conn.streams.streams.count() + conn.streams.send_streams.count();
-        return conn.sendBufferedBytes() + streams * STREAM_COST;
+        return limits.backlog(self.s.entry.conn);
     }
     fn send(self: *Link, stream_id: u64, bytes: []const u8) !void {
         return if (self.raw) self.s.writeStream(stream_id, bytes) else self.s.sendStreamData(stream_id, bytes);
@@ -2452,7 +2426,7 @@ const RelayHandler = struct {
             used += 1;
             if (t.holder() == ci) own += 1;
         }
-        return if (withinShare(own, MAX_TRACKS - used)) self.allocTrack(ns_key, name) else null;
+        return if (limits.withinShare(own, MAX_TRACKS - used)) self.allocTrack(ns_key, name) else null;
     }
 
     /// A free track slot, reusing one a finished track left behind.
@@ -3986,7 +3960,7 @@ test "a subscriber with too much waiting in all is dropped, though each group is
 
         // Groups without an object to them are no bytes to speak of.
         const objects: []const []const u8 = if (case == .bytes) &.{&@as([100]u8, @splat('b'))} else &.{};
-        _ = try leaveUnsent(&tr, 1, MAX_CLIENT_BACKLOG - 16 * STREAM_COST);
+        _ = try leaveUnsent(&tr, 1, MAX_CLIENT_BACKLOG - 16 * limits.STREAM_COST);
         var groups: usize = 0;
         while (t.sub_count > 0 and groups < 20) : (groups += 1) {
             try publishGroup(&tr, 6 + 4 * groups, 2 + groups, objects, true);

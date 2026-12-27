@@ -26,19 +26,28 @@ const lite_msg = lite.message;
 const lite_session = lite.session;
 const lite_version = lite.version;
 const relay_test = @import("relay_test.zig");
+const limits = @import("relay_limits.zig");
+const claim = limits.claim;
 const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
 const MAX_CLIENTS: usize = 16;
-const MAX_BROADCASTS: usize = 64;
-const MAX_SUBSCRIPTIONS: usize = 64;
-const MAX_FLOWS: usize = 64;
+const MAX_BROADCASTS: usize = 128;
+const MAX_SUBSCRIPTIONS: usize = 128;
+const MAX_FLOWS: usize = 128;
 const MAX_PATH: usize = 128;
 const MAX_NAME: usize = 64;
 /// Unsent bytes on a group's outbound stream past which its subscriber
 /// loses the group rather than have the relay hold it.
 const MAX_OUT_BACKLOG: usize = 1024 * 1024;
+/// What may wait for one client in all (`limits.backlog`) before it loses
+/// groups, however little waits on each.
+const MAX_CLIENT_BACKLOG: usize = 8 * 1024 * 1024;
+/// And before nothing else is written either, and its stream is reset. Later
+/// than groups are: being behind on those shouldn't cost a client its
+/// announcements and subscriptions.
+const MAX_CONTROL_BACKLOG: usize = MAX_CLIENT_BACKLOG + MAX_OUT_BACKLOG;
 const NONE: usize = std.math.maxInt(usize);
 
 fn print(comptime fmt: []const u8, args: anytype) void {
@@ -112,16 +121,22 @@ const Relay = struct {
             return .{ .entry = entry };
         }
 
+        fn roomFor(self: *Ref, n: usize) !event_loop.Session {
+            const s = self.session() orelse return error.NotConnected;
+            if (limits.backlog(s.entry.conn) + n > MAX_CONTROL_BACKLOG) return error.TooFarBehind;
+            return s;
+        }
+
         pub fn openUni(self: *Ref) !u64 {
-            var s = self.session() orelse return error.NotConnected;
+            var s = try self.roomFor(0);
             return s.openUniStream(self.owner.clients[self.idx].wt_session_id, null);
         }
         pub fn openBidi(self: *Ref) !u64 {
-            var s = self.session() orelse return error.NotConnected;
+            var s = try self.roomFor(0);
             return s.openBidiStream(self.owner.clients[self.idx].wt_session_id, null);
         }
         pub fn write(self: *Ref, stream_id: u64, data: []const u8) !void {
-            var s = self.session() orelse return error.NotConnected;
+            var s = try self.roomFor(data.len);
             return s.sendStreamData(stream_id, data);
         }
         pub fn finish(self: *Ref, stream_id: u64) void {
@@ -132,9 +147,12 @@ const Relay = struct {
             var s = self.session() orelse return;
             s.resetStream(stream_id, @truncate(code));
         }
-        fn unsent(self: *Ref, stream_id: u64) u64 {
-            const s = self.session() orelse return 0;
-            return s.entry.conn.streamBufferedBytes(stream_id) orelse 0;
+        /// Whether `n` more bytes of the group on `stream_id` may wait.
+        fn groupFits(self: *Ref, stream_id: u64, n: usize) bool {
+            const s = self.session() orelse return false;
+            const conn = s.entry.conn;
+            return (conn.streamBufferedBytes(stream_id) orelse 0) + n <= MAX_OUT_BACKLOG and
+                limits.backlog(conn) + n <= MAX_CLIENT_BACKLOG;
         }
     };
 
@@ -292,7 +310,8 @@ const Relay = struct {
             .track_request => |t| {
                 // We do not cache track metadata, so answer with the
                 // defaults rather than leaving the stream hanging.
-                self.clients[ci].sess.sendTrackInfo(t.stream_id, .{}) catch {};
+                self.clients[ci].sess.sendTrackInfo(t.stream_id, .{}) catch
+                    self.clients[ci].sess.resetStream(t.stream_id, lite_session.ResetCode.INTERNAL);
             },
             .fetch_request => |f| {
                 self.clients[ci].sess.resetStream(f.stream_id, lite_session.ResetCode.NOT_FOUND);
@@ -303,28 +322,41 @@ const Relay = struct {
     }
 
     fn serveAnnounceRequest(self: *Self, ci: usize, stream_id: u64, req: lite_msg.AnnounceRequest) void {
+        const c = &self.clients[ci];
+        // The same read can hold more than the request it was refused for.
+        if (c.sess.roleOf(stream_id) != .announce_in) return;
+        for (&self.watches) |*w| {
+            // §7.5: a stream has one ANNOUNCE_OK, so one request.
+            if (w.active and w.ci == ci and w.stream == stream_id) return self.endWatch(w);
+        }
+        // Remembered, so later announcements reach this stream too.
+        const w = claim(&self.watches, "ci", ci) orelse {
+            print("client {d}: no room to watch \"{s}\"\n", .{ ci, req.prefix });
+            return c.sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
+        };
+        w.* = .{ .active = true, .ci = ci, .stream = stream_id };
+        w.prefix_len = @min(req.prefix.len, MAX_PATH);
+        @memcpy(w.prefix[0..w.prefix_len], req.prefix[0..w.prefix_len]);
+
         var active: u64 = 0;
         for (&self.broadcasts) |*b| {
             if (b.active and lite.wire.hasPathPrefix(b.name(), req.prefix)) active += 1;
         }
 
-        const c = &self.clients[ci];
-        c.sess.sendAnnounceOk(stream_id, .{ .hop_id = self.hop_id, .active_count = active }) catch return;
+        c.sess.sendAnnounceOk(stream_id, .{ .hop_id = self.hop_id, .active_count = active }) catch return self.endWatch(w);
         for (&self.broadcasts) |*b| {
             if (!b.active) continue;
             const suffix = lite.wire.stripPathPrefix(b.name(), req.prefix) orelse continue;
-            c.sess.sendAnnounceBroadcast(stream_id, .{ .status = .active, .suffix = suffix }) catch {};
-        }
-
-        // Remember them so later announcements reach this stream too.
-        for (&self.watches) |*w| {
-            if (w.active) continue;
-            w.* = .{ .active = true, .ci = ci, .stream = stream_id };
-            w.prefix_len = @min(req.prefix.len, MAX_PATH);
-            @memcpy(w.prefix[0..w.prefix_len], req.prefix[0..w.prefix_len]);
-            break;
+            c.sess.sendAnnounceBroadcast(stream_id, .{ .status = .active, .suffix = suffix }) catch return self.endWatch(w);
         }
         print("client {d}: watching \"{s}\" ({d} active)\n", .{ ci, req.prefix, active });
+    }
+
+    /// §5.1.1: its stream's end tells the watcher that nothing it was told
+    /// there holds any more.
+    fn endWatch(self: *Self, w: *AnnounceWatch) void {
+        w.active = false;
+        self.clients[w.ci].sess.resetStream(w.stream, lite_session.ResetCode.INTERNAL);
     }
 
     fn originAnnounced(self: *Self, ci: usize, b: lite_msg.AnnounceBroadcast) void {
@@ -345,17 +377,16 @@ const Relay = struct {
                 return;
             }
         }
-        for (&self.broadcasts) |*e| {
-            if (e.active) continue;
-            @memcpy(e.path[0..b.suffix.len], b.suffix);
-            e.path_len = b.suffix.len;
-            e.origin = ci;
-            e.active = true;
-            print("client {d}: announced \"{s}\"\n", .{ ci, b.suffix });
-            self.notifyWatchers(b.suffix, .active);
+        const e = claim(&self.broadcasts, "origin", ci) orelse {
+            print("client {d}: no room for \"{s}\"; dropped\n", .{ ci, b.suffix });
             return;
-        }
-        print("broadcast table full; dropping \"{s}\"\n", .{b.suffix});
+        };
+        @memcpy(e.path[0..b.suffix.len], b.suffix);
+        e.path_len = b.suffix.len;
+        e.origin = ci;
+        e.active = true;
+        print("client {d}: announced \"{s}\"\n", .{ ci, b.suffix });
+        self.notifyWatchers(b.suffix, .active);
     }
 
     fn notifyWatchers(self: *Self, path: []const u8, status: lite_msg.AnnounceStatus) void {
@@ -365,7 +396,7 @@ const Relay = struct {
             self.clients[w.ci].sess.sendAnnounceBroadcast(w.stream, .{
                 .status = status,
                 .suffix = suffix,
-            }) catch {};
+            }) catch self.endWatch(w);
         }
     }
 
@@ -396,9 +427,7 @@ const Relay = struct {
             return;
         }
 
-        const slot = for (&self.subs) |*s| {
-            if (!s.active) break s;
-        } else {
+        const slot = claim(&self.subs, "down_ci", ci) orelse {
             self.clients[ci].sess.resetStream(stream_id, lite_session.ResetCode.INTERNAL);
             return;
         };
@@ -449,7 +478,11 @@ const Relay = struct {
     fn upstreamResponded(self: *Self, ci: usize, stream_id: u64, r: lite_msg.SubscribeResponse) void {
         const s = self.subByUpstream(ci, stream_id) orelse return;
         // Pass it through: OK, END and DROP all mean the same downstream.
-        self.clients[s.down_ci].sess.sendSubscribeResponse(s.down_stream, r) catch {};
+        self.clients[s.down_ci].sess.sendSubscribeResponse(s.down_stream, r) catch {
+            s.active = false;
+            self.clients[s.down_ci].sess.resetStream(s.down_stream, lite_session.ResetCode.INTERNAL);
+            return self.endPartner(ci, stream_id, lite_session.ResetCode.CANCEL);
+        };
         if (std.meta.activeTag(r) == .ok) s.answered = true;
     }
 
@@ -460,20 +493,17 @@ const Relay = struct {
             .sequence = g.sequence,
         }) catch return;
 
-        for (&self.flows) |*f| {
-            if (f.active) continue;
-            f.* = .{
-                .active = true,
-                .in_ci = ci,
-                .in_stream = stream_id,
-                .out_ci = s.down_ci,
-                .out_stream = out,
-            };
-            return;
-        }
         // No slot: better to reset the outbound stream than to leave a
         // subscriber waiting on a group that will never arrive.
-        self.clients[s.down_ci].sess.resetStream(out, lite_session.ResetCode.INTERNAL);
+        const f = claim(&self.flows, "out_ci", s.down_ci) orelse
+            return self.clients[s.down_ci].sess.resetStream(out, lite_session.ResetCode.INTERNAL);
+        f.* = .{
+            .active = true,
+            .in_ci = ci,
+            .in_stream = stream_id,
+            .out_ci = s.down_ci,
+            .out_stream = out,
+        };
     }
 
     fn flowOf(self: *Self, ci: usize, stream_id: u64) ?*Flow {
@@ -486,16 +516,13 @@ const Relay = struct {
     fn forwardFlow(self: *Self, ci: usize, stream_id: u64, data: []const u8) void {
         const f = self.flowOf(ci, stream_id) orelse return;
         const out = &self.clients[f.out_ci];
-        if (out.ref.unsent(f.out_stream) + data.len > MAX_OUT_BACKLOG) {
-            out.sess.resetStream(f.out_stream, lite_session.ResetCode.CANCEL);
-            f.active = false;
-            return;
-        }
         // Frames pass through untouched: only the GROUP header needed
         // rewriting, and that happened when the flow was opened.
-        out.ref.write(f.out_stream, data) catch {
-            f.active = false;
-        };
+        if (out.ref.groupFits(f.out_stream, data.len)) {
+            if (out.ref.write(f.out_stream, data)) return else |_| {}
+        }
+        out.sess.resetStream(f.out_stream, lite_session.ResetCode.CANCEL);
+        f.active = false;
     }
 
     fn endFlow(self: *Self, ci: usize, stream_id: u64) void {
@@ -554,11 +581,10 @@ const Relay = struct {
             } else if (s.up_ci == ci) {
                 // The origin left: end the subscription rather than leave
                 // the subscriber waiting on a group that cannot come.
-                if (self.clients[s.down_ci].active) {
-                    self.clients[s.down_ci].sess.sendSubscribeResponse(s.down_stream, .{
-                        .end = .{ .group = 0 },
-                    }) catch {};
-                }
+                const down = &self.clients[s.down_ci];
+                if (down.active) down.sess.sendSubscribeResponse(s.down_stream, .{
+                    .end = .{ .group = 0 },
+                }) catch down.sess.resetStream(s.down_stream, lite_session.ResetCode.INTERNAL);
                 s.active = false;
             }
         }
@@ -702,4 +728,232 @@ test "what the relay writes to a client other than the one it hears from is sent
     entry.needs_visit = false;
     to.reset(out.stream_id, lite_session.ResetCode.CANCEL);
     try std.testing.expect(entry.needs_visit);
+}
+
+/// A relay and `n` clients whose sessions are open, with nothing ever sent.
+fn TestRelay(comptime n: usize) type {
+    return struct {
+        const Self = @This();
+        const alloc = std.testing.allocator;
+
+        r: *Relay,
+        conns: [n]*quic.connection.Connection,
+        h3s: [n]quic.h3.H3Connection,
+        wts: [n]wt.WebTransportConnection,
+        entries: [n]cm.ConnEntry,
+        /// Whether client `i` has sent the ANNOUNCE_OK that comes first.
+        announces: [n]bool,
+
+        fn init(self: *Self) !void {
+            self.r = try alloc.create(Relay);
+            self.r.* = .{};
+            self.announces = @splat(false);
+            for (0..n) |i| {
+                self.conns[i] = try relay_test.conn();
+                self.h3s[i] = quic.h3.H3Connection.init(alloc, self.conns[i], true);
+                self.wts[i] = wt.WebTransportConnection.init(alloc, &self.h3s[i], self.conns[i], true);
+                const session0 = &self.wts[i].sessions[0];
+                session0.occupied = true;
+                session0.session_id = 0;
+                session0.state = .active;
+                self.entries[i] = .{ .conn = self.conns[i], .wt_conn = &self.wts[i], .h3_conn = &self.h3s[i] };
+                var s = self.session(i);
+                self.r.start(&s, 0);
+            }
+        }
+
+        fn deinit(self: *Self) void {
+            for (0..n) |i| {
+                self.wts[i].deinit();
+                self.h3s[i].deinit();
+                relay_test.free(self.conns[i]);
+            }
+            alloc.destroy(self.r);
+        }
+
+        fn session(self: *Self, i: usize) event_loop.Session {
+            return .{ .entry = &self.entries[i] };
+        }
+
+        /// Client `i` sends `bytes` on its stream `sid`, opening it if new.
+        fn send(self: *Self, i: usize, sid: u64, bytes: []const u8, fin: bool) !void {
+            var s = self.session(i);
+            if (self.r.clients[i].sess.roleOf(sid) == null) {
+                if (sid & 2 == 0) {
+                    _ = try self.conns[i].streams.getOrCreateStream(sid);
+                    try self.wts[i].wt_bidi_streams.put(sid, 0);
+                    self.r.onBidiStream(&s, 0, sid);
+                } else self.r.onUniStream(&s, 0, sid);
+            }
+            self.r.onStreamData(&s, sid, bytes, fin);
+        }
+
+        /// Client `i` announces `name`, as an origin does.
+        fn announce(self: *Self, i: usize, status: lite_msg.AnnounceStatus, name: []const u8) !void {
+            var buf: [256]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            if (!self.announces[i]) try lite_msg.writeAnnounceOk(&fbs, .{});
+            self.announces[i] = true;
+            try lite_msg.writeAnnounceBroadcast(&fbs, .{ .status = status, .suffix = name });
+            try self.send(i, self.r.clients[i].discover_stream.?, buf[0..fbs.seek], false);
+        }
+
+        /// Client `i` opens control stream `sid` with one message on it.
+        fn ask(self: *Self, i: usize, sid: u64, kind: lite_msg.ControlType, comptime write: anytype, m: anytype) !void {
+            var buf: [2100]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try lite_msg.writeStreamType(&fbs, @backingInt(kind));
+            try write(&fbs, m);
+            // The type ahead of the message, which alone can fill the buffer.
+            try self.send(i, sid, buf[0..1], false);
+            try self.send(i, sid, buf[1..fbs.seek], false);
+        }
+
+        fn watch(self: *Self, i: usize, sid: u64) !void {
+            return self.ask(i, sid, .announce, lite_msg.writeAnnounceRequest, lite_msg.AnnounceRequest{ .prefix = "" });
+        }
+
+        fn subscribe(self: *Self, i: usize, sid: u64, broadcast: []const u8, track: []const u8) !void {
+            return self.ask(i, sid, .subscribe, lite_msg.writeSubscribe, lite_msg.Subscribe{ .broadcast = broadcast, .track = track });
+        }
+
+        /// Client `i` publishes a whole group for the relay's subscription `sub`.
+        fn group(self: *Self, i: usize, sid: u64, sub: u64, seq: u64, size: usize) !void {
+            var buf: [64]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try lite_msg.writeStreamType(&fbs, @backingInt(lite_msg.DataType.group));
+            try lite_msg.writeGroup(&fbs, .{ .subscribe_id = sub, .sequence = seq });
+            try self.send(i, sid, buf[0..fbs.seek], false);
+            const chunk: [32 * 1024]u8 = @splat('g');
+            var left = size;
+            while (left > 0) {
+                const k = @min(left, chunk.len);
+                left -= k;
+                try self.send(i, sid, chunk[0..k], left == 0);
+            }
+        }
+
+        /// Leaves `size` bytes waiting for client `i` on a stream of its own.
+        fn leaveUnsent(self: *Self, i: usize, size: usize) !*@TypeOf(self.conns[i].streams.getStream(0).?.send) {
+            const bytes = try alloc.alloc(u8, size);
+            defer alloc.free(bytes);
+            @memset(bytes, 0);
+            const ss = try self.conns[i].streams.openUniStream();
+            try ss.writeData(bytes);
+            return ss;
+        }
+
+        /// The relay reset its half of client `i`'s control stream `sid`.
+        fn refused(self: *Self, i: usize, sid: u64) bool {
+            return self.conns[i].streams.getStream(sid).?.send.reset_err != null;
+        }
+    };
+}
+
+test "a subscriber that reads nothing loses groups once 8 MiB wait for it, and nothing else" {
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.announce(0, .active, "alice");
+    try t.subscribe(1, 4, "alice", "video");
+    try t.watch(1, 8);
+    // Each is within the limit for one group.
+    for (0..12) |g| {
+        try t.group(0, 2 + 4 * g, 0, g, 1000 * 1024);
+        try std.testing.expect(t.conns[1].sendBufferedBytes() <= MAX_CLIENT_BACKLOG);
+    }
+    for (t.r.flows) |f| try std.testing.expect(!f.active);
+    // As close to the limit as a group in flight gets.
+    _ = try t.leaveUnsent(1, MAX_CLIENT_BACKLOG - @as(usize, @intCast(limits.backlog(t.conns[1]))));
+    try t.announce(0, .active, "bob");
+    try std.testing.expect(!t.refused(1, 8) and !t.refused(1, 4));
+
+    // It gives up on what waits, and has the next group.
+    var it = t.conns[1].streams.send_streams.valueIterator();
+    while (it.next()) |ss| ss.*.reset(0);
+    try std.testing.expect(t.r.subs[0].active);
+    const before = t.conns[1].sendBufferedBytes();
+    try t.group(0, 2 + 4 * 12, 0, 12, 1000 * 1024);
+    try std.testing.expect(t.conns[1].sendBufferedBytes() - before > 1000 * 1024);
+}
+
+test "a watcher too far behind for an announcement loses its announce stream" {
+    // Its end is what tells it that nothing it was told holds any more.
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.watch(1, 4);
+    try t.announce(0, .active, "alice");
+    try std.testing.expect(t.r.watches[0].active and !t.refused(1, 4));
+    _ = try t.leaveUnsent(1, MAX_CONTROL_BACKLOG);
+    try t.announce(0, .ended, "alice");
+    try std.testing.expect(!t.r.watches[0].active and t.refused(1, 4));
+}
+
+test "a subscriber too far behind to hear of its subscription has it reset" {
+    // Whether that is its answer, or that the origin has gone.
+    for ([_]bool{ true, false }) |answered| {
+        var t: TestRelay(2) = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.announce(0, .active, "alice");
+        try t.subscribe(1, 4, "alice", "video");
+        const up = t.r.subs[0].up_stream;
+        _ = try t.leaveUnsent(1, MAX_CONTROL_BACKLOG);
+        if (answered) {
+            var buf: [16]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try lite_msg.writeSubscribeResponse(&fbs, .{ .ok = .{ .group = 0 } });
+            try t.send(0, up, buf[0..fbs.seek], false);
+            try std.testing.expect(t.refused(0, up)); // nor is the origin left publishing to it
+        } else {
+            var origin = t.session(0);
+            t.r.onSessionClosed(&origin, 0, 0, "");
+        }
+        try std.testing.expect(!t.r.subs[0].active and t.refused(1, 4));
+    }
+}
+
+test "a second ANNOUNCE_REQUEST on a stream isn't answered" {
+    // Each claimed another of the watches and had every broadcast told again.
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.announce(0, .active, "alice");
+    try t.watch(1, 4);
+    const told = t.conns[1].sendBufferedBytes();
+    var buf: [16]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    for (0..2) |_| try lite_msg.writeAnnounceRequest(&fbs, .{ .prefix = "" });
+    for (0..2) |_| {
+        try t.send(1, 4, buf[0..fbs.seek], false);
+        for (t.r.watches) |w| try std.testing.expect(!w.active);
+        try std.testing.expect(t.refused(1, 4) and t.conns[1].sendBufferedBytes() < told);
+    }
+}
+
+test "a watch there is no room for is refused, not left to wait" {
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    for (&t.r.watches) |*w| w.* = .{ .active = true, .ci = 9 };
+    try t.watch(1, 4);
+    try std.testing.expect(t.refused(1, 4));
+}
+
+test "one client can't fill a table the others need room in" {
+    var t: TestRelay(2) = undefined;
+    try t.init();
+    defer t.deinit();
+    var name: [12]u8 = undefined;
+    for (0..MAX_BROADCASTS) |i| try t.announce(1, .active, try std.fmt.bufPrint(&name, "b{d}", .{i}));
+    try t.announce(0, .active, "alice");
+    try std.testing.expectEqual(@as(?usize, 0), t.r.originOf("alice"));
+    // As if it had opened that many streams, over the connections it takes.
+    for (t.r.watches[0 .. t.r.watches.len / 2]) |*w| w.* = .{ .active = true, .ci = 1 };
+    for (t.r.subs[0 .. t.r.subs.len / 2]) |*s| s.* = .{ .active = true, .down_ci = 1 };
+    try t.watch(1, 4);
+    try std.testing.expect(t.refused(1, 4));
+    try t.subscribe(1, 8, "alice", "video");
+    try std.testing.expect(t.refused(1, 8));
 }
