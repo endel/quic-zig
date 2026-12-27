@@ -16,6 +16,7 @@ const test_certs = @import("../tls/test_certs.zig");
 const http1 = @import("server.zig");
 const websocket = @import("websocket.zig");
 const parser = @import("parser.zig");
+const queue = @import("queue.zig");
 const socket = @import("socket.zig");
 const timers = @import("timers.zig");
 const Conn = @import("conn.zig").Conn;
@@ -3419,6 +3420,87 @@ test "shared: many clients at once, each answered with its own" {
     for (threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), failed.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), h.stats.gone.load(.monotonic));
+}
+
+/// Keeps `/hold` for a post to answer, and notes which thread has the
+/// request after it.
+const HoldHandler = struct {
+    var held: std.atomic.Value(?*event_loop.Exchange) = .init(null);
+    var next_on: std.atomic.Value(std.Thread.Id) = .init(0);
+
+    fn at(_: usize, _: *QueueStats) HoldHandler {
+        return .{};
+    }
+
+    pub fn onHttpHead(_: *HoldHandler, ex: *event_loop.Exchange) void {
+        if (std.mem.eql(u8, ex.target, "/hold")) {
+            ex.mailbox.?.expect();
+            return held.store(ex, .seq_cst);
+        }
+        next_on.store(std.Thread.getCurrentId(), .seq_cst);
+        ex.respond(200, &.{}, "next");
+    }
+    pub fn onHttpBody(_: *HoldHandler, _: *event_loop.Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *HoldHandler, _: *event_loop.Exchange) void {}
+    pub fn onHttpGone(_: *HoldHandler, _: *event_loop.Exchange) void {}
+
+    /// Answers once more input waits for whoever serves the connection.
+    const Release = struct {
+        post: Mailbox.Post = .{ .run = run },
+        client: *TestClient,
+        cell: *queue.Cell,
+        ran_on: std.Thread.Id = 0,
+        input_waits: bool = false,
+
+        fn run(p: *Mailbox.Post) void {
+            const r: *Release = @fieldParentPtr("post", p);
+            r.ran_on = std.Thread.getCurrentId();
+            // In pieces, an event each: one may go to the worker this thread
+            // borrowed its context from, who waits to have it back.
+            r.client.send("GET /next HTTP/1.1\r\nHost: a\r\nX: ") catch {};
+            for (0..5_000) |_| {
+                r.input_waits = r.cell.pending.load(.seq_cst) & queue.want.read != 0;
+                if (r.input_waits) break;
+                r.client.send("x") catch {};
+                sys.sleepNs(2 * std.time.ns_per_ms);
+            }
+            r.client.send("\r\n\r\n") catch {};
+            held.load(.seq_cst).?.respond(200, &.{}, "held");
+        }
+    };
+};
+
+test "shared: a thread that delivers a post doesn't read the connection's input" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(HoldHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.pool.port(), false);
+    try c.send("GET /hold HTTP/1.1\r\nHost: a\r\n\r\n");
+    for (0..200_000) |_| {
+        if (HoldHandler.held.load(.seq_cst) != null) break;
+        sys.sleepNs(50 * std.time.ns_per_us);
+    } else return error.Timeout;
+    const cell = &h.pool.shared.?.seats[0].cell;
+    cell.lock.lock(); // its worker has left
+    cell.lock.unlock();
+
+    // On epoll this thread's loops all read into one buffer, and what
+    // delivers a post may be the handler of a message still in it.
+    const open_message = "a message";
+    const buf = http1.sharedReadBuffer();
+    if (buf) |b| @memcpy(b[0..open_message.len], open_message);
+    var release: HoldHandler.Release = .{ .client = &c, .cell = cell };
+    HoldHandler.held.load(.seq_cst).?.mailbox.?.deliver(&release.post);
+    try testing.expectEqual(std.Thread.getCurrentId(), release.ran_on);
+    try testing.expect(release.input_waits);
+    if (buf) |b| try testing.expectEqualStrings(open_message, b[0..open_message.len]);
+
+    try testing.expectEqualStrings("held", (try nextAnswer(&c)).body);
+    try testing.expectEqualStrings("next", (try nextAnswer(&c)).body);
+    try testing.expect(HoldHandler.next_on.load(.seq_cst) != std.Thread.getCurrentId());
 }
 
 test "shared: an accept with no descriptor left is tried again, with nobody else connecting" {

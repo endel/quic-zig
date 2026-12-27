@@ -90,7 +90,8 @@ const Seat = struct {
     /// The post served here, on a worker's context that worker isn't
     /// using: no thread is woken for it, and none has to come. Left to
     /// the workers when it comes from one, when the connection has other
-    /// business waiting, or when every context is in use.
+    /// business waiting, or when every context is in use; and so is input
+    /// that comes meanwhile (`Shared.serve`).
     fn onDeliver(ctx: *anyopaque) void {
         const seat: *Seat = @ptrCast(@alignCast(ctx));
         const s = seat.shared;
@@ -420,6 +421,10 @@ pub const Shared = struct {
     }
 
     /// True when it left the seat with more owed, for others' turn.
+    ///
+    /// Input is for the workers alone, not for a thread that delivers a
+    /// post: with epoll what a thread reads goes to one buffer, and that
+    /// one may be inside the callback for a message still in its own.
     fn serve(self: *Shared, w: *Worker, seat: *Seat) bool {
         const t = &w.server.timers;
         const outer = t.queued.?.slot;
@@ -428,6 +433,7 @@ pub const Shared = struct {
         w.server.draining = self.draining.load(.seq_cst);
         w.server.stopping = self.stopping.load(.seq_cst);
         if (seat.conn) |c| c.attach(&w.server);
+        const guest = !on_worker;
         var yields = false;
         var rounds: u32 = 0;
         // A callback may close the connection: it is looked up each time.
@@ -436,8 +442,14 @@ pub const Shared = struct {
                 yields = seat.cell.pending.load(.seq_cst) != 0;
                 break;
             }
-            const b = seat.cell.pending.swap(0, .seq_cst);
-            if (b == 0) break;
+            const b = if (guest)
+                seat.cell.pending.fetchAnd(want.read, .seq_cst) & ~want.read
+            else
+                seat.cell.pending.swap(0, .seq_cst);
+            if (b == 0) {
+                yields = guest and seat.cell.pending.load(.seq_cst) != 0;
+                break;
+            }
             if (b & want.write != 0) if (seat.conn) |c| {
                 c.sock.onWriteReady();
                 w.settle();
