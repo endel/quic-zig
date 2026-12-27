@@ -96,6 +96,9 @@ pub const Rules = struct {
     /// SUBSCRIPTION_ENDED, and a range that is already over is refused with
     /// INVALID_RANGE. Since draft-20 (#1833) it stays, to be updated.
     range_ends_subscription: bool,
+    /// draft-18 (#1475): a uni stream may be padding. To draft-17 the type is
+    /// unknown, which ends the session.
+    padding_streams: bool,
 
     pub fn of(draft: Draft) Rules {
         return switch (draft) {
@@ -114,6 +117,7 @@ pub const Rules = struct {
                 .fetch_range_in_filter = false,
                 .one_subscription_per_track = true,
                 .range_ends_subscription = true,
+                .padding_streams = false,
             },
             .draft_18 => .{
                 .required_request_id_delta = false,
@@ -130,6 +134,7 @@ pub const Rules = struct {
                 .fetch_range_in_filter = false,
                 .one_subscription_per_track = true,
                 .range_ends_subscription = true,
+                .padding_streams = true,
             },
             // 19 to 21 are skipped: no peer registered with the runner
             // speaks them.
@@ -148,6 +153,7 @@ pub const Rules = struct {
                 .fetch_range_in_filter = true,
                 .one_subscription_per_track = false,
                 .range_ends_subscription = false,
+                .padding_streams = true,
             },
         };
     }

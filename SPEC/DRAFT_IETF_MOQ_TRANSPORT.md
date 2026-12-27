@@ -270,6 +270,13 @@ that carries a second request, which must be the first message on a stream of
 its own (§10, Table 5). A request it refuses is over: the REQUEST_ERROR comes
 with a FIN (§3.3.2).
 
+It closes it too over a stream type the peer's draft doesn't define (§3.4), a
+retired SETUP message type (§10), and an object on a FETCH stream that it has
+to re-encode for a requester on another draft and can't read, or that a FIN
+cuts short (§11.4). Any other unknown message type, which should end the
+session as well, gets REQUEST_ERROR NOT_SUPPORTED where a request belongs and
+is skipped elsewhere. Padding streams (§11.5.1) are read and thrown away.
+
 Known and deliberately not implemented:
 
 - The varint stays leading-ones, but draft-18 makes the **7-byte form

@@ -1557,21 +1557,17 @@ const RelayHandler = struct {
         const buf = self.clients[ci].buffer(stream_id) orelse return;
         if (buf.len() < 3) return;
 
-        // Peek at the type varint to distinguish SETUP from a subgroup header.
-        // SETUP (0x2F00) is a 2-byte varint; subgroup stream types are single
-        // bytes in 0x10..0x3D. If the first byte has the 0x80 bit set and is
-        // one of the SETUP pattern bytes, treat as control. Otherwise data.
         var peek = io_compat.fixedBufferStream(@as([]const u8, buf.slice()));
-        const first_varint = moq_wire.readVarInt(&peek) catch {
-            self.clients[ci].setRole(stream_id, .data);
-            self.tryForwardData(ci, stream_id, fin);
-            return;
-        };
+        const first_varint = moq_wire.readVarInt(&peek) catch |e| return self.unread(ci, stream_id, e, "stream type");
 
         if (first_varint == moq_codes.STREAM_FETCH) {
             self.clients[ci].setRole(stream_id, .fetch_in);
             self.tryForwardFetch(ci, stream_id, fin);
             return;
+        }
+
+        if (first_varint == moq_codes.STREAM_PADDING and moq_version.Rules.of(self.clients[ci].draft).padding_streams) {
+            return self.ignoreRest(ci, stream_id);
         }
 
         if (first_varint == moq_codes.MSG_SETUP) {
@@ -1582,7 +1578,7 @@ const RelayHandler = struct {
                 std.debug.print("[relay] client {d} SETUP received\n", .{ci});
                 buf.consume(parsed.consumed);
                 return;
-            } else |_| return; // need more data
+            } else |e| return self.unread(ci, stream_id, e, "SETUP");
         }
 
         // Data stream (subgroup header).
@@ -1596,7 +1592,7 @@ const RelayHandler = struct {
         // Looked up for each: handling one can free the slot.
         while (c.slotOf(stream_id)) |sl| {
             if (sl.role == .answered) return sl.buf.reset(); // our half is closed
-            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
+            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch |e| return self.unread(ci, stream_id, e, "message type");
             self.handleRequest(ci, stream_id, parsed.env);
             c.consume(stream_id, parsed.consumed);
         }
@@ -1659,6 +1655,13 @@ const RelayHandler = struct {
         self.ignoreRest(ci, stream_id);
         var l = self.link(ci) orelse return;
         l.closeWithError(moq_codes.SESSION_PROTOCOL_VIOLATION, what);
+    }
+
+    /// The start of what stream `stream_id` carries wasn't read, for `e`: the
+    /// rest is still to come, or no draft defines it, which ends the session
+    /// (draft-22 §6.4.1 for a stream, §9 for a message).
+    fn unread(self: *RelayHandler, ci: usize, stream_id: u64, e: anyerror, what: []const u8) void {
+        if (e != error.BufferTooShort) self.protocolViolation(ci, stream_id, what);
     }
 
     /// §9.10: an update rides the stream of the subscription it changes.
@@ -1897,7 +1900,7 @@ const RelayHandler = struct {
     /// the requester's draft.
     fn tryParseStatus(self: *RelayHandler, ci: usize, stream_id: u64) void {
         const buf = self.clients[ci].buffer(stream_id) orelse return;
-        const parsed = moq_msg.parseEnvelope(buf.slice()) catch return;
+        const parsed = moq_msg.parseEnvelope(buf.slice()) catch |e| return self.unread(ci, stream_id, e, "message type");
         const f = self.findStatusFwd(ci, stream_id) orelse return buf.reset();
         defer self.endUpstream(ci, stream_id); // it has one answer, whatever that is
         var out: [512]u8 = undefined;
@@ -2069,7 +2072,7 @@ const RelayHandler = struct {
     /// requester's draft.
     fn tryParseFetchUp(self: *RelayHandler, ci: usize, stream_id: u64) void {
         const buf = self.clients[ci].buffer(stream_id) orelse return;
-        const parsed = moq_msg.parseEnvelope(buf.slice()) catch return;
+        const parsed = moq_msg.parseEnvelope(buf.slice()) catch |e| return self.unread(ci, stream_id, e, "message type");
         const f = self.findFetchFwd(ci, stream_id) orelse return buf.reset();
         if (f.answered) return buf.reset(); // it has one answer, and gave it
         self.passFetchAnswer(f, parsed.env) catch self.fetchFailed(f);
@@ -2139,7 +2142,7 @@ const RelayHandler = struct {
         if (f.up_cursor.deltas == f.down_cursor.deltas) {
             dl.send(out, buf.slice()) catch {};
             pos = buf.len();
-        } else while (moq_obj.readFetchItem(buf.slice()[pos..], &f.up_cursor) catch null) |r| {
+        } else while (moq_obj.readFetchItem(buf.slice()[pos..], &f.up_cursor) catch return self.fetchGarbled(f)) |r| {
             var head: [1024]u8 = undefined;
             var hfbs = io_compat.fixedBufferStream(&head);
             moq_obj.writeFetchItemHead(&hfbs, r.item, &f.down_cursor) catch {};
@@ -2149,6 +2152,7 @@ const RelayHandler = struct {
         }
         buf.consume(pos);
         if (fin) {
+            if (buf.len() > 0) return self.fetchGarbled(f); // §11.3: cut short in an object
             dl.finish(out);
             self.endUpstream(ci, f.up_sid);
             f.active = false;
@@ -2165,14 +2169,21 @@ const RelayHandler = struct {
     }
 
     /// The publisher is gone, or ended our FETCH without an answer: the
-    /// requester hears so, on whichever stream still can. A fill has only
-    /// its data stream (§3.4.1).
+    /// requester hears so, on each of its streams that is still open. A fill
+    /// has only its data stream (§3.4.1).
     fn fetchFailed(self: *RelayHandler, f: *FetchFwd) void {
         f.active = false;
-        if (!f.answered and !f.fill) return self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_INTERNAL_ERROR, "publisher gave no answer");
-        const out = f.out orelse return;
-        var l = self.link(f.down_ci) orelse return;
-        l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+        if (f.out) |out| if (self.link(f.down_ci)) |l_| {
+            var l = l_;
+            l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+        };
+        if (!f.answered and !f.fill) self.failRequest(f.down_ci, f.down_sid, moq_codes.ERR_INTERNAL_ERROR, "publisher gave no answer");
+    }
+
+    /// The publisher's FETCH stream can't be read any further.
+    fn fetchGarbled(self: *RelayHandler, f: *FetchFwd) void {
+        self.fetchFailed(f);
+        self.protocolViolation(f.up_ci, f.up_data.?, "fetch object");
     }
 
     /// The requester went away, cancelled or can't keep up, or the publisher
@@ -2361,7 +2372,7 @@ const RelayHandler = struct {
     fn tryParseOffer(self: *RelayHandler, ci: usize, stream_id: u64) void {
         const c = &self.clients[ci];
         while (c.slotOf(stream_id)) |sl| { // looked up for each: see tryParseRequest
-            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
+            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch |e| return self.unread(ci, stream_id, e, "message type");
             const ok_type: u64 = if (moq_version.Rules.of(self.clients[ci].draft).publish_ok_is_own_message)
                 moq_codes.MSG_PUBLISH_OK
             else
@@ -2861,7 +2872,7 @@ const RelayHandler = struct {
     fn tryParseUpstream(self: *RelayHandler, ci: usize, stream_id: u64) void {
         const c = &self.clients[ci];
         while (c.slotOf(stream_id)) |sl| { // looked up for each: see tryParseRequest
-            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch return;
+            const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch |e| return self.unread(ci, stream_id, e, "message type");
             const t = for (self.tracks[0..self.track_count]) |*t| {
                 if (t.active and t.upstream_idx == ci and t.pub_stream_id == stream_id) break t;
             } else null;
@@ -3483,7 +3494,7 @@ const RelayHandler = struct {
         if (!fs.header_parsed) {
             if (buf.len() < 3) return; // need more bytes
             var fbs = io_compat.fixedBufferStream(@as([]const u8, buf.slice()));
-            const parsed = moq_obj.readSubgroupHeader(&fbs, self.clients[ci].draft) catch return; // need more bytes or bad
+            const parsed = moq_obj.readSubgroupHeader(&fbs, self.clients[ci].draft) catch |e| return self.unread(ci, stream_id, e, "stream header");
             const h = parsed.header;
 
             // Find the track by publisher alias.
@@ -6023,6 +6034,60 @@ test "TRACK_STATUS reports Largest Object, asking the publisher when the relay d
     try std.testing.expectEqual(moq_codes.ERR_DOES_NOT_EXIST, (try moq_msg.decodeRequestError(p.env.payload)).error_code);
 }
 
+test "a stream or message no draft defines ends the session, and is not kept" {
+    // It was taken for one still on its way, with all that came after it, up
+    // to 1 MiB a stream.
+    const Case = struct { role: ?StreamRole = null, draft: moq_version.Draft = .draft_22, bytes: []const u8 };
+    for ([_]Case{
+        .{ .bytes = "\x16\x05\x01more" }, // a reserved Subgroup ID mode
+        .{ .bytes = "\x50\x05\x01more", .draft = .draft_17 }, // draft-18's FIRST_OBJECT bit
+        .{ .bytes = "\x09\x05\x01more" },
+        .{ .bytes = "\xfc\x05\x01more" }, // no varint starts like this
+        .{ .role = .request, .bytes = "\x20\x00\x01x" }, // drafts up to 16's CLIENT_SETUP
+        .{ .role = .upstream, .bytes = "\x20\x00\x01x" },
+        .{ .role = .offer, .bytes = "\x20\x00\x01x" },
+        .{ .role = .status, .bytes = "\x20\x00\x01x" },
+        .{ .role = .fetch_up, .bytes = "\x20\x00\x01x" },
+    }) |case| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, case.draft);
+        const sid: u64 = if (case.role) |role| switch (role) {
+            .request => 8,
+            else => tr.r.request(0, role, null, "?").?,
+        } else 2;
+        var s = tr.session(0);
+        tr.r.onStreamData(&s, sid, case.bytes, false);
+        try std.testing.expectEqual(@as(?u64, moq_codes.SESSION_PROTOCOL_VIOLATION), closedWith(&tr, 0));
+        tr.r.onStreamData(&s, sid, "more", false);
+        try std.testing.expectEqual(@as(usize, 0), tr.r.clients[0].slotOf(sid).?.buf.len());
+    }
+}
+
+test "padding is thrown away as it comes" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        const known = moq_version.Rules.of(draft).padding_streams;
+        const st = try tr.conns[0].streams.getOrCreateRecvStream(2);
+        var buf: [2048]u8 = @splat(0);
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_wire.writeVarInt(&fbs, moq_codes.STREAM_PADDING);
+        var s = tr.session(0);
+        tr.r.onStreamData(&s, 2, buf[0..3], false); // not yet all of its type
+        try std.testing.expectEqual(@as(?u64, null), closedWith(&tr, 0));
+        tr.r.onStreamData(&s, 2, buf[3..], false);
+        try std.testing.expectEqual(if (known) null else @as(?u64, moq_codes.SESSION_PROTOCOL_VIOLATION), closedWith(&tr, 0));
+        try std.testing.expectEqual(@as(usize, 0), tr.r.clients[0].slotOf(2).?.buf.len());
+        try std.testing.expectEqual(@as(?u64, null), st.stop_sending_err);
+        tr.r.onStreamData(&s, 2, "", true);
+        try std.testing.expect(tr.r.clients[0].slotOf(2) == null);
+    }
+}
+
 test "a request type the relay doesn't serve is refused, not ignored" {
     var tr: TestRelay = undefined;
     try tr.init();
@@ -6261,6 +6326,49 @@ test "a FETCH for what the relay doesn't hold goes to the publisher, across draf
     try std.testing.expect(out.fin_queued);
     try std.testing.expect(!tr.r.fetch_fwds[0].active);
     try std.testing.expect(tr.r.clients[0].slotOf(2) == null);
+}
+
+test "a FETCH passed on fails with the first object that can't be read" {
+    // A bad one was waited on, as if more of it were to come, and one the
+    // publisher's FIN cut short ended as if there were no more.
+    for ([_]bool{ false, true }) |cut| for ([_]bool{ false, true }) |answered| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        tr.r.clients[0].draft = .draft_17;
+        tr.r.clients[1].draft = .draft_18;
+        const largest: Location = .{ .group = 9, .object = 4 };
+        namedTrack(&tr).upstream_largest = largest;
+        try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .request_id = 8, .body = .{ .standalone = .{
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+        } } });
+        const f = &tr.r.fetch_fwds[0];
+        var publisher = tr.session(0);
+        var buf: [128]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        if (answered) {
+            try moq_msg.writeFetchOk(&fbs, .{ .end = largest }, .draft_17);
+            tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], false);
+        }
+        fbs.seek = 0;
+        try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+        var c = moq_obj.FetchCursor.init(.draft_17, false);
+        try moq_obj.writeFetchItem(&fbs, .{ .object = .{ .group = 2, .id = 0, .payload = "x" } }, &c);
+        if (cut) {
+            try moq_obj.writeFetchItem(&fbs, .{ .object = .{ .group = 2, .id = 1, .payload = "y" } }, &c);
+            fbs.seek -= 1;
+        } else try moq_wire.writeVarInt(&fbs, 0x80); // flags no draft has
+        tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], cut);
+
+        try std.testing.expectEqual(@as(?u64, moq_codes.SESSION_PROTOCOL_VIOLATION), closedWith(&tr, 0));
+        if (tr.r.clients[0].slotOf(2)) |sl| try std.testing.expectEqual(@as(usize, 0), sl.buf.len());
+        try std.testing.expect(!f.active);
+        const out = tr.conns[1].streams.send_streams.get(3).?;
+        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_INTERNAL_ERROR), out.reset_err);
+        try std.testing.expectEqual(if (answered) null else @as(?u64, moq_codes.ERR_INTERNAL_ERROR), try sentError(&tr, 1, 8));
+    };
 }
 
 test "a FETCH passed on is answered once, whatever its publisher says next" {

@@ -48,6 +48,9 @@ pub const OPT_MOQT_IMPLEMENTATION: u64 = 0x07;
 
 // Data-stream type code for a FETCH stream (§10.4.4).
 pub const STREAM_FETCH: u64 = 0x05;
+/// Bandwidth probing (draft-18 §11.5.1): whatever comes on it is thrown away.
+/// Only where `version.Rules.of(draft).padding_streams`.
+pub const STREAM_PADDING: u64 = 0x132B3E28;
 
 // Subgroup stream type bit-field (§10.4.2). Bit 4 (0x10) is the
 // selector; valid codes are 0x10..0x15, 0x18..0x1D, 0x30..0x35, 0x38..0x3D.
