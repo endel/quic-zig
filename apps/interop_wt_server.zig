@@ -28,6 +28,7 @@ const h3 = lib.h3;
 const qpack = lib.qpack;
 const webtransport = lib.webtransport;
 const wt_files = @import("interop_wt_files.zig");
+const manual_loop = @import("manual_loop.zig");
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
 const TIMEOUT_NS: i128 = 120 * std.time.ns_per_s;
@@ -109,6 +110,8 @@ const ConnState = struct {
             self.uni_bufs.deinit();
         }
         self.pending_gets.deinit();
+        for (self.pending_dgram_replies.items) |filename| alloc.free(filename);
+        self.pending_dgram_replies.deinit(alloc);
     }
 };
 
@@ -284,42 +287,14 @@ pub fn main(_: std.process.Init.Minimal) !void {
         }
 
         // Per-connection processing
-        var i: usize = 0;
-        while (i < conn_mgr.entries.items.len) {
-            const entry = conn_mgr.entries.items[i];
+        var pass: manual_loop.Pass = .{ .mgr = &conn_mgr };
+        while (pass.next()) |entry| {
             const conn = entry.conn;
             const conn_key = @intFromPtr(conn);
 
             // Initialize H3 + WT when connection is established
             if (conn.isEstablished() and !entry.h3_initialized) {
-                const h3c = alloc.create(h3.H3Connection) catch {
-                    i += 1;
-                    continue;
-                };
-                h3c.* = h3.H3Connection.init(alloc, conn, true);
-                h3c.qpack_scratch = &qpack_scratch;
-                h3c.local_settings.enable_connect_protocol = true;
-                h3c.local_settings.h3_datagram = true;
-                h3c.local_settings.enable_webtransport = true;
-                h3c.local_settings.webtransport_max_sessions = 1;
-                entry.h3_conn = h3c;
-                h3c.initConnection() catch |err| {
-                    std.log.err("H3 init error: {any}", .{err});
-                    i += 1;
-                    continue;
-                };
-
-                // Create per-connection state
-                const state = alloc.create(ConnState) catch {
-                    i += 1;
-                    continue;
-                };
-                state.* = ConnState.init(alloc);
-                state.wt_conn = webtransport.WebTransportConnection.init(alloc, h3c, conn, true);
-                conn_states.put(conn_key, state) catch {};
-
-                entry.h3_initialized = true;
-                std.log.info("connection established (total: {d})", .{conn_mgr.connectionCount()});
+                setUp(&conn_mgr, entry, &conn_states) catch |err| manual_loop.setUpFailed(&conn_mgr, entry, err);
             }
 
             // Poll WT events
@@ -349,25 +324,7 @@ pub fn main(_: std.process.Init.Minimal) !void {
             // Drip-feed deferred datagram replies
             if (conn_states.get(conn_key)) |state| {
                 sendPendingDgramReplies(alloc, state, conn);
-                // Continue drip-feeding GET requests for datagram-send test
-                // Pace at 20ms intervals (matching Go interop's time.Sleep(20ms))
-                if (testcase == .transfer_datagram_send and
-                    state.dgram_get_offset < request_paths.items.len and state.session_ready)
-                {
-                    const now_ns = sys.nanoTimestamp();
-                    const elapsed = now_ns - state.last_dgram_get_time;
-                    if (elapsed >= 20 * std.time.ns_per_ms) {
-                        if (!conn.isDatagramSendQueueFull()) {
-                            const wt_for_dgram = if (state.wt_conn) |*wt| wt else continue;
-                            const filename = extractFilename(request_paths.items[state.dgram_get_offset]);
-                            var get_buf: [1024]u8 = undefined;
-                            const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch continue;
-                            wt_for_dgram.sendDatagram(state.session_id.?, get_msg) catch continue;
-                            state.dgram_get_offset += 1;
-                            state.last_dgram_get_time = now_ns;
-                        }
-                    }
-                }
+                if (testcase == .transfer_datagram_send) sendNextDgramGet(state, conn, request_paths.items);
             }
 
             // Burst send
@@ -381,8 +338,6 @@ pub fn main(_: std.process.Init.Minimal) !void {
                     _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
                 }
             }
-
-            i += 1;
         }
 
         if (packets_received == 0) sys.sleepNs(200 * std.time.ns_per_us);
@@ -421,6 +376,33 @@ pub fn main(_: std.process.Init.Minimal) !void {
 
     std.log.err("interop wt server: timeout", .{});
     std.process.exit(1);
+}
+
+/// HTTP/3, WebTransport and the test's own state on a connection whose
+/// handshake is done. What it leaves when it fails is `setUpFailed`'s.
+fn setUp(
+    mgr: *connection_manager.ConnectionManager,
+    entry: *connection_manager.ConnEntry,
+    conn_states: *std.AutoHashMap(usize, *ConnState),
+) !void {
+    const alloc = mgr.allocator;
+    const h3c = try alloc.create(h3.H3Connection);
+    h3c.* = h3.H3Connection.init(alloc, entry.conn, true);
+    h3c.qpack_scratch = &qpack_scratch;
+    h3c.local_settings.enable_connect_protocol = true;
+    h3c.local_settings.h3_datagram = true;
+    h3c.local_settings.enable_webtransport = true;
+    h3c.local_settings.webtransport_max_sessions = 1;
+    entry.h3_conn = h3c;
+    try h3c.initConnection();
+
+    const state = try alloc.create(ConnState);
+    errdefer alloc.destroy(state);
+    try conn_states.put(@intFromPtr(entry.conn), state);
+    state.* = ConnState.init(alloc);
+    state.wt_conn = webtransport.WebTransportConnection.init(alloc, h3c, entry.conn, true);
+    entry.h3_initialized = true;
+    std.log.info("connection established (total: {d})", .{mgr.connectionCount()});
 }
 
 /// Poll WT events and handle test-case-specific logic.
@@ -812,6 +794,7 @@ fn sendPendingDgramReplies(
         if (conn.isDatagramSendQueueFull()) break;
 
         const filename = state.pending_dgram_replies.orderedRemove(0);
+        defer alloc.free(filename);
         const file_data = wt_files.read(alloc, "/www", state.sessionPath(), filename) catch |err| {
             std.log.err("transfer dgram: file not found: {s}: {any}", .{ filename, err });
             continue;
@@ -833,6 +816,22 @@ fn sendPendingDgramReplies(
         std.log.info("sent PUSH {s} ({d} bytes)", .{ filename, pos });
         sent += 1;
     }
+}
+
+/// Send the datagram-send test's next GET, 20 ms after the one before it like
+/// the Go interop endpoint.
+fn sendNextDgramGet(state: *ConnState, conn: *connection.Connection, request_paths: []const []const u8) void {
+    const wt = if (state.wt_conn) |*w| w else return;
+    if (!state.session_ready or state.dgram_get_offset >= request_paths.len) return;
+    const now_ns = sys.nanoTimestamp();
+    if (now_ns - state.last_dgram_get_time < 20 * std.time.ns_per_ms or conn.isDatagramSendQueueFull()) return;
+
+    var get_buf: [1024]u8 = undefined;
+    const filename = extractFilename(request_paths[state.dgram_get_offset]);
+    const get_msg = std.fmt.bufPrint(&get_buf, "GET {s}", .{filename}) catch return;
+    wt.sendDatagram(state.session_id.?, get_msg) catch return;
+    state.dgram_get_offset += 1;
+    state.last_dgram_get_time = now_ns;
 }
 
 // ---- Utility functions ----

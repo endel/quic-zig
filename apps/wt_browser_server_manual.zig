@@ -23,6 +23,7 @@ const qpack = lib.qpack;
 const wt = lib.webtransport;
 const browser_files = @import("browser_files.zig");
 const Echo = @import("echo.zig").Echo;
+const manual_loop = @import("manual_loop.zig");
 const Session = lib.event_loop.Session;
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
@@ -176,38 +177,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         echo.onPass();
 
         // Per-connection processing
-        var i: usize = 0;
-        while (i < conn_mgr.entries.items.len) {
-            const entry = conn_mgr.entries.items[i];
+        var pass: manual_loop.Pass = .{ .mgr = &conn_mgr };
+        while (pass.next()) |entry| {
             const conn = entry.conn;
 
             // Initialize H3 + WT layers once handshake completes
             if (conn.isEstablished() and !entry.h3_initialized) {
-                const h3c = alloc.create(h3.H3Connection) catch {
-                    i += 1;
-                    continue;
-                };
-                h3c.* = h3.H3Connection.init(alloc, conn, true);
-                h3c.qpack_scratch = &qpack_scratch;
-                h3c.local_settings = .{
-                    .enable_connect_protocol = true,
-                    .h3_datagram = true,
-                    .enable_webtransport = true,
-                    .webtransport_max_sessions = 4,
-                };
-                entry.h3_conn = h3c;
-                h3c.initConnection() catch {
-                    i += 1;
-                    continue;
-                };
-                const wtc_new = alloc.create(wt.WebTransportConnection) catch {
-                    i += 1;
-                    continue;
-                };
-                wtc_new.* = wt.WebTransportConnection.init(alloc, h3c, conn, true);
-                entry.wt_conn = wtc_new;
-                entry.h3_initialized = true;
-                std.debug.print("connection established (total: {d})\n", .{conn_mgr.connectionCount()});
+                setUp(&conn_mgr, entry) catch |err| manual_loop.setUpFailed(&conn_mgr, entry, err);
             }
 
             // Poll WebTransport events
@@ -293,7 +269,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (!conn_mgr.tickEntry(entry)) {
                 var gone: Session = .{ .entry = entry };
                 echo.onConnectionClosed(&gone);
-                continue; // entry was removed, don't increment
+                continue;
             }
 
             // Burst send — drain queued data
@@ -305,11 +281,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const send_addr = conn.peerAddress();
                 _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
             }
-
-            i += 1;
         }
 
         // Sleep only when idle
         if (packets_received == 0) sys.sleepNs(200 * std.time.ns_per_us);
     }
+}
+
+/// HTTP/3 and WebTransport on a connection whose handshake is done. What it
+/// leaves when it fails is `setUpFailed`'s.
+fn setUp(mgr: *connection_manager.ConnectionManager, entry: *connection_manager.ConnEntry) !void {
+    const alloc = mgr.allocator;
+    const h3c = try alloc.create(h3.H3Connection);
+    h3c.* = h3.H3Connection.init(alloc, entry.conn, true);
+    h3c.qpack_scratch = &qpack_scratch;
+    h3c.local_settings = .{
+        .enable_connect_protocol = true,
+        .h3_datagram = true,
+        .enable_webtransport = true,
+        .webtransport_max_sessions = 4,
+    };
+    entry.h3_conn = h3c;
+    try h3c.initConnection();
+    const wtc = try alloc.create(wt.WebTransportConnection);
+    wtc.* = wt.WebTransportConnection.init(alloc, h3c, entry.conn, true);
+    entry.wt_conn = wtc;
+    entry.h3_initialized = true;
+    std.debug.print("connection established (total: {d})\n", .{mgr.connectionCount()});
 }

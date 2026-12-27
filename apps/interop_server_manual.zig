@@ -24,6 +24,7 @@ const h3 = lib.h3;
 const h0 = lib.h0;
 const qpack = lib.qpack;
 const transport_params = lib.transport_params;
+const manual_loop = @import("manual_loop.zig");
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
 
@@ -202,10 +203,6 @@ pub fn main() !void {
     conn_mgr.require_retry = (testcase == .retry);
     defer conn_mgr.deinit();
 
-    // Track H0 connections per entry (keyed by conn pointer)
-    var h0_conns = std.AutoHashMap(usize, *h0.H0Connection).init(alloc);
-    defer h0_conns.deinit();
-
     var remote_addr: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
     var addr_size: posix.socklen_t = @sizeOf(posix.sockaddr);
     var out: [MAX_DATAGRAM_SIZE]u8 = undefined;
@@ -247,50 +244,17 @@ pub fn main() !void {
         }
 
         // Per-connection processing
-        var i: usize = 0;
-        while (i < conn_mgr.entries.items.len) {
-            const entry = conn_mgr.entries.items[i];
+        var pass: manual_loop.Pass = .{ .mgr = &conn_mgr };
+        while (pass.next()) |entry| {
             const conn = entry.conn;
-            const conn_key = @intFromPtr(conn);
 
             if (conn.isEstablished() and !entry.h3_initialized) {
-                if (use_h3) {
-                    // HTTP/3 mode
-                    const h3c = alloc.create(h3.H3Connection) catch {
-                        i += 1;
-                        continue;
-                    };
-                    h3c.* = h3.H3Connection.init(alloc, conn, true);
-                    h3c.qpack_scratch = &qpack_scratch;
-                    entry.h3_conn = h3c;
-                    h3c.initConnection() catch |err| {
-                        std.log.err("H3 init error: {any}", .{err});
-                        i += 1;
-                        continue;
-                    };
-                } else {
-                    // HTTP/0.9 mode
-                    const h0c = alloc.create(h0.H0Connection) catch {
-                        i += 1;
-                        continue;
-                    };
-                    h0c.* = h0.H0Connection.init(alloc, conn, true);
-                    h0_conns.put(conn_key, h0c) catch {};
-                }
-                entry.h3_initialized = true;
-                std.log.info("connection established (total: {d})", .{conn_mgr.connectionCount()});
+                setUp(&conn_mgr, entry, use_h3) catch |err| manual_loop.setUpFailed(&conn_mgr, entry, err);
             }
 
             // Poll for protocol events
-            if (use_h3) {
-                if (entry.h3_conn != null) {
-                    pollH3Server(entry.h3_conn.?, alloc, www_dir);
-                }
-            } else {
-                if (h0_conns.get(conn_key)) |h0c| {
-                    pollH0Server(h0c, www_dir);
-                }
-            }
+            if (entry.h3_conn) |h3c| pollH3Server(h3c, alloc, www_dir);
+            if (entry.h0_conn) |h0c| pollH0Server(h0c, www_dir);
 
             // Reclaim the streams that finished during this poll, in the same
             // order the event loop does: protocol layer first, QUIC last.
@@ -298,10 +262,7 @@ pub fn main() !void {
             conn.streams.drainDisposalQueue();
 
             // Timeouts + close check
-            if (!conn_mgr.tickEntry(entry)) {
-                _ = h0_conns.remove(conn_key);
-                continue;
-            }
+            if (!conn_mgr.tickEntry(entry)) continue;
 
             // Burst send — drain queued data up to congestion/pacer limits
             var send_count: usize = 0;
@@ -312,13 +273,30 @@ pub fn main() !void {
                 const send_addr = conn.peerAddress();
                 _ = sys.sendto(sockfd, out[0..bytes_written], 0, @ptrCast(send_addr), connection.sockaddrLen(send_addr)) catch {};
             }
-
-            i += 1;
         }
 
         // Only sleep when idle (no packets received and no sends happened)
         if (packets_received == 0) sys.sleepNs(200 * std.time.ns_per_us);
     }
+}
+
+/// HTTP/3 or HTTP/0.9 on a connection whose handshake is done. What it leaves
+/// when it fails is `setUpFailed`'s.
+fn setUp(mgr: *connection_manager.ConnectionManager, entry: *connection_manager.ConnEntry, use_h3: bool) !void {
+    const alloc = mgr.allocator;
+    if (use_h3) {
+        const h3c = try alloc.create(h3.H3Connection);
+        h3c.* = h3.H3Connection.init(alloc, entry.conn, true);
+        h3c.qpack_scratch = &qpack_scratch;
+        entry.h3_conn = h3c;
+        try h3c.initConnection();
+    } else {
+        const h0c = try alloc.create(h0.H0Connection);
+        h0c.* = h0.H0Connection.init(alloc, entry.conn, true);
+        entry.h0_conn = h0c;
+    }
+    entry.h3_initialized = true;
+    std.log.info("connection established (total: {d})", .{mgr.connectionCount()});
 }
 
 fn pollH3Server(h3c: *h3.H3Connection, alloc: std.mem.Allocator, www_dir: []const u8) void {
