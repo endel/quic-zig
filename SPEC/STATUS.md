@@ -11,7 +11,7 @@
 | 2.4 | Operations on Streams | ✅ Done | Open, send, recv, close, reset |
 | **3** | **Stream States** | | |
 | 3.1 | Sending Stream States | ✅ Done | Ready→Send→DataSent→DataRecvd/ResetSent; our uni streams are reclaimed at Data Recvd or once RESET_STREAM is queued — see [RFC9000_3.md](RFC9000_3.md) |
-| 3.2 | Receiving Stream States | ✅ Done | Recv→SizeKnown→DataRecvd→DataRead; the peer's uni streams are reclaimed once their final size is known and their reader is done — see [RFC9000_3.md](RFC9000_3.md) |
+| 3.2 | Receiving Stream States | ✅ Done | Recv→SizeKnown→DataRecvd→DataRead; any frame about a peer's stream opens it and every lower one; the peer's uni streams are reclaimed once their final size is known and their reader is done — see [RFC9000_3.md](RFC9000_3.md) |
 | 3.3 | Permitted Frame Types | ✅ Done | Frame-in-wrong-state enforcement |
 | 3.4 | Bidirectional Stream States | ✅ Done | Composite of send + recv states; reclaimed once fully acked — see [RFC9000_3.md](RFC9000_3.md) |
 | 3.5 | Solicited State Transitions | ✅ Done | STOP_SENDING triggers RESET_STREAM |

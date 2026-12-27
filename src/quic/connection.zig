@@ -2264,29 +2264,9 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.reset_stream), "RESET_STREAM on send-only stream");
                     return error.ProtocolViolation;
                 }
-                // RFC 9000 §3.2: RESET_STREAM opens a receive stream just as a
-                // STREAM frame does, so the same MAX_STREAMS bound applies.
-                if (!stream_mod.isLocal(rs.stream_id, self.is_server)) {
-                    const limit = if (stream_mod.isBidi(rs.stream_id))
-                        self.streams.max_incoming_bidi_streams
-                    else
-                        self.streams.max_incoming_uni_streams;
-                    if (rs.stream_id / 4 >= limit) {
-                        self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.reset_stream), "RESET_STREAM stream ID exceeds MAX_STREAMS limit");
-                        return error.ProtocolViolation;
-                    }
-                    // An unheard-of uni stream is opened by the reset itself;
-                    // without this its final size never reaches connection flow
-                    // control and the window is short by that much for good.
-                    if (!stream_mod.isBidi(rs.stream_id) and
-                        self.streams.recv_streams.get(rs.stream_id) == null)
-                    {
-                        _ = self.streams.getOrCreateRecvStream(rs.stream_id) catch |err| switch (err) {
-                            error.StreamAlreadyClosed => return, // already reclaimed
-                            else => return,
-                        };
-                    }
-                }
+                // Without the stream its final size never reached connection flow
+                // control, whose window was short by that much for good.
+                try self.openPeerStream(rs.stream_id, .reset_stream);
                 if (self.streams.getStream(rs.stream_id)) |s| {
                     s.recv.handleResetStreamAt(rs.error_code, rs.final_size, rs.reliable_size) catch |err| return self.rejectResetStream(err);
                     // RFC 9000 §4.5: the final size counts once; the credit
@@ -2315,6 +2295,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stop_sending), "STOP_SENDING for stream not yet created");
                     return error.ProtocolViolation;
                 }
+                try self.openPeerStream(ss.stream_id, .stop_sending);
                 const sender: ?*stream_mod.SendStream = if (self.streams.getStream(ss.stream_id)) |s|
                     &s.send
                 else
@@ -2367,15 +2348,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.stream), "STREAM for locally-initiated stream not yet created");
                     return error.ProtocolViolation;
                 }
-                // RFC 9000 §4.6: stream ID exceeding peer's MAX_STREAMS limit
-                {
-                    const stream_seq = s.stream_id / 4;
-                    const limit = if (stream_mod.isBidi(s.stream_id)) self.streams.max_incoming_bidi_streams else self.streams.max_incoming_uni_streams;
-                    if (!stream_mod.isLocal(s.stream_id, self.is_server) and stream_seq >= limit) {
-                        self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.stream), "stream ID exceeds MAX_STREAMS limit");
-                        return error.ProtocolViolation;
-                    }
-                }
+                try self.checkPeerStreamLimit(s.stream_id, .stream);
                 if (stream_mod.isBidi(s.stream_id)) {
                     // Bidirectional stream
                     const strm = self.streams.getOrCreateStream(s.stream_id) catch |err| switch (err) {
@@ -2424,6 +2397,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.stream_state_error), @backingInt(FrameType.max_stream_data), "MAX_STREAM_DATA for stream not yet created");
                     return error.ProtocolViolation;
                 }
+                try self.openPeerStream(msd.stream_id, .max_stream_data);
                 // Update send window on bidi streams
                 if (self.streams.getStream(msd.stream_id)) |s| {
                     s.send.updateSendWindow(msd.max);
@@ -2465,6 +2439,7 @@ pub const Connection = struct {
                 }
             },
             .stream_data_blocked => |blocked| {
+                try self.openPeerStream(blocked.stream_id, .stream_data_blocked);
                 // Same logic for per-stream credit. For bidi streams, the
                 // receive side carries the limit we advertise to the peer.
                 if (self.streams.getRecvStream(blocked.stream_id)) |rs| {
@@ -3411,6 +3386,28 @@ pub const Connection = struct {
     /// Bring the next scan back for a frame the queue had no room for.
     fn framesStillDue(self: *Connection) void {
         if (self.streams.send_ledger) |l| l.frames_due = true;
+    }
+
+    /// RFC 9000 §4.6: the peer names no stream of its own past the limit we set.
+    fn checkPeerStreamLimit(self: *Connection, id: u64, frame_type: FrameType) error{ProtocolViolation}!void {
+        if (stream_mod.isLocal(id, self.is_server)) return;
+        const limit = if (stream_mod.isBidi(id)) self.streams.max_incoming_bidi_streams else self.streams.max_incoming_uni_streams;
+        if (id / 4 < limit) return;
+        self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(frame_type), "stream ID exceeds MAX_STREAMS limit");
+        return error.ProtocolViolation;
+    }
+
+    /// Any frame about a stream of the peer's opens it (RFC 9000 §3.2): what
+    /// it says is acknowledged with the packet, and never said again. One
+    /// reclaimed already stays gone.
+    fn openPeerStream(self: *Connection, id: u64, frame_type: FrameType) !void {
+        if (stream_mod.isLocal(id, self.is_server)) return;
+        try self.checkPeerStreamLimit(id, frame_type);
+        if (stream_mod.isBidi(id)) {
+            _ = self.streams.getOrCreateStream(id) catch |err| if (err != error.StreamAlreadyClosed) return err;
+        } else {
+            _ = self.streams.getOrCreateRecvStream(id) catch |err| if (err != error.StreamAlreadyClosed) return err;
+        }
     }
 
     /// RFC 9000 4.1: the connection window bounds the sum over streams of each
@@ -6805,6 +6802,50 @@ test "RESET_STREAM beyond MAX_STREAMS is a protocol violation" {
         .error_code = 3,
         .final_size = 10,
     } }, .application, 0));
+}
+
+// RFC 9000 §3.2: with its first packet lost or late, a stream may be named by
+// any of these before a byte of it arrives, and none is sent again.
+test "the peer's bidi stream is opened by whichever frame names it first, within our limit" {
+    const frames = [_]Frame{
+        .{ .reset_stream = .{ .stream_id = 4, .error_code = 7, .final_size = 500 } },
+        .{ .stop_sending = .{ .stream_id = 4, .error_code = 7 } },
+        .{ .max_stream_data = .{ .stream_id = 4, .max = 1 << 30 } },
+        .{ .stream_data_blocked = .{ .stream_id = 4, .limit = 0 } },
+    };
+    for (frames) |f| {
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.streams.setMaxIncomingStreams(1, 1);
+        try std.testing.expectError(error.ProtocolViolation, conn.processFrame(&f, .application, 0));
+        try std.testing.expectEqual(@backingInt(TransportError.stream_limit_error), conn.local_err.?.code);
+    }
+    for (frames) |f| {
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.streams.setMaxIncomingStreams(2, 2);
+        conn.streams.peer_initial_max_stream_data_bidi_local = 1000;
+        try conn.processFrame(&f, .application, 0);
+        try std.testing.expect(conn.streams.getStream(0) != null); // §3.2: and every lower one
+
+        const s = conn.streams.getStream(4) orelse return error.TestUnexpectedResult;
+        switch (f) {
+            .reset_stream => {
+                try std.testing.expectEqual(@as(?u64, 7), s.recv.reset_err);
+                try std.testing.expectEqual(@as(u64, 500), conn.conn_flow_ctrl.base.highest_received);
+            },
+            .stop_sending => try std.testing.expectEqual(@as(?u64, 7), s.send.reset_err),
+            .max_stream_data => try std.testing.expectEqual(@as(u64, 1 << 30), s.send.send_window),
+            else => {},
+        }
+        // Late: what the frame said still holds.
+        var x = "x".*;
+        try conn.processFrame(&.{ .stream = .{ .stream_id = 4, .offset = 0, .length = 1, .data = &x, .fin = false } }, .application, 0);
+        try std.testing.expectEqual(s, conn.streams.getStream(4).?);
+        const data = s.recv.read();
+        defer if (data) |d| std.testing.allocator.free(d);
+        try std.testing.expectEqual(f == .reset_stream, data == null);
+    }
 }
 
 // RFC 9000 §21.7: reaching the reassembly cap ends the connection rather than

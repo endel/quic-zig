@@ -1023,6 +1023,13 @@ fn closeToStop(conn: *connection.Connection, error_code: u64, reason: []const u8
     conn.closing_limit = @min(conn.closing_limit, sys.nanoTimestamp() + stop_wait_ns);
 }
 
+/// Raw QUIC, a handler that doesn't hear of resets: a stream the peer reset
+/// before its first byte is one it never knew of, so only we would end our half.
+fn endUnheardStream(conn: *connection.Connection, rs: *const stream_mod.ReceiveStream, code: u64) void {
+    if (rs.bytes_read > 0 or stream_mod.isLocal(rs.stream_id, conn.is_server)) return;
+    if (conn.streams.getStream(rs.stream_id)) |s| s.send.reset(code);
+}
+
 /// Begin one connection's HTTP/3 shutdown; see `Session.drainConnection`.
 /// Its sessions get WT_DRAIN_SESSION now and the connection its GOAWAY once
 /// the peer has acked what its CONNECT streams carry, or 3 PTO on: Firefox
@@ -3155,7 +3162,9 @@ pub fn Server(comptime Handler: type) type {
                 // Raw QUIC has no session: 0 stands in, as for datagrams.
                 if (rs.reset_err) |code| if (!entry.finished_streams.contains(stream_id)) {
                     entry.finished_streams.put(self.allocator, stream_id, {}) catch {};
-                    if (@hasDecl(Handler, "onStreamReset")) self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
+                    if (@hasDecl(Handler, "onStreamReset")) {
+                        self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
+                    } else endUnheardStream(conn, rs, code);
                 };
                 // A peer's uni stream has no send side left to wait on.
                 if ((rs.finished or rs.reset_err != null) and !stream_mod.isBidi(stream_id)) conn.streams.releaseRecvStream(stream_id);
@@ -5199,7 +5208,9 @@ pub fn Client(comptime Handler: type) type {
                 // Raw QUIC has no session: 0 stands in, as for datagrams.
                 if (rs.reset_err) |code| if (!self.finished_streams.contains(stream_id)) {
                     self.finished_streams.put(self.allocator, stream_id, {}) catch {};
-                    if (@hasDecl(Handler, "onStreamReset")) self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
+                    if (@hasDecl(Handler, "onStreamReset")) {
+                        self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
+                    } else endUnheardStream(conn, rs, code);
                 };
                 // A peer's uni stream has no send side left to wait on.
                 if ((rs.finished or rs.reset_err != null) and !stream_mod.isBidi(stream_id)) conn.streams.releaseRecvStream(stream_id);
@@ -10002,6 +10013,31 @@ test "e2e: a raw-QUIC client frees the uni streams its server resets" {
     };
     try runUntil(&e2e.loop, conn, Opened.three, 3000);
     try runUntil(&e2e.loop, conn, Opened.none, 1000);
+}
+
+test "e2e: a raw-QUIC stream reset before its first byte costs nobody one of their streams" {
+    // Neither handler hears of resets, so neither can end its half.
+    var client_handler = QuicIdleClient{};
+    var h = QuicKeeper{};
+    var e2e: E2e(QuicKeeper, QuicIdleClient) = undefined;
+    const four: connection.ConnectionConfig = .{ .initial_max_streams_bidi = 4 };
+    try e2e.initWith(29737, &h, &client_handler, four, four);
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &client_handler, QuicIdleClient.ready, 10_000);
+    const mayOpenMore = struct {
+        fn f(c: *connection.Connection) bool {
+            return c.streams.max_bidi_streams > 4;
+        }
+    }.f;
+    var cs = e2e.client.clientSession();
+    for (0..4) |_| cs.resetQuicStream(try cs.openStream(), 7);
+    try runUntil(&e2e.loop, e2e.client.conn, mayOpenMore, 3000);
+    try cs.writeStream(try cs.openStream(), "req");
+    try runUntilCount(&e2e.loop, &h.data, 3, 3000);
+
+    for (0..4) |_| h.session.?.resetQuicStream(try h.session.?.openStream(), 7);
+    try runUntil(&e2e.loop, h.session.?.entry.conn, mayOpenMore, 3000);
 }
 
 const QuicDatagramsSeen = struct {
