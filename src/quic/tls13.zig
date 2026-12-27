@@ -1411,16 +1411,16 @@ pub const TlsConfig = struct {
     /// Client only: who the server's certificate has to be for, sent as SNI.
     /// Without it no chain passes, only `cert_hashes` or `skip_cert_verify`.
     server_name: ?[]const u8 = null,
-    /// Client only: accept any certificate, unchecked. Otherwise the server
-    /// must chain to `ca_bundle` or match `cert_hashes`, and with neither the
-    /// handshake fails.
+    /// Client only: accept any certificate, unchecked; `cert_hashes`, if set,
+    /// still hold. Otherwise the server must chain to `ca_bundle` or match
+    /// `cert_hashes`, and with neither the handshake fails.
     skip_cert_verify: bool = false,
     /// SHA-256 fingerprints of acceptable leaf certificates — the
     /// `serverCertificateHashes` bargain from the W3C WebTransport API. When
     /// set, the fingerprint stands in for the chain, the hostname and the
-    /// validity dates, and none of those are checked. Requires
-    /// `skip_cert_verify = false`, or CertificateVerify never runs and the pin
-    /// proves only that someone copied a public certificate.
+    /// validity dates, and none of those are checked. The server still has to
+    /// prove it has the certificate's key, `skip_cert_verify` or not: anyone
+    /// can send a copy of a certificate.
     cert_hashes: ?[]const [32]u8 = null,
     ca_bundle: ?*const Certificate.Bundle = null, // Caller-owned CA bundle for trust anchor verification
     /// Client: the ticket of an earlier connection, to resume it. Offered only
@@ -2381,7 +2381,7 @@ pub const Tls13Handshake = struct {
 
         if (msg[0] != @backingInt(tls.HandshakeType.certificate_verify)) return error.UnexpectedMessage;
 
-        if (!self.config.skip_cert_verify) {
+        if (!self.config.skip_cert_verify or self.config.cert_hashes != null) {
             if (self.leaf_pub_key_len == 0) return error.BadCertificateVerify;
             // Get transcript hash BEFORE updating with CertificateVerify
             const transcript_hash = self.transcript.current();
@@ -5255,6 +5255,25 @@ test "client: a chain is no proof without the name it should be for" {
         var server = Tls13Handshake.initServer(site.server, .{});
         const r = runLoopback(&client, &server);
         if (t.err) |err| try std.testing.expectError(err, r) else _ = try r;
+    }
+}
+
+test "client: a pinned certificate has to come with its key, skip_cert_verify or not" {
+    // Anyone can send a copy of it.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const site: TestSite = try .init(.{ .arena = arena.allocator() }, "491231235959Z");
+    var copied = site.server;
+    copied.private_key_bytes = &test_certs.CertBuilder.keyPair(3).secret_key.toBytes();
+    for ([_]bool{ false, true }) |skip| {
+        var config = site.by_pin;
+        config.skip_cert_verify = skip;
+        var client = Tls13Handshake.initClient(config, .{});
+        var server = Tls13Handshake.initServer(site.server, .{});
+        _ = try runLoopback(&client, &server);
+        client = Tls13Handshake.initClient(config, .{});
+        server = Tls13Handshake.initServer(copied, .{});
+        try std.testing.expectError(error.BadCertificateVerify, runLoopback(&client, &server));
     }
 }
 

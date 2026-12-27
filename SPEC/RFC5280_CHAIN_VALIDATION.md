@@ -123,6 +123,9 @@ feed what it accepts to std's parser and our extension readers.
 - `skip_cert_verify` defaults to `false`, and verifying with neither
   `ca_bundle` nor `cert_hashes` fails closed: a chain no anchor vouches for
   proves only that someone made a certificate with the right name
+- `cert_hashes` stand in for the chain, the name and the dates, not for
+  CertificateVerify (RFC 8446 §4.4.3), which is checked even with
+  `skip_cert_verify`: a certificate is public, its key isn't
 - The interop client always uses `skip_cert_verify=true` since interop test
   peers use various self-signed certs. The MoQ interop image's
   `TLS_DISABLE_VERIFY` defaults to `1` for the same reason.
