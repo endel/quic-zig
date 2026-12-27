@@ -360,6 +360,13 @@ const Pair = struct {
 
     /// `initTls` whose handshake need not work out.
     fn meet(self: *Pair, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
+        try self.start(server_tls, server_config, client_config, client_tls);
+        var i: usize = 0;
+        while (i < 50 and self.exchange()) : (i += 1) {}
+    }
+
+    /// Both ends, with nothing sent yet: where a client writes its 0-RTT.
+    fn start(self: *Pair, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
         const alloc = testing.allocator;
         self.* = .{
             .mgr = connection_manager.ConnectionManager.init(alloc, server_tls, server_config, @splat(1), @splat(2)),
@@ -372,9 +379,6 @@ const Pair = struct {
         try connection.connectInto(self.client, alloc, "localhost", client_config, client_tls, null);
         self.client.paths[0].peer_addr = self.s_addr;
         self.client.paths[0].local_addr = self.c_addr;
-
-        var i: usize = 0;
-        while (i < 50 and self.exchange()) : (i += 1) {}
     }
 
     fn deinit(self: *Pair) void {
@@ -401,6 +405,17 @@ const Pair = struct {
             self.client.handleDatagram(buf[0..n], .{ .to = self.c_addr, .from = self.s_addr, .datagram_size = n });
         };
         return any;
+    }
+
+    /// The server gets what the client has to send, and answers none of it yet.
+    fn clientSends(self: *Pair) !void {
+        var buf: [MAX_DGRAM]u8 = undefined;
+        var resp: [MAX_DGRAM]u8 = undefined;
+        while (true) {
+            const n = try self.client.send(&buf);
+            if (n == 0) return;
+            _ = self.mgr.recvDatagram(buf[0..n], self.c_addr, self.s_addr, 0, &resp);
+        }
     }
 
     /// The client sends one datagram and the server answers into the void,
@@ -1721,35 +1736,30 @@ test "handshake: a client that sends no key share is asked for one, and connects
     try testing.expect(try sendAndRead(&p, p.client, sconn, "after a retry"));
 }
 
+/// What a client got from a server with `server_tls`, to come back with.
+fn ticketFrom(server_tls: tls13.TlsConfig) !tls13.SessionTicket {
+    var p: Pair = undefined;
+    try p.initTls(server_tls, .{}, .{}, clientTls());
+    defer p.deinit();
+    var i: usize = 0;
+    while (i < 10 and p.exchange()) : (i += 1) {}
+    return p.client.session_ticket orelse error.TestUnexpectedResult;
+}
+
 test "handshake: 0-RTT sent before a HelloRetryRequest still arrives, as 1-RTT" {
     // The retry rejects 0-RTT (RFC 8446 4.2.10), so the client stops sending
     // it and resends what it had sent once the handshake completes.
     sys.test_clock = 1_000 * std.time.ns_per_s;
     defer sys.test_clock = null;
-    const alloc = testing.allocator;
     var server_tls = serverTls();
     server_tls.ticket_key = @splat(7);
+    const ticket = try ticketFrom(server_tls);
     var client_tls = clientTls();
-
-    const ticket = blk: {
-        var first: Pair = undefined;
-        try first.initTls(server_tls, .{}, .{}, client_tls);
-        defer first.deinit();
-        var i: usize = 0;
-        while (i < 10 and first.exchange()) : (i += 1) {}
-        break :blk first.client.session_ticket orelse return error.TestUnexpectedResult;
-    };
-
     client_tls.session_ticket = &ticket;
     client_tls.key_share_groups = &.{};
-    var p: Pair = .{
-        .mgr = connection_manager.ConnectionManager.init(alloc, server_tls, .{}, @splat(1), @splat(2)),
-        .client = try alloc.create(connection.Connection),
-    };
-    try connection.connectInto(p.client, alloc, "localhost", .{}, client_tls, null);
+    var p: Pair = undefined;
+    try p.start(server_tls, .{}, .{}, client_tls);
     defer p.deinit();
-    p.client.paths[0].peer_addr = p.s_addr;
-    p.client.paths[0].local_addr = p.c_addr;
     try testing.expect(p.client.early_data_seal != null);
 
     const s = try p.client.openStream();
@@ -1764,9 +1774,53 @@ test "handshake: 0-RTT sent before a HelloRetryRequest still arrives, as 1-RTT" 
     try testing.expect(p.client.tls13_hs.?.using_psk);
     const r = p.mgr.entries.items[0].conn.streams.getStream(s.stream_id) orelse return error.TestUnexpectedResult;
     const d = r.recv.read() orelse return error.TestUnexpectedResult;
-    defer alloc.free(d);
+    defer testing.allocator.free(d);
     try testing.expectEqualStrings("sent as 0-RTT", d);
     try testing.expect(r.recv.read() == null and r.recv.finished);
+}
+
+test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allows now" {
+    // A restarted server has another ticket key, and may allow less than the
+    // one the ticket is from, whose limits the client went by so far.
+    var server_tls = serverTls();
+    server_tls.ticket_key = @splat(7);
+    const ticket = try ticketFrom(server_tls);
+    server_tls.ticket_key = @splat(8);
+    var client_tls = clientTls();
+    client_tls.session_ticket = &ticket;
+    const less: connection.ConnectionConfig = .{
+        .initial_max_data = 2000,
+        .initial_max_stream_data_bidi_remote = 1000,
+        .initial_max_streams_bidi = 1,
+    };
+    for ([_]connection.ConnectionConfig{ .{}, less }) |config| {
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var p: Pair = undefined;
+        try p.start(server_tls, config, .{}, client_tls);
+        defer p.deinit();
+        const request: [1500]u8 = @splat('r');
+        var sent: [4]*@import("stream.zig").Stream = undefined;
+        for (&sent) |*s| {
+            s.* = try p.client.openStream();
+            try s.*.send.writeData(&request);
+            s.*.send.close();
+        }
+        try p.clientSends();
+        try testing.expectEqual(4 * request.len, p.client.conn_flow_ctrl.base.bytes_sent);
+        sent[3].send.reset(7);
+
+        var answered: usize = 0;
+        for (0..100) |_| {
+            _ = p.exchange();
+            answered += try serveRequests(p.client, p.mgr.entries.items[0].conn);
+            try testing.expectEqual(unsentByStream(p.client), p.client.sendBufferedBytes());
+            sys.test_clock.? += 25 * ms;
+        }
+        try testing.expectEqual(3, answered);
+        try testing.expect(!p.client.isClosed());
+        try testing.expectEqual(0, p.client.getStats().packets_lost);
+    }
 }
 
 /// A client whose server never answers, driven like an application loop

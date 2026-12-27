@@ -896,6 +896,10 @@ pub const SendStream = struct {
     /// Whether a FIN that was previously sent was lost and needs retransmission.
     fin_lost: bool = false,
 
+    /// One of ours past the peer's MAX_STREAMS: nothing of it may go out yet.
+    /// Only `StreamsMap.restartOwn` finds any.
+    past_limit: bool = false,
+
     /// Set for a stream whose wait on its peer is timed; see `waited`.
     wait: ?Wait = null,
 
@@ -1165,6 +1169,20 @@ pub const SendStream = struct {
         if (self.ledger) |l| l.frames_due = true;
     }
 
+    /// As if nothing of it had been sent, with `window` to send it in.
+    fn restart(self: *SendStream, window: u64) void {
+        // A reset one won't send again what had gone out.
+        if (self.reset_err != null) if (self.ledger) |l| {
+            l.committed -= self.send_offset;
+        };
+        self.send_offset = 0;
+        self.send_window = window;
+        self.blocked_at = null;
+        self.fin_sent = false;
+        self.fin_lost = false;
+        self.retransmit_count = 0;
+    }
+
     /// Update the send window from a MAX_STREAM_DATA frame.
     pub fn updateSendWindow(self: *SendStream, new_max: u64) void {
         if (new_max > self.send_window) {
@@ -1282,7 +1300,7 @@ pub const SendStream = struct {
     /// Whether a packet could carry some of it now: `hasData`, less the bytes
     /// past the peer's window.
     pub fn canSend(self: *const SendStream) bool {
-        if (self.reset_err != null) return false;
+        if (self.reset_err != null or self.past_limit) return false;
         if (self.hasRetransmitData()) return true;
         if (self.send_offset < self.write_offset) return self.send_offset < self.send_window;
         return self.fin_queued and !self.fin_sent;
@@ -1599,6 +1617,8 @@ pub const StreamsMap = struct {
     /// Maximum stream counts from peer's transport parameters.
     max_bidi_streams: u64 = 0,
     max_uni_streams: u64 = 0,
+    /// Whether a stream is `past_limit`.
+    any_past_limit: bool = false,
 
     /// Peer's initial max stream data limits (from transport parameters).
     /// These set the send_window on newly created streams.
@@ -1731,6 +1751,46 @@ pub const StreamsMap = struct {
     pub fn setMaxStreams(self: *StreamsMap, max_bidi: u64, max_uni: u64) void {
         self.max_bidi_streams = max_bidi;
         self.max_uni_streams = max_uni;
+        if (self.any_past_limit) self.releaseWithinLimit();
+    }
+
+    /// The peer refused our 0-RTT, and has nothing of the streams we opened:
+    /// each starts over under the limits it gives now. One past its
+    /// MAX_STREAMS, opened when a ticket allowed more, waits for the next.
+    pub fn restartOwn(self: *StreamsMap) void {
+        var it = self.streams.valueIterator();
+        while (it.next()) |sp| {
+            const s = sp.*;
+            if (!isLocal(s.stream_id, self.is_server)) continue;
+            s.send.restart(self.peer_initial_max_stream_data_bidi_remote);
+            s.send.past_limit = true;
+        }
+        var uni_it = self.send_streams.valueIterator();
+        while (uni_it.next()) |sp| {
+            sp.*.restart(self.peer_initial_max_stream_data_uni);
+            sp.*.past_limit = true;
+        }
+        self.releaseWithinLimit();
+    }
+
+    fn releaseWithinLimit(self: *StreamsMap) void {
+        self.any_past_limit = false;
+        var it = self.streams.valueIterator();
+        while (it.next()) |sp| {
+            const ss = &sp.*.send;
+            ss.past_limit = ss.past_limit and ss.stream_id / 4 >= self.max_bidi_streams;
+            if (ss.past_limit) self.any_past_limit = true;
+        }
+        var uni_it = self.send_streams.valueIterator();
+        while (uni_it.next()) |sp| {
+            const ss = sp.*;
+            ss.past_limit = ss.past_limit and ss.stream_id / 4 >= self.max_uni_streams;
+            if (ss.past_limit) self.any_past_limit = true;
+        }
+        if (self.send_ledger) |l| {
+            l.send_due = true;
+            l.frames_due = true;
+        }
     }
 
     /// Set the peer's initial max stream data limits (from their transport parameters).

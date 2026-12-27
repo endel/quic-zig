@@ -2869,18 +2869,14 @@ pub const Connection = struct {
                         self.pending_replay_undecryptable = false;
                     }
 
-                    // Handle 0-RTT rejection (RFC 9001 §4.1.2):
-                    // When the server rejects 0-RTT, the client must retransmit all
-                    // 0-RTT data as 1-RTT. Queue retransmission of all in-flight
-                    // application-space packets that carried stream data.
+                    // RFC 9001 §4.6.2: a server that took no 0-RTT has none of
+                    // the streams opened for it. All of them start over, as
+                    // 1-RTT data and under the limits it gives now.
                     if (!self.is_server and !hs.zero_rtt_accepted) {
-                        const app_tracker = &self.pkt_handler.sent[@backingInt(ack_handler.EncLevel.application)];
-                        var pkt_it = app_tracker.sent_packets.iterator();
-                        while (pkt_it.next()) |pkt| {
-                            if (pkt.getStreamFrames().len > 0) {
-                                self.queueStreamRetransmissions(pkt);
-                            }
-                        }
+                        self.pkt_handler.forgetSent(.application);
+                        self.conn_flow_ctrl.base.bytes_sent = 0;
+                        self.conn_flow_ctrl.base.blocked_at = null;
+                        self.streams.restartOwn();
                     }
 
                     if (self.is_server) {
@@ -3252,6 +3248,10 @@ pub const Connection = struct {
 
     /// Check if connection-level flow control needs a MAX_DATA or MAX_STREAMS update.
     fn queueFlowControlUpdates(self: *Connection) void {
+        // A client's 0-RTT packets carry none of these, and what they say may
+        // no longer hold once its 1-RTT ones can.
+        if (!self.is_server and self.state != .connected) return;
+
         // Frames that found the queue full last time go first.
         self.retryControlFrames();
 
@@ -3336,6 +3336,7 @@ pub const Connection = struct {
             // One walk of the bidi streams for both directions' frames.
             var stream_it = self.streams.streams.valueIterator();
             while (stream_it.next()) |s_ptr| {
+                if (s_ptr.*.send.past_limit) continue;
                 self.queueSendSideFrames(&s_ptr.*.send);
                 self.queueStopSending(&s_ptr.*.recv);
                 // A reset on our side finishes it here, with no FIN to pack.
@@ -3343,6 +3344,7 @@ pub const Connection = struct {
             }
             var uni_it = self.streams.send_streams.valueIterator();
             while (uni_it.next()) |ss_ptr| {
+                if (ss_ptr.*.past_limit) continue;
                 self.queueSendSideFrames(ss_ptr.*);
                 // A queued RESET_STREAM is the last thing a reset stream sends.
                 self.streams.disposeUniIfSettled(ss_ptr.*);
@@ -4418,9 +4420,10 @@ pub const Connection = struct {
             }
         }
 
-        // RFC 9000 §7.4.1: if 0-RTT was used, validate that server's new
-        // transport params are not less than the remembered values.
-        if (self.remembered_params != null and self.early_data_seal != null) {
+        // RFC 9000 §7.4.1: a server that took our 0-RTT may not go below the
+        // limits it was sent under. One that refused it may.
+        const zero_rtt_accepted = if (self.tls13_hs) |hs| hs.zero_rtt_accepted else false;
+        if (self.remembered_params != null and zero_rtt_accepted) {
             const rp = self.remembered_params.?;
             if (peer_tp.initial_max_data < rp.initial_max_data or
                 peer_tp.initial_max_stream_data_bidi_local < rp.initial_max_stream_data_bidi_local or

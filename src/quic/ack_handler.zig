@@ -1043,7 +1043,9 @@ pub const PacketHandler = struct {
         return result;
     }
 
-    pub fn dropSpace(self: *PacketHandler, level: EncLevel) void {
+    /// Forget what is in flight at `level`: nothing will acknowledge it
+    /// (RFC 9002 §6.4).
+    pub fn forgetSent(self: *PacketHandler, level: EncLevel) void {
         const idx = @backingInt(level);
 
         var it = self.sent[idx].sent_packets.iterator();
@@ -1054,6 +1056,11 @@ pub const PacketHandler = struct {
         }
 
         self.sent[idx].clear();
+    }
+
+    pub fn dropSpace(self: *PacketHandler, level: EncLevel) void {
+        const idx = @backingInt(level);
+        self.forgetSent(level);
         self.recv[idx].deinit();
         self.recv[idx] = ReceivedPacketTracker.init(self.allocator);
     }
