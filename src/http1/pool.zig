@@ -128,10 +128,11 @@ pub const Pool = struct {
     };
 
     /// Binds; nothing runs until `start`. `config.max_connections` is each
-    /// server's. A Unix socket is dealt, whatever `opts.balance`, unless
-    /// shared. Without a `config.ticket_key` the servers share one drawn
-    /// here, so a TLS session resumes on whichever takes the client next.
-    /// `alloc` is used from every thread.
+    /// server's, and each worker's share of what a shared queue holds. A Unix
+    /// socket is dealt, whatever `opts.balance`, unless shared. Without a
+    /// `config.ticket_key` the servers share one drawn here, so a TLS session
+    /// resumes on whichever takes the client next. `alloc` is used from every
+    /// thread.
     pub fn create(alloc: std.mem.Allocator, config: server_mod.Config, listen: server_mod.ListenOptions, opts: Options) !*Pool {
         const threads: usize = if (opts.workers > 0) opts.workers else std.Thread.getCpuCount() catch 1;
         const shared = opts.balance == .shared;

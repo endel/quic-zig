@@ -3174,6 +3174,9 @@ const QueueStats = struct {
     gone: std.atomic.Value(u32) = .init(0),
     /// Posts that ran, their client there or not.
     late: std.atomic.Value(u32) = .init(0),
+    /// A "hold" keeps its loop for as long as this is set.
+    hold: std.atomic.Value(bool) = .init(false),
+    held: std.atomic.Value(u32) = .init(0),
 };
 
 /// Takes requests at their head and keeps nothing of one on its thread:
@@ -3321,7 +3324,12 @@ const QueueWsHandler = struct {
         _ = self.inner.stats.upgrades[self.inner.index].fetchAdd(1, .monotonic);
         _ = req.accept(.{}) catch return;
     }
-    pub fn onWsMessage(_: *QueueWsHandler, ws: *WsConn, data: []const u8) void {
+    pub fn onWsMessage(self: *QueueWsHandler, ws: *WsConn, data: []const u8) void {
+        const stats = self.inner.stats;
+        if (std.mem.eql(u8, data, "hold")) {
+            _ = stats.held.fetchAdd(1, .monotonic);
+            while (stats.hold.load(.monotonic)) sys.sleepNs(std.time.ns_per_ms);
+        }
         ws.sendText(data) catch {};
     }
 };
@@ -3448,6 +3456,57 @@ test "shared: a client's end is seen behind its request, not a keep-alive later"
         try testing.expect(std.mem.startsWith(u8, (try nextAnswer(c)).head, "HTTP/1.1 200 OK\r\n"));
         try awaitEof(c, 3000);
     }
+}
+
+/// A WebSocket's upgrade on a client of its own, answered or refused.
+fn askUpgrade(c: *TestClient, port: u16) !void {
+    try c.connect(port, false);
+    try c.sendRequest("/chat", "13", null);
+}
+
+test "shared: a loop holds no more of the queue's connections than it may, nor do more wait for it" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueWsHandler) = undefined;
+    var config = plain_queue;
+    config.max_connections = 3;
+    try h.init(config, .{ .quic_port = 0 }, 1, 1);
+    defer h.pool.destroy();
+    defer h.stats.hold.store(false, .monotonic);
+    var clients: [10]TestClient = @splat(.{});
+    defer for (&clients) |*c| c.deinit();
+    const port = h.pool.port();
+    for (clients[0..2]) |*c| {
+        try askUpgrade(c, port);
+        try testing.expect(std.mem.startsWith(u8, (try nextAnswer(c)).head, "HTTP/1.1 101 "));
+    }
+    // The loop is busy: three may wait for it, a fourth may not.
+    h.stats.hold.store(true, .monotonic);
+    try clients[0].sendFrame(.binary, true, "hold");
+    try awaitCount(&h.stats.held, 1);
+    for (clients[2..5]) |*c| try askUpgrade(c, port);
+    const loop = h.pool.server(0);
+    try awaitCount(&loop.arrivals.?.waiting, 3);
+    for (clients[5..7]) |*c| {
+        try askUpgrade(c, port);
+        try testing.expectError(error.EndOfStream, nextAnswer(c));
+    }
+    // And has room for one of them.
+    h.stats.hold.store(false, .monotonic);
+    var up: usize = 0;
+    for (clients[2..5]) |*c| {
+        if (nextAnswer(c)) |a| {
+            try testing.expect(std.mem.startsWith(u8, a.head, "HTTP/1.1 101 "));
+            up += 1;
+        } else |err| try testing.expectEqual(error.EndOfStream, err);
+    }
+    try testing.expectEqual(@as(usize, 1), up);
+    // One that leaves makes room again.
+    clients[0].abort();
+    for (0..1000) |_| {
+        clients[7].deinit();
+        try askUpgrade(&clients[7], port);
+        if (nextAnswer(&clients[7])) |_| break else |_| sys.sleepNs(std.time.ns_per_ms);
+    } else return error.Timeout;
 }
 
 test "shared: requests answered by whichever worker is free, kept alive and pipelined in order" {

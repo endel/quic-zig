@@ -318,6 +318,8 @@ fn checkHeads(comptime H: type) void {
 const Arrivals = struct {
     /// Newest first, linked by `Conn.next`.
     head: std.atomic.Value(?*Conn) = .init(null),
+    /// How many are in it, or about to be.
+    waiting: std.atomic.Value(u32) = .init(0),
     wake: xev.Async,
     wake_c: xev.Completion = .{},
     cancel_c: xev.Completion = .{},
@@ -498,9 +500,14 @@ pub const Server = struct {
     }
 
     /// Any thread: `c`, parked and off its queue, is this server's from
-    /// here. One that has stopped frees it when it is torn down.
+    /// here. One that has stopped frees it when it is torn down. No more
+    /// wait for the server than it may hold: past that, `c` is closed.
     pub fn give(self: *Server, c: *Conn) void {
         const a = &self.arrivals.?;
+        if (a.waiting.fetchAdd(1, .monotonic) >= self.config.max_connections) {
+            _ = a.waiting.fetchSub(1, .monotonic);
+            return c.discard();
+        }
         var head = a.head.load(.monotonic);
         while (true) {
             c.next = head;
@@ -517,7 +524,12 @@ pub const Server = struct {
         while (it) |c| {
             it = c.next;
             c.next = null;
-            // Not held to `max_connections`: it was admitted on the queue.
+            _ = self.arrivals.?.waiting.fetchSub(1, .monotonic);
+            // The queue has given its place there to another by now.
+            if (self.conn_count >= self.config.max_connections) {
+                c.discard();
+                continue;
+            }
             c.arrive(self) catch {
                 c.discard();
                 continue;
