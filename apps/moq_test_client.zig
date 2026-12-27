@@ -16,9 +16,10 @@
 // native QUIC. See src/moq/url.zig.
 
 const std = @import("std");
-const posix = std.posix;
 const quic = @import("quic");
 const relay_test = @import("relay_test.zig");
+const resolve = @import("resolve.zig").resolve;
+const Numeric = @import("resolve.zig").Numeric;
 const io_compat = quic.io_compat;
 const sys = quic.sys;
 const event_loop = quic.event_loop;
@@ -1167,10 +1168,7 @@ fn nsEql(a: []const []const u8, b: []const []const u8) bool {
 
 const Target = struct {
     locator: moq_url.Locator,
-    /// Numeric form of `locator.host`, since the event loop does not resolve.
-    address: [64]u8 = undefined,
-    address_len: usize = 0,
-    ipv6: bool = false,
+    addr: Numeric = .{},
     tls_disable_verify: bool = false,
     verbose: bool = false,
     /// Offered newest first; the peer picks. `--draft` narrows it to one,
@@ -1180,54 +1178,10 @@ const Target = struct {
     authority: [280]u8 = undefined,
     authority_len: usize = 0,
 
-    fn addressSlice(self: *const Target) []const u8 {
-        return self.address[0..self.address_len];
-    }
     fn authoritySlice(self: *const Target) []const u8 {
         return self.authority[0..self.authority_len];
     }
 };
-
-fn resolve(target: *Target) !void {
-    const host = moq_url.bareHost(target.locator.host);
-
-    // Numeric fast path, then getaddrinfo — the runner's compose network
-    // hands out names like "relay".
-    if (quic.sockaddr.Address.parseIp4(host, target.locator.port)) |_| {
-        @memcpy(target.address[0..host.len], host);
-        target.address_len = host.len;
-        target.ipv6 = false;
-        return;
-    } else |_| {}
-    if (quic.sockaddr.Address.parseIp6(host, target.locator.port)) |_| {
-        @memcpy(target.address[0..host.len], host);
-        target.address_len = host.len;
-        target.ipv6 = true;
-        return;
-    } else |_| {}
-
-    const storage = try sys.resolveHost(host, target.locator.port);
-    const family = storage.family;
-    if (family == posix.AF.INET) {
-        const in: *const posix.sockaddr.in = @ptrCast(@alignCast(&storage));
-        const b: [4]u8 = @bitCast(in.addr);
-        const s = try std.fmt.bufPrint(&target.address, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] });
-        target.address_len = s.len;
-        target.ipv6 = false;
-    } else if (family == posix.AF.INET6) {
-        const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
-        var w: usize = 0;
-        for (0..8) |i| {
-            const group = std.mem.readInt(u16, in6.addr[i * 2 ..][0..2], .big);
-            const s = try std.fmt.bufPrint(target.address[w..], "{s}{x}", .{ if (i == 0) "" else ":", group });
-            w += s.len;
-        }
-        target.address_len = w;
-        target.ipv6 = true;
-    } else {
-        return error.UnsupportedAddressFamily;
-    }
-}
 
 /// One test, over one transport. `proto` is fixed at comptime because the
 /// event loop's handler protocol is.
@@ -1274,11 +1228,11 @@ fn Runner(comptime proto: event_loop.Protocol) type {
 
         fn makeConfig(target: *const Target, connect_headers: []const qpack.Header, alpns: []const []const u8) event_loop.ClientConfig {
             return .{
-                .address = target.addressSlice(),
+                .address = target.addr.text(),
                 .port = target.locator.port,
                 .server_name = moq_url.bareHost(target.locator.host),
                 .path = target.locator.path,
-                .ipv6 = target.ipv6,
+                .ipv6 = target.addr.ipv6,
                 .alpns = if (proto == .quic) alpns else &.{},
                 .skip_cert_verify = target.tls_disable_verify,
                 .connect_headers = connect_headers,
@@ -1908,7 +1862,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (std.fmt.bufPrint(&target.authority, "{s}:{d}", .{ target.locator.host, target.locator.port })) |a| {
         target.authority_len = a.len;
     } else |_| {}
-    resolve(&target) catch |e| {
+    target.addr = resolve(moq_url.bareHost(target.locator.host), target.locator.port) catch |e| {
         out("TAP version 14\n", .{});
         out("Bail out! cannot resolve {s}: {t}\n", .{ target.locator.host, e });
         return 1;

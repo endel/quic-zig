@@ -14,7 +14,6 @@
 // publishes one group per minute whose frames are the seconds.
 
 const std = @import("std");
-const posix = std.posix;
 const quic = @import("quic");
 const io_compat = quic.io_compat;
 const sys = quic.sys;
@@ -27,6 +26,8 @@ const lite_msg = lite.message;
 const lite_session = lite.session;
 const lite_version = lite.version;
 const moq_url = quic.moq.url;
+const resolve = @import("resolve.zig").resolve;
+const Numeric = @import("resolve.zig").Numeric;
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -612,43 +613,12 @@ fn Server(comptime proto: event_loop.Protocol) type {
 // main
 // ─────────────────────────────────────────────────────────────────────
 
-fn resolveNumeric(host: []const u8, port: u16, out: []u8) !struct { addr: []const u8, ipv6: bool } {
-    if (quic.sockaddr.Address.parseIp4(host, port)) |_| {
-        @memcpy(out[0..host.len], host);
-        return .{ .addr = out[0..host.len], .ipv6 = false };
-    } else |_| {}
-    if (quic.sockaddr.Address.parseIp6(host, port)) |_| {
-        @memcpy(out[0..host.len], host);
-        return .{ .addr = out[0..host.len], .ipv6 = true };
-    } else |_| {}
-
-    const storage = try sys.resolveHost(host, port);
-    if (storage.family == posix.AF.INET) {
-        const in: *const posix.sockaddr.in = @ptrCast(@alignCast(&storage));
-        const b: [4]u8 = @bitCast(in.addr);
-        const s = try std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] });
-        return .{ .addr = s, .ipv6 = false };
-    }
-    if (storage.family == posix.AF.INET6) {
-        const in6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
-        var w: usize = 0;
-        for (0..8) |i| {
-            const group = std.mem.readInt(u16, in6.addr[i * 2 ..][0..2], .big);
-            const s = try std.fmt.bufPrint(out[w..], "{s}{x}", .{ if (i == 0) "" else ":", group });
-            w += s.len;
-        }
-        return .{ .addr = out[0..w], .ipv6 = true };
-    }
-    return error.UnsupportedAddressFamily;
-}
-
 fn Run(comptime proto: event_loop.Protocol) type {
     return struct {
         fn go(
             alloc: std.mem.Allocator,
             loc: moq_url.Locator,
-            address: []const u8,
-            ipv6: bool,
+            addr: *const Numeric,
             handler: *Peer(proto),
             skip_verify: bool,
             seconds: u64,
@@ -664,11 +634,11 @@ fn Run(comptime proto: event_loop.Protocol) type {
             handler.prepare(loc.path);
 
             var client = try event_loop.Client(Peer(proto)).init(alloc, handler, .{
-                .address = address,
+                .address = addr.text(),
                 .port = loc.port,
                 .server_name = moq_url.bareHost(loc.host),
                 .path = loc.path,
-                .ipv6 = ipv6,
+                .ipv6 = addr.ipv6,
                 // Native QUIC picks the version with the ALPN; WebTransport
                 // keeps "h3" and negotiates it on the CONNECT instead.
                 .alpn = if (proto == .quic) lite_version.DEFAULT.alpn() else null,
@@ -763,8 +733,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return 2;
     };
 
-    var addr_buf: [64]u8 = undefined;
-    const resolved = resolveNumeric(moq_url.bareHost(loc.host), loc.port, &addr_buf) catch |e| {
+    const addr = resolve(moq_url.bareHost(loc.host), loc.port) catch |e| {
         print("cannot resolve {s}: {t}\n", .{ loc.host, e });
         return 2;
     };
@@ -775,12 +744,12 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     switch (loc.defaultTransport()) {
         .quic => {
             var handler = Peer(.quic){ .mode = m, .broadcast = broadcast, .track = track, .prefix = prefix };
-            try Run(.quic).go(alloc, loc, resolved.addr, resolved.ipv6, &handler, skip_verify, seconds);
+            try Run(.quic).go(alloc, loc, &addr, &handler, skip_verify, seconds);
             print("\n{d} groups, {d} frames\n", .{ handler.groups_seen, handler.frames_seen });
         },
         .webtransport => {
             var handler = Peer(.webtransport){ .mode = m, .broadcast = broadcast, .track = track, .prefix = prefix };
-            try Run(.webtransport).go(alloc, loc, resolved.addr, resolved.ipv6, &handler, skip_verify, seconds);
+            try Run(.webtransport).go(alloc, loc, &addr, &handler, skip_verify, seconds);
             print("\n{d} groups, {d} frames\n", .{ handler.groups_seen, handler.frames_seen });
         },
     }

@@ -436,6 +436,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   256 clients of 200 open streams each, every pass of its loop took some 30 ms.
   With nothing to do it now sleeps, instead of waking every 50 ms.
 - A relay could crash `moq-client` with an object that gave its length as 2^64-1.
+- `moq-lite` and `moq-test-client` no longer overrun a buffer when the URL gives
+  an IPv6 address with a long row of zeros in front.
 - `moq-lite-relay` ended a broadcast for everyone when one of two clients that
   announced it stopped. It ends with the last of them, and new subscribers go
   to the one that remains.
