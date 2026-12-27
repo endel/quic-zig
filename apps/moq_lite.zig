@@ -251,6 +251,15 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     }
                 },
                 .group_end => {},
+                .stream_finished => |f| {
+                    self.sess.finishStream(f.stream_id); // §4.3: or it stays open for good
+                    if (self.subscriber_stream == f.stream_id) {
+                        print("unsubscribed\n", .{});
+                        self.subscriber_stream = null;
+                        if (self.group_stream) |g| self.sess.finishGroup(g);
+                        self.group_stream = null;
+                    }
+                },
                 .probe => |p| print("probe: {d} bps, {d} ms rtt\n", .{ p.probe.bitrate, p.probe.rtt_ms }),
                 .goaway => |g| print("GOAWAY: {s}\n", .{g.goaway.uri}),
                 else => {},
@@ -553,6 +562,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
                     c.sess.resetStream(f.stream_id, lite_session.ResetCode.NOT_FOUND);
                 },
                 .stream_finished => |f| {
+                    c.sess.finishStream(f.stream_id); // §4.3: or it stays open for good
                     if (c.sub_stream == f.stream_id) {
                         print("client {d}: unsubscribed\n", .{i});
                         c.sub_stream = null;

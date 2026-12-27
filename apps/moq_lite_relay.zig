@@ -287,7 +287,9 @@ const Relay = struct {
     /// fed.
     pub fn onStreamReset(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64, code: u32) void {
         const i = self.find(session.entry) orelse return;
-        self.clients[i].sess.release(stream_id);
+        const sess = &self.clients[i].sess;
+        // §4.3: with a control stream, our half ends too.
+        if (stream_id & 2 == 0) sess.resetStream(stream_id, lite_session.ResetCode.CANCEL) else sess.release(stream_id);
         self.streamGone(i, stream_id, code);
     }
 
@@ -324,7 +326,10 @@ const Relay = struct {
             .fetch_request => |f| {
                 self.clients[ci].sess.resetStream(f.stream_id, lite_session.ResetCode.NOT_FOUND);
             },
-            .stream_finished => |f| self.streamGone(ci, f.stream_id, null),
+            .stream_finished => |f| {
+                self.clients[ci].sess.finishStream(f.stream_id); // §4.3: our half ends with the peer's
+                self.streamGone(ci, f.stream_id, null);
+            },
             else => {},
         }
     }
@@ -1172,4 +1177,26 @@ test "a stream past the table is refused, not ignored" {
     try t.send(0, 2, "", true);
     try t.send(0, sid, "\x00", false);
     try std.testing.expectEqual(@as(usize, 1), t.r.clients[0].sess.freeStreams());
+}
+
+test "the relay's half of a stream ends with the peer's" {
+    // Left open, each stream counted for good against those its opener may
+    // have: 100 subscriptions, one after another, were a client's last.
+    for ([_]bool{ false, true }) |by_reset| {
+        var t: TestRelay(2) = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.announce(0, .active, "alice");
+        try t.subscribe(1, 4, "alice", "video");
+        const up = t.r.subs[0].up_stream;
+        try t.subscribe(1, 8, "alice", "audio");
+        try t.watch(1, 12);
+        // Closed by a subscriber, a watcher, and an origin.
+        for ([_]usize{ 1, 1, 0 }, [_]u64{ 8, 12, up }) |i, sid| {
+            var peer = t.session(i);
+            if (by_reset) t.r.onStreamReset(&peer, 0, sid, 0) else try t.send(i, sid, "", true);
+            const half = &t.conns[i].streams.getStream(sid).?.send;
+            try std.testing.expect(if (by_reset) half.reset_err != null else half.fin_queued and half.reset_err == null);
+        }
+    }
 }
