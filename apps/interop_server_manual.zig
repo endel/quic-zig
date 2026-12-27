@@ -138,6 +138,7 @@ pub fn main() !void {
         .ticket_key = ticket_key,
         .keylog_file = keylog_file,
         .cipher_suite_only = cipher_only,
+        .enable_early_data = (testcase == .zerortt),
     };
 
     // Create UDP socket (dual-stack: try IPv6 first, fall back to IPv4)

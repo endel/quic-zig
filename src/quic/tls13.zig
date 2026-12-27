@@ -1160,7 +1160,7 @@ pub const SessionTicket = struct {
     /// Whether data can go with it as 0-RTT: only for the protocol it is
     /// written for, in the cipher suite of the session (RFC 8446 §4.2.10).
     fn allowsEarlyData(self: *const SessionTicket, config: *const TlsConfig) bool {
-        if (self.max_early_data_size != max_early_data) return false;
+        if (!config.enable_early_data or self.max_early_data_size != max_early_data) return false;
         if (config.cipher_suite_only) |only| if (only != self.cipher_suite) return false;
         if (config.alpn.len == 0) return self.alpn_len == 0;
         for (config.alpn) |ours| {
@@ -1428,6 +1428,12 @@ pub const TlsConfig = struct {
     /// handshake.
     session_ticket: ?*const SessionTicket = null,
     ticket_key: ?[16]u8 = null, // AES-128-GCM key for encrypting/decrypting tickets (server)
+    /// Send stream data as 0-RTT when resuming (client), or take it (server).
+    /// Off until an application asks, as RFC 8446 E.5 has it: 0-RTT has no
+    /// forward secrecy, and whoever saw it can send it to a server again. What
+    /// a server refuses, the client sends again as 1-RTT. Without 0-RTT a
+    /// ticket still resumes.
+    enable_early_data: bool = false,
     keylog_file: ?@import("../sys.zig").File = null, // SSLKEYLOGFILE output (NSS Key Log format)
     cipher_suite_only: ?quic_crypto.CipherSuite = null, // If set, offer ONLY this cipher suite
     /// Client: the groups the first ClientHello sends key shares for. The
@@ -3079,18 +3085,9 @@ pub const Tls13Handshake = struct {
 
         // Build NewSessionTicket message (RFC 8446 §4.6.1):
         // type(1) + length(3) + lifetime(4) + ticket_age_add(4) + nonce_len(1) + nonce(4) +
-        // ticket_len(2) + ticket(N) + extensions_len(2) + early_data_ext(type=42, len=2+4, max=0xffffffff)
-        const ext_data_len: u16 = 4 + 4; // type(2) + len(2) + max_early_data(4)
-        const nst_body_len: u24 = 4 + 4 + 1 + 4 + 2 + ticket.len + 2 + ext_data_len;
-
-        var nst: [4 + nst_body_len]u8 = undefined;
-        var nst_pos: usize = 0;
-
-        nst[0] = @backingInt(tls.HandshakeType.new_session_ticket);
-        nst[1] = @intCast(nst_body_len >> 16);
-        nst[2] = @intCast((nst_body_len >> 8) & 0xff);
-        nst[3] = @intCast(nst_body_len & 0xff);
-        nst_pos = 4;
+        // ticket_len(2) + ticket(N) + extensions_len(2) + early_data_ext(type=42, len=2+4)
+        var nst: [4 + 4 + 4 + 1 + 4 + 2 + ticket.len + 2 + 8]u8 = undefined;
+        var nst_pos: usize = 4; // type and length come last
 
         // lifetime
         std.mem.writeInt(u32, nst[nst_pos..][0..4], ticket_lifetime_s, .big);
@@ -3113,14 +3110,17 @@ pub const Tls13Handshake = struct {
         nst_pos += ticket.len;
 
         // extensions: early_data
-        writeU16(nst[nst_pos..], ext_data_len);
+        const exts_at = nst_pos;
         nst_pos += 2;
-        writeU16(nst[nst_pos..], @backingInt(tls.ExtensionType.early_data));
-        nst_pos += 2;
-        writeU16(nst[nst_pos..], 4); // extension data length
-        nst_pos += 2;
-        std.mem.writeInt(u32, nst[nst_pos..][0..4], max_early_data, .big);
-        nst_pos += 4;
+        if (self.config.enable_early_data) {
+            nst_pos = writeExtHeader(&nst, nst_pos, @backingInt(tls.ExtensionType.early_data), 4);
+            std.mem.writeInt(u32, nst[nst_pos..][0..4], max_early_data, .big);
+            nst_pos += 4;
+        }
+        writeU16(nst[exts_at..], @intCast(nst_pos - exts_at - 2));
+
+        nst[0] = @backingInt(tls.HandshakeType.new_session_ticket);
+        std.mem.writeInt(u24, nst[1..4], @intCast(nst_pos - 4), .big);
 
         @memcpy(self.out_buf[0..nst_pos], nst[0..nst_pos]);
         self.out_len = nst_pos;
@@ -3228,6 +3228,7 @@ pub const Tls13Handshake = struct {
     /// as it is sent: a ClientHello that was held back, or is a copy, tells an
     /// age for its ticket that is behind ours (RFC 8446 §8.3).
     fn takesEarlyData(self: *const Tls13Handshake, session: *const SealedSession, obfuscated_age: u32) bool {
+        if (!self.config.enable_early_data) return false;
         if (self.tp_external) return false; // limits we don't know
         if (session.cipher_suite != @backingInt(self.negotiated_cipher_suite)) return false;
         if (!std.mem.eql(u8, session.alpn[0..session.alpn_len], self.negotiatedAlpn())) return false;
@@ -4536,6 +4537,7 @@ test "loopback PSK resumption: two handshakes with session ticket" {
         .private_key_bytes = &secret_key_bytes,
         .alpn = &[_][]const u8{"h3"},
         .ticket_key = ticket_key,
+        .enable_early_data = true,
     };
 
     const client_config = TlsConfig{
@@ -4615,6 +4617,7 @@ test "loopback PSK resumption: two handshakes with session ticket" {
     // ─── Second handshake: PSK resumption ─────────────
     var psk_client_config = client_config;
     psk_client_config.session_ticket = &ticket;
+    psk_client_config.enable_early_data = true;
 
     var server2 = Tls13Handshake.initServer(server_config, tp);
     var client2 = Tls13Handshake.initClient(psk_client_config, tp);
@@ -4922,6 +4925,7 @@ test "server: 0-RTT is taken only as it is sent, in the ticket's suite and proto
         .alpn = &.{"h3"},
         .ticket_key = @splat(7),
         .cipher_suite_only = .aes_128_gcm_sha256,
+        .enable_early_data = true,
     };
     const issued = sys.realtimeSeconds();
     sys.test_date = issued;
@@ -4929,6 +4933,7 @@ test "server: 0-RTT is taken only as it is sent, in the ticket's suite and proto
     const ticket = try issueTicket(server_config); // under test_ticket_params
     var client_config = test_client_config;
     client_config.session_ticket = &ticket;
+    client_config.enable_early_data = true;
     client_config.alpn = &.{ "h3", "moqt-22" };
     const T = struct {
         late: i64 = 0, // seconds the ClientHello was under way
@@ -4968,7 +4973,7 @@ test "server: 0-RTT is taken only as it is sent, in the ticket's suite and proto
             .install_keys => |ik| keys = keys or ik.level == .early_data,
             else => {},
         };
-        try std.testing.expect(server.using_psk);
+        try std.testing.expect(server.using_psk and server.early_data_offered);
         try std.testing.expectEqual(t.taken, server.zero_rtt_accepted);
         try std.testing.expectEqual(t.taken, keys);
     }
@@ -5056,6 +5061,37 @@ test "client: a ticket goes only to the server it is from, while what was checke
     }
 }
 
+test "0-RTT is off at either end until asked for, and a ticket resumes without it" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, false }, .{ true, true } }) |on| {
+        const server_on, const client_on = on;
+        const server_config: TlsConfig = .{
+            .cert_chain_der = ec.cert_chain_der,
+            .private_key_bytes = ec.private_key_bytes,
+            .private_key_algorithm = ec.private_key_algorithm,
+            .alpn = &.{"h3"},
+            .ticket_key = @splat(7),
+            .enable_early_data = server_on,
+        };
+        var ticket = try issueTicket(server_config);
+        try std.testing.expectEqual(@as(u32, if (server_on) max_early_data else 0), ticket.max_early_data_size);
+
+        ticket.max_early_data_size = max_early_data; // from when the server took it
+        var client_config = test_client_config;
+        client_config.session_ticket = &ticket;
+        client_config.enable_early_data = client_on;
+        var client = Tls13Handshake.initClient(client_config, test_ticket_params);
+        var server = Tls13Handshake.initServer(server_config, test_ticket_params);
+        const r = try runLoopback(&client, &server);
+        try std.testing.expect(client.using_psk and server.using_psk);
+        try std.testing.expectEqual(client_on, r.client_early);
+        try std.testing.expectEqual(server_on and client_on, r.server_early);
+        try std.testing.expectEqual(server_on and client_on, client.zero_rtt_accepted);
+    }
+}
+
 test "client: 0-RTT goes only where its ticket allows it, in that session's cipher suite" {
     var certs: test_certs.TestCerts = undefined;
     try certs.load();
@@ -5085,6 +5121,7 @@ test "client: 0-RTT goes only where its ticket allows it, in that session's ciph
         ticket.max_early_data_size = t.max_early_data;
         var config = test_client_config;
         config.session_ticket = &ticket;
+        config.enable_early_data = true;
         config.cipher_suite_only = t.offers_only;
         config.alpn = &.{t.alpn};
         var client = Tls13Handshake.initClient(config, .{});
@@ -5134,6 +5171,7 @@ test "client: early_data in EncryptedExtensions is for a server that took our PS
         ticket.max_early_data_size = t.max_early_data;
         var config = test_client_config;
         config.alpn = &.{ "h3", "moqt-22" };
+        config.enable_early_data = true;
         if (t.ticket) config.session_ticket = &ticket;
         if (t.retried) config.key_share_groups = &.{};
         var client = Tls13Handshake.initClient(config, .{});

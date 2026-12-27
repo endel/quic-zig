@@ -1563,9 +1563,11 @@ pub const Connection = struct {
         // 0-RTT packets use the application PN space but with early data keys
         if (epoch == packet.Epoch.zero_rtt) {
             if (self.early_data_open == null) {
-                // Key not installed yet (e.g. multi-Initial ClientHello).
-                // Buffer rather than drop; replayed on early-data key install.
-                self.bufferUndecryptable(header, fbs, info, "0-RTT");
+                // Buffer until the ClientHello is in (it may take several
+                // Initials); replayed on early-data key install. Once it was
+                // read without that, or got a retry, no keys will come.
+                const hs = self.tls13_hs orelse return;
+                if (hs.state == .server_wait_client_hello and !hs.hrr_seen) self.bufferUndecryptable(header, fbs, info, "0-RTT");
                 return;
             }
             try self.processZeroRttPacket(header, fbs, info);

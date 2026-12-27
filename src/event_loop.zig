@@ -269,6 +269,10 @@ pub const Config = struct {
     /// `tls_config` is set: its own `alpn` applies.
     alpn: ?[]const []const u8 = null,
 
+    /// Take what a returning client sends as 0-RTT, a round trip sooner: see
+    /// `TlsConfig.enable_early_data`, which applies when `tls_config` is set.
+    enable_early_data: bool = false,
+
     /// Live connections past which new ones are refused with
     /// CONNECTION_REFUSED. With `connected_sockets`, each holds a file
     /// descriptor too.
@@ -3605,6 +3609,7 @@ pub const OwnedTlsMaterial = struct {
             .private_key_algorithm = key.algorithm,
             .alpn = alpn,
             .ticket_key = ticket_key,
+            .enable_early_data = config.enable_early_data,
         } };
     }
 
@@ -5859,6 +5864,7 @@ fn E2e(comptime ServerHandler: type, comptime ClientHandler: type) type {
             var sc = server_config;
             sc.port = port;
             sc.tls_config = makeTestTlsConfig();
+            sc.tls_config.?.enable_early_data = server_config.enable_early_data;
             sc.loop = &self.loop;
             self.server = try Server(ServerHandler).init(testing.allocator, sh, sc);
             errdefer self.server.deinit();
@@ -6824,7 +6830,7 @@ test "a server's port is its own: no other socket can bind it and take what come
     }
 }
 
-test "Server: socket options, ALPN and connection cap come from Config" {
+test "Server: socket options, ALPN, 0-RTT and connection cap come from Config" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // no SO_REUSEPORT
     const alpn = [_][]const u8{ "h3", "hq-interop" };
     var handler = TestH3Handler{};
@@ -6839,6 +6845,7 @@ test "Server: socket options, ALPN and connection cap come from Config" {
         .send_buffer_size = 150_000,
         .max_connections = 1000,
         .alpn = &alpn,
+        .enable_early_data = true,
         .cert_path = "interop/certs/server.crt",
         .key_path = "interop/certs/server.key",
     });
@@ -6855,6 +6862,7 @@ test "Server: socket options, ALPN and connection cap come from Config" {
     try testing.expectEqual(@as(usize, 2), a.owned_tls.?.alpn.len);
     try testing.expectEqualStrings("hq-interop", a.owned_tls.?.alpn[1]);
     try testing.expectEqualStrings("h3", b.owned_tls.?.alpn[0]);
+    try testing.expect(a.conn_mgr.tls_config.enable_early_data and !b.conn_mgr.tls_config.enable_early_data);
 
     // Linux reports double what was asked; b shows the OS default.
     const rcvbuf = try getRcvBuf(a.sockfd);
@@ -8283,6 +8291,7 @@ const HandClient = struct {
             .server_name = "localhost",
             .skip_cert_verify = true,
             .session_ticket = ticket,
+            .enable_early_data = true,
         }, null);
         self.conn.paths[0].peer_addr = connection.sockaddrToStorage(&self.server.any);
         self.conn.paths[0].local_addr = connection.sockaddrToStorage(&(try boundAddress(self.sock)).any);
@@ -8367,7 +8376,7 @@ test "e2e: a native-QUIC handler hears 0-RTT data after the client's Finished, a
     var sh = EarlySink{};
     var ch = QuietClient{};
     var e: E2e(EarlySink, QuietClient) = undefined;
-    try e.init(29575, &sh, &ch);
+    try e.initServer(29575, &sh, &ch, .{ .enable_early_data = true }, null);
     defer e.deinit();
     try runUntil(&e.loop, e.client.conn, QuietClient.hasTicket, 5000);
     const ticket = e.client.conn.session_ticket.?;

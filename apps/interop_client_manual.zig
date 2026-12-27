@@ -245,6 +245,7 @@ fn downloadAll(
         .skip_cert_verify = true,
         .keylog_file = keylog_file,
         .session_ticket = session_ticket,
+        .enable_early_data = allow_0rtt,
         .cipher_suite_only = cipher_suite_only,
     };
 

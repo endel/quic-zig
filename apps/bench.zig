@@ -295,6 +295,7 @@ fn runBench(alloc: std.mem.Allocator, config: BenchConfig) !void {
             .server_name = "localhost",
             .skip_cert_verify = true,
             .session_ticket = if (saved_ticket) |*t| t else null,
+            .enable_early_data = config.zerortt,
         };
 
         var cs = ConnState{

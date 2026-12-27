@@ -214,6 +214,7 @@ pub fn main(_: std.process.Init.Minimal) !void {
         .ticket_key = ticket_key,
         .keylog_file = keylog_file,
         .cipher_suite_only = cipher_only,
+        .enable_early_data = (testcase == .zerortt),
     };
 
     // Build preferred_address for connectionmigration test case

@@ -1753,9 +1753,11 @@ test "handshake: 0-RTT sent before a HelloRetryRequest still arrives, as 1-RTT" 
     defer sys.test_clock = null;
     var server_tls = serverTls();
     server_tls.ticket_key = @splat(7);
+    server_tls.enable_early_data = true;
     const ticket = try ticketFrom(server_tls);
     var client_tls = clientTls();
     client_tls.session_ticket = &ticket;
+    client_tls.enable_early_data = true;
     client_tls.key_share_groups = &.{};
     var p: Pair = undefined;
     try p.start(server_tls, .{}, .{}, client_tls);
@@ -1832,10 +1834,12 @@ test "handshake: 0-RTT is sent in the cipher suite of its ticket" {
     for ([_]@import("crypto.zig").CipherSuite{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256 }) |suite| {
         var server_tls = serverTls();
         server_tls.ticket_key = @splat(7);
+        server_tls.enable_early_data = true;
         server_tls.cipher_suite_only = suite;
         const ticket = try ticketFrom(server_tls);
         var client_tls = clientTls();
         client_tls.session_ticket = &ticket;
+        client_tls.enable_early_data = true;
         var p: Pair = undefined;
         try p.start(server_tls, .{}, .{}, client_tls);
         defer p.deinit();
@@ -1854,23 +1858,27 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
     // one the ticket is from, whose limits the client went by so far.
     var server_tls = serverTls();
     server_tls.ticket_key = @splat(7);
+    server_tls.enable_early_data = true;
     const ticket = try ticketFrom(server_tls);
     var client_tls = clientTls();
     client_tls.session_ticket = &ticket;
+    client_tls.enable_early_data = true;
     const less: connection.ConnectionConfig = .{
         .initial_max_data = 2000,
         .initial_max_stream_data_bidi_remote = 1000,
         .initial_max_streams_bidi = 1,
     };
-    const T = struct { key: u8, config: connection.ConnectionConfig };
+    const T = struct { key: u8, config: connection.ConnectionConfig = .{}, early: bool = true };
     for ([_]T{
-        .{ .key = 8, .config = .{} },
+        .{ .key = 8 },
         .{ .key = 8, .config = less },
         .{ .key = 7, .config = less }, // resumed, without its 0-RTT
+        .{ .key = 7, .early = false },
     }) |t| {
         sys.test_clock = 1_000 * std.time.ns_per_s;
         defer sys.test_clock = null;
         server_tls.ticket_key = @splat(t.key);
+        server_tls.enable_early_data = t.early;
         var p: Pair = undefined;
         try p.start(server_tls, t.config, .{}, client_tls);
         defer p.deinit();
@@ -1883,6 +1891,8 @@ test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allow
         }
         try p.clientSends();
         try testing.expectEqual(4 * request.len, p.client.conn_flow_ctrl.base.bytes_sent);
+        const sconn = p.mgr.entries.items[0].conn;
+        try testing.expect(sconn.conn_flow_ctrl.base.highest_received == 0 and sconn.undecryptable.buf == null);
         sent[3].send.reset(7);
 
         var answered: usize = 0;
@@ -1906,11 +1916,13 @@ test "handshake: what was sent as 0-RTT for one protocol isn't sent again for an
     defer sys.test_clock = null;
     var server_tls = serverTls();
     server_tls.ticket_key = @splat(7);
+    server_tls.enable_early_data = true;
     const ticket = try ticketFrom(server_tls);
     server_tls.alpn = &.{"bulk2"};
     var client_tls = clientTls();
     client_tls.alpn = &.{ "bulk", "bulk2" };
     client_tls.session_ticket = &ticket;
+    client_tls.enable_early_data = true;
     var p: Pair = undefined;
     try p.start(server_tls, .{}, .{}, client_tls);
     defer p.deinit();
