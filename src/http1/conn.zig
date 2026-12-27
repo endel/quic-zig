@@ -1167,7 +1167,8 @@ pub const Conn = struct {
         if (s.body.done) {
             self.endStream();
         } else {
-            if (head.expect_continue) self.output("HTTP/1.1 100 Continue\r\n\r\n");
+            // In an answer already begun it would be read as part of that.
+            if (head.expect_continue and s.ex.answer == .none) self.output("HTTP/1.1 100 Continue\r\n\r\n");
             self.body_window = .start(timers.nowMs(), self.server.config.stall_timeout_ms);
             self.armBodyWindow();
         }

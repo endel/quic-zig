@@ -329,7 +329,8 @@ pub fn parseRequest(buf: []const u8, headers_out: []Header, limits: Limits) Erro
             host_count += 1;
             head.host = h.value;
         } else if (std.ascii.eqlIgnoreCase(h.name, "expect")) {
-            if (std.ascii.eqlIgnoreCase(h.value, "100-continue")) head.expect_continue = true;
+            // HTTP/1.0 has no interim answers (RFC 9110 §10.1.1).
+            if (version == .http11 and std.ascii.eqlIgnoreCase(h.value, "100-continue")) head.expect_continue = true;
         } else if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) {
             if (f.upgrade_token) head.upgrade = h.value;
         }

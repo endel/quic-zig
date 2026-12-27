@@ -2205,6 +2205,8 @@ const Reply = struct {
     /// For `sendHead`; the body's own when null.
     length: ?u64 = null,
     body: []const u8 = "body",
+    /// What goes out after the request's end, not at its head.
+    rest: []const u8 = "",
 
     fn of(self: Reply, target: []const u8) Reply {
         return if (std.mem.eql(u8, target, "/next")) .{ .body = "next" } else self;
@@ -2239,10 +2241,13 @@ const Reply = struct {
             const length = a.length orelse return ex.respond(a.status, a.headers, a.body);
             ex.sendHead(a.status, a.headers, length) catch return;
             ex.write(a.body) catch return;
-            ex.finish();
+            if (a.rest.len == 0) ex.finish();
         }
         pub fn onHttpBody(_: *Head, _: *event_loop.Exchange, _: []const u8) void {}
-        pub fn onHttpEnd(_: *Head, _: *event_loop.Exchange) void {}
+        pub fn onHttpEnd(self: *Head, ex: *event_loop.Exchange) void {
+            ex.write(self.say.rest) catch return;
+            ex.finish();
+        }
         pub fn onHttpGone(_: *Head, _: *event_loop.Exchange) void {}
     };
 };
@@ -2309,6 +2314,39 @@ test "http1: an answer's headers are headers, whatever a handler puts in them" {
         try testing.expect(std.mem.indexOf(u8, got, "\r\nX-A: 1\r\nX-B:") != null);
         try testing.expect(std.mem.indexOf(u8, got, "\r\nX-C: caf\xc3\xa9\ta, b\r\n") != null);
         try testing.expect(std.mem.endsWith(u8, got, "next"));
+    }
+}
+
+test "http1: 100 Continue is for a client that waits, not in an answer already begun" {
+    var h: HarnessFor(Reply.Head) = undefined;
+    try h.init(29751, .{ .tls = false });
+    defer h.deinit();
+    h.handler.say = .{ .length = 8, .rest = "more" };
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    try c.send("POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n");
+    _ = try h.head(&c);
+    try testing.expectEqualStrings("body", try h.bytes(&c, 4));
+    try c.send("x"); // it saw the answer begin, and sends its body all the same
+    try h.eof(&c);
+    try testing.expectEqualStrings("more", c.in.items[c.pos..]);
+
+    // HTTP/1.0 has no interim answers: one asks for none (RFC 9110 §10.1.1).
+    var e: HeadHarness = undefined;
+    try e.init(29752, .{ .tls = false });
+    defer e.deinit();
+    defer e.handler.body.deinit(testing.allocator);
+    for ([_][]const u8{ "1.1", "1.0" }, [_][]const u8{ "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 200 OK\r\n" }) |version, first| {
+        var d: TestClient = .{};
+        defer d.deinit();
+        try d.connect(e.port, false);
+        var buf: [128]u8 = undefined;
+        try d.send(try std.fmt.bufPrint(&buf, "POST /a HTTP/{s}\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n", .{version}));
+        const heads = e.handler.heads;
+        while (e.handler.heads == heads) try e.step();
+        try d.send("hello");
+        try testing.expectEqualStrings(first, try e.bytes(&d, first.len));
     }
 }
 
