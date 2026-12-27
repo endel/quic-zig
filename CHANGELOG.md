@@ -200,6 +200,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A WebTransport stream paused with `pauseStream` keeps all that had arrived,
+  its end included, when the application's own half was already finished: it
+  was dropped, and the end never reported. A client's `H3Connection.pauseBody`
+  and a connection on its way to another server (`Session.handOver`) lost it
+  the same way.
 - On Windows, UDP sockets queue 1 MiB of what arrives unless
   `Config.recv_buffer_size` says otherwise. Windows' own 64 KB overflowed
   with a few clients sending at once: 16 HTTP/3 uploads go 67% faster with

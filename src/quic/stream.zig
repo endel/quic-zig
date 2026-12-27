@@ -498,6 +498,11 @@ pub const ReceiveStream = struct {
     /// own read, before they have delivered it.
     released: bool = false,
 
+    /// A bidi stream whose consumer paused it, and comes back for the rest;
+    /// see `StreamsMap.holdRecvStream`. A peer's uni stream always waits for
+    /// `released`.
+    held: bool = false,
+
     /// Already on the disposal queue, and counted against MAX_STREAMS.
     disposal_queued: bool = false,
 
@@ -694,6 +699,11 @@ pub const ReceiveStream = struct {
     pub fn stopSending(self: *ReceiveStream, error_code: u64) void {
         self.stop_sending_err = error_code;
         if (self.ledger) |l| l.frames_due = true;
+    }
+
+    /// Its consumer has yet to take what is left, the end included.
+    fn isHeld(self: *const ReceiveStream) bool {
+        return self.held and !self.released and self.reset_err == null and self.stop_sending_err == null;
     }
 
     /// Over: whoever reads the stream has let go of it, and the peer has said
@@ -1444,7 +1454,7 @@ pub const Stream = struct {
     /// cannot do once the stream is gone. Nothing is left to recover only when
     /// every byte is acknowledged and no retransmit range is outstanding.
     pub fn isDisposable(self: *const Stream) bool {
-        if (!self.closed_for_gc) return false;
+        if (!self.closed_for_gc or self.recv.isHeld()) return false;
         // A queued RESET_STREAM carries all it needs; see SendStream.isDisposable.
         if (self.send.reset_err != null) return self.send.resetSettled();
         return self.send.retransmit_count == 0 and !self.send.hasUnackedData();
@@ -1787,10 +1797,30 @@ pub const StreamsMap = struct {
         return s;
     }
 
+    /// The consumer leaves the rest of a bidi stream for later: it is kept,
+    /// though all else of it is over, until `releaseRecvStream`, a reset or
+    /// `stopSending`. Without this, what a pass brings is read in that pass or
+    /// goes with the stream.
+    pub fn holdRecvStream(self: *StreamsMap, stream_id: u64) void {
+        const s = self.streams.get(stream_id) orelse return;
+        s.recv.held = true;
+        if (!s.disposal_queued or !s.recv.isHeld()) return;
+        // Its last bytes came in this pass, and nothing else was left of it.
+        const i = std.mem.indexOfScalar(u64, self.disposal_queue.items, stream_id).?;
+        _ = self.disposal_queue.swapRemove(i);
+        s.disposal_queued = false;
+        if (!isLocal(stream_id, self.is_server)) self.lingering_bidi_streams += 1;
+    }
+
     /// The consumer has taken this receive stream's FIN or reset, or wants none
     /// of it, and will not read it again. It is reclaimed, and its place given
     /// back to the peer, once the peer has ended it too. O(1) and idempotent.
     pub fn releaseRecvStream(self: *StreamsMap, stream_id: u64) void {
+        if (isBidi(stream_id)) {
+            const s = self.streams.get(stream_id) orelse return;
+            s.recv.released = true;
+            return self.disposeIfSettled(s);
+        }
         const rs = self.recv_streams.get(stream_id) orelse return;
         rs.released = true;
         self.disposeRecvIfSettled(rs);
@@ -3580,6 +3610,29 @@ test "disposeIfSettled: queues each stream once" {
     sm.disposeIfSettled(s);
     sm.disposeIfSettled(s);
     try testing.expectEqual(@as(usize, 1), sm.disposal_queue.items.len);
+}
+
+test "holdRecvStream: a stream over but for its reader is kept, and holds credit back, until released" {
+    var sm = StreamsMap.init(testing.allocator, true);
+    defer sm.deinit();
+    sm.setMaxIncomingStreams(10, 10);
+    const s = try sm.getOrCreateStream(0);
+    s.send.close();
+    _ = s.send.popStreamFrame(10);
+    try s.send.onAck(0, 0, true);
+    try s.recv.handleStreamFrame(0, "x", true);
+    sm.closeIfDone(s);
+
+    sm.holdRecvStream(0);
+    sm.drainDisposalQueue();
+    try testing.expect(sm.getStream(0) != null);
+    try testing.expectEqual(@as(u64, 1), sm.lingering_bidi_streams);
+
+    sm.releaseRecvStream(0);
+    sm.holdRecvStream(0); // its end taken, there is nothing to come back for
+    sm.drainDisposalQueue();
+    try testing.expectEqual(null, sm.getStream(0));
+    try testing.expectEqual(@as(u64, 0), sm.lingering_bidi_streams);
 }
 
 test "SendStream.isDisposable: every byte and the FIN acked, or RESET_STREAM queued" {

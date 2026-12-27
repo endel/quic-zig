@@ -750,16 +750,25 @@ test "handover: one discarded on the way takes its CIDs out of MovedCids, so the
     try testing.expect(sys.nanoTimestamp() - t0 < 2 * std.time.ns_per_s);
 }
 
-/// Counts datagrams. "move" hands the connection to the second server.
+/// Counts datagrams, and what comes on streams: its own half of one ends as
+/// the first bytes do. "move" hands the connection to the second server.
 fn CountingServer(comptime proto: event_loop.Protocol) type {
     return struct {
         const Self = @This();
         pub const protocol = proto;
         datagrams: u32 = 0,
+        bytes: usize = 0,
+        fins: u32 = 0,
         handover: ?Handover = null,
 
         pub fn onConnectRequest(_: *Self, session: *Session, session_id: u64, _: []const u8) void {
             session.acceptSession(session_id) catch unreachable;
+        }
+
+        pub fn onStreamData(self: *Self, session: *Session, stream_id: u64, data: []const u8, fin: bool) void {
+            if (self.bytes == 0) session.closeQuicStream(stream_id);
+            self.bytes += data.len;
+            if (fin) self.fins += 1;
         }
 
         pub fn onDatagram(self: *Self, session: *Session, _: u64, data: []const u8) void {
@@ -855,6 +864,13 @@ fn PairFixture(comptime proto: event_loop.Protocol) type {
         fn burst(self: *Self) bool {
             return self.handlers[1].datagrams == 120;
         }
+        fn halfDone(self: *Self) bool {
+            const s = self.client.conn.streams.getStream(0) orelse return false;
+            return s.recv.allReceived();
+        }
+        fn streamEnded(self: *Self) bool {
+            return self.handlers[1].fins == 1;
+        }
 
         fn onForeign(ctx: ?*anyopaque, dg: *const ForeignDatagram) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
@@ -910,4 +926,25 @@ test "handover: a raw-QUIC connection's datagrams go along with it, then to the 
 
 test "handover: a WebTransport session's datagrams go along with it, then to the new server's handler" {
     try datagramsGoAlong(.webtransport, 29712);
+}
+
+test "handover: what came with the move on a stream our half of was over is the new server's to deliver" {
+    const F = PairFixture(.quic);
+    var f: F = undefined;
+    try f.init(29714);
+    defer f.deinit();
+    try f.runUntil(F.ready, 10_000);
+    var cs = f.client.clientSession();
+    const id = try cs.openStream();
+    try cs.writeStream(id, "first ");
+    try f.runUntil(F.halfDone, 3000);
+
+    // In one packet, with the ACK that leaves the first server's half over.
+    try cs.sendDatagram(0, "move");
+    try cs.writeStream(id, "last");
+    cs.closeQuicStream(id);
+    try f.runUntil(F.handed, 3000);
+    _ = try f.servers[1].adopt(f.handlers[0].handover.?);
+    try f.runUntil(F.streamEnded, 3000);
+    try testing.expectEqual(@as(usize, 4), f.handlers[1].bytes);
 }

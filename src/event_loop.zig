@@ -553,7 +553,8 @@ pub const Session = struct {
     /// in QUIC and MAX_STREAM_DATA is only extended as it is read, so at
     /// most one stream window (`ConnectionConfig.initial_max_stream_data_*`)
     /// is held per paused request. For a proxy whose upstream is slower
-    /// than its client. Safe to call from inside `onData`.
+    /// than its client. Safe to call from inside `onData`. Resume it before
+    /// finishing the response: what is left after that may go unseen.
     pub fn pauseRequestBody(self: *Session, stream_id: u64) !void {
         const h3c = self.entry.h3_conn orelse return error.NoH3Connection;
         try h3c.pauseBody(stream_id);
@@ -2457,6 +2458,9 @@ pub fn Server(comptime Handler: type) type {
                         .quic => self.pollQuicEvents(entry),
                     }
                 }
+
+                // Its next server polls first: some may have come unread.
+                if (entry.handing_over) continue;
 
                 // Remove streams that were queued for disposal during this cycle.
                 // WT layer reads the queue first (to clean its own maps), then

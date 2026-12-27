@@ -1069,6 +1069,7 @@ pub const WebTransportConnection = struct {
                 if (self.quic.streams.getStream(sid)) |st| {
                     self.abortSend(&st.send, session_id);
                     abortRecv(&st.recv);
+                    self.quic.streams.releaseRecvStream(sid);
                     self.gone_streams.put(self.allocator, sid, {}) catch {};
                 }
                 _ = self.reset_delivered.remove(sid);
@@ -1140,12 +1141,15 @@ pub const WebTransportConnection = struct {
     /// included, until `resumeStream`. Its bytes stay unread in QUIC, where
     /// MAX_STREAM_DATA only grows as they are read, so the peer stalls at one
     /// stream window. Aborts are still reported. A peer's uni stream keeps
-    /// its place under MAX_STREAMS until it has been read to its end.
+    /// its place under MAX_STREAMS until it has been read to its end. What has
+    /// come of a bidi stream is kept too, though our own half of it is over,
+    /// until it is resumed and read, stopped, or its session ends.
     ///
     /// The first read, which identified the stream, has already taken its
     /// bytes from QUIC, so the peer may get one window beyond them.
     pub fn pauseStream(self: *WebTransportConnection, stream_id: u64) !void {
         try self.paused_streams.put(self.allocator, stream_id, {});
+        if (self.wt_bidi_streams.contains(stream_id)) self.quic.streams.holdRecvStream(stream_id);
     }
 
     /// Undo `pauseStream`. What arrived meanwhile, and the FIN, is surfaced
@@ -1780,7 +1784,10 @@ pub const WebTransportConnection = struct {
             if (self.quic.streams.getStream(stream_id)) |stream| {
                 if (stream.recv.read()) |data| {
                     const fin = stream.recv.finished or stream.recv.sorter.isComplete();
-                    if (fin) self.fin_delivered.put(stream_id, {}) catch {};
+                    if (fin) {
+                        self.fin_delivered.put(stream_id, {}) catch {};
+                        self.quic.streams.releaseRecvStream(stream_id);
+                    }
                     return .{ .stream_data = .{
                         .stream_id = stream_id,
                         .data = data,
@@ -1788,6 +1795,7 @@ pub const WebTransportConnection = struct {
                     } };
                 } else if (stream.recv.finished and !self.fin_delivered.contains(stream_id)) {
                     self.fin_delivered.put(stream_id, {}) catch {};
+                    self.quic.streams.releaseRecvStream(stream_id);
                     return .{ .stream_data = .{
                         .stream_id = stream_id,
                         .data = &[_]u8{},
@@ -1844,6 +1852,7 @@ pub const WebTransportConnection = struct {
             const session_id = entry.value_ptr.*;
             if (self.held_streams.contains(stream_id)) continue;
             const stream = self.quic.streams.getStream(stream_id) orelse continue;
+            if (stream.recv.reset_err != null) self.quic.streams.releaseRecvStream(stream_id);
             if (self.abortEvent(session_id, stream_id, stream.recv.reset_err, stream.send.peer_stop_sending)) |ev| {
                 return ev;
             }
@@ -4140,6 +4149,77 @@ test "WT: what an ended session's stream still holds opens no stream, closes not
         try testing.expect(!setup.h3.stream_bufs.contains(12));
         try testing.expect(setup.quic_conn.local_err == null);
     }
+}
+
+/// A bidi stream of ours, our half finished and acknowledged.
+fn openHalfDone(setup: *WtTestSetup, session_id: u64) !u64 {
+    const id = try setup.wt.openBidiStream(session_id, null);
+    setup.wt.closeStream(id);
+    const send = &setup.quic_conn.streams.getStream(id).?.send;
+    _ = send.popStreamFrame(100);
+    try send.onAck(0, send.write_offset, true);
+    return id;
+}
+
+/// The peer's whole half of `id`, in one frame.
+fn receiveAnswer(setup: *WtTestSetup, id: u64) !void {
+    var answer = "answer".*;
+    try setup.quic_conn.processFrame(&.{ .stream = .{ .stream_id = id, .offset = 0, .length = answer.len, .data = &answer, .fin = true } }, .application, 0);
+}
+
+fn freeDisposed(setup: *WtTestSetup) void {
+    setup.wt.drainDisposalQueue();
+    setup.quic_conn.streams.drainDisposalQueue();
+}
+
+test "WT: a paused bidi stream's data waits for the resume, though our half is over" {
+    for ([_]bool{ true, false }) |before| { // the pause, and the data
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initClient();
+        defer setup.deinit();
+        const id = try openHalfDone(&setup, session_id);
+        if (before) try setup.wt.pauseStream(id);
+        try receiveAnswer(&setup, id);
+        if (!before) try setup.wt.pauseStream(id);
+        try testing.expectEqual(null, try setup.wt.poll());
+        freeDisposed(&setup);
+
+        setup.wt.resumeStream(id);
+        const ev = try pollFor(&setup.wt, .stream_data);
+        defer testing.allocator.free(ev.stream_data.data);
+        try testing.expectEqualStrings("answer", ev.stream_data.data);
+        try testing.expect(ev.stream_data.fin);
+        freeDisposed(&setup);
+        try testing.expectEqual(null, setup.quic_conn.streams.getStream(id));
+    }
+}
+
+test "WT: a paused bidi stream does not outlive its session, a reset or a refusal" {
+    for ([_]enum { session, reset, stop }{ .session, .reset, .stop }) |end| {
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initClient();
+        defer setup.deinit();
+        const id = try openHalfDone(&setup, session_id);
+        try setup.wt.pauseStream(id);
+        if (end != .reset) try receiveAnswer(&setup, id);
+        switch (end) {
+            .session => setup.wt.closeSession(session_id),
+            .reset => try setup.quic_conn.processFrame(&.{ .reset_stream = .{ .stream_id = id, .error_code = 0, .final_size = 0 } }, .application, 0),
+            .stop => setup.wt.stopSending(id, 0),
+        }
+        while (try setup.wt.poll()) |_| {}
+        setup.quic_conn.streams.closeIfDone(setup.quic_conn.streams.getStream(id).?); // as a send pass does
+        freeDisposed(&setup);
+        try testing.expectEqual(null, setup.quic_conn.streams.getStream(id));
+    }
+}
+
+test "WT: pausing a session's own stream holds nothing" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initClient();
+    defer setup.deinit();
+    try setup.wt.pauseStream(session_id);
+    try testing.expect(!setup.quic_conn.streams.getStream(session_id).?.recv.held);
 }
 
 test "WT: a paused stream we opened keeps the peer's data from H3" {

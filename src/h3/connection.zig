@@ -849,6 +849,8 @@ pub const H3Connection = struct {
     /// yet stays buffered and comes back first after the resume.
     pub fn pauseBody(self: *H3Connection, stream_id: u64) !void {
         try self.paused_bodies.put(self.allocator, stream_id, {});
+        // Not a server's: once it has answered in full, the body may go.
+        if (!self.is_server) self.quic_conn.streams.holdRecvStream(stream_id);
         // poll() is free to serve other streams.
         if (self.pending_body) |pb| if (pb.stream_id == stream_id) {
             self.pending_body = null;
@@ -1413,8 +1415,7 @@ pub const H3Connection = struct {
             }
             // Ended before a byte of it arrived: still news to whoever waits.
             if (!rs.finished) return null;
-            try self.finished_streams.put(stream_id, {});
-            return .{ .finished = stream_id };
+            return self.reportFinished(stream_id);
         };
         // RFC 9114 §4.1.1: the peer cancelled. Everything that could be
         // delivered has been; a partial frame never will be.
@@ -1429,8 +1430,7 @@ pub const H3Connection = struct {
             self.closeWithError(.message_error, "request body shorter than its content-length");
             return error.H3MessageError;
         }
-        try self.finished_streams.put(stream_id, {});
-        return .{ .finished = stream_id };
+        return self.reportFinished(stream_id);
     }
 
     /// Handle the frame at the front of a request stream's buffer.
@@ -1651,9 +1651,16 @@ pub const H3Connection = struct {
         return true;
     }
 
+    fn reportFinished(self: *H3Connection, stream_id: u64) !?H3Event {
+        try self.finished_streams.put(stream_id, {});
+        if (!self.is_server) self.quic_conn.streams.releaseRecvStream(stream_id); // see pauseBody
+        return .{ .finished = stream_id };
+    }
+
     /// The one `request_cancelled` a reset stream gets; null if already sent.
     fn reportCancelled(self: *H3Connection, stream_id: u64, error_code: u64) !?H3Event {
         try self.finished_streams.put(stream_id, {});
+        if (!self.is_server) self.quic_conn.streams.releaseRecvStream(stream_id);
         const gop = try self.cancelled_streams.getOrPut(self.allocator, stream_id);
         if (gop.found_existing) return null;
         return .{ .request_cancelled = .{ .stream_id = stream_id, .error_code = error_code } };
@@ -3642,6 +3649,34 @@ test "H3 pauseBody: a paused stream leaves its data unread in QUIC" {
     while (try h3.poll()) |_| {}
     // Nothing read, so no credit returned to the peer.
     try testing.expectEqual(@as(u64, n), stream.recv.bytes_read);
+}
+
+test "H3 pauseBody: a response that came whole waits for the resume, its request long acknowledged" {
+    var quic_conn = createTestQuicConn(false);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
+    defer h3.deinit();
+    const sid = try testClientRequest(&quic_conn, &h3);
+    const send = &quic_conn.streams.getStream(sid).?.send;
+    _ = send.popStreamFrame(1000);
+    try send.onAck(0, send.write_offset, true);
+
+    var buf: [256]u8 = undefined;
+    var n = buildHeadersFrame(&buf, &.{.{ .name = ":status", .value = "200" }});
+    n += buildDataFrame(buf[n..], "hello");
+    try quic_conn.processFrame(&.{ .stream = .{ .stream_id = sid, .offset = 0, .length = n, .data = buf[0..n], .fin = true } }, .application, 0);
+    try testing.expect((try h3.poll()).? == .headers);
+    try h3.pauseBody(sid);
+    try testing.expectEqual(null, try h3.poll());
+    h3.drainDisposalQueue();
+    quic_conn.streams.drainDisposalQueue();
+
+    h3.resumeBody(sid);
+    var tags: [4]std.meta.Tag(H3Event) = undefined;
+    try testing.expectEqualSlices(std.meta.Tag(H3Event), &.{ .data, .finished }, try pollTags(&h3, &tags));
+    h3.drainDisposalQueue();
+    quic_conn.streams.drainDisposalQueue();
+    try testing.expectEqual(null, quic_conn.streams.getStream(sid));
 }
 
 fn writeFrameHeaderBytes(buf: []u8, frame_type: u64, len: u64) []const u8 {
