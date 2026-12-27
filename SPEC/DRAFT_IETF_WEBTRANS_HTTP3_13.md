@@ -96,8 +96,13 @@ reads any of the echo. A sender would have to keep credit back for its
 capsules; ours does not yet.
 
 `WT_STREAMS_BLOCKED` from the peer naming a limit below the one we granted
-re-sends the grant rather than waiting for the window to slide — the grant was
-lost or crossed in flight.
+re-sends the grant rather than waiting for the window to slide: the two crossed,
+or the grant came before our SETTINGS and was ignored, as §5.1 has it.
+
+No more than one flow control capsule of each kind is unsent at a time. The next
+waits for it to leave, then names the limit as it stands by then: the peer
+chooses how often it asks and how much of the CONNECT stream it takes, so
+otherwise it would choose how much of this we keep.
 
 ## RESET_STREAM_AT (§4.3; draft-16 §3.1, §4.4)
 

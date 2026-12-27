@@ -2445,7 +2445,7 @@ pub fn Server(comptime Handler: type) type {
             // These can come true with no frame: our own sends drain a backlog,
             // a lower layer reclaims a held stream's session.
             if (entry.wt_conn) |wtc| {
-                if (wtc.writable_waits.items.len > 0 or wtc.held_streams.count() > 0) return true;
+                if (wtc.writable_waits.items.len > 0 or wtc.held_streams.count() > 0 or wtc.capsules_unsent) return true;
             }
             if (entry.h3_conn) |h3c| if (h3c.writable_waits.items.len > 0) return true;
             if (entry.h0_conn) |h0c| if (h0c.files.items.len > 0) return true;
@@ -5004,7 +5004,8 @@ pub fn Client(comptime Handler: type) type {
         fn wantsPoll(self: *const Self, wtc: *const wt.WebTransportConnection) bool {
             if (self.needs_poll or self.conn.app_frames) return true;
             if (self.session_id == null or !self.conn.isEstablished()) return true;
-            return wtc.writable_waits.items.len > 0 or wtc.held_streams.count() > 0 or wtc.h3.writable_waits.items.len > 0;
+            return wtc.writable_waits.items.len > 0 or wtc.held_streams.count() > 0 or wtc.capsules_unsent or
+                wtc.h3.writable_waits.items.len > 0;
         }
 
         fn pollWtEvents(self: *Self) void {
@@ -9972,6 +9973,43 @@ test "e2e: a WT_STREAMS_BLOCKED is answered with nothing more from the peer" {
     try testing.expectError(error.WtStreamLimitReached, cs.openBidiStream(sid, null));
     cs.sendKeepAlive(); // a pass for the client to send its WT_STREAMS_BLOCKED on
     try runUntil(&e2e.loop, limit, Limit.regranted, 3000);
+}
+
+test "e2e: a grant that waits for the last one to be sent follows it, though only an ACK comes" {
+    var client_handler = WtIdleClient{};
+    var h = WtEventCounter{};
+    var e2e: E2e(WtEventCounter, WtIdleClient) = undefined;
+    try e2e.init(29871, &h, &client_handler);
+    defer e2e.deinit();
+    try runUntil(&e2e.loop, &client_handler, WtIdleClient.ready, 10_000);
+    const sid = client_handler.session_id.?;
+    const entry = e2e.server.conn_mgr.entries.items[0];
+    var on_server = Session{ .entry = entry };
+    var on_client = e2e.client.clientSession();
+
+    const Grant = struct {
+        fn written(limit: *const wt_fc.StreamLimit) bool {
+            return limit.granted_initially;
+        }
+    };
+    for ([_]*wt.WebTransportConnection{ entry.wt_conn.?, e2e.client.wt_conn.? }) |wtc| {
+        try runFor(&e2e.loop, 100); // nothing is under way
+        const send = &wtc.quic.streams.getStream(sid).?.send;
+        const limit = &wtc.getSession(sid).?.fc.bidi;
+
+        // The peer asks twice, with no window for the first answer to leave by.
+        const window = send.send_window;
+        send.send_window = send.write_offset;
+        for (0..2) |_| {
+            limit.peerBlockedAt(0);
+            try testing.expectEqual(null, try wtc.poll());
+        }
+        try testing.expect(!Grant.written(limit));
+
+        send.send_window = window;
+        if (wtc.is_server) on_server.sendKeepAlive() else on_client.sendKeepAlive(); // a pass to send it on
+        try runUntil(&e2e.loop, limit, Grant.written, 3000);
+    }
 }
 
 const cross_body: [1000]u8 = @splat('x');

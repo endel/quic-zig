@@ -110,21 +110,20 @@ pub const StreamLimit = struct {
     /// more than half its window.
     pub fn windowUpdate(self: *StreamLimit) ?u64 {
         if (self.window == 0) return null;
-        if (!self.granted_initially) {
-            // §9.2: with no initial credit in SETTINGS a peer may not open
-            // anything until a capsule says otherwise, so each session says so
-            // once. Restating a credit already sent in SETTINGS is harmless —
-            // the value is cumulative — and it is the only signal a peer that
-            // reads just the capsules will see.
-            self.granted_initially = true;
-            return self.granted;
-        }
+        // §9.2: with no initial credit in SETTINGS a peer may not open
+        // anything until a capsule says otherwise, so each session says so
+        // once. Restating a credit already sent in SETTINGS is harmless —
+        // the value is cumulative — and it is the only signal a peer that
+        // reads just the capsules will see.
+        const restate = !self.granted_initially;
+        self.granted_initially = true;
         const spent = @min(self.peer_opened, self.granted);
-        if (self.granted - spent > self.window / 2) return null;
         const next = self.peer_opened + self.window;
-        if (next <= self.granted) return null;
-        self.granted = next;
-        return next;
+        if (self.granted - spent <= self.window / 2 and next > self.granted) {
+            self.granted = next;
+            return next;
+        }
+        return if (restate) self.granted else null;
     }
 
     /// Answer a WT_STREAMS_BLOCKED (§5.6.3). A peer held up at a limit below
@@ -155,6 +154,11 @@ pub const SessionFlowControl = struct {
     data_granted_initially: bool = false,
     /// The limit a WT_DATA_BLOCKED is waiting to name.
     data_blocked_pending: ?u64 = null,
+
+    /// How much of the CONNECT stream has been sent, for `nextCapsule`.
+    sent: u64 = 0,
+    /// Where on it the last capsule of each kind ends.
+    ends: std.EnumArray(std.meta.Tag(Capsule), u64) = .initFill(0),
 
     pub fn init(credits: Credits) SessionFlowControl {
         return .{
@@ -214,24 +218,42 @@ pub const SessionFlowControl = struct {
         if (limit < self.data.receive_window) self.data_granted_initially = false;
     }
 
-    /// The next capsule this session owes its peer, or null. Drain in a loop.
+    /// The next capsule this session owes its peer, or null. Drain in a loop,
+    /// telling `wrote` of each.
+    ///
+    /// One waits until the last of its kind has been sent, and then says how
+    /// things stand by that time. Otherwise a peer that takes nothing off the
+    /// CONNECT stream could have us keep any number of them.
     pub fn nextCapsule(self: *SessionFlowControl, rtt: *const RttStats) ?Capsule {
-        if (self.bidi.windowUpdate()) |n| return .{ .max_streams_bidi = n };
-        if (self.uni.windowUpdate()) |n| return .{ .max_streams_uni = n };
-        if (self.dataWindowUpdate(rtt)) |n| return .{ .max_data = n };
-        if (self.bidi.takeBlocked()) |n| return .{ .streams_blocked_bidi = n };
-        if (self.uni.takeBlocked()) |n| return .{ .streams_blocked_uni = n };
-        if (self.takeDataBlocked()) |n| return .{ .data_blocked = n };
+        for (std.enums.values(std.meta.Tag(Capsule))) |kind| {
+            if (self.sent < self.ends.get(kind)) continue;
+            return switch (kind) {
+                .max_streams_bidi => .{ .max_streams_bidi = self.bidi.windowUpdate() orelse continue },
+                .max_streams_uni => .{ .max_streams_uni = self.uni.windowUpdate() orelse continue },
+                .max_data => .{ .max_data = self.dataWindowUpdate(rtt) orelse continue },
+                .streams_blocked_bidi => .{ .streams_blocked_bidi = self.bidi.takeBlocked() orelse continue },
+                .streams_blocked_uni => .{ .streams_blocked_uni = self.uni.takeBlocked() orelse continue },
+                .data_blocked => .{ .data_blocked = self.takeDataBlocked() orelse continue },
+            };
+        }
         return null;
+    }
+
+    /// `capsule` is on the CONNECT stream, up to `end`.
+    pub fn wrote(self: *SessionFlowControl, capsule: Capsule, end: u64) void {
+        self.ends.set(capsule, end);
+    }
+
+    /// Whether a capsule is still to be sent, and may be holding up the next.
+    pub fn unsent(self: *const SessionFlowControl) bool {
+        return self.sent < std.mem.max(u64, &self.ends.values);
     }
 
     fn dataWindowUpdate(self: *SessionFlowControl, rtt: *const RttStats) ?u64 {
         if (self.data.receive_window == 0) return null; // nothing to grant
-        if (!self.data_granted_initially) {
-            self.data_granted_initially = true;
-            return self.data.receive_window;
-        }
-        return self.data.getWindowUpdate(rtt);
+        const restate = !self.data_granted_initially;
+        self.data_granted_initially = true;
+        return self.data.getWindowUpdate(rtt) orelse if (restate) self.data.receive_window else null;
     }
 
     fn takeDataBlocked(self: *SessionFlowControl) ?u64 {

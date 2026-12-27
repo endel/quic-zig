@@ -221,6 +221,9 @@ pub const WebTransportConnection = struct {
     /// Streams registered for a session not yet established: kept from the
     /// application, their data left unread, until it is (draft-13 §4.5).
     held_streams: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// A flow control capsule had yet to be sent when we last looked. The
+    /// next of its kind waits for that, so poll again though only an ACK came.
+    capsules_unsent: bool = false,
 
     // Track which bidi/uni streams belong to WT sessions
     // Key: stream_id -> session_id
@@ -1517,9 +1520,12 @@ pub const WebTransportConnection = struct {
     fn flushFlowControl(self: *WebTransportConnection) void {
         if (!self.grantsCredit()) return;
         const rtt = &self.quic.pkt_handler.rtt_stats;
+        self.capsules_unsent = false;
 
         for (&self.sessions) |*session| {
             if (!session.occupied or session.state != .active) continue;
+            const stream = self.quic.streams.getStream(session.session_id) orelse continue;
+            session.fc.sent = stream.send.send_offset;
 
             while (session.fc.nextCapsule(rtt)) |capsule| {
                 var buf: [32]u8 = undefined;
@@ -1534,7 +1540,9 @@ pub const WebTransportConnection = struct {
                 };
                 h3_frame.write(frame, &fbs) catch continue;
                 self.writeCapsule(session.session_id, fbs.buffered());
+                session.fc.wrote(capsule, stream.send.write_offset);
             }
+            if (session.fc.unsent()) self.capsules_unsent = true;
         }
     }
 
@@ -5327,6 +5335,7 @@ test "WT flow control: the peer's opens slide our grant forward" {
 
     const stream = setup.quic_conn.streams.getStream(session_id).?;
     _ = try setup.wt.poll(); // initial grant
+    stream.send.send_offset = stream.send.write_offset; // sent: the peer goes by it
 
     // Peer opens one of its two bidi streams: half the window, so top it up.
     var prefix: [16]u8 = undefined;
@@ -5341,6 +5350,54 @@ test "WT flow control: the peer's opens slide our grant forward" {
     var buf: [4]h3_frame.H3Frame = undefined;
     const capsules = try collectCapsules(stream.send.write_buffer.items[pre_len..], &buf);
     try testing.expectEqualDeep(&[_]h3_frame.H3Frame{.{ .wt_max_streams_bidi = 3 }}, capsules);
+}
+
+test "WT flow control: capsules a peer won't take wait here one of a kind, however often it asks" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServerWith(.{ .streams = 8, .data = 100, .peer_bidi = 0 });
+    defer setup.deinit();
+    const send = &setup.quic_conn.streams.getStream(session_id).?.send;
+    _ = try setup.wt.poll(); // the grants it starts with
+    try testing.expectError(error.WtStreamLimitReached, setup.wt.openBidiStream(session_id, null));
+    _ = try setup.wt.poll();
+
+    // None has left: the peer gives the CONNECT stream no window, say. It
+    // asks for each again, uses up its streams and data, and lets us open
+    // one stream more than the last time.
+    const unsent = send.write_buffer.items.len;
+    var wire: [128]u8 = undefined;
+    var buf: [32]u8 = undefined;
+    const len = buildWtBidiPrefix(&buf, session_id);
+    @memcpy(buf[len..][0..10], "ten bytes.");
+    var id: u64 = 4;
+    for (1..4) |round| {
+        for (0..4) |_| {
+            try (try setup.quic_conn.streams.getOrCreateStream(id)).recv.handleStreamFrame(0, buf[0 .. len + 10], false);
+            id += 4;
+        }
+        try injectOnConnectStream(&setup, session_id, wrapCapsules(&wire, &.{
+            .{ .wt_streams_blocked_bidi = 0 },
+            .{ .wt_streams_blocked_uni = 0 },
+            .{ .wt_data_blocked = 0 },
+            .{ .wt_max_streams_bidi = round },
+        }));
+        while (try setup.wt.poll()) |ev| if (ev == .stream_data) testing.allocator.free(ev.stream_data.data);
+        _ = try setup.wt.openBidiStream(session_id, null);
+        try testing.expectError(error.WtStreamLimitReached, setup.wt.openBidiStream(session_id, null));
+        try testing.expectEqual(null, try setup.wt.poll());
+    }
+    try testing.expectEqual(unsent, send.write_buffer.items.len);
+
+    // Once they're out it is told how things stand by then.
+    send.send_offset = send.write_offset;
+    try testing.expectEqual(null, try setup.wt.poll());
+    var frames: [8]h3_frame.H3Frame = undefined;
+    try testing.expectEqualDeep(&[_]h3_frame.H3Frame{
+        .{ .wt_max_streams_bidi = 12 + 8 },
+        .{ .wt_max_streams_uni = 8 },
+        .{ .wt_max_data = 120 + 100 },
+        .{ .wt_streams_blocked_bidi = 3 },
+    }, try collectCapsules(send.write_buffer.items[unsent..], &frames));
 }
 
 test "WT integration: a server delivers ordinary HTTP/3 requests alongside sessions" {
