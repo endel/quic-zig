@@ -1512,8 +1512,22 @@ pub const Connection = struct {
         }
     }
 
+    /// Out of memory with a packet or a timer half handled. What was done
+    /// can't be told from what was not, and acknowledging it would lose the
+    /// rest without the peer knowing.
+    fn outOfMemory(self: *Connection) void {
+        self.closeWithTransportError(@backingInt(TransportError.internal_error), 0, "out of memory");
+    }
+
     /// Process a received packet.
     pub fn recv(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo) !void {
+        self.recvPacket(header, fbs, info) catch |err| {
+            if (err == error.OutOfMemory) self.outOfMemory();
+            return err;
+        };
+    }
+
+    fn recvPacket(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo) !void {
         // Guard: don't process packets in terminal states (RFC 9000 §10)
         if (self.state == .terminated) return;
         if (self.state == .draining) {
@@ -2360,10 +2374,7 @@ pub const Connection = struct {
                         // Retransmission of data we acked before reclaiming the
                         // stream. Nothing to deliver, and no error to raise.
                         error.StreamAlreadyClosed => return,
-                        else => {
-                            std.log.err("Failed to get/create stream {}: {}", .{ s.stream_id, err });
-                            return;
-                        },
+                        else => |e| return e,
                     };
                     try self.recvStreamFrame(&strm.recv, s.offset, s.data, s.fin);
                     if (s.fin) self.streams.needs_gc_scan = true;
@@ -2376,10 +2387,7 @@ pub const Connection = struct {
                         // Retransmission of data the consumer took before the
                         // stream was reclaimed. Nothing to deliver.
                         error.StreamAlreadyClosed => return,
-                        else => {
-                            std.log.err("Failed to get/create recv stream {}: {}", .{ s.stream_id, err });
-                            return;
-                        },
+                        else => |e| return e,
                     };
                     try self.recvStreamFrame(recv_strm, s.offset, s.data, s.fin);
                     // A FIN is the end of one nobody reads.
@@ -2655,7 +2663,7 @@ pub const Connection = struct {
     }
 
     /// Hands TLS what CRYPTO stream `level` has contiguous; whether it had any.
-    fn feedCrypto(self: *Connection, hs: *tls13.Tls13Handshake, level: u8) bool {
+    fn feedCrypto(self: *Connection, hs: *tls13.Tls13Handshake, level: u8) error{OutOfMemory}!bool {
         const cs = self.crypto_streams.getStream(level);
         var fed = false;
         while (cs.read()) |data| {
@@ -2663,6 +2671,7 @@ pub const Connection = struct {
             hs.provideData(data);
             fed = true;
         }
+        if (cs.hasReadable()) return error.OutOfMemory;
         return fed;
     }
 
@@ -2684,14 +2693,7 @@ pub const Connection = struct {
 
         // If handshake is confirmed, only feed application-level crypto data for NST
         if (self.handshake_confirmed) {
-            const cs = self.crypto_streams.getStream(3); // application level
-            var got_data = false;
-            while (cs.read()) |data| {
-                defer self.allocator.free(data);
-                hs.provideData(data);
-                got_data = true;
-            }
-            if (got_data) {
+            if (try self.feedCrypto(hs, 3)) {
                 var nst_iters: usize = 0;
                 while (nst_iters < 10) : (nst_iters += 1) {
                     const action = hs.step() catch |err| {
@@ -2723,7 +2725,7 @@ pub const Connection = struct {
         // RFC 9001 §4.1.3: TLS reads each level's CRYPTO data only while it
         // is at that level; the rest waits in its own stream.
         var level = hs.readLevel();
-        _ = self.feedCrypto(hs, level);
+        _ = try self.feedCrypto(hs, level);
 
         // Drive the state machine until it needs more data or completes
         var iterations: usize = 0;
@@ -2768,7 +2770,7 @@ pub const Connection = struct {
                     return;
                 }
                 level = next_level;
-                _ = self.feedCrypto(hs, level);
+                _ = try self.feedCrypto(hs, level);
             }
 
             switch (action) {
@@ -2856,7 +2858,7 @@ pub const Connection = struct {
                         else => {},
                     }
                 },
-                .wait_for_data => if (!self.feedCrypto(hs, level)) break,
+                .wait_for_data => if (!try self.feedCrypto(hs, level)) break,
                 .complete => {
                     // Skip if already connected (duplicate .complete from post-handshake messages)
                     if (self.state == .connected) {
@@ -3637,6 +3639,15 @@ pub const Connection = struct {
     /// `send` at `now`, a `sys.nanoTimestamp()` the caller read: packets of one
     /// burst can share it rather than each paying for a clock read.
     pub fn sendAt(self: *Connection, out_buf: []u8, now: i64) !usize {
+        if (self.streams.send_ledger) |l| if (l.short_of_memory) self.outOfMemory();
+        return self.sendPacket(out_buf, now) catch |err| {
+            if (err != error.OutOfMemory or self.state == .closing) return err;
+            self.outOfMemory();
+            return self.sendPacket(out_buf, now);
+        };
+    }
+
+    fn sendPacket(self: *Connection, out_buf: []u8, now: i64) !usize {
         // Draining/terminated: do not send anything
         if (self.state == .draining or self.state == .terminated) return 0;
         self.packer.qlog_writer = if (self.qlog_writer) |*ql| ql else null;
@@ -3661,6 +3672,7 @@ pub const Connection = struct {
             }
 
             // First time: build close packet at best available encryption level
+            self.packer.closing = true;
             self.packer.window_left = null;
             const app_seal = self.appSeal();
             const handshake_seal = self.levelSeal(1);
@@ -4015,6 +4027,13 @@ pub const Connection = struct {
 
     /// Check for timeouts and maintenance tasks.
     pub fn onTimeout(self: *Connection) !void {
+        self.runTimers() catch |err| {
+            if (err == error.OutOfMemory) self.outOfMemory();
+            return err;
+        };
+    }
+
+    fn runTimers(self: *Connection) !void {
         if (self.state == .terminated) return;
 
         const now: i64 = @intCast(sys.nanoTimestamp());
@@ -7684,6 +7703,28 @@ test "CRYPTO data past the ClientHello at the Initial level is PROTOCOL_VIOLATIO
     try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = data[0 .. hello.len + fake.len] } }, .initial, 0);
     try conn.advanceHandshake();
     try std.testing.expectEqual(@as(u64, @backingInt(TransportError.protocol_violation)), conn.local_err.?.code);
+}
+
+test "CRYPTO data TLS can't be handed for want of memory ends the handshake" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const addr = makeIpv4Addr(192, 0, 2, 7, 5000);
+    const odcid: [8]u8 = @splat(0x0d);
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    try Connection.acceptInto(conn, failing.allocator(), .{ .packet_type = .initial, .version = protocol.SUPPORTED_VERSIONS[0], .dcid = &odcid, .scid = &odcid }, addr, addr, true, .{}, .{
+        .cert_chain_der = &.{},
+        .private_key_bytes = &.{},
+        .alpn = &.{},
+    }, null, null);
+    defer conn.deinit();
+
+    // Two pieces in one buffer, larger than both.
+    var hello: [600]u8 = @splat(0x01);
+    try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = hello[0..400] } }, .initial, 0);
+    try conn.processFrame(&.{ .crypto = .{ .offset = 400, .data = hello[400..] } }, .initial, 0);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, conn.advanceHandshake());
 }
 
 test "frames the RFCs rule out: an empty NEW_TOKEN, an unadvertised DATAGRAM, a reset of a stream never opened" {

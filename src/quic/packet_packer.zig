@@ -127,6 +127,11 @@ pub const PacketPacker = struct {
     /// Handshake one the server still needs. Set by connection before packing.
     half_rtt: bool = false,
 
+    /// Packing the connection's last packet: nothing will be acknowledged or
+    /// lost any more, so it goes unrecorded, and needs no memory. Set by
+    /// connection before packing.
+    closing: bool = false,
+
     pub fn init(
         allocator: Allocator,
         is_server: bool,
@@ -799,7 +804,7 @@ pub const PacketPacker = struct {
         @memcpy(sent_pkt.control_frames[0..control_frame_count], control_frames[0..control_frame_count]);
         sent_pkt.control_frame_count = control_frame_count;
         if (self.qlog_writer) |ql| ql.packetSentRecord(now, qlog.packetTypeStr(pkt_type), &sent_pkt);
-        try pkt_handler.onPacketSent(sent_pkt);
+        if (!self.closing) try pkt_handler.onPacketSent(sent_pkt);
 
         return total_packet_len;
     }

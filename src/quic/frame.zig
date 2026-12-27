@@ -972,9 +972,10 @@ pub const PendingFrameQueue = struct {
         return if (self.heap != null or self.allocator != null) capacity else inline_capacity;
     }
 
-    /// Room for the item at `len`: moves to the heap when inline is full.
-    fn ensureSlot(self: *PendingFrameQueue) bool {
-        if (self.len < self.slots().len) return true;
+    /// Slots for `n` more items: moves to the heap when inline is full.
+    fn ensureSlots(self: *PendingFrameQueue, n: usize) bool {
+        if (self.len + n <= self.slots().len) return true;
+        if (self.heap != null) return false;
         const gpa = self.allocator orelse return false;
         const h = gpa.create([capacity]PendingControlFrame) catch return false;
         @memcpy(h[0..self.len], self.inline_items[0..self.len]);
@@ -987,9 +988,9 @@ pub const PendingFrameQueue = struct {
         _ = self.tryPush(frame);
     }
 
-    /// Whether `n` new, unmerged frames would fit.
-    pub fn hasRoomFor(self: *const PendingFrameQueue, n: usize) bool {
-        return self.len + n < self.limit();
+    /// Whether `n` new, unmerged frames fit; the memory for them is there then.
+    pub fn hasRoomFor(self: *PendingFrameQueue, n: usize) bool {
+        return self.len + n < self.limit() and self.ensureSlots(n);
     }
 
     /// Put back a frame just popped. Never fails: `pop` freed its slot.
@@ -1093,7 +1094,7 @@ pub const PendingFrameQueue = struct {
         }
         const is_close = frame == .connection_close;
         const cap = self.limit();
-        if ((self.len < cap - 1 or (is_close and self.len < cap)) and self.ensureSlot()) {
+        if ((self.len < cap - 1 or (is_close and self.len < cap)) and self.ensureSlots(1)) {
             self.slots()[self.len] = frame;
             self.len += 1;
             return true;
@@ -1751,6 +1752,18 @@ test "PendingFrameQueue: full refuses new frames but always admits CONNECTION_CL
     const f = q.pop().?;
     q.requeue(f);
     try std.testing.expectEqual(@as(usize, @import("limits.zig").pending_frames), q.len);
+}
+
+test "PendingFrameQueue: out of memory it has no room, but for a CONNECTION_CLOSE" {
+    // Told there was room, callers marked the frame that found none as sent.
+    var q = PendingFrameQueue{ .allocator = std.testing.failing_allocator };
+    var held: u64 = 0;
+    while (q.hasRoomFor(1)) : (held += 1) {
+        try std.testing.expect(q.tryPush(.{ .retire_connection_id = held }));
+    }
+    try std.testing.expectEqual(@as(u64, PendingFrameQueue.inline_capacity), held);
+    try std.testing.expect(q.tryPush(.{ .connection_close = .{ .error_code = 1, .frame_type = 0, .is_app = false } }));
+    try std.testing.expect(q.queued()[q.len - 1] == .connection_close);
 }
 
 test "RESET_STREAM_AT carries its Reliable Size, which can't pass the Final Size" {

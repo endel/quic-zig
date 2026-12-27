@@ -386,15 +386,15 @@ pub const SentPacketTracker = struct {
         // Not in flight: nothing to release or resend, and the peer need
         // never acknowledge it.
         if (!pkt.in_flight) return;
-        if (pkt.ack_eliciting) {
-            self.ack_eliciting_in_flight += 1;
-            self.last_ack_eliciting_sent_time = pkt.time_sent;
-        }
         const p = try self.pool.create(self.allocator);
         errdefer self.pool.destroy(p);
         p.* = pkt;
         try self.sent_packets.append(self.allocator, p);
         self.live += 1;
+        if (pkt.ack_eliciting) {
+            self.ack_eliciting_in_flight += 1;
+            self.last_ack_eliciting_sent_time = pkt.time_sent;
+        }
     }
 
     pub fn onAckReceived(

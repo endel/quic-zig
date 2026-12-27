@@ -386,37 +386,48 @@ pub const FrameSorter = struct {
     }
 
     /// Pop the next contiguous chunk of data from the read position.
-    /// Returns null if there's no data available at the current read position.
+    /// Returns null if there's no data available at the current read position,
+    /// or no memory to hand it out in: `hasReadable` tells which.
     pub fn pop(self: *FrameSorter) ?[]const u8 {
-        if (self.chunks.items.len == 0) return null;
+        if (!self.hasReadable()) return null;
+        const first = &self.chunks.items[0];
 
-        // Sorted and disjoint: only the first chunk can hold read_pos, and one
-        // starting past it means the gap in front is still open.
-        const first = self.chunks.items[0];
-        if (first.offset > self.read_pos or first.end() <= self.read_pos) return null;
+        // The caller frees what we return, so it must be a whole allocation:
+        // the bytes are moved to its front, and it is shrunk in place where
+        // it can be.
+        const mem = first.allocation();
+        var readable = first.data[@intCast(self.read_pos - first.offset)..];
+        const out: []const u8 = out: {
+            // Half or less of it can't be shrunk in place: a size class down.
+            if (readable.len > mem.len / 2) {
+                if (mem.ptr != readable.ptr) std.mem.copyForwards(u8, mem[0..readable.len], readable);
+                if (mem.len == readable.len or self.allocator.resize(mem, readable.len)) break :out mem[0..readable.len];
+                readable = mem[0..readable.len];
+                first.* = .{ .offset = self.read_pos, .data = readable, .buf = mem };
+            }
+            const copy = self.allocator.dupe(u8, readable) catch return null;
+            self.allocator.free(mem);
+            break :out copy;
+        };
 
-        if (self.chunks.items.len > 1 and first.end() != self.chunks.items[1].offset) self.breaks -= 1;
+        self.read_pos += out.len;
+        if (self.chunks.items.len > 1 and self.read_pos != self.chunks.items[1].offset) self.breaks -= 1;
         _ = self.chunks.orderedRemove(0);
         // A reordering burst can leave room for up to a thousand holes' worth
         // of chunks; hand it back once drained.
         if (self.chunks.items.len == 0 and self.chunks.capacity > RETAINED_CHUNKS) {
             self.chunks.clearAndFree(self.allocator);
         }
-        const skip: usize = @intCast(self.read_pos - first.offset);
-        var readable = first.data[skip..];
-        self.read_pos += readable.len;
-        // The caller frees what we return, so it must be a whole allocation:
-        // the bytes are moved to its front, and it is shrunk in place where
-        // it can be.
-        const mem = first.allocation();
-        // Half or less of it can't be shrunk in place: a size class down.
-        if (readable.len > mem.len / 2) {
-            if (mem.ptr != readable.ptr) std.mem.copyForwards(u8, mem[0..readable.len], readable);
-            if (mem.len == readable.len or self.allocator.resize(mem, readable.len)) return mem[0..readable.len];
-            readable = mem[0..readable.len];
-        }
-        defer self.allocator.free(mem);
-        return self.allocator.dupe(u8, readable) catch null;
+        return out;
+    }
+
+    /// Bytes at the read position have arrived.
+    fn hasReadable(self: *const FrameSorter) bool {
+        if (self.chunks.items.len == 0) return false;
+        // Sorted and disjoint: only the first chunk can hold read_pos, and one
+        // starting past it means the gap in front is still open.
+        const first = self.chunks.items[0];
+        return first.offset <= self.read_pos and first.end() > self.read_pos;
     }
 
     /// Drops the next `n` bytes, which `peek` found at the read position.
@@ -632,6 +643,8 @@ pub const ReceiveStream = struct {
             self.advance(d.len);
         } else if (self.sorter.isComplete()) {
             self.finished = true;
+        } else if (self.sorter.hasReadable()) {
+            if (self.ledger) |l| l.short_of_memory = true;
         }
         return data;
     }
@@ -757,6 +770,9 @@ pub const SendLedger = struct {
     /// RESET_STREAM and STOP_SENDING frames, and resets that took effect with
     /// the last byte before them read. See `Walk.idle_at`.
     arrivals: u64 = 0,
+    /// There was no memory to hand out what has arrived. Nothing would bring
+    /// its reader back, so the connection closes with its next send.
+    short_of_memory: bool = false,
     /// Send buffers that streams drained or finished with, for the next one
     /// to grow past `SPARE_MIN`. Most allocators hand out a buffer that size
     /// straight from the kernel (std's smp_allocator maps anything of 64 KiB
@@ -1840,11 +1856,12 @@ pub const StreamsMap = struct {
 
         const ledger = try self.sendLedger();
         try self.reserveDisposal();
+        try self.streams.ensureUnusedCapacity(1);
+        const s = try self.allocator.create(Stream);
         const id = self.next_bidi_stream_id;
         self.next_bidi_stream_id += 4;
         self.open_bidi_streams += 1;
 
-        const s = try self.allocator.create(Stream);
         s.* = Stream.init(self.allocator, id);
         s.send.ledger = ledger;
         s.recv.ledger = ledger;
@@ -1853,7 +1870,7 @@ pub const StreamsMap = struct {
         // Our local receive window for streams we initiated
         s.recv.receive_window = self.local_max_stream_data_bidi_local;
         s.recv.receive_window_size = self.local_max_stream_data_bidi_local;
-        try self.streams.put(id, s);
+        self.streams.putAssumeCapacity(id, s);
         return s;
     }
 
@@ -1866,15 +1883,16 @@ pub const StreamsMap = struct {
 
         const ledger = try self.sendLedger();
         try self.reserveDisposal();
+        try self.send_streams.ensureUnusedCapacity(1);
+        const s = try self.allocator.create(SendStream);
         const id = self.next_uni_stream_id;
         self.next_uni_stream_id += 4;
         self.open_uni_streams += 1;
 
-        const s = try self.allocator.create(SendStream);
         s.* = SendStream.init(self.allocator, id);
         s.ledger = ledger;
         s.send_window = self.peer_initial_max_stream_data_uni;
-        try self.send_streams.put(id, s);
+        self.send_streams.putAssumeCapacity(id, s);
         return s;
     }
 
@@ -1903,9 +1921,7 @@ pub const StreamsMap = struct {
         // type. Materialising them is what makes the watermark above exact.
         // Bounded by the MAX_STREAMS credit we granted, which the caller checks
         // before we get here.
-        var id = self.next_peer_bidi_to_open;
-        while (id < stream_id) : (id += 4) _ = try self.openPeerBidiStream(id);
-        self.next_peer_bidi_to_open = stream_id + 4;
+        while (self.next_peer_bidi_to_open < stream_id) _ = try self.openPeerBidiStream(self.next_peer_bidi_to_open);
         return try self.openPeerBidiStream(stream_id);
     }
 
@@ -1927,6 +1943,7 @@ pub const StreamsMap = struct {
             self.allocator.destroy(s);
         }
         try self.streams.put(stream_id, s);
+        self.next_peer_bidi_to_open = stream_id + 4;
         self.open_bidi_streams += 1;
         self.needs_gc_scan = true; // New stream will eventually need GC
         // Track highest peer-initiated bidi stream ID for O(1) discovery
@@ -1949,9 +1966,7 @@ pub const StreamsMap = struct {
 
         // RFC 9000 §3.2: using a stream ID opens every lower one of the same
         // type. Materialising them is what makes the watermark above exact.
-        var id = self.next_peer_uni_to_open;
-        while (id < stream_id) : (id += 4) _ = try self.openPeerUniStream(id);
-        self.next_peer_uni_to_open = stream_id + 4;
+        while (self.next_peer_uni_to_open < stream_id) _ = try self.openPeerUniStream(self.next_peer_uni_to_open);
         return try self.openPeerUniStream(stream_id);
     }
 
@@ -1967,6 +1982,7 @@ pub const StreamsMap = struct {
             self.allocator.destroy(s);
         }
         try self.recv_streams.put(stream_id, s);
+        self.next_peer_uni_to_open = stream_id + 4;
         self.open_uni_streams += 1;
         if (self.highest_peer_uni_stream_id == null or stream_id > self.highest_peer_uni_stream_id.?) {
             self.highest_peer_uni_stream_id = stream_id;
@@ -2886,6 +2902,30 @@ test "SendStream: write with FIN" {
         },
         else => unreachable,
     }
+}
+
+test "StreamsMap: a stream there was no memory for uses up no ID" {
+    var refused: usize = 0;
+    for (0..12) |k| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        var streams = StreamsMap.init(failing.allocator(), false);
+        defer streams.deinit();
+        streams.setMaxStreams(1, 1);
+        const bidi = streams.openBidiStream() catch again: {
+            failing.fail_index = std.math.maxInt(usize);
+            refused += 1;
+            break :again try streams.openBidiStream();
+        };
+        const uni = streams.openUniStream() catch again: {
+            failing.fail_index = std.math.maxInt(usize);
+            refused += 1;
+            break :again try streams.openUniStream();
+        };
+        try testing.expectEqual(@as(u64, 0), bidi.stream_id);
+        try testing.expectEqual(@as(u64, 2), uni.stream_id);
+        try testing.expectEqual(@as(u64, 2), streams.open_bidi_streams + streams.open_uni_streams);
+    }
+    try testing.expect(refused > 4);
 }
 
 test "StreamsMap: open and manage streams" {

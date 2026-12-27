@@ -13,6 +13,8 @@ const congestion = @import("congestion.zig");
 const tls13 = @import("tls13.zig");
 const mtu = @import("mtu.zig");
 const transport_params = @import("transport_params.zig");
+const stream_mod = @import("stream.zig");
+const frame_mod = @import("frame.zig");
 
 const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
@@ -360,16 +362,25 @@ const Pair = struct {
 
     /// `initTls` whose handshake need not work out.
     fn meet(self: *Pair, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
-        try self.start(server_tls, server_config, client_config, client_tls);
+        return self.meetOn(testing.allocator, server_tls, server_config, client_config, client_tls);
+    }
+
+    /// `meet` with the server's memory coming from `server_alloc`.
+    fn meetOn(self: *Pair, server_alloc: std.mem.Allocator, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
+        try self.startOn(server_alloc, server_tls, server_config, client_config, client_tls);
         var i: usize = 0;
         while (i < 50 and self.exchange()) : (i += 1) {}
     }
 
     /// Both ends, with nothing sent yet: where a client writes its 0-RTT.
     fn start(self: *Pair, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
+        return self.startOn(testing.allocator, server_tls, server_config, client_config, client_tls);
+    }
+
+    fn startOn(self: *Pair, server_alloc: std.mem.Allocator, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
         const alloc = testing.allocator;
         self.* = .{
-            .mgr = connection_manager.ConnectionManager.init(alloc, server_tls, server_config, @splat(1), @splat(2)),
+            .mgr = connection_manager.ConnectionManager.init(server_alloc, server_tls, server_config, @splat(1), @splat(2)),
             .client = try alloc.create(connection.Connection),
         };
         errdefer {
@@ -613,6 +624,157 @@ fn serveRequests(client: *connection.Connection, server: *connection.Connection)
     }
     for ([_]*connection.Connection{ client, server }) |c| c.streams.drainDisposalQueue();
     return answered;
+}
+
+/// testing.allocator, but for one allocation: the one `left` others away. With
+/// `rest`, those after it fail too, until `end` is called.
+const FailOne = struct {
+    left: ?usize = null,
+    rest: bool = false,
+    failed: bool = false,
+
+    fn allocator(self: *FailOne) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn end(self: *FailOne) void {
+        if (self.failed) self.left = null;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOne = @ptrCast(@alignCast(ctx));
+        if (self.left) |n| {
+            if (n > 0) {
+                self.left = n - 1;
+            } else {
+                self.failed = true;
+                if (!self.rest) self.left = null;
+                return null;
+            }
+        }
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return testing.allocator.rawResize(mem, alignment, len, ra);
+    }
+
+    fn remap(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(mem, alignment, len, ra);
+    }
+
+    fn free(_: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(mem, alignment, ra);
+    }
+};
+
+test "out of memory: a handshake completes, or its client hears that it won't" {
+    var refused: usize = 0;
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        errdefer std.debug.print("allocation {d} failed\n", .{k});
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var memory: FailOne = .{ .left = k };
+        var p: Pair = undefined;
+        try p.meetOn(memory.allocator(), serverTls(), .{}, .{}, clientTls());
+        defer p.deinit();
+        const began = sys.test_clock.?;
+        while (!p.client.handshake_confirmed and !p.client.isDraining()) {
+            try testing.expect(sys.test_clock.? - began < 5 * std.time.ns_per_s);
+            if (p.exchange()) continue;
+            sys.test_clock.? += 50 * ms;
+            try p.client.onTimeout();
+            for (p.mgr.entries.items) |e| e.conn.onTimeout() catch {};
+        }
+        if (!p.client.handshake_confirmed) refused += 1;
+        if (!memory.failed) break;
+    }
+    try testing.expect(k > 15 and refused > 5);
+}
+
+test "out of memory: what a client sends arrives, or its connection is closed" {
+    // Taken for success, a failed allocation acknowledges what it lost. Each
+    // of the server's is failed in turn, alone and with those that follow it.
+    var data: [6000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31);
+    for ([_]bool{ false, true }) |rest| {
+        var closed: usize = 0;
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("allocation {d} failed, others too: {}\n", .{ k, rest });
+            sys.test_clock = 1_000 * std.time.ns_per_s;
+            defer sys.test_clock = null;
+            var memory: FailOne = .{ .rest = rest };
+            var p: Pair = undefined;
+            try p.meetOn(memory.allocator(), serverTls(), .{}, .{}, clientTls());
+            defer p.deinit();
+            const client = p.client;
+            const server = p.mgr.entries.items[0].conn;
+            memory.left = k;
+
+            // The last upload first: it opens the others at the server. And
+            // more streams it wants stopped than it queues without memory.
+            var up: [3]*stream_mod.Stream = undefined;
+            for (&up) |*s| s.* = try client.openStream();
+            var unwanted: [20]*stream_mod.SendStream = undefined;
+            for (&unwanted) |*s| {
+                s.* = try client.openUniStream();
+                try s.*.writeData("x");
+            }
+            try up[2].send.writeData(&data);
+            up[2].send.close();
+
+            var got: [3]usize = @splat(0);
+            var seen: u64 = 0;
+            var rounds: usize = 0;
+            const done = while (server.local_err == null) : (rounds += 1) {
+                try testing.expect(rounds < 200);
+                if (!p.exchange()) {
+                    sys.test_clock.? += 50 * ms;
+                    try client.onTimeout();
+                    server.onTimeout() catch {};
+                }
+                // As our layers do, it looks again only once something arrived.
+                const arrivals = server.streams.arrivals();
+                defer seen = arrivals;
+                if (arrivals != seen) for (&got, 0..) |*n, i| {
+                    const s = server.streams.getStream(4 * i) orelse continue;
+                    while (s.recv.read()) |d| {
+                        defer server.allocator.free(d);
+                        try testing.expectEqualSlices(u8, data[n.*..][0..d.len], d);
+                        n.* += d.len;
+                    }
+                    if (!s.recv.finished or s.send.fin_queued) continue;
+                    try testing.expectEqual(data.len, n.*);
+                    s.send.writeData("answer") catch server.close(1, "its handler heard of it");
+                    s.send.close();
+                };
+                var it = server.streams.recv_streams.valueIterator();
+                while (it.next()) |r| if (r.*.stop_sending_err == null) r.*.stopSending(7);
+                for (up) |s| while (s.recv.read()) |d| testing.allocator.free(d);
+                if (rounds == 2) for (up[0..2]) |s| {
+                    try s.send.writeData(&data);
+                    s.send.close();
+                };
+                memory.end();
+                for (up) |s| {
+                    if (!s.recv.finished) break;
+                } else for (unwanted) |s| {
+                    if (s.peer_stop_sending == null) break;
+                } else break true;
+            } else false;
+            if (!done) {
+                closed += 1;
+                const e = server.local_err.?;
+                if (!e.is_app) try testing.expectEqual(@backingInt(frame_mod.TransportError.internal_error), e.code);
+                while (p.exchange()) {}
+                try testing.expect(client.isDraining());
+            }
+            if (!memory.failed) break;
+        }
+        try testing.expect(k > 50 and closed > 25);
+    }
 }
 
 test "requests: a client at its stream limit gets a window of them answered each round trip" {
