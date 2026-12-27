@@ -359,19 +359,24 @@ const X509Extensions = struct {
         // If keyUsage extension is absent, no restriction applies
         return true;
     }
+
+    /// Whether a CA with these may sign certificates `depth` above the leaf.
+    fn mayIssueAt(self: X509Extensions, depth: usize) bool {
+        if (!self.hasKeyCertSign()) return false;
+        // `depth - 1` intermediates sit below this issuer.
+        if (self.path_len_constraint) |max_len| if (depth > @as(u64, max_len) + 1) return false;
+        return true;
+    }
 };
 
 /// RFC 5280 constraints on a certificate that signed the one below it in a
 /// peer's chain, `depth` certificates above the leaf (1 for the leaf's
-/// issuer): basicConstraints CA:TRUE (§4.2.1.9) and keyCertSign in keyUsage
-/// (§4.2.1.3) when those extensions are present, and pathLenConstraint.
+/// issuer): CA:TRUE in basicConstraints (§4.2.1.9), pathLenConstraint, and
+/// keyCertSign in keyUsage when it has one (§4.2.1.3). One that doesn't say
+/// is no CA, X.509 v1 included (§6.1.4 (k)).
 pub fn issuerConstraintsOk(issuer_der: []const u8, depth: usize) bool {
     const exts = parseX509Extensions(issuer_der);
-    if (exts.is_ca) |is_ca| if (!is_ca) return false;
-    if (!exts.hasKeyCertSign()) return false;
-    // `depth - 1` intermediates sit below this issuer.
-    if (exts.path_len_constraint) |max_len| if (depth > max_len + 1) return false;
-    return true;
+    return exts.is_ca == true and exts.mayIssueAt(depth);
 }
 
 // ─── Client certificates (RFC 8446 §4.3.2, §4.4.2) ───────────────────
@@ -553,8 +558,8 @@ pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bun
             if (!std.mem.eql(u8, certs[i - 1].issuer(), cert.subject())) return error.BadCertificate;
             if (!issuerConstraintsOk(der, i)) return error.BadCertificate;
         }
-        bundle.verify(cert.*, now_s) catch |err| {
-            if (err == error.CertificateIssuerNotFound) continue;
+        verifyAnchored(bundle, cert.*, i, now_s) catch |err| {
+            if (err == error.UnknownCa) continue;
             refused += 1;
             if (refused < max_anchor_refusals) continue;
             break;
@@ -574,6 +579,25 @@ pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bun
 /// real CA certificate it borrows. A real chain has such a signature only
 /// where a CA got a new key and kept its name.
 const max_anchor_refusals = 3;
+
+/// Checks that the trust anchor `cert` names as its issuer signed it, `depth`
+/// certificates above the leaf. UnknownCa, before any signature is looked at,
+/// when there is no such anchor or it may not issue certificates.
+fn verifyAnchored(bundle: *const Certificate.Bundle, cert: Certificate.Parsed, depth: usize, now_s: i64) error{ UnknownCa, BadCertificate }!void {
+    const at = bundle.find(cert.issuer()) orelse return error.UnknownCa;
+    const bytes = bundle.bytes.items[at..];
+    const der = bytes[0..(readTlv(bytes, 0, bytes.len) orelse return error.UnknownCa).end];
+    // Trusted as it stands: what it says of itself adds nothing.
+    if (std.mem.eql(u8, der, cert.certificate.buffer)) return;
+
+    if (!certificateWellFormed(der)) return error.UnknownCa;
+    const anchor = (Certificate{ .buffer = der, .index = 0 }).parse() catch return error.UnknownCa;
+    const exts = parseX509Extensions(der);
+    // X.509 v1 can't say it is a CA; whoever trusts one here has said so.
+    const is_ca = exts.is_ca orelse (anchor.version != .v3);
+    if (!is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
+    cert.verify(anchor, now_s) catch return error.BadCertificate;
+}
 
 pub fn chainError(err: anyerror) ChainError {
     return switch (err) {
@@ -5379,6 +5403,11 @@ test "QUIC client certificates: required, optional, refused" {
     try std.testing.expectError(error.UnknownCa, clientAuthHandshake(gpa, config, clients.certificate(.foreign), &peer, &buf));
 }
 
+/// `verifyPeerChain` now, without the leaf it returns.
+fn judge(chain: []const []const u8, bundle: *const Certificate.Bundle) ChainError!void {
+    _ = try verifyPeerChain(chain, bundle, sys.realtimeSeconds());
+}
+
 /// What a client that trusts `bundle` says of a server's Certificate message.
 fn judgeServer(bundle: *const Certificate.Bundle, name: []const u8, msg: []const u8) !void {
     var client = Tls13Handshake.initClient(.{
@@ -5429,18 +5458,74 @@ test "verifyPeerChain: signatures are checked from the anchor down" {
     const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
     const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
     const bundle = try b.bundle(&.{root});
-    const now = sys.realtimeSeconds();
 
     // No anchor for it: not worth a look at the leaf's signature, which is wrong.
     const strange_ca = b.certificate(.{ .subject = "ca", .issuer = "nobody", .key = 3, .signer = 9, .extensions = &.{b.isCa()} });
     const leaf = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 2, .signer = 4 });
-    try std.testing.expectError(error.UnknownCa, verifyPeerChain(&.{ leaf, strange_ca }, &bundle, now));
+    try std.testing.expectError(error.UnknownCa, judge(&.{ leaf, strange_ca }, &bundle));
 
     // Certificates that only name the anchor are given up on after a few.
     const forged = b.certificate(.{ .subject = "root", .issuer = "root", .key = 5, .signer = 5, .extensions = &.{b.isCa()} });
     const issued = b.certificate(.{ .subject = "root", .issuer = "root", .key = 5, .signer = 1, .extensions = &.{b.isCa()} });
-    _ = try verifyPeerChain(&.{ forged, issued }, &bundle, now);
-    try std.testing.expectError(error.BadCertificate, verifyPeerChain(&.{ forged, forged, forged, issued }, &bundle, now));
+    try judge(&.{ forged, issued }, &bundle);
+    try std.testing.expectError(error.BadCertificate, judge(&.{ forged, forged, forged, issued }, &bundle));
+}
+
+test "verifyPeerChain: only a certificate that says it is a CA issues others" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    const bundle = try b.bundle(&.{root});
+
+    // A CA made these for "member"; whoever holds the key makes the leaf.
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "member", .key = 3, .signer = 2, .extensions = &.{b.dnsName("bank.test")} });
+    for ([_]?[]const []const u8{ &.{b.dnsName("member.test")}, &.{}, null }) |extensions| {
+        const member = b.certificate(.{ .subject = "member", .issuer = "root", .key = 2, .signer = 1, .extensions = extensions });
+        try judge(&.{member}, &bundle);
+        try std.testing.expectError(error.BadCertificate, judge(&.{ leaf, member }, &bundle));
+        var buf: [4096]u8 = undefined;
+        try std.testing.expectError(error.BadCertificate, judgeServer(&bundle, "bank.test", try buildCertificate(&buf, &.{ leaf, member })));
+    }
+}
+
+test "verifyPeerChain: a trusted certificate that is no CA vouches for itself alone" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "pinned", .key = 3, .signer = 2, .extensions = &.{b.dnsName("bank.test")} });
+
+    const pinned = b.certificate(.{ .subject = "pinned", .issuer = "pinned", .key = 2, .signer = 2, .extensions = &.{b.dnsName("a.test")} });
+    const bundle = try b.bundle(&.{pinned});
+    try judge(&.{pinned}, &bundle);
+    try std.testing.expectError(error.UnknownCa, judge(&.{leaf}, &bundle));
+
+    // X.509 v1 has no extension to say it with, and old roots are v1.
+    const v1 = b.certificate(.{ .subject = "pinned", .issuer = "pinned", .key = 2, .signer = 2, .extensions = null });
+    const v1_bundle = try b.bundle(&.{v1});
+    try judge(&.{leaf}, &v1_bundle);
+}
+
+test "verifyPeerChain: a trust anchor's own limits hold" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const ca = b.certificate(.{ .subject = "ca", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{b.isCa()} });
+    const below_ca = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 3, .signer = 2 });
+    const below_root = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 3, .signer = 1 });
+
+    // pathLenConstraint 0: no CA between it and a leaf.
+    const short = b.extension(&.{ 0x55, 0x1D, 0x13 }, true, &.{ 0x30, 6, 0x01, 1, 0xff, 0x02, 1, 0 });
+    const last_ca = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{short} });
+    const last_ca_bundle = try b.bundle(&.{last_ca});
+    try judge(&.{below_root}, &last_ca_bundle);
+    try std.testing.expectError(error.UnknownCa, judge(&.{ below_ca, ca }, &last_ca_bundle));
+
+    // A keyUsage without keyCertSign.
+    const signs_data = b.extension(&.{ 0x55, 0x1D, 0x0F }, true, &.{ 0x03, 2, 7, 0x80 });
+    const no_issuer = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{ b.isCa(), signs_data } });
+    const no_issuer_bundle = try b.bundle(&.{no_issuer});
+    try std.testing.expectError(error.UnknownCa, judge(&.{below_root}, &no_issuer_bundle));
 }
 
 test "parseCertificateRequest and parseCertificateList reject malformed input" {

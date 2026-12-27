@@ -5,10 +5,10 @@
 //! the note at the top of `src/sys.zig`), so the seam lives here: an `Io` is
 //! built for the load and torn down as soon as it returns.
 //!
-//! A bundle is only the trust anchors. Everything else the chain has to
-//! satisfy — hostname, each link's signature, CA:TRUE, keyCertSign, validity
-//! dates — is in `tls13.zig` and runs whether or not one is configured. What
-//! a bundle adds is the last step: that the chain ends somewhere trusted.
+//! A bundle is only the trust anchors: where a chain has to end. Everything
+//! else it has to satisfy — hostname, each link's signature, CA:TRUE,
+//! keyCertSign, validity dates — is in `tls13.zig`. A certificate in a bundle
+//! that is no CA, such as a self-signed server's, is trusted for itself alone.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

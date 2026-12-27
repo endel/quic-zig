@@ -217,6 +217,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   trusts signed, so a cross-signed root sent after it no longer fails the
   handshake. A server it refuses gets `unknown_ca` or `certificate_expired`
   when that is the reason, no longer always `bad_certificate`.
+- Whatever issues a certificate has to say it is a CA (basicConstraints
+  CA:TRUE), or the chain is refused: a private CA's intermediates need the
+  extension. In a CA bundle, a certificate without it is trusted for itself
+  alone, unless it is an X.509 v1 root.
 
 ### Fixed
 

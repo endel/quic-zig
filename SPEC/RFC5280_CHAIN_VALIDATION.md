@@ -22,9 +22,15 @@
 - **Hostname verification**: Leaf cert checked against SNI via `verifyHostName()` (supports wildcards, SAN)
 
 #### Extension Validation (custom implementation in `tls13.zig`)
-- **Basic Constraints (§4.2.1.9)**: Issuer certs must have `CA:TRUE` when basicConstraints is present
-- **Path Length Constraint**: `pathLenConstraint` enforced on intermediate CA certs
+- **Basic Constraints (§4.2.1.9)**: every issuer the peer sends must say
+  `CA:TRUE`; one without the extension, X.509 v1 included, issues nothing
+- **Path Length Constraint**: `pathLenConstraint` enforced on every issuer
 - **Key Usage (§4.2.1.3)**: If keyUsage extension is present on an issuer cert, `keyCertSign` bit must be set
+- **Trust anchors** are held to the same three, as Go's crypto/x509 and OpenSSL
+  do, with one allowance: a v1 root, which has no extension to say `CA:TRUE`
+  with, is a CA because you trust it. A v3 certificate in the bundle that is
+  no CA (a self-signed server's) is accepted for itself, byte for byte, and
+  vouches for no other
 
 #### System Root CAs
 - `src/quic/ca_bundle.zig`: `loadSystem()` for the OS store, `loadFile()` for a
@@ -100,7 +106,6 @@ feed what it accepts to std's parser and our extension readers.
 - `skip_cert_verify` defaults to `false`, and verifying with neither
   `ca_bundle` nor `cert_hashes` fails closed: a chain no anchor vouches for
   proves only that someone made a certificate with the right name
-- V1 certificates (no extensions) are accepted as CAs when no basicConstraints is present — this matches common practice but is less strict than RFC 5280's recommendation
 - The interop client always uses `skip_cert_verify=true` since interop test
   peers use various self-signed certs. The MoQ interop image's
   `TLS_DISABLE_VERIFY` defaults to `1` for the same reason.
