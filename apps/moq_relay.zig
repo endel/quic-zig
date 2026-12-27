@@ -371,11 +371,28 @@ const LinkWriter = struct {
     }
 };
 
+/// The most of a publisher's reason that is passed on: it has to fit where a
+/// message is written, with the rest of it.
+const REASON_MAX = 200;
+
+/// What subscribers get of a publisher's reason: the UTF-8 it should be
+/// (draft-22 §8.5), as a strict peer ends its session over anything else.
+fn passable(reason: []const u8) []const u8 {
+    const most = reason[0..@min(reason.len, REASON_MAX)];
+    var n: usize = 0;
+    while (n < most.len) {
+        const len = std.unicode.utf8ByteSequenceLength(most[n]) catch break;
+        if (len > most.len - n or !std.unicode.utf8ValidateSlice(most[n..][0..len])) break;
+        n += len;
+    }
+    return most[0..n];
+}
+
 const PendingDone = struct {
     status: u64,
     stream_count: u64,
     by_ns: i128,
-    reason_buf: [64]u8 = undefined,
+    reason_buf: [REASON_MAX]u8 = undefined,
     reason_len: usize = 0,
 };
 
@@ -2064,7 +2081,9 @@ const RelayHandler = struct {
             },
             moq_codes.MSG_REQUEST_ERROR => {
                 if (f.fill) return error.FillRefused; // it has only its data stream to fail on
-                try moq_msg.writeRequestError(&fbs, try moq_msg.decodeRequestError(env.payload));
+                var e = try moq_msg.decodeRequestError(env.payload);
+                e.reason = passable(e.reason);
+                try moq_msg.writeRequestError(&fbs, e);
                 f.active = false;
             },
             else => return,
@@ -2856,7 +2875,8 @@ const RelayHandler = struct {
                     }
                 },
                 moq_codes.MSG_REQUEST_ERROR => {
-                    const e = moq_msg.decodeRequestError(parsed.env.payload) catch moq_msg.RequestError{ .error_code = moq_codes.ERR_INTERNAL_ERROR, .reason = "" };
+                    var e = moq_msg.decodeRequestError(parsed.env.payload) catch moq_msg.RequestError{ .error_code = moq_codes.ERR_INTERNAL_ERROR, .reason = "" };
+                    e.reason = passable(e.reason);
                     std.debug.print("[relay] REQUEST_ERROR ← publisher client {d} code={d}\n", .{ ci, e.error_code });
                     self.failWaitingSubs(tr, e);
                     return self.endUpstream(ci, stream_id);
@@ -3357,14 +3377,15 @@ const RelayHandler = struct {
     /// overtake them, and the event loop reads request streams first. They
     /// get as long as a stream waiting for its alias.
     fn publicationDone(self: *RelayHandler, t: *Track, done: moq_msg.PublishDone) void {
-        if (t.streams_closed >= done.stream_count) return self.endPublication(t, done.status_code, done.reason);
+        const reason = passable(done.reason);
+        if (t.streams_closed >= done.stream_count) return self.endPublication(t, done.status_code, reason);
         var p: PendingDone = .{
             .status = done.status_code,
             .stream_count = done.stream_count,
             .by_ns = self.dueIn(HELD_STREAM_MS),
         };
-        p.reason_len = @min(done.reason.len, p.reason_buf.len);
-        @memcpy(p.reason_buf[0..p.reason_len], done.reason[0..p.reason_len]);
+        p.reason_len = reason.len;
+        @memcpy(p.reason_buf[0..reason.len], reason);
         t.done = p;
         std.debug.print("[relay] PUBLISH_DONE waits: {d} of {d} streams closed\n", .{ t.streams_closed, done.stream_count });
     }
@@ -3940,6 +3961,66 @@ test "a publisher that leaves mid-wait ends its publication as it said" {
     try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, done.status_code);
     try std.testing.expectEqualStrings("over", done.reason);
     try std.testing.expectEqual(@as(u64, 0), done.stream_count);
+}
+
+test "a publisher's reason reaches its subscribers as text they can take, and never costs them the message" {
+    var long: [1001]u8 = undefined;
+    for (&long, 0..) |*b, i| b.* = if (i == 0) '!' else "\u{e9}"[(i - 1) % 2];
+    const cases = [_]struct { sent: []const u8, passed: []const u8 }{
+        .{ .sent = "over", .passed = "over" },
+        .{ .sent = &long, .passed = long[0..199] }, // whole characters
+        .{ .sent = "over\xff and out", .passed = "over" },
+    };
+    const Way = enum { done, done_waits, subscribe_refused, fetch_refused };
+    for (cases) |case| for (std.enums.values(Way)) |way| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const t = &tr.r.tracks[0];
+        var publisher = tr.session(0);
+        var buf: [1100]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        const refusal: moq_msg.RequestError = .{ .error_code = moq_codes.ERR_DOES_NOT_EXIST, .reason = case.sent };
+        switch (way) {
+            .done, .done_waits => {
+                try moq_msg.writePublishDone(&fbs, .{
+                    .status_code = moq_codes.DONE_TRACK_ENDED,
+                    .stream_count = @intFromBool(way == .done_waits),
+                    .reason = case.sent,
+                });
+                tr.r.onStreamData(&publisher, 0, buf[0..fbs.seek], true);
+                if (way == .done_waits) {
+                    try tr.openGroup(2);
+                    tr.r.onStreamData(&publisher, 2, "", true);
+                }
+                const done = (try sentPublishDone(&tr, 4)) orelse return error.NoPublishDone;
+                try std.testing.expectEqualStrings(case.passed, done.reason);
+                continue;
+            },
+            .subscribe_refused => {
+                t.dropPublisherState(tr.r.alloc);
+                t.subs[0].answered = false;
+                try std.testing.expect(tr.r.subscribeUpstream(t, 0, 1, .{}));
+                try moq_msg.writeRequestError(&fbs, refusal);
+                tr.r.onStreamData(&publisher, t.pub_stream_id.?, buf[0..fbs.seek], false);
+            },
+            .fetch_refused => {
+                namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+                try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{
+                    .track_namespace = test_ns,
+                    .track_name = "t",
+                    .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+                } } });
+                try moq_msg.writeRequestError(&fbs, refusal);
+                tr.r.onStreamData(&publisher, tr.r.fetch_fwds[0].up_sid, buf[0..fbs.seek], false);
+            },
+        }
+        const answered = tr.conns[1].streams.getStream(if (way == .fetch_refused) 8 else 4).?;
+        const p = try moq_msg.parseEnvelope(answered.send.write_buffer.items);
+        const e = try moq_msg.decodeRequestError(p.env.payload);
+        try std.testing.expectEqual(moq_codes.ERR_DOES_NOT_EXIST, e.error_code);
+        try std.testing.expectEqualStrings(case.passed, e.reason);
+    };
 }
 
 test "an upstream subscription gives its stream slot back when it ends" {
