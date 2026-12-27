@@ -536,12 +536,6 @@ pub const Conn = struct {
         return false;
     }
 
-    /// The host name for SNI: `server_name` unless it is an IP literal.
-    fn sniName(self: *const Conn) ?[]const u8 {
-        const name = self.config.server_name orelse return null;
-        if (std.Io.net.IpAddress.parse(name, 0)) |_| return null else |_| return name;
-    }
-
     fn sendClientHello(self: *Conn, cookie: ?[]const u8) Error!void {
         const cfg = self.config;
         // RFC 8446 §4.1.2: a retry keeps the share unless the group changed.
@@ -565,7 +559,7 @@ pub const Conn = struct {
         try b.bytes(&.{ 1, 0 }); // null compression only
 
         const exts = try b.begin(u16);
-        if (self.sniName()) |name| {
+        if (tls13.sniName(cfg.server_name)) |name| {
             try b.u16_(ext.server_name);
             const e = try b.begin(u16);
             const list = try b.begin(u16);

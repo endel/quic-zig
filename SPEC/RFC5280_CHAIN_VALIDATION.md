@@ -125,6 +125,9 @@ feed what it accepts to std's parser and our extension readers.
 
 ### Caveats
 
+- An IP address in `server_name` is what the certificate has to be for, but is
+  not sent as SNI (RFC 6066 §3): the server picks as for a client that names
+  none
 - `skip_cert_verify` defaults to `false`, and verifying with neither
   `ca_bundle` nor `cert_hashes` fails closed: a chain no anchor vouches for
   proves only that someone made a certificate with the right name
@@ -146,7 +149,6 @@ these differences:
   `ca_bundle` means the platform's store (`ca_bundle.system()`), and `init`
   fails with `NoTrustAnchors` when it can't be loaded. There is no "chain
   without trust anchor" middle ground.
-- An IP literal in `server_name` is not sent as SNI.
 - A wrong name is an error of its own, `CertificateHostMismatch`; over QUIC it
   is `BadCertificate`.
 

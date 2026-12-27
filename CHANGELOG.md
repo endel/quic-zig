@@ -321,6 +321,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A QUIC client fails to connect with `InvalidServerName` if the server's name is
   over 255 bytes, and with `InvalidAlpn` if a protocol is empty or over 255 bytes, or
   all of them together over 2 KB. `tls13.checkOffer` is that check.
+- A QUIC client connecting to an IP address doesn't send it as SNI, as clients
+  over TCP already didn't: a server with several certificates answers with its
+  default one.
 
 ### Fixed
 

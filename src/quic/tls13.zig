@@ -2252,7 +2252,7 @@ pub const Tls13Handshake = struct {
             .p256_pub = &self.p256_public,
             .shares = shares,
             .alpn_list = self.config.alpn,
-            .server_name = self.config.server_name,
+            .server_name = sniName(self.config.server_name),
             .tp_encoded_data = self.tp_encoded[0..self.tp_encoded_len],
             .session_ticket = self.config.session_ticket,
             .early_data = self.early_data_offered,
@@ -3522,6 +3522,14 @@ pub fn checkOffer(server_name: ?[]const u8, alpn: []const []const u8) error{ Inv
         total += 1 + proto.len;
     }
     if (total > max_alpn_list) return error.InvalidAlpn;
+}
+
+/// The name a client asks for in its ClientHello, if any: an address isn't one
+/// (RFC 6066 §3).
+pub fn sniName(server_name: ?[]const u8) ?[]const u8 {
+    const name = server_name orelse return null;
+    if (name.len == 0) return null;
+    return if (std.Io.net.IpAddress.parse(name, 0)) |_| null else |_| name;
 }
 
 const ClientHelloParams = struct {
@@ -7572,6 +7580,42 @@ test "client: the longest name and protocols it may ask for fit its ClientHello,
         const hello = (try client.step()).send_data.data;
         try std.testing.expect(helloExtension(hello, .cookie, false) != null and helloExtension(hello, .early_data, false) != null);
         try std.testing.expect(hello.len <= client_hello_len);
+    }
+}
+
+test "client: a server's address isn't sent as its name, and its ticket still resumes" {
+    // RFC 6066 §3.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    for ([_]struct { name: []const u8, sent: bool }{
+        .{ .name = "192.0.2.1", .sent = false },
+        .{ .name = "2001:db8::1", .sent = false },
+        .{ .name = "", .sent = false },
+        .{ .name = "192.0.2.1.example", .sent = true },
+        .{ .name = "localhost", .sent = true },
+    }) |t| {
+        errdefer std.debug.print("{s}\n", .{t.name});
+        var config = test_client_config;
+        config.server_name = t.name;
+        var ticket: ?SessionTicket = null;
+        for ([_]bool{ false, true }) |resumed| {
+            config.session_ticket = if (ticket) |*k| k else null;
+            var client = Tls13Handshake.initClient(config, .{});
+            var server = Tls13Handshake.initServer(.{
+                .cert_chain_der = ec.cert_chain_der,
+                .private_key_bytes = ec.private_key_bytes,
+                .private_key_algorithm = ec.private_key_algorithm,
+                .alpn = &.{"h3"},
+                .ticket_key = @splat(7),
+            }, .{});
+            const hello = (try client.step()).send_data.data;
+            try std.testing.expectEqual(t.sent, helloExtension(hello, .server_name, false) != null);
+            server.provideData(hello);
+            _ = try runLoopback(&client, &server);
+            try std.testing.expectEqual(resumed, server.using_psk);
+            ticket = client.received_ticket.?;
+        }
     }
 }
 
