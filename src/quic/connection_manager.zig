@@ -150,6 +150,9 @@ pub const ConnEntry = struct {
     /// While a drain holds its first GOAWAY back until the peer has acked
     /// what its CONNECT streams carry: when it goes regardless.
     drain_goaway_due: ?i64 = null,
+    /// While some of a finished answer is unsent: when to see whether the
+    /// client still takes it.
+    answers_due: ?i64 = null,
 
     // For raw QUIC protocol: track streams whose fin has been delivered to handler
     finished_streams: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,

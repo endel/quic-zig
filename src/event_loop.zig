@@ -205,7 +205,8 @@ pub const Config = struct {
     /// takes any byte.
     min_body_rate: u32 = 500,
     /// The window `min_body_rate` is held over, and the longest such a
-    /// handler's answer waits for its client to make room for more.
+    /// handler's answer, finished or not, waits for its client to make room
+    /// for more.
     stall_timeout_ms: u32 = 30_000,
 
     // Advanced: provide pre-built TLS and connection configs directly.
@@ -1069,11 +1070,11 @@ fn connectStreamsUnacked(entry: *ConnEntry) bool {
     return false;
 }
 
-/// When an entry next needs a pass: its connection's timers, and those of
-/// a drain's GOAWAYs.
+/// When an entry next needs a pass: its connection's timers, those of a
+/// drain's GOAWAYs, and its answers' (`holdAnswers`).
 fn entryDeadline(entry: *const ConnEntry, now: i64) ?i64 {
     var at = entry.conn.nextTimeoutNsAt(now);
-    for ([_]?i64{ entry.drain_goaway_due, entry.drain_final_goaway_at }) |d| {
+    for ([_]?i64{ entry.drain_goaway_due, entry.drain_final_goaway_at, entry.answers_due }) |d| {
         const t = d orelse continue;
         at = if (at) |a| @min(a, t) else t;
     }
@@ -2826,6 +2827,7 @@ pub fn Server(comptime Handler: type) type {
             fn end(ptr: *anyopaque) void {
                 const self = of(ptr);
                 self.session.finishResponse(self.stream_id, null) catch {};
+                timeAnswer(self.session.entry, self.stream_id);
                 self.release();
             }
 
@@ -2941,6 +2943,31 @@ pub fn Server(comptime Handler: type) type {
                 const st = self.h3_streams.get(d.key) orelse continue;
                 st.session.resetRequest(st.stream_id, @backingInt(d.code));
                 st.hearGone();
+            }
+        }
+
+        /// Has `holdAnswers` hold a finished answer to `stall_timeout_ms`.
+        /// Its exchange is over: the handler hears nothing more of it.
+        fn timeAnswer(entry: *ConnEntry, stream_id: u64) void {
+            const ss = entry.conn.streams.getSendStream(stream_id) orelse return;
+            ss.wait = .{};
+            if (entry.answers_due == null) entry.answers_due = std.math.maxInt(i64); // the pass that sends it says when
+        }
+
+        /// Resets `entry`'s finished answers of which the client has taken
+        /// nothing for `stall_timeout_ms`. Every `sweep_every_ns` while there
+        /// are any to wait for.
+        fn holdAnswers(self: *Self, entry: *ConnEntry, now_ns: i64) void {
+            if (now_ns < entry.answers_due orelse return) return;
+            entry.answers_due = null;
+            const h3c = entry.h3_conn orelse return;
+            const now_ms = @divTrunc(now_ns, std.time.ns_per_ms);
+            var it = entry.conn.streams.streams.valueIterator();
+            while (it.next()) |s| {
+                const ms = s.*.send.waited(now_ms) orelse continue;
+                if (ms >= self.stall_timeout_ms) {
+                    h3c.cancelRequest(s.*.stream_id, @backingInt(h3.H3Error.request_cancelled));
+                } else entry.answers_due = now_ns + sweep_every_ns;
             }
         }
 
@@ -3223,6 +3250,7 @@ pub fn Server(comptime Handler: type) type {
                 if (entry.drain_goaway_due != null) sendDrainGoaway(entry, pass_now_ns);
                 if (entry.h3_conn) |h| if (h.shutdown_state != .active) advanceDrain(entry, pass_now_ns);
                 if (self.wt_settings.close_after_sessions) if (entry.wt_conn) |wtc| wtc.closeIfUnused();
+                self.holdAnswers(entry, pass_now_ns);
                 const sock = self.socketFor(entry, pass_now_ns);
                 const batch = self.batchFor(conn, sock);
                 const max_burst_packets = 1000;
@@ -3239,6 +3267,7 @@ pub fn Server(comptime Handler: type) type {
                     commitPacket(batch, sock, conn, bytes_written);
                 }
 
+                if (entry.answers_due) |t| entry.answers_due = if (conn.hasUnsentData()) @min(t, pass_now_ns + sweep_every_ns) else null;
                 self.conn_mgr.setDeadline(entry, entryDeadline(entry, now_ns));
                 // close_when_idle waits on its streams with no deadline: keep looking.
                 entry.needs_visit = conn.close_when_idle;
@@ -3304,7 +3333,7 @@ pub fn Server(comptime Handler: type) type {
                             earliest = deadline;
                         }
                     }
-                    for ([_]?i64{ entry.drain_goaway_due, entry.drain_final_goaway_at }) |d| {
+                    for ([_]?i64{ entry.drain_goaway_due, entry.drain_final_goaway_at, entry.answers_due }) |d| {
                         const deadline = d orelse continue;
                         if (earliest == null or deadline < earliest.?) earliest = deadline;
                     }
@@ -6408,6 +6437,128 @@ test "e2e: over HTTP/3, a streamed answer its client stops reading is reset afte
 
     try runUntil(&e2e.loop, &server_handler, headServerGone, 5_000);
     try testing.expect(server_handler.sent < E2E_BODY);
+}
+
+/// Answers each request at its head, with all of `body`.
+const WholeServer = struct {
+    pub const protocol: Protocol = .h3;
+    body: []const u8,
+    answered: u32 = 0,
+    gone: u32 = 0,
+
+    pub fn onHttpHead(self: *@This(), ex: *Exchange) void {
+        ex.respond(200, &.{}, self.body);
+        self.answered += 1;
+    }
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(self: *@This(), _: *Exchange) void {
+        self.gone += 1;
+    }
+    fn hasAnswered(self: *@This()) bool {
+        return self.answered > 0;
+    }
+};
+
+test "e2e: over HTTP/3, a finished answer its client doesn't read is let go after stall_timeout_ms, its handler not told" {
+    const body = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'w');
+    var client_handler = CheckingClient{ .unread = true };
+    var server_handler = WholeServer{ .body = body };
+    var e2e: E2e(WholeServer, CheckingClient) = undefined;
+    try e2e.initServer(29584, &server_handler, &client_handler, .{ .stall_timeout_ms = 300 }, .{ .initial_max_stream_data_bidi_local = 64 * 1024 });
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &server_handler, WholeServer.hasAnswered, 5_000);
+    const conn = e2e.server.conn_mgr.entries.items[0].conn;
+    try testing.expect(conn.sendBufferedBytes() > 0);
+    const start = sys.nanoTimestamp();
+    const letGo = struct {
+        fn f(c: *connection.Connection) bool {
+            return c.sendBufferedBytes() == 0;
+        }
+    }.f;
+    try runUntil(&e2e.loop, conn, letGo, 5_000);
+    try testing.expect(sys.nanoTimestamp() - start >= 300 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), server_handler.gone);
+}
+
+/// Reads its answers' bodies when the test lets it, so many bytes a time.
+const PacedClient = struct {
+    pub const protocol: Protocol = .h3;
+    requests: usize,
+    session: ?ClientSession = null,
+    may_read: usize = 0,
+    received: usize = 0,
+    finished: usize = 0,
+
+    pub fn onConnected(self: *@This(), session: *ClientSession) void {
+        self.session = session.*;
+        for (0..self.requests) |_| _ = session.sendRequest(&get_request, null) catch unreachable;
+    }
+    pub fn onData(self: *@This(), session: *ClientSession, stream_id: u64, _: usize) void {
+        var buf: [4096]u8 = undefined;
+        while (self.may_read > 0) {
+            const n = session.recvBody(buf[0..@min(buf.len, self.may_read)]);
+            if (n == 0) return;
+            self.may_read -= n;
+            self.received += n;
+        }
+        session.h3_conn.?.pauseBody(stream_id) catch unreachable;
+    }
+    pub fn onFinished(self: *@This(), _: *ClientSession, _: u64) void {
+        self.finished += 1;
+    }
+
+    fn read(self: *@This(), n: usize) void {
+        self.may_read = n;
+        for (0..self.requests) |i| self.session.?.h3_conn.?.resumeBody(4 * i);
+        self.session.?.wake();
+    }
+    fn hasRead(self: *@This()) bool {
+        return self.may_read == 0 or self.finished == self.requests;
+    }
+};
+
+/// `runUntil` on `sys.test_clock`, which moves a little each turn: how busy
+/// the machine is makes no difference.
+fn turnUntil(loop: *xev.Loop, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+    for (0..100_000) |_| {
+        if (done(ctx)) return;
+        try loop.run(.no_wait);
+        sys.sleepNs(50 * std.time.ns_per_us);
+        sys.test_clock.? += 100 * std.time.ns_per_us;
+    }
+    return error.Timeout;
+}
+
+test "e2e: over HTTP/3, finished answers a slow client reads arrive whole, those behind the first too" {
+    const body = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'w');
+    sys.test_clock = sys.nanoTimestamp() - 10 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var client_handler = PacedClient{ .requests = 3 };
+    var server_handler = WholeServer{ .body = body };
+    var e2e: E2e(WholeServer, PacedClient) = undefined;
+    try e2e.initServer(29585, &server_handler, &client_handler, .{ .stall_timeout_ms = 300 }, .{ .initial_max_data = 64 * 1024 });
+    // Kept that small, the connection's window is all the first answer's.
+    e2e.client.conn.conn_flow_ctrl.base.max_receive_window_size = 64 * 1024;
+    defer {
+        sys.test_clock = null;
+        e2e.deinit();
+    }
+
+    try turnUntil(&e2e.loop, &server_handler, WholeServer.hasAnswered);
+    const start = sys.test_clock.?;
+    while (client_handler.finished < 3) {
+        client_handler.read(16 * 1024);
+        try turnUntil(&e2e.loop, &client_handler, PacedClient.hasRead);
+        sys.test_clock.? += 100 * std.time.ns_per_ms;
+    }
+    try testing.expectEqual(3 * body.len, client_handler.received);
+    try testing.expect(sys.test_clock.? - start > 10 * 300 * std.time.ns_per_ms);
 }
 
 test "e2e: over HTTP/3, an answer from onHttpHead and a pass are 413 and 404" {

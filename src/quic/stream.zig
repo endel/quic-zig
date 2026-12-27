@@ -736,6 +736,8 @@ const RetransmitRange = struct {
 /// heap-allocated so the pointer survives a move of the owning connection.
 pub const SendLedger = struct {
     committed: u64 = 0,
+    /// Stream bytes the peer has acknowledged, on every stream.
+    acked: u64 = 0,
     /// Raised by streams, which are reached without the map, for the
     /// connection's next send: a RESET_STREAM, STOP_SENDING or
     /// STREAM_DATA_BLOCKED may be due (`frames_due`), or receive window was
@@ -886,6 +888,12 @@ pub const SendStream = struct {
     /// Whether a FIN that was previously sent was lost and needs retransmission.
     fin_lost: bool = false,
 
+    /// Set for a stream whose wait on its peer is timed; see `waited`.
+    wait: ?Wait = null,
+
+    /// `acked` is what `waited` last saw the peer add to, at `since_ms`.
+    pub const Wait = struct { acked: u64 = std.math.maxInt(u64), since_ms: i64 = 0 };
+
     pub fn init(allocator: Allocator, stream_id: u64) SendStream {
         return .{
             .stream_id = stream_id,
@@ -901,7 +909,7 @@ pub const SendStream = struct {
     }
 
     /// Give the buffer to the connection's spares, or free it.
-    fn releaseBuffer(self: *SendStream) void {
+    pub fn releaseBuffer(self: *SendStream) void {
         if (self.ledger) |l| if (l.giveSpare(self.write_buffer.allocatedSlice())) {
             self.write_buffer = .empty;
             return;
@@ -1059,6 +1067,7 @@ pub const SendStream = struct {
         if (end <= self.ack_offset) {
             return;
         }
+        if (self.ledger) |l| l.acked += length;
 
         try self.acked_ranges.addRange(@max(offset, self.ack_offset), end - 1);
         while (true) {
@@ -1115,6 +1124,26 @@ pub const SendStream = struct {
         self.reset_pending = null;
         self.reset_err = error_code;
         self.framesDue();
+    }
+
+    /// Bytes written and not yet sent, whatever holds them back.
+    pub fn unsent(self: *const SendStream) u64 {
+        if (self.reset_err != null) return 0;
+        return self.write_offset -| self.send_offset;
+    }
+
+    /// How long, at `now_ms`, the peer has taken nothing while some of this
+    /// stream is unsent: null when none is, or `wait` isn't set. What it
+    /// acknowledges counts: of this stream once only its own window holds it
+    /// back, else of any, as others may go first. Each call compares with
+    /// the one before.
+    pub fn waited(self: *SendStream, now_ms: i64) ?i64 {
+        const w = if (self.wait) |*w| w else return null;
+        if (self.unsent() == 0) return null;
+        const at_window = self.send_offset >= self.send_window and self.ack_offset >= self.send_offset;
+        const acked = if (at_window) self.ack_offset else self.ledger.?.acked;
+        if (acked != w.acked) w.* = .{ .acked = acked, .since_ms = now_ms };
+        return now_ms - w.since_ms;
     }
 
     fn framesDue(self: *SendStream) void {
@@ -3770,6 +3799,47 @@ test "SendStream: a reset stream has nothing left to retransmit" {
 
     ss.reset(7);
     try testing.expect(!ss.hasUnackedData());
+}
+
+test "SendStream.waited: at a shut window its own acknowledgements count, else the connection's" {
+    var map = StreamsMap.init(testing.allocator, true);
+    defer map.deinit();
+    map.setPeerInitialMaxStreamData(100, 0, 0);
+    const data: [200]u8 = @splat('d');
+    var streams: [3]*SendStream = undefined;
+    for (&streams, 0..) |*ss, i| {
+        ss.* = &(try map.getOrCreateStream(4 * i)).send;
+        try ss.*.writeData(&data);
+        try testing.expectEqual(null, ss.*.waited(0));
+        ss.*.wait = .{};
+    }
+    const unread, const read, const behind = streams;
+
+    _ = unread.popStreamFrame(100);
+    try unread.onAck(0, 100, false);
+    try testing.expectEqual(0, unread.waited(1000));
+    for (2..6) |s| {
+        const now: i64 = @intCast(1000 * s);
+        const f = read.popStreamFrame(20).?.stream;
+        try read.onAck(f.offset, f.length, false);
+        try testing.expectEqual(now - 1000, unread.waited(now));
+        try testing.expectEqual(0, read.waited(now));
+        try testing.expectEqual(0, behind.waited(now));
+    }
+
+    // At its window's end too, but for a packet that may be lost, and wait
+    // its turn to be sent again.
+    _ = read.popStreamFrame(20);
+    _ = behind.popStreamFrame(20);
+    try behind.onAck(0, 20, false);
+    for (streams, [_]i64{ 5000, 0, 0 }) |ss, ms| try testing.expectEqual(ms, ss.waited(6000));
+    // Now nothing moves.
+    for (streams, [_]i64{ 6000, 1000, 1000 }) |ss, ms| try testing.expectEqual(ms, ss.waited(7000));
+    // More room is a start, and with all of it sent there is no wait.
+    unread.updateSendWindow(200);
+    try testing.expectEqual(0, unread.waited(8000));
+    _ = unread.popStreamFrame(100);
+    try testing.expectEqual(null, unread.waited(9000));
 }
 
 test "SendStream: a retransmit range never walks past MAX_STREAM_DATA" {

@@ -3234,7 +3234,8 @@ pub const Connection = struct {
                 .reliable_size = reliable,
             } });
             ss.reset_at_unacked = ss.reset_stream_sent and reliable > 0;
-            if (!ss.reset_stream_sent) self.framesStillDue();
+            // The stream may stay on, for as long as the peer leaves its half open.
+            if (ss.reset_stream_sent) ss.releaseBuffer() else self.framesStillDue();
         }
     }
 
@@ -4509,8 +4510,7 @@ pub const Connection = struct {
     /// Null for a stream we cannot send on.
     pub fn streamBufferedBytes(self: *const Connection, stream_id: u64) ?u64 {
         const ss = self.streams.getSendStream(stream_id) orelse return null;
-        if (ss.reset_err != null) return 0;
-        return ss.write_offset -| ss.send_offset;
+        return ss.unsent();
     }
 
     /// `streamBufferedBytes` over every stream: what a peer that withholds
@@ -4518,15 +4518,15 @@ pub const Connection = struct {
     pub fn sendBufferedBytes(self: *const Connection) u64 {
         var total: u64 = 0;
         var bidi = self.streams.streams.valueIterator();
-        while (bidi.next()) |s| total += unsentBytes(&s.*.send);
+        while (bidi.next()) |s| total += s.*.send.unsent();
         var uni = self.streams.send_streams.valueIterator();
-        while (uni.next()) |ss| total += unsentBytes(ss.*);
+        while (uni.next()) |ss| total += ss.*.unsent();
         return total;
     }
 
-    fn unsentBytes(ss: *const stream_mod.SendStream) u64 {
-        if (ss.reset_err != null) return 0;
-        return ss.write_offset -| ss.send_offset;
+    /// Whether `sendBufferedBytes` is over zero, without a look at each stream.
+    pub fn hasUnsentData(self: *const Connection) bool {
+        return self.streams.committedSendBytes() > self.conn_flow_ctrl.base.bytes_sent;
     }
 
     pub fn isDatagramSendQueueFull(self: *const Connection) bool {
@@ -7697,6 +7697,21 @@ test "a reset stream lets go of the data it buffered" {
     }
     try std.testing.expectEqual(@as(usize, 0), conn.streams.getStream(0).?.recv.sorter.chunks.items.len);
     try std.testing.expectEqual(@as(usize, 0), conn.streams.recv_streams.get(2).?.sorter.chunks.items.len);
+}
+
+test "a stream we reset lets go of what it had queued, though the peer's half stays open" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.streams.setMaxIncomingStreams(10, 10);
+    const s = try conn.streams.getOrCreateStream(0);
+    try s.send.writeData("sent, unsent");
+    const pn = try sendStreamFrameOf(&conn, &s.send);
+    s.send.reset(7);
+    conn.queueFlowControlUpdates();
+    conn.streams.drainDisposalQueue();
+    try std.testing.expect(conn.streams.getStream(0) == s);
+    try std.testing.expectEqual(@as(usize, 0), s.send.write_buffer.capacity);
+    try ackPacket(&conn, pn); // what was in flight still may be
 }
 
 test "a bidi stream whose FIN arrives ahead of a hole outlives our acked FIN" {

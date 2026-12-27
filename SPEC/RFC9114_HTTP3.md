@@ -268,6 +268,19 @@ allowed: what `recvBody` has not returned stays buffered and is surfaced
 first after the resume, and other streams are not blocked behind it. `resumeRequestBody` asks the event loop for
 another pass (`ConnEntry.repoll`), since no packet may arrive to trigger one.
 
+## Answers the client doesn't read
+
+An `onHttpHead` handler's answer waits `Config.stall_timeout_ms` at most for
+its client to make room, and is then reset with `H3_REQUEST_CANCELLED`. One
+already finished (`respond`, `finish`) has no exchange any more, so its stream
+is timed (`SendStream.waited`) and the handler isn't told. What the client
+acknowledges starts that wait over: of the stream itself once only its own
+window holds it back, of any while others may go first. An answer queued
+behind another is thus kept for as long as that one is read.
+
+Not done: a client that takes a few bytes each time keeps a finished answer,
+and those of `onRequest` handlers aren't timed.
+
 ## §5.3 Immediate Closure — ✅ Done
 
 `closeWithError(H3Error, reason)` sends `CONNECTION_CLOSE` with an

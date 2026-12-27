@@ -12,6 +12,7 @@ const testing = std.testing;
 const sys = @import("sys.zig");
 const net = @import("sockaddr.zig");
 const event_loop = @import("event_loop.zig");
+const connection = @import("quic/connection.zig");
 const quic_lb = @import("quic/quic_lb.zig");
 const tls13 = @import("quic/tls13.zig");
 
@@ -830,7 +831,12 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
                 });
                 s.start();
             }
-            self.client = try Client(ClientHandler).init(gpa, &self.client_handler, .{ .port = port, .skip_cert_verify = true, .loop = &self.loop });
+            self.client = try Client(ClientHandler).init(gpa, &self.client_handler, .{
+                .port = port,
+                .skip_cert_verify = true,
+                .conn_config = if (@hasDecl(ClientHandler, "conn_config")) ClientHandler.conn_config else null,
+                .loop = &self.loop,
+            });
             self.client.start();
         }
 
@@ -879,6 +885,9 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
         }
         fn closed(self: *Self) bool {
             return self.handlers[0].closed == 1;
+        }
+        fn nothingUnsent(self: *Self) bool {
+            return self.servers[1].conn_mgr.entries.items[0].conn.sendBufferedBytes() == 0;
         }
 
         fn onForeign(ctx: ?*anyopaque, dg: *const ForeignDatagram) void {
@@ -958,9 +967,10 @@ test "handover: what came with the move on a stream our half of was over is the 
     try testing.expectEqual(@as(usize, 4), f.handlers[1].bytes);
 }
 
-/// Takes requests at their head, and leaves them unanswered.
-const SilentServer = struct {
+/// Takes requests at their head, and answers with `body`, or not at all.
+const HeadServer = struct {
     pub const protocol: event_loop.Protocol = .h3;
+    body: ?[]const u8 = null,
     heads: u32 = 0,
     gone: u32 = 0,
     closed: u32 = 0,
@@ -968,25 +978,28 @@ const SilentServer = struct {
     closes: ?Session = null,
     handover: ?Handover = null,
 
-    pub fn onHttpHead(self: *SilentServer, _: *Exchange) void {
+    pub fn onHttpHead(self: *HeadServer, ex: *Exchange) void {
         self.heads += 1;
+        if (self.body) |b| ex.respond(200, &.{}, b);
     }
-    pub fn onHttpBody(_: *SilentServer, _: *Exchange, _: []const u8) void {}
-    pub fn onHttpEnd(_: *SilentServer, _: *Exchange) void {}
-    pub fn onHttpGone(self: *SilentServer, _: *Exchange) void {
+    pub fn onHttpBody(_: *HeadServer, _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *HeadServer, _: *Exchange) void {}
+    pub fn onHttpGone(self: *HeadServer, _: *Exchange) void {
         self.gone += 1;
         if (self.closes) |*s| s.closeConnection();
     }
-    pub fn onConnectionClosed(self: *SilentServer, _: *Session) void {
+    pub fn onConnectionClosed(self: *HeadServer, _: *Session) void {
         self.closed += 1;
     }
-    pub fn onHandover(self: *SilentServer, h: Handover) void {
+    pub fn onHandover(self: *HeadServer, h: Handover) void {
         self.handover = h;
     }
 };
 
+/// Asks for one thing, and never reads its body.
 const AskingClient = struct {
     pub const protocol: event_loop.Protocol = .h3;
+    const conn_config: connection.ConnectionConfig = .{ .initial_max_stream_data_bidi_local = 64 * 1024 };
 
     pub fn onConnected(_: *AskingClient, session: *ClientSession) void {
         _ = session.sendRequest(&.{
@@ -996,10 +1009,32 @@ const AskingClient = struct {
             .{ .name = ":path", .value = "/" },
         }, null) catch unreachable;
     }
+    pub fn onData(_: *AskingClient, _: *ClientSession, _: u64, _: usize) void {}
 };
 
+test "handover: a finished answer its client doesn't read is let go where the connection went" {
+    const body = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(body);
+    @memset(body, 'w');
+    const F = PairFixture(HeadServer, AskingClient);
+    var f: F = undefined;
+    try f.init(29587);
+    defer f.deinit();
+    f.handlers[0].body = body;
+    f.servers[1].stall_timeout_ms = 300;
+    try f.runUntil(F.asked, 10_000);
+
+    var s: Session = .{ .entry = f.servers[0].conn_mgr.entries.items[0] };
+    try s.handOver(&.{2});
+    try f.runUntil(F.handed, 3000);
+    _ = try f.servers[1].adopt(f.handlers[0].handover.?);
+    try testing.expect(!f.nothingUnsent());
+    try f.runUntil(F.nothingUnsent, 5000);
+    for (f.handlers) |h| try testing.expectEqual(@as(u32, 0), h.gone);
+}
+
 test "handover: a connection closed on hearing its requests are gone stays and closes where it is" {
-    const F = PairFixture(SilentServer, AskingClient);
+    const F = PairFixture(HeadServer, AskingClient);
     var f: F = undefined;
     try f.init(29583);
     defer f.deinit();
