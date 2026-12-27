@@ -5352,6 +5352,29 @@ test "WT flow control: the peer's opens slide our grant forward" {
     try testing.expectEqualDeep(&[_]h3_frame.H3Frame{.{ .wt_max_streams_bidi = 3 }}, capsules);
 }
 
+test "WT flow control: a credit past what a capsule can say is granted as the most it can" {
+    var setup: WtTestSetup = undefined;
+    const unlimited = std.math.maxInt(u64);
+    const session_id = try setup.initServerWith(.{ .streams = unlimited, .data = unlimited });
+    defer setup.deinit();
+    const send = &setup.quic_conn.streams.getStream(session_id).?.send;
+    const start = send.write_buffer.items.len;
+
+    // The grants, then nothing for a stream and its data.
+    try testing.expectEqual(null, try setup.wt.poll());
+    var buf: [32]u8 = undefined;
+    const len = buildWtBidiPrefix(&buf, session_id);
+    try (try setup.quic_conn.streams.getOrCreateStream(4)).recv.handleStreamFrame(0, buf[0 .. len + 1], false);
+    send.send_offset = send.write_offset;
+    while (try setup.wt.poll()) |ev| if (ev == .stream_data) testing.allocator.free(ev.stream_data.data);
+    var frames: [4]h3_frame.H3Frame = undefined;
+    try testing.expectEqualDeep(&[_]h3_frame.H3Frame{
+        .{ .wt_max_streams_bidi = 1 << 60 },
+        .{ .wt_max_streams_uni = 1 << 60 },
+        .{ .wt_max_data = packet.MAX_VARINT },
+    }, try collectCapsules(send.write_buffer.items[start..], &frames));
+}
+
 test "WT flow control: capsules a peer won't take wait here one of a kind, however often it asks" {
     var setup: WtTestSetup = undefined;
     const session_id = try setup.initServerWith(.{ .streams = 8, .data = 100, .peer_bidi = 0 });

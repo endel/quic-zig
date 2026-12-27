@@ -409,17 +409,18 @@ pub fn write(frame: H3Frame, writer: anytype) !void {
             }
             // draft-13 §9.2 per-session WT credits. Default 0 = peer refuses to
             // open WT streams / send bytes. Required for Safari 26.4 bidi.
+            // Capped at what `SessionFlowControl` grants for "no limit".
             if (s.wt_initial_max_data) |n| {
                 try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_data));
-                try packet.writeVarInt(sw, n);
+                try packet.writeVarInt(sw, @min(n, packet.MAX_VARINT));
             }
             if (s.wt_initial_max_streams_bidi) |n| {
                 try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_streams_bidi));
-                try packet.writeVarInt(sw, n);
+                try packet.writeVarInt(sw, @min(n, 1 << 60));
             }
             if (s.wt_initial_max_streams_uni) |n| {
                 try packet.writeVarInt(sw, @backingInt(SettingsId.wt_initial_max_streams_uni));
-                try packet.writeVarInt(sw, n);
+                try packet.writeVarInt(sw, @min(n, 1 << 60));
             }
 
             const settings_payload = sfbs.buffered();
@@ -761,6 +762,21 @@ test "H3Frame: write and parse SETTINGS with WebTransport fields" {
     try testing.expect(result.frame.settings.h3_datagram);
     try testing.expect(result.frame.settings.enable_webtransport);
     try testing.expectEqual(@as(u64, 1), result.frame.settings.webtransport_max_sessions.?);
+}
+
+test "H3Frame: a WebTransport credit past what SETTINGS can say is written as the most they can" {
+    var buf: [256]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    const unlimited = std.math.maxInt(u64);
+    try write(.{ .settings = .{
+        .wt_initial_max_data = unlimited,
+        .wt_initial_max_streams_bidi = unlimited,
+        .wt_initial_max_streams_uni = unlimited,
+    } }, &fbs);
+    const read = (try parse(fbs.buffered())).frame.settings;
+    try testing.expectEqual(packet.MAX_VARINT, read.wt_initial_max_data.?);
+    try testing.expectEqual(1 << 60, read.wt_initial_max_streams_bidi.?);
+    try testing.expectEqual(1 << 60, read.wt_initial_max_streams_uni.?);
 }
 
 test "H3Frame: SETTINGS_WT_ENABLED is told apart from the draft-06 enable setting" {

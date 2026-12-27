@@ -3,6 +3,7 @@ const testing = std.testing;
 
 const quic_fc = @import("../quic/flow_control.zig");
 const quic_connection = @import("../quic/connection.zig");
+const MAX_VARINT = @import("../quic/packet.zig").MAX_VARINT;
 const RttStats = @import("../quic/rtt.zig").RttStats;
 
 /// WebTransport session flow control, draft-ietf-webtrans-http3-13 §5.3-§5.6.
@@ -15,6 +16,8 @@ const RttStats = @import("../quic/rtt.zig").RttStats;
 /// defaults so the session limit is never the tighter of the two by accident:
 /// both slide by half a window, but a session's slides on streams *opened*
 /// where QUIC's waits for them to close.
+///
+/// `maxInt(u64)`, for no limit, is granted as the most a capsule can say.
 pub const Credits = struct {
     max_streams_bidi: u64 = 0,
     max_streams_uni: u64 = 0,
@@ -66,7 +69,8 @@ pub const StreamLimit = struct {
     granted_initially: bool = false,
 
     pub fn init(window: u64) StreamLimit {
-        return .{ .granted = window, .window = window };
+        const most = @min(window, 1 << 60); // §5.6.2: as far as stream IDs go
+        return .{ .granted = most, .window = most };
     }
 
     /// A WT_MAX_STREAMS capsule, or an initial limit from the peer's SETTINGS
@@ -161,10 +165,11 @@ pub const SessionFlowControl = struct {
     ends: std.EnumArray(std.meta.Tag(Capsule), u64) = .initFill(0),
 
     pub fn init(credits: Credits) SessionFlowControl {
+        const max_data: u64 = @min(credits.max_data, MAX_VARINT); // four times that still fits
         return .{
             .bidi = StreamLimit.init(credits.max_streams_bidi),
             .uni = StreamLimit.init(credits.max_streams_uni),
-            .data = quic_fc.BaseFlowController.init(credits.max_data, credits.max_data * 4),
+            .data = quic_fc.BaseFlowController.init(max_data, max_data * 4),
         };
     }
 
