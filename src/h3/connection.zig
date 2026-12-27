@@ -518,11 +518,10 @@ pub const H3Connection = struct {
     }
 
     /// The content-length a header section declares: digits only, and every
-    /// copy the same (RFC 9110 §8.6). Null when there is none, or on CONNECT.
+    /// copy the same (RFC 9110 §8.6). Null when there is none.
     pub fn contentLength(headers: []const qpack.Header) error{Invalid}!?u64 {
         var n: ?u64 = null;
         for (headers) |h| {
-            if (std.mem.eql(u8, h.name, ":method") and std.mem.eql(u8, h.value, "CONNECT")) return null;
             if (!std.mem.eql(u8, h.name, "content-length")) continue;
             if (h.value.len == 0) return error.Invalid;
             for (h.value) |c| if (!std.ascii.isDigit(c)) return error.Invalid;
@@ -1265,9 +1264,9 @@ pub const H3Connection = struct {
         // RFC 9114 §4.3.1: both present, they must agree.
         if (authority_count == 1 and host != null and !std.mem.eql(u8, authority, host.?)) return false;
 
-        // Plain CONNECT: no :scheme/:path required, :authority mandatory
+        // Plain CONNECT: :authority alone (RFC 9114 §4.4)
         // Extended CONNECT (with :protocol): all pseudo-headers required
-        if (is_connect and protocol_count == 0) return authority_count == 1;
+        if (is_connect and protocol_count == 0) return authority_count == 1 and scheme_count == 0 and path_count == 0;
 
         if (scheme_count != 1 or scheme_value.len == 0) return false;
         if (path_count != 1) return false;
@@ -2035,6 +2034,17 @@ test "validateRequestHeaders: CONNECT without scheme/path" {
         .{ .name = ":authority", .value = "proxy.example.com:443" },
     };
     try testing.expect(H3Connection.validateRequestHeaders(&hdrs));
+}
+
+test "validateRequestHeaders: a plain CONNECT with a scheme or a path" {
+    // RFC 9114 §4.4: both are left out.
+    const connect = [_]qpack.Header{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "proxy.example.com:443" },
+    };
+    for ([_]qpack.Header{ .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/admin" } }) |extra| {
+        try testing.expect(!H3Connection.validateRequestHeaders(&(connect ++ .{extra})));
+    }
 }
 
 test "validateRequestHeaders: extended CONNECT requires scheme/path" {
@@ -3258,9 +3268,17 @@ test "H3: a request body must match its content-length" {
         .{ .cl = &.{ "3", "4" }, .body = "abc", .ok = false },
         .{ .cl = &.{"+3"}, .body = "abc", .ok = false },
         .{ .cl = &.{"3, 3"}, .body = "abc", .ok = false },
+        .{ .cl = &.{}, .body = "abc", .ok = true },
     };
+    const target = [_]qpack.Header{
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "example.com" },
+    };
+    const post = [_]qpack.Header{.{ .name = ":method", .value = "POST" }} ++ target;
+    const connect = [_]qpack.Header{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":protocol", .value = "websocket" } } ++ target;
     var buf: [512]u8 = undefined;
-    for (cases) |c| {
+    for ([_][]const qpack.Header{ &post, &connect }) |base| for (cases) |c| {
         var quic_conn = createTestQuicConn(true);
         defer quic_conn.deinit();
         var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
@@ -3269,13 +3287,7 @@ test "H3: a request body must match its content-length" {
         try injectPeerControlStream(&quic_conn, &h3);
 
         var hdrs: [8]qpack.Header = undefined;
-        const base = [_]qpack.Header{
-            .{ .name = ":method", .value = "POST" },
-            .{ .name = ":scheme", .value = "https" },
-            .{ .name = ":path", .value = "/" },
-            .{ .name = ":authority", .value = "example.com" },
-        };
-        @memcpy(hdrs[0..base.len], &base);
+        @memcpy(hdrs[0..base.len], base);
         for (c.cl, base.len..) |v, i| hdrs[i] = .{ .name = "content-length", .value = v };
         var pos = buildHeadersFrame(&buf, hdrs[0 .. base.len + c.cl.len]);
         pos += buildDataFrame(buf[pos..], c.body);
@@ -3283,11 +3295,12 @@ test "H3: a request body must match its content-length" {
 
         var tags: [8]std.meta.Tag(H3Event) = undefined;
         if (c.ok) {
-            try testing.expectEqualSlices(std.meta.Tag(H3Event), &.{ .headers, .data, .finished }, try pollTags(&h3, &tags));
+            const first: std.meta.Tag(H3Event) = if (base.len == post.len) .headers else .connect_request;
+            try testing.expectEqualSlices(std.meta.Tag(H3Event), &.{ first, .data, .finished }, try pollTags(&h3, &tags));
         } else {
             try testing.expectError(error.H3MessageError, pollTags(&h3, &tags));
         }
-    }
+    };
 }
 
 test "H3: a response may follow 1xx responses, but not another final one" {

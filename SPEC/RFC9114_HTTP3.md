@@ -150,7 +150,8 @@ as a connection error. Rules enforced:
   have no path, as `moqt://relay:4443` does, so such a request is
   well-formed (§4.3.1). @moq/net 0.4 sends exactly that CONNECT for a
   `moqt://` URL.
-- Plain CONNECT: only `:method` + `:authority` required.
+- Plain CONNECT: `:method` and `:authority`, and neither `:scheme` nor
+  `:path` (§4.4).
 - Extended CONNECT (RFC 9220, `:protocol` present): requires
   `:method=CONNECT`, `:protocol`, `:scheme`, `:path`, and for http and
   https an `:authority`.
@@ -172,6 +173,13 @@ Plain CONNECT is accepted (authority-only request). Extended CONNECT
 carry `protocol`, `authority`, `path`, and the full header list.
 `sendConnectResponse()` / `sendConnectResponseWithHeaders()` write the
 response headers but leave the stream open.
+
+A `content-length` on either kind is held to as on any other request
+(§4.1.2): digits only, every copy the same, and DATA that adds up to it. A
+session's CONNECT is the exception, as its DATA carries capsules, which the
+WebTransport layer reads. A proxy still has to refuse a CONNECT it doesn't
+mean to serve: passed on to HTTP/1.1, what its content is depends on the
+server that reads it.
 
 ## §4.5 HTTP Upgrade — ❌ N/A
 
