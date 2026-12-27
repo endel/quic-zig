@@ -723,8 +723,9 @@ pub fn clientLeafUsageOk(leaf_der: []const u8) bool {
 
 /// The leaf of a Certificate message body (RFC 8446 §4.4.2) and up to
 /// `out.len` certificates, leaf first, in `out`. Null for an empty list.
-/// The context must be empty: we never send one.
-pub fn parseCertificateList(body: []const u8, out: [][]const u8) error{ DecodeError, IllegalParameter, BadCertificate }!?[]const []const u8 {
+/// The context must be empty, as we never send one, and so must each
+/// certificate's extensions: we send none that is answered there.
+pub fn parseCertificateList(body: []const u8, out: [][]const u8) error{ DecodeError, IllegalParameter, UnsupportedExtension, BadCertificate }!?[]const []const u8 {
     if (body.len < 4) return error.DecodeError;
     if (body[0] != 0) return error.IllegalParameter;
     const list_len = std.mem.readInt(u24, body[1..4], .big);
@@ -740,10 +741,11 @@ pub fn parseCertificateList(body: []const u8, out: [][]const u8) error{ DecodeEr
         out[n] = body[pos..][0..len];
         n += 1;
         pos += len;
-        const ext_len = readU16(body[pos..]);
+        const ext_len = readLen(body[pos..]);
+        if (pos + 2 + ext_len > body.len) return error.DecodeError;
+        var exts: Extensions = try .init(body[pos..][0 .. 2 + ext_len]);
+        if (try exts.next()) |e| return strayExtension(e.kind);
         pos += 2;
-        if (pos + ext_len > body.len) return error.DecodeError;
-        pos += ext_len;
     }
     return if (n == 0) null else out[0..n];
 }
@@ -2226,7 +2228,7 @@ pub const Tls13Handshake = struct {
                 self.using_psk = true;
             },
             @backingInt(tls.ExtensionType.supported_versions) => version = try chosenVersion(e.data),
-            else => {},
+            else => return strayExtension(e.kind),
         };
 
         try requireTls13(version);
@@ -2319,7 +2321,7 @@ pub const Tls13Handshake = struct {
                 cookie = c;
             },
             @backingInt(tls.ExtensionType.supported_versions) => version = try chosenVersion(e.data),
-            else => {},
+            else => return strayExtension(e.kind),
         };
         try requireTls13(version);
         if (session_id_len != 0 or compression != 0) return error.IllegalParameter; // as in a ServerHello
@@ -3382,7 +3384,7 @@ pub const Tls13Handshake = struct {
                 @memcpy(self.selected_alpn[0..proto.len], proto);
                 self.selected_alpn_len = proto.len;
             },
-            else => {},
+            else => try checkAnswer(e, self.config.server_name),
         };
     }
 };
@@ -3393,7 +3395,7 @@ pub const Tls13Handshake = struct {
 /// 8446 §6: one that runs past the message, stops short of its end, or ends
 /// inside an extension can't be parsed, which ends the handshake. So does an
 /// extension that comes twice (§4.2): the ends could each go by another one.
-const Extensions = struct {
+pub const Extensions = struct {
     rest: []const u8,
     /// The types so far, by bit. All that we read are below 64; two unknown
     /// ones alike mean nothing to anyone.
@@ -3401,11 +3403,11 @@ const Extensions = struct {
 
     const Extension = struct { kind: u16, data: []const u8 };
 
-    fn init(block: []const u8) error{DecodeError}!Extensions {
+    pub fn init(block: []const u8) error{DecodeError}!Extensions {
         return .{ .rest = try lengthPrefixed(block) };
     }
 
-    fn next(self: *Extensions) error{ DecodeError, IllegalParameter }!?Extension {
+    pub fn next(self: *Extensions) error{ DecodeError, IllegalParameter }!?Extension {
         if (self.rest.len == 0) return null;
         if (self.rest.len < 4 or readLen(self.rest[2..]) > self.rest.len - 4) return error.DecodeError;
         const e: Extension = .{ .kind = readU16(self.rest), .data = self.rest[4..][0..readLen(self.rest[2..])] };
@@ -3418,6 +3420,41 @@ const Extensions = struct {
         return e;
     }
 };
+
+/// An extension in EncryptedExtensions that tells a client nothing it needs,
+/// `server_name` being who it asked for.
+pub fn checkAnswer(e: Extensions.Extension, server_name: ?[]const u8) error{ DecodeError, IllegalParameter, UnsupportedExtension }!void {
+    switch (e.kind) {
+        // RFC 6066 §3: an empty one says that the server went by the name.
+        @backingInt(tls.ExtensionType.server_name) => {
+            if (sniName(server_name) == null) return error.UnsupportedExtension;
+            if (e.data.len != 0) return error.DecodeError;
+        },
+        // Which it prefers, for the next connection (RFC 8446 §4.2.7).
+        @backingInt(tls.ExtensionType.supported_groups) => {},
+        else => return strayExtension(e.kind),
+    }
+}
+
+/// What ends the handshake over an extension with no place in a peer's
+/// message (RFC 8446 §4.2): one that we send too belongs in another message,
+/// and any other answers nothing we asked.
+pub fn strayExtension(kind: u16) error{ IllegalParameter, UnsupportedExtension } {
+    return switch (kind) {
+        @backingInt(tls.ExtensionType.server_name),
+        @backingInt(tls.ExtensionType.supported_groups),
+        @backingInt(tls.ExtensionType.signature_algorithms),
+        @backingInt(tls.ExtensionType.application_layer_protocol_negotiation),
+        @backingInt(tls.ExtensionType.pre_shared_key),
+        @backingInt(tls.ExtensionType.early_data),
+        @backingInt(tls.ExtensionType.supported_versions),
+        @backingInt(tls.ExtensionType.cookie),
+        @backingInt(tls.ExtensionType.psk_key_exchange_modes),
+        @backingInt(tls.ExtensionType.key_share),
+        => error.IllegalParameter,
+        else => error.UnsupportedExtension,
+    };
+}
 
 /// PskKeyExchangeMode (RFC 8446 §4.2.9): a PSK along with a key exchange.
 const psk_dhe_ke: u8 = 1;
@@ -5786,6 +5823,54 @@ test "client: early_data in EncryptedExtensions is for a server that took our PS
             try std.testing.expect(client.zero_rtt_accepted);
         }
     }
+}
+
+test "client: a server answers only extensions we sent, each in its message" {
+    // RFC 8446 §4.2: status_request, which we don't send, and signature_algorithms, which has no answer.
+    const unasked = "\x00\x05\x00\x00";
+    const misplaced = "\x00\x0d\x00\x04\x00\x02\x04\x03";
+    const sni = "\x00\x00\x00\x00";
+    const T = struct { in: enum { server_hello, retry, encrypted_extensions }, extra: []const u8, name: ?[]const u8 = "localhost", err: ?anyerror };
+    for ([_]T{
+        .{ .in = .server_hello, .extra = "", .err = null },
+        .{ .in = .server_hello, .extra = unasked, .err = error.UnsupportedExtension },
+        .{ .in = .server_hello, .extra = misplaced, .err = error.IllegalParameter },
+        .{ .in = .server_hello, .extra = sni, .err = error.IllegalParameter },
+        .{ .in = .retry, .extra = "", .err = null },
+        .{ .in = .retry, .extra = unasked, .err = error.UnsupportedExtension },
+        .{ .in = .retry, .extra = misplaced, .err = error.IllegalParameter },
+        .{ .in = .encrypted_extensions, .extra = "", .err = null },
+        .{ .in = .encrypted_extensions, .extra = sni ++ "\x00\x0a\x00\x04\x00\x02\x00\x1d", .err = null }, // and its groups
+        .{ .in = .encrypted_extensions, .extra = sni, .name = null, .err = error.UnsupportedExtension },
+        .{ .in = .encrypted_extensions, .extra = "\x00\x00\x00\x01a", .err = error.DecodeError },
+        .{ .in = .encrypted_extensions, .extra = unasked, .err = error.UnsupportedExtension },
+        .{ .in = .encrypted_extensions, .extra = misplaced, .err = error.IllegalParameter },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var config = test_client_config;
+        config.server_name = t.name;
+        if (t.in == .retry) config.key_share_groups = &.{};
+        var client = Tls13Handshake.initClient(config, .{});
+        _ = try client.step();
+        var buf: [256]u8 = undefined;
+        var msg: []u8 = switch (t.in) {
+            .server_hello => @constCast(testServerHello(&buf, "", null)),
+            .retry => @constCast(try buildServerHello(&buf, &tls.hello_retry_request_sequence, .x25519, &.{}, "", false, .aes_128_gcm_sha256)),
+            .encrypted_extensions => @constCast(try buildEncryptedExtensionsFromEncoded(&buf, &.{"h3"}, client.tp_encoded[0..client.tp_encoded_len], false)),
+        };
+        if (t.in == .encrypted_extensions) client.state = .client_wait_encrypted_extensions;
+        const block = if (t.in == .encrypted_extensions) 4 else helloExtensionBlock(msg, true);
+        @memcpy(buf[msg.len..][0..t.extra.len], t.extra);
+        msg = buf[0 .. msg.len + t.extra.len];
+        writeU16(msg[block..], @intCast(msg.len - block - 2));
+        std.mem.writeInt(u24, msg[1..4], @intCast(msg.len - 4), .big);
+        client.provideData(msg);
+        if (t.err) |err| try std.testing.expectError(err, client.step()) else _ = try client.step();
+    }
+
+    var chain: [2][]const u8 = undefined;
+    try std.testing.expectError(error.UnsupportedExtension, parseCertificateList("\x00\x00\x00\x0a\x00\x00\x01\xaa\x00\x04" ++ unasked, &chain));
+    try std.testing.expectError(error.DecodeError, parseCertificateList("\x00\x00\x00\x07\x00\x00\x01\xaa\x00\x01a", &chain));
 }
 
 /// A NewSessionTicket with `ticket_len` bytes of ticket.

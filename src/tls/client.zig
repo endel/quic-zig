@@ -140,9 +140,6 @@ const signature_schemes = [_]tls.SignatureScheme{
     .rsa_pkcs1_sha512,
 };
 
-/// Longest chain we walk, leaf included.
-const max_chain = 10;
-
 const State = enum {
     wait_server_hello,
     wait_encrypted_extensions,
@@ -708,7 +705,7 @@ pub const Conn = struct {
                 if (cookie != null) return error.IllegalParameter;
                 cookie = try body.vec(u16);
                 if (cookie.?.len == 0) return error.DecodeError;
-            } else return error.UnsupportedExtension;
+            } else return tls13.strayExtension(kind);
             if (body.rest() != 0) return error.DecodeError;
         }
 
@@ -776,17 +773,15 @@ pub const Conn = struct {
     }
 
     fn onEncryptedExtensions(self: *Conn, msg: []const u8) Error!void {
-        var p: Parser = .{ .buf = msg[4..] };
-        var e: Parser = .{ .buf = try p.vec(u16) };
-        if (p.rest() != 0) return error.DecodeError;
-        while (e.rest() > 0) {
-            const kind = try e.int(u16);
-            const body = try e.vec(u16);
-            if (kind != ext.alpn) continue;
-            if (self.selected_alpn != null) return error.IllegalParameter;
+        var exts: tls13.Extensions = try .init(msg[4..]);
+        while (try exts.next()) |e| {
+            if (e.kind != ext.alpn) {
+                try tls13.checkAnswer(e, self.config.server_name);
+                continue;
+            }
             if (self.config.alpn.len == 0) return error.UnsupportedExtension;
             // Exactly one protocol, and one we offered.
-            var b: Parser = .{ .buf = body };
+            var b: Parser = .{ .buf = e.data };
             var list: Parser = .{ .buf = try b.vec(u16) };
             const proto = try list.vec(u8);
             if (b.rest() != 0 or list.rest() != 0) return error.DecodeError;
@@ -799,22 +794,10 @@ pub const Conn = struct {
     }
 
     fn onCertificate(self: *Conn, msg: []const u8) Error!void {
-        var p: Parser = .{ .buf = msg[4..] };
-        if ((try p.vec(u8)).len != 0) return error.IllegalParameter;
-        var list: Parser = .{ .buf = try p.vec(u24) };
-        if (p.rest() != 0) return error.DecodeError;
-        var chain: [max_chain][]const u8 = undefined;
-        var n: usize = 0;
-        while (list.rest() > 0) {
-            const der = try list.vec(u24);
-            _ = try list.vec(u16); // per-certificate extensions
-            if (n == max_chain) return error.BadCertificate;
-            chain[n] = der;
-            n += 1;
-        }
-        // RFC 8446 §4.4.2.4.
-        if (n == 0) return error.DecodeError;
-        if (self.anchors) |bundle| try self.verifyChain(chain[0..n], bundle);
+        var chain_buf: [tls13.max_client_chain][]const u8 = undefined;
+        // RFC 8446 §4.4.2.4: a server has one.
+        const chain = try tls13.parseCertificateList(msg[4..], &chain_buf) orelse return error.DecodeError;
+        if (self.anchors) |bundle| try self.verifyChain(chain, bundle);
         self.transcript.update(msg);
         self.state = .wait_certificate_verify;
     }
@@ -1368,6 +1351,38 @@ test "ALPN: the server's pick among ours, none when it has none" {
         try testing.expect(p.client.handshakeComplete());
         try testing.expect(p.client.alpn() == null);
     }
+}
+
+test "a server answers only extensions we sent, each in its message" {
+    // RFC 8446 §4.2: status_request, which we don't send, and signature_algorithms, which has no answer.
+    const unasked = "\x00\x05\x00\x00";
+    const misplaced = "\x00\x0d\x00\x04\x00\x02\x04\x03";
+    const sni = "\x00\x00\x00\x00";
+    const alpn = "\x00\x10\x00\x05\x00\x03\x02h2";
+    const T = struct { exts: []const u8, name: []const u8 = "localhost", err: ?Error };
+    for ([_]T{
+        .{ .exts = alpn ++ sni ++ "\x00\x0a\x00\x04\x00\x02\x00\x1d", .err = null }, // and its groups
+        .{ .exts = sni, .name = "127.0.0.1", .err = error.UnsupportedExtension },
+        .{ .exts = "\x00\x00\x00\x01a", .err = error.DecodeError },
+        .{ .exts = sni ++ alpn ++ sni, .err = error.IllegalParameter }, // twice
+        .{ .exts = unasked, .err = error.UnsupportedExtension },
+        .{ .exts = misplaced, .err = error.IllegalParameter },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var conn = try Conn.init(testing.allocator, &.{ .server_name = t.name, .skip_cert_verify = true, .alpn = &.{"h2"} });
+        defer conn.deinit();
+        const n: u8 = @intCast(t.exts.len);
+        var buf: [64]u8 = undefined;
+        buf[0..6].* = .{ hs_encrypted_extensions, 0, 0, 2 + n, 0, n };
+        @memcpy(buf[6..][0..n], t.exts);
+        const got = conn.onEncryptedExtensions(buf[0 .. 6 + n]);
+        if (t.err) |err| try testing.expectError(err, got) else try got;
+    }
+
+    var conn = try Conn.init(testing.allocator, &.{ .server_name = "localhost", .skip_cert_verify = true });
+    defer conn.deinit();
+    const cert = "\x0b\x00\x00\x0e\x00\x00\x00\x0a\x00\x00\x01\xaa\x00\x04" ++ unasked;
+    try testing.expectError(error.UnsupportedExtension, conn.onCertificate(cert));
 }
 
 test "data written before the handshake completes follows the client Finished" {
