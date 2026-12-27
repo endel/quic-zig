@@ -1249,6 +1249,10 @@ const RelayHandler = struct {
             if (l.backlog() > MAX_CLIENT_BACKLOG + MAX_OUT_BACKLOG) return l.closeWithError(moq_codes.SESSION_INTERNAL_ERROR, "too far behind");
         }
 
+        // The relay's own bidi streams have a slot until they are over, and
+        // what comes after that is no request of the peer's.
+        if (stream_id & 0x3 == 0x1 and self.clients[ci].slotOf(stream_id) == null) return;
+
         if (data.len > 0) {
             const buf = self.clients[ci].buffer(stream_id) orelse
                 return self.refuseStream(ci, stream_id, "stream table full");
@@ -1402,9 +1406,7 @@ const RelayHandler = struct {
             n.active = false;
             ended = true;
         }
-        if (!ended) return;
-        self.closeClientStream(ci, stream_id);
-        self.clients[ci].clearSlot(stream_id);
+        if (ended) self.finishAnswered(ci, stream_id);
     }
 
     fn tryParseNewStream(self: *RelayHandler, ci: usize, session: *event_loop.Session, stream_id: u64, fin: bool) void {
@@ -1524,12 +1526,14 @@ const RelayHandler = struct {
         self.finishAnswered(ci, stream_id);
     }
 
+    /// Our last word on a request's stream: whatever the peer still says there
+    /// gets no answer, and its slot goes with its FIN.
     fn finishAnswered(self: *RelayHandler, ci: usize, stream_id: u64) void {
         var l = self.link(ci) orelse return;
         l.finish(stream_id);
-        // A slot the peer's own FIN already freed stays freed.
         const c = &self.clients[ci];
-        if (c.slotOf(stream_id)) |sl| sl.role = .answered;
+        const sl = c.slotOf(stream_id) orelse return;
+        if (sl.fin_seen) c.clearSlot(stream_id) else sl.role = .answered;
     }
 
     /// §9.11 FETCH, answered from the groups the relay holds. Drafts 17 and
@@ -1744,10 +1748,10 @@ const RelayHandler = struct {
             },
             else => return self.statusFailed(f),
         }
+        buf.reset();
         self.sendToClient(f.down_ci, f.down_sid, out[0..fbs.seek]);
         self.finishAnswered(f.down_ci, f.down_sid);
         self.finishAnswered(ci, stream_id);
-        buf.reset();
         f.active = false;
     }
 
@@ -1853,6 +1857,7 @@ const RelayHandler = struct {
         const buf = self.clients[ci].buffer(stream_id) orelse return;
         const parsed = moq_msg.parseEnvelope(buf.slice()) catch return;
         const f = self.findFetchFwd(ci, stream_id) orelse return buf.reset();
+        if (f.answered) return buf.reset(); // it has one answer, and gave it
         var out: [512]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&out);
         switch (parsed.env.type) {
@@ -1868,7 +1873,6 @@ const RelayHandler = struct {
             },
             moq_codes.MSG_REQUEST_ERROR => {
                 const e = moq_msg.decodeRequestError(parsed.env.payload) catch return self.fetchFailed(f);
-                self.finishAnswered(ci, stream_id);
                 if (f.fill) {
                     self.fetchFailed(f);
                 } else {
@@ -1877,6 +1881,8 @@ const RelayHandler = struct {
                     self.finishAnswered(f.down_ci, f.down_sid);
                     f.active = false;
                 }
+                buf.reset();
+                return self.finishAnswered(ci, stream_id);
             },
             else => {},
         }
@@ -1970,11 +1976,14 @@ const RelayHandler = struct {
     }
 
     fn sendOnStream(_: *RelayHandler, session: *event_loop.Session, stream_id: u64, bytes: []const u8) void {
-        if (session.isRawQuic()) {
-            session.writeStream(stream_id, bytes) catch {};
-        } else {
-            session.sendStreamData(stream_id, bytes) catch {};
-        }
+        const sent = if (session.isRawQuic()) session.writeStream(stream_id, bytes) else session.sendStreamData(stream_id, bytes);
+        sent catch |e| logUnsent(stream_id, e);
+    }
+
+    /// The peer can take a stream away at any time, and what was meant for it
+    /// goes too. A message for one the relay has finished is the relay's bug.
+    fn logUnsent(stream_id: u64, e: anyerror) void {
+        if (e == error.StreamFinished) std.debug.print("[relay] bug: a message for stream {d}, already finished\n", .{stream_id});
     }
 
     /// Sends to a client other than the one being polled. onPollComplete
@@ -1982,7 +1991,7 @@ const RelayHandler = struct {
     /// while some unrelated peer's session is the one in hand.
     fn sendToClient(self: *RelayHandler, ci: usize, stream_id: u64, bytes: []const u8) void {
         var l = self.link(ci) orelse return;
-        l.send(stream_id, bytes) catch {};
+        l.send(stream_id, bytes) catch |e| logUnsent(stream_id, e);
     }
 
     fn sendToClientError(self: *RelayHandler, ci: usize, stream_id: u64, code: u64, reason: []const u8) void {
@@ -2860,7 +2869,7 @@ const RelayHandler = struct {
                 .reason = "too far behind",
             })) |_| {
                 self.sendToClient(sub_ci, sub.stream_id, buf[0..fbs.seek]);
-                self.closeClientStream(sub_ci, sub.stream_id);
+                self.finishAnswered(sub_ci, sub.stream_id);
             } else |_| {}
             t.removeSub(si);
         }
@@ -3208,7 +3217,7 @@ const RelayHandler = struct {
                 .reason = reason,
             })) |_| {
                 self.sendToClient(sub.client_idx, sub.stream_id, buf[0..fbs.seek]);
-                self.closeClientStream(sub.client_idx, sub.stream_id);
+                self.finishAnswered(sub.client_idx, sub.stream_id);
                 std.debug.print("[relay] PUBLISH_DONE → client {d} status={d} streams={d}\n", .{
                     sub.client_idx, status, sub.streams,
                 });
@@ -3232,16 +3241,11 @@ const RelayHandler = struct {
             .reason = reason,
         })) |_| {
             self.sendToClient(sub_ci, sub_sid, buf[0..fbs.seek]);
-            self.closeClientStream(sub_ci, sub_sid);
+            self.finishAnswered(sub_ci, sub_sid);
         } else |_| {}
         std.debug.print("[relay] PUBLISH_DONE → client {d} status={d} streams={d}\n", .{ sub_ci, status, t.subs[si].streams });
         t.removeSub(si);
         if (t.sub_count == 0 and t.upstream_idx != null) self.unsubscribeUpstream(t);
-    }
-
-    fn closeClientStream(self: *RelayHandler, ci: usize, stream_id: u64) void {
-        var l = self.link(ci) orelse return;
-        l.finish(stream_id);
     }
 
     fn tryForwardData(self: *RelayHandler, ci: usize, stream_id: u64, fin: bool) void {
@@ -3757,6 +3761,9 @@ test "an upstream subscription gives its stream slot back when it ends" {
     try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 5 });
     try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 0, .reason = "" });
     r.onStreamData(&publisher, done, buf[0..fbs.seek], false);
+    try std.testing.expect(r.clients[0].slotOf(done) == null);
+    // The FIN behind it is no request of the publisher's.
+    r.onStreamData(&publisher, done, "", true);
     try std.testing.expect(r.clients[0].slotOf(done) == null);
 
     // Finished by the publisher with nothing more to say.
@@ -4821,6 +4828,63 @@ test "a REQUEST_UPDATE is answered" {
     try std.testing.expect(!tr.r.tracks[0].subs[0].forward);
 }
 
+test "a subscription the relay has ended answers no update, and gives its slot back" {
+    // The answer went out past the FIN behind PUBLISH_DONE, which closes the
+    // subscriber's connection, and the slot stayed: a client's 512th
+    // subscription, one after another, was its last.
+    const Over = enum { track, range, behind };
+    for ([_]Over{ .track, .range, .behind }) |over| for ([_]bool{ false, true }) |fin_first| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        const t = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .filter = .{ .type = .absolute_range, .start = .{ .group = 1, .object = 0 }, .end_group_delta = 0 },
+        });
+        var subscriber = tr.session(1);
+        if (fin_first) tr.r.onStreamData(&subscriber, 8, "", true);
+        switch (over) {
+            .track => tr.r.endPublication(t, moq_codes.DONE_TRACK_ENDED, ""),
+            .range => try publishGroup(&tr, 2, 2, &.{"z"}, true),
+            .behind => {
+                _ = try leaveUnsent(&tr, 1, MAX_CLIENT_BACKLOG);
+                try publishGroup(&tr, 2, 1, &.{"a"}, true);
+            },
+        }
+        if (!fin_first) {
+            // On its way since before the end.
+            try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .forward = false });
+            try std.testing.expectEqual(StreamRole.answered, tr.r.clients[1].getRole(8));
+            tr.r.onStreamData(&subscriber, 8, "", true);
+        }
+        var types: [4]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{ moq_codes.MSG_SUBSCRIBE_OK, moq_codes.MSG_PUBLISH_DONE }, sentTypes(tr.conns[1], 8, &types));
+        try std.testing.expect(tr.r.clients[1].slotOf(8) == null);
+    };
+}
+
+test "a track offered to a watcher and over keeps no slot" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    const t = namedTrack(&tr);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .track_namespace_prefix = &.{"ns"} });
+    const offer = t.subs[0].stream_id;
+    tr.r.endPublication(t, moq_codes.DONE_TRACK_ENDED, "");
+
+    // The watcher's answer crosses it, and then its FIN.
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writeRequestOk(&fbs, .{});
+    var watcher = tr.session(1);
+    tr.r.onStreamData(&watcher, offer, buf[0..fbs.seek], true);
+    try std.testing.expect(tr.r.clients[1].slotOf(offer) == null);
+}
+
 test "a paused draft-22 publication is resumed for a subscriber that wants objects" {
     // draft-22 §7.2: PUBLISH with FORWARD=0 starts paused, and only a
     // REQUEST_UPDATE resumes it; draft-18's PUBLISH_OK did that by carrying
@@ -5278,6 +5342,52 @@ test "a FETCH for what the relay doesn't hold goes to the publisher, across draf
     try std.testing.expect(out.fin_queued);
     try std.testing.expect(!tr.r.fetch_fwds[0].active);
     try std.testing.expect(tr.r.clients[0].slotOf(2) == null);
+}
+
+test "a FETCH passed on is answered once, whatever its publisher says next" {
+    // The second answer went out past the FIN behind the first, which closes
+    // the requester's connection, and a late refusal lost it the objects.
+    for ([_]bool{ false, true }) |refusal| for ([_]bool{ false, true }) |fin_first| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        const largest: Location = .{ .group = 9, .object = 4 };
+        namedTrack(&tr).upstream_largest = largest;
+        try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{
+            .track_namespace = test_ns,
+            .track_name = "t",
+            .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+        } } });
+        var requester = tr.session(1);
+        if (fin_first) tr.r.onStreamData(&requester, 8, "", true);
+        const f = tr.r.fetch_fwds[0];
+
+        var publisher = tr.session(0);
+        var buf: [128]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeFetchOk(&fbs, .{ .end = largest }, .draft_22);
+        tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], false);
+        if (refusal) {
+            fbs.seek = 0;
+            try moq_msg.writeRequestError(&fbs, .{ .error_code = moq_codes.ERR_INTERNAL_ERROR, .reason = "" });
+        }
+        tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], false);
+        var types: [4]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_FETCH_OK}, sentTypes(tr.conns[1], 8, &types));
+
+        fbs.seek = 0;
+        try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+        var c = moq_obj.FetchCursor.init(.draft_22, false);
+        try moq_obj.writeFetchItem(&fbs, .{ .object = .{ .group = 9, .id = 4, .payload = "x" } }, &c);
+        tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], true);
+        var items: [2]moq_obj.FetchItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), (try fetched(&tr, 3, &items)).len);
+        try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.fin_queued);
+
+        if (!fin_first) tr.r.onStreamData(&requester, 8, "", true);
+        try std.testing.expect(tr.r.clients[1].slotOf(8) == null);
+    };
 }
 
 test "a stream past the client's table is refused, not dropped where the peer can't tell" {

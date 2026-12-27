@@ -579,6 +579,7 @@ pub const WebTransportConnection = struct {
     /// Fails with `error.SessionGone` once the stream's session has ended,
     /// which reset the stream (§6), and `error.StreamNotFound` for any other
     /// stream that is not a WebTransport stream we send on; with
+    /// `error.StreamFinished` after `closeStream`; with
     /// `error.WtDataLimitReached` when the write would exceed the session's
     /// §5.6.4 credit, and a WT_DATA_BLOCKED then asks the peer for more.
     pub fn sendStreamData(self: *WebTransportConnection, stream_id: u64, data: []const u8) !void {
@@ -2524,6 +2525,20 @@ test "WT integration: sendStreamData writes to bidi stream" {
     try testing.expect(items.len > 9);
     // The payload should end with "Hello WT!"
     try testing.expectEqualStrings("Hello WT!", items[items.len - 9 ..]);
+}
+
+test "WT: a write after closeStream fails" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+
+    for ([_]u64{ try setup.wt.openBidiStream(session_id, null), try setup.wt.openUniStream(session_id, null) }) |id| {
+        try setup.wt.sendStreamData(id, "all");
+        setup.wt.closeStream(id);
+        const end = setup.wt.getSendStreamStats(id).?.bytes_written;
+        try testing.expectError(error.StreamFinished, setup.wt.sendStreamData(id, "more"));
+        try testing.expectEqual(end, setup.wt.getSendStreamStats(id).?.bytes_written);
+    }
 }
 
 test "WT integration: getSendStreamStats returns byte counters" {

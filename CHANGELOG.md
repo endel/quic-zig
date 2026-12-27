@@ -225,6 +225,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `Server.stop()`, `Client.stop()` and `ClientSession.closeConnection()` wait
   3 s at most for QUIC connections to finish closing. A peer that acknowledged
   late could stretch that to hours.
+- A write to a stream already closed fails with `error.StreamFinished`, on
+  native QUIC and WebTransport as on HTTP/3. Its bytes went out past the FIN,
+  and the peer closed the connection over them.
 - A native-QUIC server's handler gets a client's 0-RTT data once its handshake
   is complete, as an HTTP/3 one does, not as it arrives: until then it may be
   a recording of another client's, sent again. Datagrams wait in the receive
@@ -404,6 +407,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   which some, quic-go's for one, may never do.
 - `TlsConfig.cert_hashes` still asks the server to prove it has the certificate's
   key when `skip_cert_verify` is set too. A copy of the certificate was enough.
+- The MoQ relay answers nothing more on a request it has finished: a
+  REQUEST_UPDATE that crossed the end of its subscription, or a publisher's
+  second answer to a FETCH, cost the client its connection. A subscription
+  that ends no longer keeps one of the 512 streams the relay follows for a
+  client.
 - `moq-lite-relay` ended a broadcast for everyone when one of two clients that
   announced it stopped. It ends with the last of them, and new subscribers go
   to the one that remains.

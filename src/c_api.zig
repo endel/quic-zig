@@ -790,6 +790,7 @@ test "c_api: an abrupt end is flagged, and a client's sessions all close before 
 test "c_api: a send on a closed session says so" {
     try testing.expectEqual(ERR_SESSION_GONE, sendError(error.SessionGone));
     try testing.expectEqual(ERR_STREAM, sendError(error.StreamNotFound));
+    try testing.expectEqual(ERR_STREAM, sendError(error.StreamFinished));
 }
 
 test "c_api: NULL from C is refused, not dereferenced" {

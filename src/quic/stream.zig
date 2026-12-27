@@ -947,10 +947,13 @@ pub const SendStream = struct {
         self.write_buffer = .empty;
     }
 
-    /// Write data to the stream. Buffers it for later sending. Dropped once the
-    /// stream is reset: RFC 9000 §3.1 lets nothing follow RESET_STREAM.
+    /// Write data to the stream. Buffers it for later sending. Fails with
+    /// `error.StreamFinished` after `close`, whose FIN fixed the stream's size:
+    /// a peer closes the connection over a byte past it (RFC 9000 §4.5). Dropped
+    /// once the stream is reset: §3.1 lets nothing follow RESET_STREAM.
     pub fn writeData(self: *SendStream, data: []const u8) !void {
         if (self.resetRequested()) return;
+        if (self.fin_queued) return error.StreamFinished;
         try self.room(data.len, false);
         self.write_buffer.appendSliceAssumeCapacity(data);
         self.write_offset += data.len;
@@ -4646,6 +4649,26 @@ test "ReceiveStream: a later RESET_STREAM_AT may lower the Reliable Size, never 
     try rs.handleResetStreamAt(7, 10, 2);
     try testing.expectEqual(@as(?u64, 7), rs.reset_err);
     try testing.expectError(error.FinalSizeError, rs.handleResetStreamAt(7, 11, 0));
+}
+
+test "SendStream: a write after the FIN fails, and none of it is sent" {
+    // RFC 9000 §4.5: the FIN fixed the final size, and a peer closes the
+    // whole connection over a byte past it.
+    var ss = SendStream.init(testing.allocator, 2);
+    defer ss.deinit();
+    try ss.writeData("all");
+    ss.close();
+    try testing.expectError(error.StreamFinished, ss.writeData("early"));
+    const last = ss.popStreamFrame(1200).?.stream;
+    try testing.expect(last.fin);
+    try testing.expectEqual(@as(u64, 3), last.offset + last.length);
+    try testing.expectError(error.StreamFinished, ss.writeData("late"));
+    try testing.expect(ss.popStreamFrame(1200) == null);
+
+    // Past a reset a write goes nowhere, whether or not a FIN came first.
+    ss.reset(0);
+    try ss.writeData("later");
+    try testing.expectEqual(@as(u64, 3), ss.write_offset);
 }
 
 test "SendStream: resetAt waits for its Reliable Size to be acknowledged" {
