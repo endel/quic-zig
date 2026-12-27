@@ -1544,6 +1544,8 @@ pub const HandshakeError = error{
     CertificateExpired,
     /// `ClientAuth.mode` is `.required` and the client sent no certificate.
     CertificateRequired,
+    /// The client offers a ticket of ours without having its key.
+    BadPskBinder,
     IllegalParameter,
     /// The server answered an extension the client hadn't sent.
     UnsupportedExtension,
@@ -1667,6 +1669,8 @@ pub const Tls13Handshake = struct {
 
     // PSK / 0-RTT fields
     using_psk: bool = false,
+    /// Server: the client resumes with a key exchange, the only way we do it.
+    psk_dhe_ke: bool = false,
 
     /// Client: the server asked for a client certificate. Without one to
     /// offer, RFC 8446 4.4.2 says the answer is still a Certificate message
@@ -1766,6 +1770,7 @@ pub const Tls13Handshake = struct {
         self.leaf_pub_key_len = 0;
         self.negotiated_cipher_suite = .aes_128_gcm_sha256;
         self.using_psk = false;
+        self.psk_dhe_ke = false;
         self.certificate_requested = false;
         self.client_sig_scheme = null;
         self.client_auth = null;
@@ -1855,6 +1860,7 @@ pub const Tls13Handshake = struct {
         self.leaf_pub_key_len = 0;
         self.negotiated_cipher_suite = .aes_128_gcm_sha256;
         self.using_psk = false;
+        self.psk_dhe_ke = false;
         self.certificate_requested = false;
         self.client_sig_scheme = null;
         self.client_auth = null;
@@ -2587,7 +2593,9 @@ pub const Tls13Handshake = struct {
         var lists_p256 = false;
         var sni: ?[]const u8 = null;
         var sig_algs: ?[]const u8 = null;
-        var psk_offer: ?[]const u8 = null;
+        var has_psk_modes = false;
+        var psk_offer: ?PskOffer = null;
+        self.psk_dhe_ke = false;
         var exts: Extensions = try .init(body[pos..]);
         while (try exts.next()) |e| switch (e.kind) {
             @backingInt(tls.ExtensionType.supported_versions) => {
@@ -2645,8 +2653,16 @@ pub const Tls13Handshake = struct {
                     }
                 }
             },
-            // PSK extension must be the last one (RFC 8446 §4.2.11)
-            @backingInt(tls.ExtensionType.pre_shared_key) => psk_offer = e.data,
+            @backingInt(tls.ExtensionType.psk_key_exchange_modes) => {
+                if (e.data.len < 2 or e.data[0] != e.data.len - 1) return error.DecodeError;
+                has_psk_modes = true;
+                self.psk_dhe_ke = std.mem.indexOfScalar(u8, e.data[1..], psk_dhe_ke) != null;
+            },
+            @backingInt(tls.ExtensionType.pre_shared_key) => {
+                // RFC 8446 §4.2.11: the last one, as its binders cover the rest.
+                if (exts.rest.len != 0) return error.IllegalParameter;
+                psk_offer = try .parse(e.data);
+            },
             @backingInt(tls.ExtensionType.early_data) => {
                 if (e.data.len != 0) return error.DecodeError;
                 self.early_data_offered = true;
@@ -2659,6 +2675,7 @@ pub const Tls13Handshake = struct {
         // RFC 8446 §4.2.1; there is no older TLS over QUIC (RFC 9001 §4.2).
         if (!offers_tls13) return error.UnsupportedVersion;
         if (!std.mem.eql(u8, compression_methods, &.{0})) return error.IllegalParameter; // RFC 8446 §4.1.2
+        if (psk_offer != null and !has_psk_modes) return error.MissingExtension; // RFC 8446 §4.2.9
         // RFC 9001 §8.1, also for a client that names none.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
@@ -2689,9 +2706,9 @@ pub const Tls13Handshake = struct {
 
         // Try to process PSK extension if present and we have a ticket key.
         // A ticket carries no client identity: with client auth, always a full handshake.
-        if (psk_offer) |offer| if (self.config.ticket_key != null and self.client_auth == null) {
+        if (psk_offer) |offer| if (self.config.ticket_key != null and self.client_auth == null and self.psk_dhe_ke) {
             std.log.debug("PSK extension found, attempting PSK processing", .{});
-            self.tryProcessPsk(msg, offer);
+            try self.tryProcessPsk(msg, offer);
             if (self.using_psk) {
                 std.log.debug("PSK accepted, using resumption", .{});
             } else {
@@ -2990,8 +3007,9 @@ pub const Tls13Handshake = struct {
 
         self.transcript.update(msg);
 
-        // If we have a ticket key, send a NewSessionTicket before completing
-        if (self.config.ticket_key != null and self.client_auth == null) {
+        // If we have a ticket key, send a NewSessionTicket before completing,
+        // to a client that can use it.
+        if (self.config.ticket_key != null and self.client_auth == null and self.psk_dhe_ke) {
             self.state = .server_send_ticket;
             return ._continue;
         }
@@ -3141,42 +3159,14 @@ pub const Tls13Handshake = struct {
 
     // ─── Server: Try to process PSK from ClientHello ────────────────
 
-    fn tryProcessPsk(self: *Tls13Handshake, msg: []const u8, psk_data: []const u8) void {
+    /// Resumes the session of a ticket we take. Any other is no error, and
+    /// gets a full handshake.
+    fn tryProcessPsk(self: *Tls13Handshake, msg: []const u8, offer: PskOffer) error{BadPskBinder}!void {
         const ticket_key = self.config.ticket_key orelse return;
-
-        const psk_ext_len = psk_data.len;
-        if (psk_ext_len < 6) return;
-
-        // Parse identities list
-        const identities_len = readLen(psk_data);
-        if (2 + identities_len > psk_ext_len) return;
-
-        // Parse first identity
-        var id_pos: usize = 2;
-        if (id_pos + 2 > 2 + identities_len) return;
-        const identity_len = readU16(psk_data[id_pos..]);
-        id_pos += 2;
-        if (id_pos + identity_len + 4 > 2 + identities_len) return;
-        const identity = psk_data[id_pos..][0..identity_len];
-        const obfuscated_age = std.mem.readInt(u32, psk_data[id_pos + identity_len ..][0..4], .big);
-
-        // Parse binders list (after identities)
-        var binders_start: usize = 2 + identities_len;
-        if (binders_start + 2 > psk_ext_len) return;
-        const binders_len = readU16(psk_data[binders_start..]);
-        binders_start += 2;
-        if (binders_start + binders_len > psk_ext_len) return;
-
-        // First binder
-        if (binders_start >= psk_ext_len) return;
-        const binder_len = psk_data[binders_start];
-        if (binder_len != 32) return;
-        if (binders_start + 1 + 32 > psk_ext_len) return;
-        const received_binder = psk_data[binders_start + 1 ..][0..32];
 
         // One of ours, for this name and QUIC version, and neither past its
         // time nor from before our clock was set back?
-        const session = SealedSession.open(identity, ticket_key) orelse return;
+        const session = SealedSession.open(offer.identity, ticket_key) orelse return;
         const age_s = sys.realtimeSeconds() - session.issued_s;
         if (age_s < 0 or age_s > ticket_lifetime_s) return;
         if (session.quic_version != self.config.quic_version) return; // RFC 9369 §5
@@ -3192,8 +3182,7 @@ pub const Tls13Handshake = struct {
         const binder_key = quic_crypto.hkdfExpandLabel(temp_ks.early_secret, "res binder", &empty_hash, 32);
 
         // Partial ClientHello = up to and including identities field (RFC 8446 §4.2.11.2)
-        // Exclude: binders_len_field(2) + binder_entries(binders_len)
-        const partial_len = msg.len - @as(usize, binders_len) - 2;
+        const partial_len = msg.len - offer.binders_len;
 
         // After a HelloRetryRequest the binder covers the transcript so far
         // (message_hash, the retry request) as well (RFC 8446 4.2.11.2).
@@ -3205,15 +3194,13 @@ pub const Tls13Handshake = struct {
         _ = &partial_transcript;
 
         // Constant-time compare of the PSK binder HMAC (RFC 8446 §4.2.11.2).
-        if (!crypto.timing_safe.eql([expected_binder.len]u8, received_binder.*, expected_binder)) {
-            std.log.warn("PSK binder verification failed, falling back to full handshake", .{});
-            return;
-        }
+        if (offer.binder.len != expected_binder.len or
+            !crypto.timing_safe.eql([expected_binder.len]u8, offer.binder[0..expected_binder.len].*, expected_binder)) return error.BadPskBinder;
 
         // Binder verified — now safe to install PSK key schedule
         self.key_schedule = temp_ks;
         self.using_psk = true;
-        self.zero_rtt_accepted = self.early_data_offered and self.takesEarlyData(&session, obfuscated_age);
+        self.zero_rtt_accepted = self.early_data_offered and self.takesEarlyData(&session, offer.obfuscated_age);
         std.log.debug("PSK resumption accepted (0-RTT {s})", .{
             if (self.zero_rtt_accepted) @as([]const u8, "accepted") else if (self.early_data_offered) "refused" else "not offered",
         });
@@ -3408,6 +3395,41 @@ const Extensions = struct {
             self.seen |= bit;
         }
         return e;
+    }
+};
+
+/// PskKeyExchangeMode (RFC 8446 §4.2.9): a PSK along with a key exchange.
+const psk_dhe_ke: u8 = 1;
+
+/// A ClientHello's pre_shared_key: the first of its tickets, which is the
+/// only one we look at. 0-RTT data goes by it too.
+const PskOffer = struct {
+    identity: []const u8,
+    obfuscated_age: u32,
+    binder: []const u8,
+    /// How much of the ClientHello's end no binder covers.
+    binders_len: usize,
+
+    fn parse(data: []const u8) error{ DecodeError, IllegalParameter }!PskOffer {
+        if (data.len < 2 or readLen(data) > data.len - 2) return error.DecodeError;
+        var ids = data[2..][0..readLen(data)];
+        const list = data[2 + ids.len ..];
+        var binders = try lengthPrefixed(list);
+        var first: ?PskOffer = null;
+        while (ids.len > 0) {
+            if (ids.len < 2 or readLen(ids) == 0 or readLen(ids) + 4 > ids.len - 2) return error.DecodeError;
+            const identity = ids[2..][0..readLen(ids)];
+            const age = std.mem.readInt(u32, ids[2 + identity.len ..][0..4], .big);
+            ids = ids[2 + identity.len + 4 ..];
+            // One for each, in the same order.
+            if (binders.len == 0) return error.IllegalParameter;
+            if (binders[0] < 32 or binders[0] > binders.len - 1) return error.DecodeError;
+            const binder = binders[1..][0..binders[0]];
+            binders = binders[1 + binder.len ..];
+            if (first == null) first = .{ .identity = identity, .obfuscated_age = age, .binder = binder, .binders_len = list.len };
+        }
+        if (binders.len != 0) return error.IllegalParameter;
+        return first orelse error.DecodeError;
     }
 };
 
@@ -5066,17 +5088,116 @@ test "server: an ALPN list that is not as long as its extension is a DecodeError
     }
 }
 
-test "server: PSK identities longer than their extension fall back to a full handshake" {
-    const ticket = madeUpTicket(80);
-    var config = test_client_config;
-    config.session_ticket = &ticket;
-    var buf: [4096]u8 = undefined;
-    const ch = try testClientHello(&buf, config);
-    writeU16(ch[helloExtension(ch, .pre_shared_key, false).?..], 0xffff);
-    var server = Tls13Handshake.initServer(.{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"}, .ticket_key = @splat(7) }, .{});
-    server.provideData(ch);
-    _ = try server.step();
-    try std.testing.expect(!server.using_psk);
+test "server: a PSK offer that isn't as it has to be ends the handshake, whether or not we take tickets" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var server_config: TlsConfig = .{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+    };
+    const ticket = try issueTicket(server_config);
+    var client_config = test_client_config;
+    client_config.session_ticket = &ticket;
+    var buf: [2048]u8 = undefined;
+    const ch = try testClientHello(&buf, client_config);
+    const at = helloExtension(ch, .pre_shared_key, false).?;
+    const offer = ch[at..]; // identities, then binders
+    const ids = try lengthPrefixed(offer[0 .. 2 + readLen(offer)]);
+    const binders = offer[2 + ids.len ..];
+
+    const Way = enum { whole, bad_binder, long_binder, not_last, no_modes, empty_modes, psk_ke, ids_overrun, id_overrun, short_binders, no_binders, short_binder, one_binder_for_two };
+    for (std.enums.values(Way)) |way| for ([_]?[16]u8{ @splat(7), null }) |ticket_key| {
+        errdefer std.debug.print("{t}, tickets {}\n", .{ way, ticket_key != null });
+        var out: [2048]u8 = undefined;
+        var other: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&other);
+        @memcpy(out[0..ch.len], ch);
+        var msg: []const u8 = out[0..ch.len];
+        var err: ?anyerror = error.DecodeError;
+        switch (way) {
+            .whole => err = null,
+            .bad_binder, .long_binder => {
+                if (way == .bad_binder) {
+                    out[ch.len - 1] ^= 1;
+                } else {
+                    try w.writeAll(offer[0 .. 2 + ids.len]);
+                    try w.writeAll(&(.{ 0, 34, 33 } ++ @as([33]u8, @splat(1))));
+                    msg = withExtension(&out, ch, .pre_shared_key, false, w.buffered());
+                }
+                // Whose ticket it is, only the one who opens it can tell.
+                err = if (ticket_key != null) error.BadPskBinder else null;
+            },
+            .not_last => {
+                out[ch.len..][0..4].* = .{ 0x7a, 0x7a, 0, 0 };
+                const block = helloExtensionBlock(ch, false);
+                writeU16(out[block..], readU16(ch[block..]) + 4);
+                std.mem.writeInt(u24, out[1..4], @intCast(ch.len + 4 - 4), .big);
+                msg = out[0 .. ch.len + 4];
+                err = error.IllegalParameter;
+            },
+            .no_modes => {
+                msg = withExtension(&out, ch, .psk_key_exchange_modes, false, null);
+                err = error.MissingExtension;
+            },
+            .empty_modes => msg = withExtension(&out, ch, .psk_key_exchange_modes, false, "\x00"),
+            .psk_ke => { // resumption without a key exchange, which we don't do
+                msg = withExtension(&out, ch, .psk_key_exchange_modes, false, "\x01\x00");
+                err = null;
+            },
+            .ids_overrun => writeU16(out[at..], 0xffff),
+            .id_overrun => writeU16(out[at + 2 ..], readU16(ids) + 1),
+            .short_binders => writeU16(out[at + 2 + ids.len ..], readU16(binders) - 1),
+            .no_binders => msg = withExtension(&out, ch, .pre_shared_key, false, offer[0 .. 2 + ids.len]),
+            .short_binder => {
+                try w.writeAll(offer[0 .. 2 + ids.len]);
+                try w.writeAll(&(.{ 0, 32, 31 } ++ @as([31]u8, @splat(1))));
+                msg = withExtension(&out, ch, .pre_shared_key, false, w.buffered());
+            },
+            .one_binder_for_two => {
+                try w.writeInt(u16, @intCast(2 * ids.len), .big);
+                try w.writeAll(ids);
+                try w.writeAll(ids);
+                try w.writeAll(binders);
+                msg = withExtension(&out, ch, .pre_shared_key, false, w.buffered());
+                err = error.IllegalParameter;
+            },
+        }
+        server_config.ticket_key = ticket_key;
+        var server = Tls13Handshake.initServer(server_config, .{});
+        server.provideData(msg);
+        if (err) |e| {
+            try std.testing.expectError(e, server.step());
+        } else {
+            _ = try server.step();
+            try std.testing.expectEqual(way == .whole and ticket_key != null, server.using_psk);
+        }
+    };
+}
+
+test "server: a client that can't resume with one gets no ticket" {
+    // RFC 8446 §4.2.9: one that lists psk_ke alone.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    var server = Tls13Handshake.initServer(.{
+        .cert_chain_der = ec.cert_chain_der,
+        .private_key_bytes = ec.private_key_bytes,
+        .private_key_algorithm = ec.private_key_algorithm,
+        .alpn = &.{"h3"},
+        .ticket_key = @splat(7),
+    }, .{});
+    var client = Tls13Handshake.initClient(test_client_config, .{});
+    const hello = client.out_buf[0..(try client.step()).send_data.data.len];
+    hello[helloExtension(hello, .psk_key_exchange_modes, false).? + 1] = 0;
+    client.transcript = TranscriptHash.init();
+    client.transcript.update(hello);
+    server.provideData(hello);
+    _ = try runLoopback(&client, &server);
+    try std.testing.expect(client.received_ticket == null);
 }
 
 /// A ServerHello choosing x25519 and TLS_AES_128_GCM_SHA256, followed by
