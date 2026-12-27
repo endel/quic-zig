@@ -68,18 +68,20 @@ Results tracked in [`bench/throughput-results.md`](bench/throughput-results.md).
   [SPEC/RFC9000_3.md](SPEC/RFC9000_3.md).
 - [ ] **C8. Coalesced datagrams can exceed 1200 B pre-validation (S/M)** — thread datagram
   budget through `packCoalesced` + pad-to-1200 fixup (`packet_packer.zig:120-234`).
-- [ ] **C9. AEAD/key-update limits not enforced (M)** — failed-decrypt counter →
-  AEAD_LIMIT_REACHED; raise KEY_UPDATE_ERROR (`crypto.zig`, `connection.zig:1277`).
-- [ ] **C10. Stale tokens deadlock handshake (M)** — fall back to Retry on invalid token; split
-  retry vs NEW_TOKEN lifetimes; carry RTT (`connection_manager.zig:355`).
+- [x] **C9. AEAD/key-update limits not enforced (M)** — every packet under a set of keys
+  counts, by its number, and so does every one that fails to open → AEAD_LIMIT_REACHED;
+  KEY_UPDATE_ERROR for an update that can't have waited for an ACK.
+- [~] **C10. Stale tokens deadlock handshake (M)** — a token that doesn't hold counts as none
+  now. Left: split retry vs NEW_TOKEN lifetimes, both 60 s; carry RTT.
 - [x] **C11. Server ingress validation (S)** — a new connection needs a ≥1200 B datagram and
   a ≥8 B DCID; VN only for ≥1200 B, under `ReplyLimiter` (shared with R5, R8).
 - [ ] **C12. ECN CE cuts cwnd every ACK; validation holes (S+M)** — once-per-round dedupe;
   detect bleaching/mangling, stop marking in unknown (`connection.zig:1774`, `ecn.zig`).
-- [ ] **C13. Path migration gaps (M/L)** — PATH_RESPONSE on probed path; highest-PN switch rule;
-  pad challenge/response to 1200 (`connection.zig:2094,3235`).
-- [ ] **C14. DATAGRAM size contract violated (M)** — advertise 65536 but drop >1200
-  (`connection.zig:330,391,3751`).
+- [x] **C13. Path migration gaps (M/L)** — a new path is asked, and answered, on itself in
+  full-size packets, and either end goes there only once it has answered. Left: the second,
+  full-size challenge of §8.2.1 after one the 3x limit cut short.
+- [x] **C14. DATAGRAM size contract violated (M)** — any size we advertise is taken, and
+  `maxDatagramPayloadSize` says what the path's packets carry.
 
 ## Tier 3 — Robustness / DoS
 
@@ -95,8 +97,8 @@ Results tracked in [`bench/throughput-results.md`](bench/throughput-results.md).
   token bucket (`Config.stateless_reply_rate`, 200/s).
 - [x] **R6. Malformed ACK ranges accepted via saturation (S)** — FRAME_ENCODING_ERROR, checked
   for every range including those past `MAX_ACK_RANGES`.
-- [ ] **R7. CID lifecycle gaps (M)** — retire-on-switch, CONNECTION_ID_LIMIT_ERROR, in-use
-  guard, RETIRE validation, delayed routing removal, rotation (`connection.zig:162,2063`).
+- [~] **R7. CID lifecycle gaps (M)** — retire-on-switch, CONNECTION_ID_LIMIT_ERROR, in-use
+  guard and RETIRE validation are in. Left: delayed routing removal, rotation.
 - [x] **R8. At-capacity Initials silently dropped (S/M)** — CONNECTION_REFUSED sent statelessly
   (`writeRefusal`), rate-limited. Under load, `Config.retry_threshold` (live connections) or
   `Server.setRequireRetry` makes new clients validate their address with Retry first.
