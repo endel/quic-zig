@@ -12,23 +12,19 @@ env:
   MOQ_CLIENT_NAME: ${{ github.repository_owner }}/quic-zig-moq-client
   MOQ_RELAY_NAME: ${{ github.repository_owner }}/quic-zig-moq-relay
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-push:
+  # Zig, our build and its dependencies run here, where no token can publish.
+  build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
 
@@ -37,18 +33,7 @@ jobs:
       - name: Cross-compile interop binaries
         run: |
           zig build interop -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3+aes+pclmul -j1 --prefix "$PWD/stage"
-          cp interop/runner/run_endpoint.sh stage/run_endpoint.sh
-
-      - name: Build and push the QUIC interop image
-        uses: docker/build-push-action@v6
-        with:
-          context: stage
-          file: interop/runner/Dockerfile
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
-          platforms: linux/amd64
+          cp interop/runner/run_endpoint.sh interop/runner/Dockerfile stage/
 
       # The MoQ runner takes a client and a relay as separate entries, so they
       # are separate images off one build. Same staging shape as above: both
@@ -56,14 +41,52 @@ jobs:
       - name: Cross-compile the MoQ interop binaries
         run: |
           zig build moq-interop -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu -Dcpu=x86_64_v3+aes+pclmul -j1 --prefix "$PWD/moq-stage"
-          cp interop/moq-runner/entrypoint-client.sh moq-stage/entrypoint-client.sh
-          cp interop/moq-runner/entrypoint-relay.sh moq-stage/entrypoint-relay.sh
+          cp interop/moq-runner/entrypoint-{client,relay}.sh interop/moq-runner/Dockerfile{,.relay} moq-stage/
+
+      # In a tar: an artifact on its own loses the executable bits.
+      - name: Pack
+        run: tar -cf stages.tar stage moq-stage
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stages
+          path: stages.tar
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stages
+
+      - name: Unpack
+        run: tar -xf stages.tar
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the QUIC interop image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: stage
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          platforms: linux/amd64
 
       - name: Build and push the MoQ interop client
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: moq-stage
-          file: interop/moq-runner/Dockerfile
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ env.MOQ_CLIENT_NAME }}:latest
@@ -71,10 +94,10 @@ jobs:
           platforms: linux/amd64
 
       - name: Build and push the MoQ interop relay
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: moq-stage
-          file: interop/moq-runner/Dockerfile.relay
+          file: moq-stage/Dockerfile.relay
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ env.MOQ_RELAY_NAME }}:latest
