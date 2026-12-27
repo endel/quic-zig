@@ -480,6 +480,7 @@ pub const WebTransportConnection = struct {
         defer self.finalizeSession(s);
         var digits: [3]u8 = undefined;
         _ = std.fmt.bufPrint(&digits, "{d}", .{status}) catch unreachable;
+        errdefer self.abortConnectStream(session_id, @backingInt(h3_conn.H3Error.internal_error));
         try self.h3.sendConnectResponse(session_id, &digits);
         const stream = self.quic.streams.getStream(session_id) orelse return;
         stream.send.close();
@@ -496,8 +497,11 @@ pub const WebTransportConnection = struct {
         const live = try self.liveSession(session_id);
         const session = if (self.flowControlEnabled()) live else null;
         if (session) |sess| try spendStreamCredit(&sess.fc.bidi);
+        try self.wt_bidi_streams.ensureUnusedCapacity(1);
+        try self.h3.excluded_streams.ensureUnusedCapacity(1);
         const stream = try self.quic.openStream();
         const stream_id = stream.stream_id;
+        errdefer self.h3.cancelRequest(stream_id, @backingInt(h3_conn.H3Error.internal_error));
         stream.send.send_order = send_order;
         // WT streams have no defined inter-stream ordering; round-robin
         // interleaving is the correct scheduling (also the quicperf path).
@@ -506,9 +510,9 @@ pub const WebTransportConnection = struct {
         var prefix_buf: [16]u8 = undefined;
         try stream.send.writeData(prefix_buf[0..buildWtBidiPrefix(&prefix_buf, session_id)]);
 
-        try self.wt_bidi_streams.put(stream_id, session_id);
+        self.wt_bidi_streams.putAssumeCapacity(stream_id, session_id);
         // The peer's side of it is WT data, never a response for H3 to parse.
-        try self.h3.excluded_streams.put(stream_id, {});
+        self.h3.excluded_streams.putAssumeCapacity(stream_id, {});
         if (session) |sess| sess.fc.bidi.open();
         return stream_id;
     }
@@ -542,7 +546,9 @@ pub const WebTransportConnection = struct {
         const live = try self.liveSession(session_id);
         const session = if (self.flowControlEnabled()) live else null;
         if (session) |sess| try spendStreamCredit(&sess.fc.uni);
+        try self.wt_uni_streams.ensureUnusedCapacity(1);
         const send_stream = try self.quic.openUniStream();
+        errdefer send_stream.reset(@backingInt(h3_conn.H3Error.internal_error));
         send_stream.send_order = send_order;
         // WT streams have no defined inter-stream ordering; round-robin
         // interleaving is the correct scheduling (also the quicperf path).
@@ -553,7 +559,7 @@ pub const WebTransportConnection = struct {
         if (extra > 0) try send_stream.reserve(prefix.len + extra);
         try send_stream.writeData(prefix);
 
-        try self.wt_uni_streams.put(send_stream.stream_id, session_id);
+        self.wt_uni_streams.putAssumeCapacity(send_stream.stream_id, session_id);
         if (session) |sess| sess.fc.uni.open();
         return send_stream;
     }
@@ -770,12 +776,7 @@ pub const WebTransportConnection = struct {
     /// FIN alone and the close code is lost.
     fn writeCapsule(self: *WebTransportConnection, session_id: u64, capsule: []const u8) void {
         const stream = self.quic.streams.getStream(session_id) orelse return;
-        var hdr_buf: [16]u8 = undefined;
-        var hdr = io.fixedBufferStream(&hdr_buf);
-        packet.writeVarInt(&hdr, @backingInt(h3_frame.H3FrameType.data)) catch return;
-        packet.writeVarInt(&hdr, capsule.len) catch return;
-        stream.send.writeData(hdr.buffered()) catch return;
-        stream.send.writeData(capsule) catch {};
+        h3_conn.H3Connection.writeDataFrame(&stream.send, capsule) catch self.outOfMemory();
     }
 
     /// Close a WebTransport session with error code 0 and no reason.
@@ -1080,7 +1081,7 @@ pub const WebTransportConnection = struct {
                     self.abortSend(&st.send, session_id);
                     abortRecv(&st.recv);
                     self.quic.streams.releaseRecvStream(sid);
-                    self.gone_streams.put(self.allocator, sid, {}) catch {};
+                    self.gone_streams.put(self.allocator, sid, {}) catch self.outOfMemory();
                 }
                 _ = self.reset_delivered.remove(sid);
             }
@@ -1101,7 +1102,7 @@ pub const WebTransportConnection = struct {
                 _ = self.wt_uni_streams.remove(sid);
                 if (self.quic.streams.send_streams.get(sid)) |send_stream| {
                     self.abortSend(send_stream, session_id);
-                    self.gone_streams.put(self.allocator, sid, {}) catch {};
+                    self.gone_streams.put(self.allocator, sid, {}) catch self.outOfMemory();
                 }
                 if (self.quic.streams.recv_streams.get(sid)) |recv_stream| {
                     abortRecv(recv_stream);
@@ -1172,9 +1173,16 @@ pub const WebTransportConnection = struct {
         return self.paused_streams.contains(stream_id);
     }
 
-    /// Poll for the next WebTransport event.
+    /// Poll for the next WebTransport event. An error has closed the
+    /// connection; poll on for the sessions that end with it.
     pub fn poll(self: *WebTransportConnection) !?WtEvent {
-        if (!self.h3.failed) if (try self.nextEvent()) |event| return event;
+        if (!self.h3.failed) {
+            const event = self.nextEvent() catch |err| {
+                if (!self.h3.failed) self.outOfMemory();
+                return err;
+            };
+            if (event != null) return event;
+        }
 
         // Last, so what arrived ahead of a CONNECTION_CLOSE is delivered first.
         switch (self.quic.state) {
@@ -1183,13 +1191,19 @@ pub const WebTransportConnection = struct {
         }
     }
 
+    /// With something the peer sent, or must hear, lost: neither end could
+    /// make sense of what follows.
+    fn outOfMemory(self: *WebTransportConnection) void {
+        self.h3.closeWithError(.internal_error, "out of memory");
+    }
+
     fn nextEvent(self: *WebTransportConnection) !?WtEvent {
         // 0. Hand out session flow control credit. First, so a peer holding a
         //    stream back for want of it is unblocked before we look for one.
         self.flushFlowControl();
 
         // 1. Check CONNECT streams for capsules
-        if (self.pollSessionStreams()) |event| return event;
+        if (try self.pollSessionStreams()) |event| return event;
         if (self.pendingDrain()) |event| return event;
 
         // 2. Check for incoming WT datagrams
@@ -1229,7 +1243,7 @@ pub const WebTransportConnection = struct {
 
     /// Poll established sessions' CONNECT streams: their capsules, then
     /// whether the stream itself has ended.
-    fn pollSessionStreams(self: *WebTransportConnection) ?WtEvent {
+    fn pollSessionStreams(self: *WebTransportConnection) !?WtEvent {
         for (&self.sessions) |*session| {
             if (!session.occupied) continue;
             switch (session.state) {
@@ -1250,13 +1264,11 @@ pub const WebTransportConnection = struct {
             // Buffer all that arrived: one read can carry several capsules, or
             // half of one, and `finished` flips only on the read after the
             // last. read() transfers ownership of the FrameSorter's copy.
+            try self.capsule_bufs.ensureUnusedCapacity(1);
             while (stream.recv.read()) |data| {
-                const gop = self.capsule_bufs.getOrPut(session.session_id) catch {
-                    self.allocator.free(data);
-                    continue;
-                };
+                const gop = self.capsule_bufs.getOrPutAssumeCapacity(session.session_id);
                 if (!gop.found_existing) gop.value_ptr.* = .{};
-                gop.value_ptr.add(self.allocator, data) catch {};
+                try gop.value_ptr.add(self.allocator, data);
             }
 
             if (session.state == .awaiting_fin) {
@@ -1317,8 +1329,8 @@ pub const WebTransportConnection = struct {
     /// Take over what HTTP/3 read past the CONNECT's HEADERS: capsules that
     /// came in the same read — a close sent right after the 200, say — would
     /// otherwise sit in its buffer, which it no longer looks at.
-    fn adoptConnectStream(self: *WebTransportConnection, stream_id: u64) !void {
-        try self.capsule_bufs.ensureUnusedCapacity(1);
+    /// The caller has made room for it in `capsule_bufs`.
+    fn adoptConnectStream(self: *WebTransportConnection, stream_id: u64) void {
         const kv = self.h3.stream_bufs.fetchRemove(stream_id) orelse return;
         // HTTP/3 held these back from flow control until consumed; we read
         // capsules as they come, so they are credited now.
@@ -1812,11 +1824,12 @@ pub const WebTransportConnection = struct {
     fn readStream(self: *WebTransportConnection, stream_id: u64, session_id: u64) !?WtEvent {
         if (self.paused_streams.contains(stream_id) or self.held_streams.contains(stream_id)) return null;
         const recv = self.quic.streams.getRecvStream(stream_id) orelse return null; // one only we send on
+        try self.fin_delivered.ensureUnusedCapacity(1);
         const data: []const u8 = recv.read() orelse
             if (recv.finished and !self.fin_delivered.contains(stream_id)) "" else return null;
         const fin = recv.finished or recv.sorter.isComplete();
         if (fin) {
-            self.fin_delivered.put(stream_id, {}) catch {};
+            self.fin_delivered.putAssumeCapacity(stream_id, {});
             self.quic.streams.releaseRecvStream(stream_id);
         }
         if (data.len > 0) if (self.limitedSession(session_id)) |session| session.fc.recordReceived(data.len);
@@ -1918,6 +1931,9 @@ pub const WebTransportConnection = struct {
         while (try self.h3.poll()) |event| switch (event) {
             .connect_request => |req| {
                 if (isWebTransportProtocol(req.protocol)) {
+                    try self.capsule_bufs.ensureUnusedCapacity(1);
+                    // Exclude this stream from H3 bidi processing
+                    try self.h3.excluded_streams.put(req.stream_id, {});
                     // Register as a connecting session; past our slots the
                     // request is refused before the application sees it.
                     if (self.allocateSession(req.stream_id, .connecting) == null) {
@@ -1925,13 +1941,10 @@ pub const WebTransportConnection = struct {
                             st.send.reset(@backingInt(h3_conn.H3Error.request_rejected));
                             st.recv.stopSending(@backingInt(h3_conn.H3Error.request_rejected));
                         }
-                        try self.h3.excluded_streams.put(req.stream_id, {});
                         continue;
                     }
                     self.active_session_count += 1;
-                    // Exclude this stream from H3 bidi processing
-                    try self.h3.excluded_streams.put(req.stream_id, {});
-                    try self.adoptConnectStream(req.stream_id);
+                    self.adoptConnectStream(req.stream_id);
                     return .{ .connect_request = .{
                         .session_id = req.stream_id,
                         .protocol = req.protocol,
@@ -1955,10 +1968,11 @@ pub const WebTransportConnection = struct {
                                 if (h_item.value[0] == '1') break; // the answer is still to come
                                 // Any 2xx opens the session (draft-ietf-webtrans-http3 §3.2).
                                 if (h_item.value.len == 3 and h_item.value[0] == '2') {
-                                    session.state = .active;
+                                    try self.capsule_bufs.ensureUnusedCapacity(1);
                                     // Exclude CONNECT stream from H3 — WT layer owns it now
-                                    self.h3.excluded_streams.put(hdr.stream_id, {}) catch {};
-                                    try self.adoptConnectStream(hdr.stream_id);
+                                    try self.h3.excluded_streams.put(hdr.stream_id, {});
+                                    session.state = .active;
+                                    self.adoptConnectStream(hdr.stream_id);
                                     return .{ .session_ready = .{ .session_id = hdr.stream_id, .headers = hdr.headers } };
                                 } else {
                                     self.finalizeSession(session);
@@ -2292,6 +2306,79 @@ test "WT integration: connect initiates session" {
     const session = wt.getSession(session_id).?;
     try testing.expectEqual(SessionState.connecting, session.state);
     try testing.expectEqual(@as(u32, 1), wt.active_session_count);
+}
+
+test "WT: a capsule there is no memory for, to send or to keep, ends the connection" {
+    const reason: [600]u8 = @splat('r');
+    var frame_buf: [700]u8 = undefined;
+    var fbs = io.fixedBufferStream(&frame_buf);
+    try h3_frame.write(.{ .close_webtransport_session = .{ .error_code = 7, .reason = &reason } }, &fbs);
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    for ([_]bool{ true, false }) |sending| {
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initServer();
+        defer setup.deinit();
+        const stream = setup.quic_conn.streams.getStream(session_id).?;
+        if (sending) {
+            stream.send.allocator = failing.allocator();
+            defer stream.send.allocator = testing.allocator;
+            try setup.wt.closeSessionWithError(session_id, 7, &reason);
+        } else {
+            // In two parts, the second to be joined to the first.
+            var data: [800]u8 = undefined;
+            var w = io.fixedBufferStream(&data);
+            try h3_frame.write(.{ .data = fbs.buffered() }, &w);
+            const at = stream.recv.sorter.highestReceived();
+            try stream.recv.handleStreamFrame(at, data[0..300], false);
+            try testing.expectEqual(null, try setup.wt.poll());
+            try stream.recv.handleStreamFrame(at + 300, data[300..w.seek], false);
+            setup.wt.allocator = failing.allocator();
+            defer setup.wt.allocator = testing.allocator;
+            try testing.expectError(error.OutOfMemory, setup.wt.poll());
+        }
+        try testing.expectEqual(@backingInt(h3_conn.H3Error.internal_error), setup.quic_conn.local_err.?.code);
+    }
+}
+
+test "WT: a stream there is no memory for is reset, never left without its session" {
+    for ([_]enum { bidi, uni, message }{ .bidi, .uni, .message }) |kind| {
+        var refused: usize = 0;
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("{t}: allocation {d} failed\n", .{ kind, k });
+            var setup: WtTestSetup = undefined;
+            const session_id = try setup.initServer();
+            defer setup.deinit();
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+            const streams = &setup.quic_conn.streams;
+            streams.allocator = failing.allocator();
+            setup.wt.wt_bidi_streams.allocator = failing.allocator();
+            setup.wt.wt_uni_streams.allocator = failing.allocator();
+            setup.h3.excluded_streams.allocator = failing.allocator();
+            defer {
+                streams.allocator = testing.allocator;
+                setup.wt.wt_bidi_streams.allocator = testing.allocator;
+                setup.wt.wt_uni_streams.allocator = testing.allocator;
+                setup.h3.excluded_streams.allocator = testing.allocator;
+            }
+
+            const first: u64 = if (kind == .bidi) streams.next_bidi_stream_id else streams.next_uni_stream_id;
+            const opened = switch (kind) {
+                .bidi => setup.wt.openBidiStream(session_id, null),
+                .uni => setup.wt.openUniStream(session_id, null),
+                .message => setup.wt.sendUniMessage(session_id, null, "a message"),
+            };
+            if (opened) |id| {
+                try testing.expect(setup.wt.wt_bidi_streams.contains(id) or setup.wt.wt_uni_streams.contains(id));
+                if (kind == .bidi) try testing.expect(setup.h3.excluded_streams.contains(id));
+            } else |_| {
+                refused += 1;
+                if (streams.getSendStream(first)) |ss| try testing.expect(ss.resetRequested());
+            }
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(refused > 1);
+    }
 }
 
 test "WT integration: acceptSession activates session" {

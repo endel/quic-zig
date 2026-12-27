@@ -15,6 +15,8 @@ const mtu = @import("mtu.zig");
 const transport_params = @import("transport_params.zig");
 const stream_mod = @import("stream.zig");
 const frame_mod = @import("frame.zig");
+const h3_conn = @import("../h3/connection.zig");
+const wt_session = @import("../webtransport/session.zig");
 
 const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
@@ -775,6 +777,121 @@ test "out of memory: what a client sends arrives, or its connection is closed" {
         }
         try testing.expect(k > 50 and closed > 25);
     }
+}
+
+/// HTTP/3 and WebTransport on one end of a `Pair`.
+const WtEnd = struct {
+    h3: h3_conn.H3Connection,
+    wt: wt_session.WebTransportConnection,
+
+    fn init(self: *WtEnd, gpa: std.mem.Allocator, conn: *connection.Connection) !void {
+        self.h3 = .init(gpa, conn, conn.is_server);
+        errdefer self.h3.deinit();
+        self.h3.local_settings = .{
+            .enable_connect_protocol = true,
+            .h3_datagram = true,
+            .enable_webtransport = true,
+            .webtransport_max_sessions = 4,
+            .wt_max_sessions_v13 = 4,
+        };
+        try self.h3.initConnection();
+        self.wt = .init(gpa, &self.h3, conn, conn.is_server);
+    }
+
+    fn deinit(self: *WtEnd) void {
+        self.wt.deinit();
+        self.h3.deinit();
+    }
+};
+
+test "out of memory: a WebTransport session runs to its end, or its connection is closed" {
+    const said = "what a client says";
+    var closed: usize = 0;
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        errdefer std.debug.print("allocation {d} failed\n", .{k});
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var memory: FailOne = .{};
+        var p: Pair = undefined;
+        try p.meetOn(memory.allocator(), serverTls(), .{}, .{}, clientTls());
+        defer p.deinit();
+        const server = p.mgr.entries.items[0].conn;
+        var c: WtEnd = undefined;
+        try c.init(testing.allocator, p.client);
+        defer c.deinit();
+        var s: WtEnd = undefined;
+        try s.init(memory.allocator(), server);
+        defer s.deinit();
+        memory.left = k;
+
+        var session: ?u64 = null;
+        var heard: usize = 0; // by the client, of the server's four streams
+        var got: [3]std.ArrayList(u8) = @splat(.empty);
+        defer for (&got) |*g| g.deinit(testing.allocator);
+        var polls: usize = 0;
+        var rounds: usize = 0;
+        const code = over: while (rounds < 200) : (rounds += 1) {
+            if (!p.exchange()) {
+                sys.test_clock.? += 50 * ms;
+                try p.client.onTimeout();
+                server.onTimeout() catch {};
+            }
+            if (p.client.isDraining()) break null;
+            while (true) : (polls += 1) {
+                try testing.expect(polls < 1000);
+                const ev = s.wt.poll() catch continue orelse break;
+                const failed = "its handler heard of it";
+                switch (ev) {
+                    .connect_request => |r| s.wt.acceptSession(r.session_id) catch server.close(1, failed),
+                    .stream_data => |d| {
+                        defer server.allocator.free(d.data);
+                        const n = if (d.stream_id & 2 != 0) 2 else d.stream_id / 4 - 1;
+                        try got[n].appendSlice(testing.allocator, d.data);
+                        if (!d.fin) continue;
+                        try testing.expectEqualStrings(said, got[n].items);
+                        got[n].clearRetainingCapacity();
+                        if (n < 2) {
+                            s.wt.sendStreamData(d.stream_id, "answer") catch server.close(1, failed);
+                            s.wt.closeStream(d.stream_id);
+                            continue;
+                        }
+                        _ = s.wt.sendUniMessage(session.?, null, "more") catch server.close(1, failed);
+                        if (s.wt.openBidiStream(session.?, null)) |id| s.wt.closeStream(id) else |_| server.close(1, failed);
+                    },
+                    .session_closed => |end| break :over if (end.abrupt) null else end.error_code,
+                    else => {},
+                }
+            }
+            while (try c.wt.poll()) |ev| switch (ev) {
+                .session_ready => |r| {
+                    for (0..2) |_| {
+                        const id = try c.wt.openBidiStream(r.session_id, null);
+                        try c.wt.sendStreamData(id, said);
+                        c.wt.closeStream(id);
+                    }
+                    _ = try c.wt.sendUniMessage(r.session_id, null, said);
+                },
+                .stream_data => |d| {
+                    testing.allocator.free(d.data);
+                    if (d.fin) heard += 1;
+                    if (heard == 4) try c.wt.closeSessionWithError(session.?, 7, "bye");
+                },
+                else => {},
+            };
+            if (session == null and c.h3.peer_settings_received) session = try c.wt.connect("localhost", "/");
+        } else return error.TestUnexpectedResult;
+        if (code) |n| {
+            try testing.expectEqual(@as(u32, 7), n);
+        } else {
+            closed += 1;
+            while (p.exchange()) {}
+            try testing.expect(server.local_err != null and p.client.isDraining());
+        }
+        if (!memory.failed) break;
+    }
+    std.debug.print("\nk={d} closed={d}\n", .{ k, closed });
+    try testing.expect(k > 30 and closed > 20);
 }
 
 test "requests: a client at its stream limit gets a window of them answered each round trip" {
