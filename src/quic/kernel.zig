@@ -304,6 +304,8 @@ const Pair = struct {
     client_sock: FakeSocket,
     server_sock: FakeSocket,
     certs: test_certs.TestCerts = undefined,
+    /// Set, or a build without AES instructions would take the other.
+    suite: quic_crypto.CipherSuite = .aes_128_gcm_sha256,
 
     // Parameters as a kernel would encode them, one of them (0x3f01) unknown
     // to us: it has to reach the peer all the same.
@@ -320,6 +322,7 @@ const Pair = struct {
             .private_key_bytes = &.{},
             .alpn = &alpn,
             .skip_cert_verify = true,
+            .cipher_suite_only = self.suite,
         }, .{});
         tls13.Tls13Handshake.initServerInto(&self.server_tls, .{
             .cert_chain_der = cert.cert_chain_der,
@@ -354,12 +357,12 @@ fn newPair() Pair {
     };
 }
 
-fn expectSecretsPaired(a: *const FakeSocket, b: *const FakeSocket) !void {
+fn expectSecretsPaired(a: *const FakeSocket, b: *const FakeSocket, cipher: abi.TlsCipher) !void {
     for ([_]abi.CryptoLevel{ .handshake, .app }) |level| {
         const sent = a.find(level, 1) orelse return error.MissingSecret;
         const read = b.find(level, 0) orelse return error.MissingSecret;
         try testing.expectEqualSlices(u8, &sent.secret, &read.secret);
-        try testing.expectEqual(@backingInt(abi.TlsCipher.aes_gcm_128), sent.type);
+        try testing.expectEqual(@backingInt(cipher), sent.type);
         // A 32-byte secret, not an all-zero buffer.
         try testing.expect(!std.mem.allEqual(u8, sent.secret[0..32], 0));
         try testing.expect(std.mem.allEqual(u8, sent.secret[32..], 0));
@@ -367,20 +370,24 @@ fn expectSecretsPaired(a: *const FakeSocket, b: *const FakeSocket) !void {
 }
 
 test "Handshake: both ends finish with matching secrets and each other's parameters" {
-    var pair = newPair();
-    defer pair.deinit();
-    try pair.setUp();
-    try pair.run();
+    const suites = [_]quic_crypto.CipherSuite{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256 };
+    for (suites, [_]abi.TlsCipher{ .aes_gcm_128, .chacha20_poly1305 }) |suite, cipher| {
+        var pair = newPair();
+        defer pair.deinit();
+        pair.suite = suite;
+        try pair.setUp();
+        try pair.run();
 
-    try testing.expect(pair.client_tls.isComplete() and pair.server_tls.isComplete());
-    try expectSecretsPaired(&pair.client_sock, &pair.server_sock);
-    try expectSecretsPaired(&pair.server_sock, &pair.client_sock);
-    try testing.expectEqual(4, pair.client_sock.secrets.items.len);
-    try testing.expectEqual(4, pair.server_sock.secrets.items.len);
+        try testing.expect(pair.client_tls.isComplete() and pair.server_tls.isComplete());
+        try expectSecretsPaired(&pair.client_sock, &pair.server_sock, cipher);
+        try expectSecretsPaired(&pair.server_sock, &pair.client_sock, cipher);
+        try testing.expectEqual(4, pair.client_sock.secrets.items.len);
+        try testing.expectEqual(4, pair.server_sock.secrets.items.len);
 
-    // Byte for byte, the unknown parameter included.
-    try testing.expectEqualSlices(u8, &Pair.client_tp, pair.server_sock.peer_tp.?);
-    try testing.expectEqualSlices(u8, &Pair.server_tp, pair.client_sock.peer_tp.?);
+        // Byte for byte, the unknown parameter included.
+        try testing.expectEqualSlices(u8, &Pair.client_tp, pair.server_sock.peer_tp.?);
+        try testing.expectEqualSlices(u8, &Pair.server_tp, pair.client_sock.peer_tp.?);
+    }
 }
 
 test "Handshake: a server installs the 1-RTT receive secret last" {
@@ -409,8 +416,8 @@ test "Handshake: a blocked send is retried, a split read reassembled" {
 
     try testing.expectEqual(Progress.want_write, try pair.client.advance(&pair.client_sock));
     try pair.run();
-    try expectSecretsPaired(&pair.client_sock, &pair.server_sock);
-    try expectSecretsPaired(&pair.server_sock, &pair.client_sock);
+    try expectSecretsPaired(&pair.client_sock, &pair.server_sock, .aes_gcm_128);
+    try expectSecretsPaired(&pair.server_sock, &pair.client_sock, .aes_gcm_128);
 }
 
 test "Handshake: data at a level TLS is not reading is refused" {
