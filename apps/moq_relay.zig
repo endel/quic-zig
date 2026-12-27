@@ -1436,7 +1436,7 @@ const RelayHandler = struct {
         const role = self.clients[ci].getRole(stream_id);
         switch (role) {
             .unknown => self.tryParseNewStream(ci, stream_id, fin),
-            .control => {},
+            .control => self.readControl(ci, stream_id),
             .request => self.tryParseRequest(ci, stream_id),
             .upstream => self.tryParseUpstream(ci, stream_id),
             .offer => self.tryParseOffer(ci, stream_id),
@@ -1571,19 +1571,29 @@ const RelayHandler = struct {
         }
 
         if (first_varint == moq_codes.MSG_SETUP) {
-            // Confirm by parsing the full envelope.
-            if (moq_msg.parseEnvelope(buf.slice())) |parsed| {
-                self.clients[ci].setRole(stream_id, .control);
-                self.clients[ci].setup_received = true;
-                std.debug.print("[relay] client {d} SETUP received\n", .{ci});
-                buf.consume(parsed.consumed);
-                return;
-            } else |e| return self.unread(ci, stream_id, e, "SETUP");
+            if (self.clients[ci].setup_received) return self.protocolViolation(ci, stream_id, "second control stream");
+            const parsed = moq_msg.parseEnvelope(buf.slice()) catch |e| return self.unread(ci, stream_id, e, "SETUP");
+            self.clients[ci].setRole(stream_id, .control);
+            self.clients[ci].setup_received = true;
+            std.debug.print("[relay] client {d} SETUP received\n", .{ci});
+            buf.consume(parsed.consumed);
+            return self.readControl(ci, stream_id);
         }
 
         // Data stream (subgroup header).
         self.clients[ci].setRole(stream_id, .data);
         self.tryForwardData(ci, stream_id, fin);
+    }
+
+    /// What a client says after its SETUP, none of which the relay acts on: one
+    /// that sends GOAWAY leaves by itself.
+    fn readControl(self: *RelayHandler, ci: usize, stream_id: u64) void {
+        const buf = self.clients[ci].buffer(stream_id) orelse return;
+        var pos: usize = 0;
+        while (moq_msg.parseEnvelope(buf.slice()[pos..])) |parsed| pos += parsed.consumed else |e| {
+            buf.consume(pos);
+            self.unread(ci, stream_id, e, "message type");
+        }
     }
 
     fn tryParseRequest(self: *RelayHandler, ci: usize, stream_id: u64) void {
@@ -6063,6 +6073,33 @@ test "a stream or message no draft defines ends the session, and is not kept" {
         tr.r.onStreamData(&s, sid, "more", false);
         try std.testing.expectEqual(@as(usize, 0), tr.r.clients[0].slotOf(sid).?.buf.len());
     }
+}
+
+test "a client has one control stream, and what it says there is not kept" {
+    // Every stream that began with a SETUP was one, and each kept up to 1 MiB
+    // of what came after it for as long as the client stayed.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const c = &tr.r.clients[0];
+    var s = tr.session(0);
+    var setup_buf: [64]u8 = undefined;
+    var setup = io_compat.fixedBufferStream(&setup_buf);
+    try moq_msg.writeSetup(&setup, .{ .implementation = "test" });
+    tr.r.onStreamData(&s, 2, setup_buf[0..setup.seek], false);
+    try std.testing.expectEqual(StreamRole.control, c.getRole(2));
+
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    for (0..2) |_| try moq_msg.writeGoaway(&fbs, .{ .timeout_ms = 1 });
+    tr.r.onStreamData(&s, 2, buf[0 .. fbs.seek - 1], false);
+    try std.testing.expectEqual(fbs.seek / 2 - 1, c.slotOf(2).?.buf.len());
+    tr.r.onStreamData(&s, 2, buf[fbs.seek - 1 .. fbs.seek], false);
+    try std.testing.expectEqual(@as(usize, 0), c.slotOf(2).?.buf.len());
+    try std.testing.expectEqual(@as(?u64, null), closedWith(&tr, 0));
+
+    tr.r.onStreamData(&s, 6, setup_buf[0..setup.seek], false);
+    try std.testing.expectEqual(@as(?u64, moq_codes.SESSION_PROTOCOL_VIOLATION), closedWith(&tr, 0));
 }
 
 test "padding is thrown away as it comes" {
