@@ -27,9 +27,9 @@ const ecn_socket = lib.ecn_socket;
 const h3 = lib.h3;
 const qpack = lib.qpack;
 const webtransport = lib.webtransport;
+const wt_files = @import("interop_wt_files.zig");
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
-const MAX_FILE_SIZE: usize = 4 * 1024 * 1024;
 const TIMEOUT_NS: i128 = 120 * std.time.ns_per_s;
 
 const TestCase = enum {
@@ -93,10 +93,7 @@ fn groupByEndpoint(alloc: std.mem.Allocator, urls: []const ParsedUrl) !std.Array
         const filename = if (slash_pos) |sp| (if (sp + 1 < path.len) path[sp + 1 ..] else "") else "";
 
         // Build endpoint path as "/endpoint_name"
-        var ep_buf: [256]u8 = undefined;
-        ep_buf[0] = '/';
-        @memcpy(ep_buf[1..][0..endpoint_name.len], endpoint_name);
-        const ep_path = try alloc.dupe(u8, ep_buf[0 .. 1 + endpoint_name.len]);
+        const ep_path = try std.fmt.allocPrint(alloc, "/{s}", .{endpoint_name});
 
         // Find existing group or create new one
         var found = false;
@@ -581,7 +578,7 @@ fn pollWtEvents(
                                 break;
                             }
                         }
-                        saveFile("/downloads", "negotiated_protocol.txt", negotiated) catch |err| {
+                        wt_files.save("/downloads", "", "negotiated_protocol.txt", negotiated) catch |err| {
                             std.log.err("failed to save negotiated_protocol.txt: {any}", .{err});
                         };
                         std.log.info("handshake: negotiated protocol = '{s}'", .{negotiated});
@@ -678,16 +675,11 @@ fn handleBidiStreamComplete(
         .transfer_bidirectional_receive => {
             // Server sent file contents back on same bidi stream
             if (state.pending_gets.get(stream_id)) |filename| {
-                // Build save path: endpoint/filename (strip leading /)
-                var ep = state.endpoint;
-                if (ep.len > 0 and ep[0] == '/') ep = ep[1..];
-                var path_buf: [1024]u8 = undefined;
-                const save_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ ep, filename }) catch return;
-                saveFile("/downloads", save_path, data) catch |err| {
-                    std.log.err("failed to save {s}: {any}", .{ save_path, err });
+                wt_files.save("/downloads", state.endpoint, filename, data) catch |err| {
+                    std.log.err("failed to save {s}: {any}", .{ filename, err });
                 };
                 state.files_completed += 1;
-                std.log.info("bidi-recv: saved {s} ({d}/{d})", .{ save_path, state.files_completed, state.files_expected });
+                std.log.info("bidi-recv: saved {s} ({d}/{d})", .{ filename, state.files_completed, state.files_expected });
             }
         },
         .transfer => {
@@ -695,12 +687,9 @@ fn handleBidiStreamComplete(
             if (mem.startsWith(u8, data, "GET ")) {
                 const filename = mem.trim(u8, data[4..], " \r\n");
                 std.log.info("transfer bidi: GET {s} on stream {d}", .{ filename, stream_id });
-                // Build www path: endpoint/filename
-                var ep = state.endpoint;
-                if (ep.len > 0 and ep[0] == '/') ep = ep[1..];
-                const file_data = readFileFromWww(alloc, "/www", ep, filename) catch |err| {
+                const file_data = wt_files.read(alloc, "/www", state.endpoint, filename) catch |err| {
                     std.log.err("transfer bidi: file not found: {s}: {any}", .{ filename, err });
-                    return;
+                    return wt.resetStream(stream_id, 0);
                 };
                 defer alloc.free(file_data);
                 wt.sendStreamData(stream_id, file_data) catch |err| {
@@ -730,17 +719,12 @@ fn handleUniStreamComplete(
                 const newline_pos = mem.indexOf(u8, data, "\n") orelse return;
                 const filename = mem.trim(u8, data[5..newline_pos], " \r");
                 const file_data = data[newline_pos + 1 ..];
-                // Build save path: endpoint/filename
-                var ep = state.endpoint;
-                if (ep.len > 0 and ep[0] == '/') ep = ep[1..];
-                var path_buf: [1024]u8 = undefined;
-                const save_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ ep, filename }) catch return;
-                saveFile("/downloads", save_path, file_data) catch |err| {
-                    std.log.err("failed to save {s}: {any}", .{ save_path, err });
+                wt_files.save("/downloads", state.endpoint, filename, file_data) catch |err| {
+                    std.log.err("failed to save {s}: {any}", .{ filename, err });
                     return;
                 };
                 state.files_completed += 1;
-                std.log.info("uni-recv: saved {s} ({d}/{d})", .{ save_path, state.files_completed, state.files_expected });
+                std.log.info("uni-recv: saved {s} ({d}/{d})", .{ filename, state.files_completed, state.files_expected });
             }
         },
         .transfer => {
@@ -748,9 +732,7 @@ fn handleUniStreamComplete(
             if (mem.startsWith(u8, data, "GET ")) {
                 const filename = mem.trim(u8, data[4..], " \r\n");
                 std.log.info("transfer uni: GET {s}", .{filename});
-                var ep = state.endpoint;
-                if (ep.len > 0 and ep[0] == '/') ep = ep[1..];
-                const file_data = readFileFromWww(alloc, "/www", ep, filename) catch |err| {
+                const file_data = wt_files.read(alloc, "/www", state.endpoint, filename) catch |err| {
                     std.log.err("transfer uni: file not found: {s}: {any}", .{ filename, err });
                     return;
                 };
@@ -794,21 +776,17 @@ fn handleDatagram(
                 const newline_pos = mem.indexOf(u8, data, "\n") orelse return;
                 const filename = mem.trim(u8, data[5..newline_pos], " \r");
                 const file_data = data[newline_pos + 1 ..];
-                var ep = state.endpoint;
-                if (ep.len > 0 and ep[0] == '/') ep = ep[1..];
-                var path_buf: [1024]u8 = undefined;
-                const save_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ ep, filename }) catch return;
                 // Skip duplicate saves (datagrams may be delivered more than once)
-                if (fileExists("/downloads", save_path)) {
-                    std.log.info("dgram-recv: skip duplicate {s}", .{save_path});
+                if (wt_files.exists("/downloads", state.endpoint, filename)) {
+                    std.log.info("dgram-recv: skip duplicate {s}", .{filename});
                     return;
                 }
-                saveFile("/downloads", save_path, file_data) catch |err| {
-                    std.log.err("failed to save {s}: {any}", .{ save_path, err });
+                wt_files.save("/downloads", state.endpoint, filename, file_data) catch |err| {
+                    std.log.err("failed to save {s}: {any}", .{ filename, err });
                     return;
                 };
                 state.files_completed += 1;
-                std.log.info("dgram-recv: saved {s} ({d}/{d})", .{ save_path, state.files_completed, state.files_expected });
+                std.log.info("dgram-recv: saved {s} ({d}/{d})", .{ filename, state.files_completed, state.files_expected });
             }
         },
         .transfer => {
@@ -843,9 +821,7 @@ fn sendPendingDgramReplies(
         if (conn.isDatagramSendQueueFull()) break;
 
         const filename = state.pending_dgram_replies.orderedRemove(0);
-        var ep = state.endpoint;
-        if (ep.len > 0 and ep[0] == '/') ep = ep[1..];
-        const file_data = readFileFromWww(alloc, "/www", ep, filename) catch |err| {
+        const file_data = wt_files.read(alloc, "/www", state.endpoint, filename) catch |err| {
             std.log.err("transfer dgram: file not found: {s}: {any}", .{ filename, err });
             continue;
         };
@@ -867,68 +843,6 @@ fn sendPendingDgramReplies(
         std.log.info("sent PUSH {s} ({d} bytes)", .{ filename, pos });
         sent += 1;
     }
-}
-
-fn readFileFromWww(alloc: std.mem.Allocator, www_dir: []const u8, endpoint: []const u8, filename: []const u8) ![]u8 {
-    var path_buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    @memcpy(path_buf[pos..][0..www_dir.len], www_dir);
-    pos += www_dir.len;
-    if (www_dir.len > 0 and www_dir[www_dir.len - 1] != '/') {
-        path_buf[pos] = '/';
-        pos += 1;
-    }
-    if (endpoint.len > 0) {
-        @memcpy(path_buf[pos..][0..endpoint.len], endpoint);
-        pos += endpoint.len;
-        path_buf[pos] = '/';
-        pos += 1;
-    }
-    @memcpy(path_buf[pos..][0..filename.len], filename);
-    pos += filename.len;
-
-    return sys.readFileAlloc(alloc, path_buf[0..pos], MAX_FILE_SIZE);
-}
-
-fn fileExists(dir: []const u8, filename: []const u8) bool {
-    var path_buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    @memcpy(path_buf[pos..][0..dir.len], dir);
-    pos += dir.len;
-    if (dir.len > 0 and dir[dir.len - 1] != '/') {
-        path_buf[pos] = '/';
-        pos += 1;
-    }
-    @memcpy(path_buf[pos..][0..filename.len], filename);
-    pos += filename.len;
-    const f = sys.openFileRead(path_buf[0..pos]) catch return false;
-    f.close();
-    return true;
-}
-
-fn saveFile(dir: []const u8, filename: []const u8, data: []const u8) !void {
-    var path_buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    @memcpy(path_buf[pos..][0..dir.len], dir);
-    pos += dir.len;
-    if (dir.len > 0 and dir[dir.len - 1] != '/') {
-        path_buf[pos] = '/';
-        pos += 1;
-    }
-    @memcpy(path_buf[pos..][0..filename.len], filename);
-    pos += filename.len;
-
-    const path = path_buf[0..pos];
-
-    // Create parent directory if needed (best-effort; single level).
-    if (mem.lastIndexOf(u8, path, "/")) |last_slash| {
-        sys.makeDir(path[0..last_slash]) catch {};
-    }
-
-    const file = try sys.createFile(path);
-    defer file.close();
-    try file.writeAll(data);
-    std.log.info("saved {s} ({d} bytes)", .{ path, data.len });
 }
 
 fn burstSend(conn: *connection.Connection, sockfd: posix.fd_t, out: *[MAX_DATAGRAM_SIZE]u8, remote_addr: *posix.sockaddr.storage, addr_size: posix.socklen_t) void {

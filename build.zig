@@ -417,8 +417,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
     // Built against the `quic` module, so tested apart: the relays' routing,
-    // the MoQ test client's verdicts and the C API.
-    for ([_][]const u8{ "apps/moq_relay.zig", "apps/moq_lite_relay.zig", "apps/moq_test_client.zig", "src/c_api.zig" }) |app| {
+    // the MoQ test client's verdicts, the interop endpoints' files and the C API.
+    for ([_][]const u8{ "apps/moq_relay.zig", "apps/moq_lite_relay.zig", "apps/moq_test_client.zig", "apps/interop_wt_files.zig", "src/c_api.zig" }) |app| {
         const app_tests = b.addTest(.{
             .filters = test_filters,
             .root_module = b.createModule(.{

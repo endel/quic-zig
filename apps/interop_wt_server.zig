@@ -27,9 +27,9 @@ const ecn_socket = lib.ecn_socket;
 const h3 = lib.h3;
 const qpack = lib.qpack;
 const webtransport = lib.webtransport;
+const wt_files = @import("interop_wt_files.zig");
 
 const MAX_DATAGRAM_SIZE: usize = 1500;
-const MAX_FILE_SIZE: usize = 4 * 1024 * 1024; // 4MB
 const TIMEOUT_NS: i128 = 120 * std.time.ns_per_s;
 
 const TestCase = enum {
@@ -547,7 +547,7 @@ fn pollWtEvents(
 
                     // For handshake test: write negotiated protocol and exit
                     if (testcase == .handshake) {
-                        saveFile("/downloads", "negotiated_protocol.txt", proto) catch |err| {
+                        wt_files.save("/downloads", "", "negotiated_protocol.txt", proto) catch |err| {
                             std.log.err("failed to save negotiated_protocol.txt: {any}", .{err});
                         };
                         state.session_id = req.session_id;
@@ -563,7 +563,7 @@ fn pollWtEvents(
 
                     // For handshake test with no protocol match: still write empty file and succeed
                     if (testcase == .handshake) {
-                        saveFile("/downloads", "negotiated_protocol.txt", "") catch {};
+                        wt_files.save("/downloads", "", "negotiated_protocol.txt", "") catch {};
                         state.session_id = req.session_id;
                         state.session_ready = true;
                         return true;
@@ -670,9 +670,9 @@ fn handleBidiStreamComplete(
             if (mem.startsWith(u8, data, "GET ")) {
                 const filename = mem.trim(u8, data[4..], " \r\n");
                 std.log.info("transfer bidi: GET {s} on stream {d}", .{ filename, stream_id });
-                const file_data = readFileFromWww(alloc, "/www", state.sessionPath(), filename) catch |err| {
+                const file_data = wt_files.read(alloc, "/www", state.sessionPath(), filename) catch |err| {
                     std.log.err("transfer bidi: file not found: {s}: {any}", .{ filename, err });
-                    return;
+                    return wt.resetStream(stream_id, 0);
                 };
                 defer alloc.free(file_data);
                 wt.sendStreamData(stream_id, file_data) catch |err| {
@@ -684,13 +684,11 @@ fn handleBidiStreamComplete(
         .transfer_bidirectional_send => {
             // Server initiated bidi GET; client sent file contents back on same stream.
             if (state.pending_gets.get(stream_id)) |filename| {
-                var save_buf: [1024]u8 = undefined;
-                const save_path = std.fmt.bufPrint(&save_buf, "{s}/{s}", .{ state.sessionPath(), filename }) catch filename;
-                saveFile("/downloads", save_path, data) catch |err| {
-                    std.log.err("failed to save {s}: {any}", .{ save_path, err });
+                wt_files.save("/downloads", state.sessionPath(), filename, data) catch |err| {
+                    std.log.err("failed to save {s}: {any}", .{ filename, err });
                 };
                 state.files_completed += 1;
-                std.log.info("bidi-send: saved {s} ({d}/{d})", .{ save_path, state.files_completed, state.files_expected });
+                std.log.info("bidi-send: saved {s} ({d}/{d})", .{ filename, state.files_completed, state.files_expected });
             }
         },
         else => {},
@@ -713,7 +711,7 @@ fn handleUniStreamComplete(
             if (mem.startsWith(u8, data, "GET ")) {
                 const filename = mem.trim(u8, data[4..], " \r\n");
                 std.log.info("transfer uni: GET {s}", .{filename});
-                const file_data = readFileFromWww(alloc, "/www", state.sessionPath(), filename) catch |err| {
+                const file_data = wt_files.read(alloc, "/www", state.sessionPath(), filename) catch |err| {
                     std.log.err("transfer uni: file not found: {s}: {any}", .{ filename, err });
                     return;
                 };
@@ -745,14 +743,12 @@ fn handleUniStreamComplete(
                 const newline_pos = mem.indexOf(u8, data, "\n") orelse return;
                 const filename = mem.trim(u8, data[5..newline_pos], " \r");
                 const file_data = data[newline_pos + 1 ..];
-                var save_buf: [1024]u8 = undefined;
-                const save_path = std.fmt.bufPrint(&save_buf, "{s}/{s}", .{ state.sessionPath(), filename }) catch filename;
-                saveFile("/downloads", save_path, file_data) catch |err| {
-                    std.log.err("failed to save {s}: {any}", .{ save_path, err });
+                wt_files.save("/downloads", state.sessionPath(), filename, file_data) catch |err| {
+                    std.log.err("failed to save {s}: {any}", .{ filename, err });
                     return;
                 };
                 state.files_completed += 1;
-                std.log.info("uni-send: saved {s} ({d}/{d})", .{ save_path, state.files_completed, state.files_expected });
+                std.log.info("uni-send: saved {s} ({d}/{d})", .{ filename, state.files_completed, state.files_expected });
             }
         },
         else => {},
@@ -784,19 +780,17 @@ fn handleDatagram(
                 const newline_pos = mem.indexOf(u8, data, "\n") orelse return;
                 const filename = mem.trim(u8, data[5..newline_pos], " \r");
                 const file_data = data[newline_pos + 1 ..];
-                var save_buf: [1024]u8 = undefined;
-                const save_path = std.fmt.bufPrint(&save_buf, "{s}/{s}", .{ state.sessionPath(), filename }) catch filename;
                 // Skip duplicate saves (datagrams may be delivered more than once)
-                if (fileExists("/downloads", save_path)) {
-                    std.log.info("dgram-send: skip duplicate {s}", .{save_path});
+                if (wt_files.exists("/downloads", state.sessionPath(), filename)) {
+                    std.log.info("dgram-send: skip duplicate {s}", .{filename});
                     return;
                 }
-                saveFile("/downloads", save_path, file_data) catch |err| {
-                    std.log.err("failed to save {s}: {any}", .{ save_path, err });
+                wt_files.save("/downloads", state.sessionPath(), filename, file_data) catch |err| {
+                    std.log.err("failed to save {s}: {any}", .{ filename, err });
                     return;
                 };
                 state.files_completed += 1;
-                std.log.info("dgram-send: saved {s} ({d}/{d})", .{ save_path, state.files_completed, state.files_expected });
+                std.log.info("dgram-send: saved {s} ({d}/{d})", .{ filename, state.files_completed, state.files_expected });
             }
         },
         else => {},
@@ -818,7 +812,7 @@ fn sendPendingDgramReplies(
         if (conn.isDatagramSendQueueFull()) break;
 
         const filename = state.pending_dgram_replies.orderedRemove(0);
-        const file_data = readFileFromWww(alloc, "/www", state.sessionPath(), filename) catch |err| {
+        const file_data = wt_files.read(alloc, "/www", state.sessionPath(), filename) catch |err| {
             std.log.err("transfer dgram: file not found: {s}: {any}", .{ filename, err });
             continue;
         };
@@ -842,76 +836,6 @@ fn sendPendingDgramReplies(
 }
 
 // ---- Utility functions ----
-
-fn readFileFromWww(alloc: std.mem.Allocator, www_dir: []const u8, endpoint: []const u8, filename: []const u8) ![]u8 {
-    var clean_name = filename;
-    while (clean_name.len > 0 and clean_name[0] == '/') {
-        clean_name = clean_name[1..];
-    }
-    if (clean_name.len == 0) clean_name = "index.html";
-
-    var full_path_buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    @memcpy(full_path_buf[pos..][0..www_dir.len], www_dir);
-    pos += www_dir.len;
-    if (www_dir.len > 0 and www_dir[www_dir.len - 1] != '/') {
-        full_path_buf[pos] = '/';
-        pos += 1;
-    }
-    if (endpoint.len > 0) {
-        @memcpy(full_path_buf[pos..][0..endpoint.len], endpoint);
-        pos += endpoint.len;
-        full_path_buf[pos] = '/';
-        pos += 1;
-    }
-    @memcpy(full_path_buf[pos..][0..clean_name.len], clean_name);
-    pos += clean_name.len;
-
-    return sys.readFileAlloc(alloc, full_path_buf[0..pos], MAX_FILE_SIZE);
-}
-
-fn saveFile(dir: []const u8, filename: []const u8, data: []const u8) !void {
-    // Ensure parent directories exist
-    var path_buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    @memcpy(path_buf[pos..][0..dir.len], dir);
-    pos += dir.len;
-    if (dir.len > 0 and dir[dir.len - 1] != '/') {
-        path_buf[pos] = '/';
-        pos += 1;
-    }
-    @memcpy(path_buf[pos..][0..filename.len], filename);
-    pos += filename.len;
-
-    const path = path_buf[0..pos];
-
-    // Create parent directory if needed (best-effort; single level for now).
-    if (mem.lastIndexOf(u8, path, "/")) |last_slash| {
-        const parent = path[0..last_slash];
-        sys.makeDir(parent) catch {};
-    }
-
-    const file = try sys.createFile(path);
-    defer file.close();
-    try file.writeAll(data);
-    std.log.info("saved {s} ({d} bytes)", .{ path, data.len });
-}
-
-fn fileExists(dir: []const u8, filename: []const u8) bool {
-    var path_buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    @memcpy(path_buf[pos..][0..dir.len], dir);
-    pos += dir.len;
-    if (dir.len > 0 and dir[dir.len - 1] != '/') {
-        path_buf[pos] = '/';
-        pos += 1;
-    }
-    @memcpy(path_buf[pos..][0..filename.len], filename);
-    pos += filename.len;
-    const f = sys.openFileRead(path_buf[0..pos]) catch return false;
-    f.close();
-    return true;
-}
 
 fn loadFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     return sys.readFileAlloc(alloc, path, 65536);
