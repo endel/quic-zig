@@ -26,8 +26,11 @@ const stream = @import("quic/stream.zig");
 const connection = @import("quic/connection.zig");
 const tls13 = @import("quic/tls13.zig");
 const aes_gcm = @import("quic/aes_gcm.zig");
+const ja4 = @import("tls/ja4.zig");
 const test_certs = @import("tls/test_certs.zig");
 const tls_client = @import("tls/client.zig");
+const tls_common = @import("tls/common.zig");
+const tls_server = @import("tls/server.zig");
 const http1_parser = @import("http1/parser.zig");
 const websocket = @import("http1/websocket.zig");
 const moq_wire = @import("moq/wire.zig");
@@ -1906,6 +1909,390 @@ test "moq-lite FrameReader survives a randomized byte stream" {
             }
         }
     }
+}
+
+// ════════════════════════════════════════════════════════
+// TLS 1.3 handshakes, over QUIC and over TCP
+//
+// One message of each handshake is changed on the way. The
+// Finished messages cover all the others, so both ends must
+// never be connected then. In every fourth handshake a copy of
+// the end a message is for gets it changed many times first.
+// ════════════════════════════════════════════════════════
+
+const TLS_HANDSHAKES = 160;
+
+/// Which message to change: past the last one in some handshakes.
+fn pickMessage(rand: std.Random) usize {
+    return rand.uintLessThan(usize, 14);
+}
+
+/// `msg` with its end or some of its middle gone, or with bytes put in, and
+/// with bytes changed, half of them to what a length could be. Its own length
+/// fits, which gets it past the framing.
+fn changeMessage(out: []u8, msg: []const u8, rand: std.Random) []u8 {
+    @memcpy(out[0..msg.len], msg);
+    const at = 4 + rand.uintAtMost(usize, msg.len - 4);
+    const tail = msg[at..];
+    const how = rand.uintLessThan(u8, 6);
+    const len = switch (how) {
+        0 => at,
+        1 => cut: {
+            const n = rand.uintAtMost(usize, @min(tail.len, 64));
+            @memcpy(out[at..][0 .. tail.len - n], tail[n..]);
+            break :cut msg.len - n;
+        },
+        2 => put: {
+            const n = 1 + rand.uintLessThan(usize, 64);
+            rand.bytes(out[at..][0..n]);
+            @memcpy(out[at + n ..][0..tail.len], tail);
+            break :put msg.len + n;
+        },
+        else => msg.len,
+    };
+    std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
+    if (len > 4 and (how > 2 or rand.boolean())) for (0..1 + rand.uintLessThan(usize, 3)) |_| {
+        const b = &out[4 + rand.uintLessThan(usize, len - 4)];
+        b.* = switch (rand.uintLessThan(u8, 6)) {
+            0 => b.* +% 1,
+            1 => b.* -% 1,
+            2 => rand.uintLessThan(u8, 64),
+            else => rand.int(u8),
+        };
+    };
+    return out[0..len];
+}
+
+fn admitAll(_: ?*anyopaque, _: *const ja4.Ja4) bool {
+    return true;
+}
+
+const TlsSite = struct {
+    certs: test_certs.TestCerts,
+    clients: test_certs.ClientCerts,
+    auth: tls13.ClientAuth,
+
+    fn init(site: *TlsSite) !void {
+        try site.certs.load();
+        try site.clients.load(testing.allocator);
+        site.auth = .{ .ca_bundle = &site.clients.bundle };
+    }
+
+    fn deinit(site: *TlsSite) void {
+        site.clients.deinit(testing.allocator);
+    }
+};
+
+test "a QUIC handshake never completes at both ends with a message changed" {
+    const gpa = testing.allocator;
+    const Handshake = tls13.Tls13Handshake;
+    var prng = std.Random.DefaultPrng.init(0x746c7371);
+    const rand = prng.random();
+    var site: TlsSite = undefined;
+    try site.init();
+    defer site.deinit();
+    const tp: transport_params.TransportParams = .{ .initial_max_data = 1 << 20 };
+
+    const client = try gpa.create(Handshake);
+    defer gpa.destroy(client);
+    const server = try gpa.create(Handshake);
+    defer gpa.destroy(server);
+    const copy = try gpa.create(Handshake);
+    defer gpa.destroy(copy);
+    const ends = [_]*Handshake{ client, server };
+    var ticket: ?tls13.SessionTicket = null;
+
+    for (0..TLS_HANDSHAKES) |i| {
+        Handshake.initServerInto(server, .{
+            .cert_chain_der = &site.certs.chains[0],
+            .private_key_bytes = site.certs.entries[0].cert.private_key_bytes,
+            .client_auth = if (rand.boolean()) &site.auth else null,
+            .alpn = &.{"h3"},
+            .ticket_key = @splat(9),
+            .enable_early_data = rand.boolean(),
+            .fingerprint_filter = .{ .func = admitAll },
+        }, tp);
+        server.allocator = gpa;
+        defer server.deinit();
+        Handshake.initClientInto(client, .{
+            .cert_chain_der = &.{},
+            .private_key_bytes = &.{},
+            .client_certificate = site.clients.certificate(.valid),
+            .alpn = &.{"h3"},
+            .server_name = "localhost",
+            .skip_cert_verify = true,
+            .key_share_groups = switch (rand.uintLessThan(u8, 3)) {
+                0 => &.{}, // the server has to ask for one
+                1 => &.{.x25519},
+                else => &.{.secp256r1},
+            },
+            .session_ticket = if (ticket != null and rand.boolean()) &ticket.? else null,
+            .enable_early_data = rand.boolean(),
+        }, tp);
+        client.allocator = gpa;
+        defer client.deinit();
+
+        var to_change: ?usize = pickMessage(rand);
+        var changed = false;
+        var failed: ?anyerror = null;
+        run: while (true) {
+            var idle = true;
+            for (ends, 0..) |end, side| switch (end.step() catch |err| {
+                failed = err;
+                break :run;
+            }) {
+                .wait_for_data, .complete => {},
+                .install_keys, ._continue => idle = false,
+                .send_data => |sd| {
+                    idle = false;
+                    const peer = ends[1 - side];
+                    var buf: [8192]u8 = undefined;
+                    // A certificate or a signature that can be read costs a check.
+                    const tries: usize = switch (sd.data[0]) {
+                        tls_common.hs_certificate, tls_common.hs_certificate_verify => 25,
+                        else => 400,
+                    };
+                    if (i % 4 == 0) for (0..tries) |_| {
+                        copy.* = peer.*;
+                        defer if (peer.peer_cert == null) copy.deinit(); // or it's the peer's
+                        copy.provideData(changeMessage(&buf, sd.data, rand));
+                        while (copy.step() catch null) |action| switch (action) {
+                            .install_keys => {},
+                            else => break,
+                        };
+                    };
+                    var data = sd.data;
+                    // No Finished covers a ticket.
+                    if (to_change == 0 and sd.level != .application) {
+                        data = changeMessage(&buf, data, rand);
+                        changed = !std.mem.eql(u8, data, sd.data);
+                    }
+                    to_change = if (to_change) |n| std.math.sub(usize, n, 1) catch null else null;
+                    peer.provideData(data);
+                },
+            };
+            if (idle) break;
+        }
+
+        const both = client.isComplete() and server.isComplete();
+        try testing.expectEqual(!changed, both);
+        if (both) {
+            try testing.expectEqual(null, failed);
+            ticket = client.received_ticket;
+        }
+    }
+}
+
+/// Carries TLS records one way between two ends over TCP, with the keys to
+/// change the messages in them.
+const TlsRelay = struct {
+    /// The sender's: it may have put into one record what goes on in several.
+    keys: ?tls_common.TrafficKeys = null,
+
+    /// What both directions of a connection have to do.
+    const Plan = struct { to_change: ?usize, changed: bool = false, try_more: bool };
+
+    /// Moves a record on. False when there is none.
+    fn carry(r: *TlsRelay, from: anytype, to: anytype, rand: std.Random, plan: *Plan) !bool {
+        const out = from.pendingOutput();
+        if (out.len == 0) return false;
+        const len = 5 + @as(usize, std.mem.readInt(u16, out[3..5], .big));
+        var record: [8192]u8 = undefined;
+        @memcpy(record[0..len], out[0..len]);
+        from.consumeOutput(len);
+
+        var kind = record[0];
+        var content: []u8 = record[5..len];
+        if (kind == tls_common.ct_app_data) {
+            const now = &to.read_keys.?;
+            if (r.keys == null or !std.mem.eql(u8, &r.keys.?.secret, &now.secret)) r.keys = now.*;
+            content = try tls_common.openWith(to.suite, &r.keys.?, record[0..len], &record);
+            kind = content[content.len - 1];
+            content = content[0 .. content.len - 1];
+        }
+        if (kind != tls_common.ct_handshake) {
+            try feed(to, kind, content);
+            return true;
+        }
+        while (content.len > 0) {
+            const msg = content[0 .. 4 + @as(usize, std.mem.readInt(u24, content[1..4], .big))];
+            content = content[msg.len..];
+            var buf: [8192]u8 = undefined;
+            // Here a hello that can be read costs a key exchange too.
+            const tries: usize = switch (msg[0]) {
+                tls_common.hs_finished, tls_common.hs_encrypted_extensions, tls_common.hs_new_session_ticket => 100,
+                else => 10,
+            };
+            if (plan.try_more) for (0..tries) |_| {
+                var copy = try copyOf(to);
+                defer copy.deinit();
+                feed(&copy, kind, changeMessage(&buf, msg, rand)) catch {};
+            };
+            var data: []const u8 = msg;
+            // No Finished covers a ticket.
+            if (plan.to_change == 0 and msg[0] != tls_common.hs_new_session_ticket) {
+                data = changeMessage(&buf, msg, rand);
+                plan.changed = !std.mem.eql(u8, data, msg);
+            }
+            plan.to_change = if (plan.to_change) |n| std.math.sub(usize, n, 1) catch null else null;
+            try feed(to, kind, data);
+        }
+        return true;
+    }
+
+    fn feed(to: anytype, kind: u8, content: []const u8) !void {
+        var record: [8192]u8 = undefined;
+        if (to.read_keys == null or kind == tls_common.ct_ccs) {
+            record[0..3].* = .{ kind, 3, 3 };
+            std.mem.writeInt(u16, record[3..5], @intCast(content.len), .big);
+            @memcpy(record[5..][0..content.len], content);
+            return to.feed(record[0 .. 5 + content.len]);
+        }
+        var keys = to.read_keys.?;
+        const sealed = record[0..tls_common.sealedLen(to.suite, content.len)];
+        tls_common.sealInto(to.suite, &keys, @fromBackingInt(@intCast(kind)), content, sealed);
+        return to.feed(sealed);
+    }
+
+    /// `conn`, between two messages, with memory of its own.
+    fn copyOf(conn: anytype) !@TypeOf(conn.*) {
+        var copy = conn.*;
+        copy.records = .{};
+        inline for (.{ "hs_in", "hs_out", "app_in", "out" }) |name| @field(copy, name) = .empty;
+        if (@hasField(@TypeOf(copy), "client_hello")) {
+            copy.early_app = .empty;
+            copy.client_hello = try conn.client_hello.clone(conn.allocator);
+        } else if (conn.peer_cert) |cert| copy.peer_cert = try conn.allocator.dupe(u8, cert);
+        return copy;
+    }
+};
+
+test "a TLS handshake over TCP never completes at both ends with a message changed" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x746c7372);
+    const rand = prng.random();
+    var site: TlsSite = undefined;
+    try site.init();
+    defer site.deinit();
+
+    for (0..TLS_HANDSHAKES) |i| {
+        site.certs.entries[0].client_auth = if (rand.boolean()) &site.auth else null;
+        const server_config: tls_server.Config = .{
+            .certs = &site.certs.entries,
+            .alpn = &.{"http/1.1"},
+            .ticket_key = @splat(9),
+            .fingerprint_filter = .{ .func = admitAll },
+        };
+        const client_config: tls_client.Config = .{
+            .server_name = "localhost",
+            .skip_cert_verify = true,
+            .alpn = &.{"http/1.1"},
+            .cipher_suites = &.{rand.enumValue(tls_common.CipherSuite)},
+            .groups = if (rand.boolean()) &.{ .x25519, .secp256r1 } else &.{.secp256r1},
+            .client_certificate = site.clients.certificate(.valid),
+        };
+        var client = try tls_client.Conn.init(gpa, &client_config);
+        defer client.deinit();
+        var server = tls_server.Conn.init(gpa, &server_config);
+        defer server.deinit();
+
+        var up: TlsRelay = .{};
+        var down: TlsRelay = .{};
+        var plan: TlsRelay.Plan = .{ .to_change = pickMessage(rand), .try_more = i % 4 == 0 };
+        const failed: ?anyerror = while (true) {
+            const sent = up.carry(&client, &server, rand, &plan) catch |err| break err;
+            const answered = down.carry(&server, &client, rand, &plan) catch |err| break err;
+            if (!sent and !answered) break null;
+        };
+        const both = client.handshakeComplete() and server.handshakeComplete();
+        try testing.expectEqual(!plan.changed, both);
+        if (both) try testing.expectEqual(null, failed);
+    }
+}
+
+/// One direction of a TLS connection over TCP: what was sent and arrived.
+const Direction = struct {
+    text: [600]u8 = undefined,
+    written: bool = false,
+    read: usize = 0,
+
+    /// Moves a piece of `from`'s output to `to`, changed when `change` says.
+    /// False when there was none.
+    fn carry(d: *Direction, from: anytype, to: anytype, rand: std.Random, change: *?usize) !bool {
+        if (!d.written and from.handshakeComplete()) {
+            try from.write(&d.text);
+            d.written = true;
+        }
+        const out = from.pendingOutput();
+        if (out.len == 0) return false;
+        var buf: [1024]u8 = undefined;
+        const n = @min(out.len, 1 + rand.uintLessThan(usize, buf.len));
+        @memcpy(buf[0..n], out[0..n]);
+        from.consumeOutput(n);
+        if (change.*) |at| {
+            if (at < n) {
+                buf[at] ^= @as(u8, 1) << rand.int(u3);
+                change.* = null;
+            } else change.* = at - n;
+        }
+        const res = to.feed(buf[0..n]);
+        var got: [d.text.len]u8 = undefined;
+        const len = to.read(&got);
+        try testing.expect(len <= d.text.len - d.read);
+        try testing.expectEqualSlices(u8, d.text[d.read..][0..len], got[0..len]);
+        d.read += len;
+        try res;
+        return true;
+    }
+};
+
+test "TLS over TCP delivers what was sent, or stops, with a bit changed on the way" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x746c7374);
+    const rand = prng.random();
+
+    var site: TlsSite = undefined;
+    try site.init();
+    defer site.deinit();
+    var refused: usize = 0;
+
+    for (0..TLS_HANDSHAKES) |_| {
+        site.certs.entries[0].client_auth = if (rand.boolean()) &site.auth else null;
+        const server_config: tls_server.Config = .{
+            .certs = &site.certs.entries,
+            .alpn = &.{"http/1.1"},
+            .ticket_key = @splat(9),
+        };
+        const client_config: tls_client.Config = .{
+            .server_name = "localhost",
+            .skip_cert_verify = true,
+            .alpn = &.{"http/1.1"},
+            .groups = if (rand.boolean()) &.{ .x25519, .secp256r1 } else &.{.secp256r1},
+            .client_certificate = site.clients.certificate(.valid),
+        };
+        var client = try tls_client.Conn.init(gpa, &client_config);
+        defer client.deinit();
+        var server = tls_server.Conn.init(gpa, &server_config);
+        defer server.deinit();
+
+        var up: Direction = .{};
+        var down: Direction = .{};
+        rand.bytes(&up.text);
+        rand.bytes(&down.text);
+        var change: ?usize = rand.uintLessThan(usize, 6000); // about what one takes
+        const failed: ?anyerror = while (true) {
+            const sent = up.carry(&client, &server, rand, &change) catch |err| break err;
+            const answered = down.carry(&server, &client, rand, &change) catch |err| break err;
+            if (!sent and !answered) break null;
+        };
+
+        const all = up.read == up.text.len and down.read == down.text.len;
+        if (change != null) {
+            try testing.expectEqual(null, failed);
+            try testing.expect(all);
+        } else if (!all) refused += 1;
+    }
+    try testing.expect(refused > TLS_HANDSHAKES / 4); // or it tests nothing
 }
 
 // ════════════════════════════════════════════════════════
