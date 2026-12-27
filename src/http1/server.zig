@@ -36,6 +36,7 @@ const builtin = @import("builtin");
 const sys = @import("../sys.zig");
 const net = @import("../sockaddr.zig");
 const tls13 = @import("../quic/tls13.zig");
+const ja4 = @import("../tls/ja4.zig");
 const tls_server = @import("../tls/server.zig");
 const xev_backend = @import("../xev_backend.zig");
 const xev = xev_backend.xev;
@@ -153,6 +154,8 @@ pub const Certs = struct {
     entries: []const tls13.CertEntry = &.{},
     single: ?tls13.ServerCertificate = null,
     client_auth: ?*const tls13.ClientAuth = null,
+    /// See `tls_server.Config.fingerprint_filter`.
+    fingerprint_filter: ?ja4.Filter = null,
 };
 
 /// The handler, type-erased: see `handlersFor`.
@@ -496,6 +499,7 @@ pub const Server = struct {
             .alpn = &.{"http/1.1"},
             .ticket_key = self.ticket_key,
             .accepted_ticket_keys = self.config.accepted_ticket_keys,
+            .fingerprint_filter = c.fingerprint_filter,
         };
     }
 

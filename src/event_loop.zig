@@ -1492,6 +1492,7 @@ pub fn Server(comptime Handler: type) type {
                             .private_key_algorithm = tls_config.private_key_algorithm,
                         },
                         .client_auth = tls_config.client_auth,
+                        .fingerprint_filter = tls_config.fingerprint_filter,
                     },
                 })
             else

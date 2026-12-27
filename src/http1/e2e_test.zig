@@ -11,6 +11,7 @@ const sys = @import("../sys.zig");
 const net = @import("../sockaddr.zig");
 const event_loop = @import("../event_loop.zig");
 const tls13 = @import("../quic/tls13.zig");
+const ja4 = @import("../tls/ja4.zig");
 const tls_client = @import("../tls/client.zig");
 const test_certs = @import("../tls/test_certs.zig");
 const http1 = @import("server.zig");
@@ -172,6 +173,10 @@ fn HarnessFor(comptime H: type) type {
 
         /// In place: the server keeps pointers into `self` once started.
         fn init(self: *Self, port: u16, h1: event_loop.Http1Config) !void {
+            return self.initFiltered(port, h1, null);
+        }
+
+        fn initFiltered(self: *Self, port: u16, h1: event_loop.Http1Config, filter: ?ja4.Filter) !void {
             self.port = port;
             self.handler = .{};
             try self.certs.load();
@@ -184,6 +189,7 @@ fn HarnessFor(comptime H: type) type {
                     .private_key_bytes = &.{},
                     .certs = self.certs.entries[0..1],
                     .alpn = &.{"h3"},
+                    .fingerprint_filter = filter,
                 },
                 .loop = &self.loop,
                 .http1 = h1,
@@ -1157,6 +1163,28 @@ test "ws: over TLS, with ALPN http/1.1" {
     try c.sendFrame(.close, true, websocket.closePayload(&p, 1000, ""));
     try testing.expectEqual(@as(?u16, 1000), (try h.frame(&c)).closeCode());
     try h.handlerCloses(1);
+}
+
+test "http1: a client the QUIC server's fingerprint_filter refuses is refused over TCP too" {
+    const Filter = struct {
+        asked: ?ja4.Ja4 = null,
+
+        fn refuse(ctx: ?*anyopaque, fp: *const ja4.Ja4) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.asked = fp.*;
+            return false;
+        }
+    };
+    var filter: Filter = .{};
+    var h: Harness = undefined;
+    try h.initFiltered(29763, .{}, .{ .ctx = &filter, .func = Filter.refuse });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, true);
+    try testing.expectError(error.EndOfStream, h.handshake(&c));
+    try testing.expectEqual(.handshake_failure, c.tls.?.peerAlert().?);
+    try testing.expectEqual('t', filter.asked.?.text()[0]);
 }
 
 test "http1: listeners given one ticket key seal tickets with it; others draw their own" {

@@ -1494,7 +1494,9 @@ pub const TlsConfig = struct {
     quic_version: u32 = protocol.QUIC_V1, // QUIC version (affects HKDF labels)
     /// Server only: asked with the JA4 fingerprint of each connection's
     /// first ClientHello, before any key exchange; false fails the
-    /// handshake. When set, `Connection.fingerprint()` keeps it.
+    /// handshake. When set, `Connection.fingerprint()` keeps it. The
+    /// HTTP/1.1 listener of an `event_loop.Server` asks it too, about
+    /// clients over TCP: theirs begins with a `t`, not a `q`.
     fingerprint_filter: ?ja4.Filter = null,
 };
 

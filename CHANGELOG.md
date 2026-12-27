@@ -332,6 +332,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - If you drive a `Tls13Handshake` yourself: `step` can fail with
   `CryptoBufferExceeded` and `BadPskBinder`, and `inputRoom` is how much
   `provideData` takes.
+- A server's `fingerprint_filter` is asked about TLS clients of its HTTP/1.1
+  listener too, and refuses them alike. Their JA4 begins with a `t`: a filter
+  that lets in only the fingerprints it knows has to know those as well.
 
 ### Fixed
 
