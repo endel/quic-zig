@@ -688,10 +688,9 @@ pub fn realtimeSeconds() i64 {
 /// network is deterministic and seconds of loss recovery take none.
 pub var test_clock: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {};
 
-/// Monotonic clock timestamp in nanoseconds (replaces `std.time.nanoTimestamp`).
-/// Wall-clock nanoseconds. Only for comparing against something the kernel
-/// stamped on the same clock, such as SO_TIMESTAMPNS: it can step, so it is
-/// never the clock for a deadline.
+/// Wall-clock nanoseconds, to compare with what the kernel stamped on that
+/// clock, such as SO_TIMESTAMPNS, or what another host or an earlier run did.
+/// It can step, so it is never the clock for a deadline.
 pub fn realtimeNs() i64 {
     if (is_windows) return windows.realtimeNs();
     var ts: timespec = undefined;
@@ -699,6 +698,7 @@ pub fn realtimeNs() i64 {
     return @as(i64, ts.sec) * std.time.ns_per_s + @as(i64, ts.nsec);
 }
 
+/// Monotonic clock timestamp in nanoseconds (replaces `std.time.nanoTimestamp`).
 pub fn nanoTimestamp() i64 {
     if (builtin.is_test) if (test_clock) |t| return t;
     if (is_windows) return windows.nanoTimestamp();

@@ -788,8 +788,7 @@ pub fn generateRetryToken(
     try pt_writer.writeAll(odcid);
     try pt_writer.writeByte(@intCast(retry_scid.len));
     try pt_writer.writeAll(retry_scid);
-    const now: i64 = @intCast(sys.nanoTimestamp());
-    try pt_writer.writeInt(i64, now, ENDIAN);
+    try pt_writer.writeInt(i64, sys.realtimeNs(), ENDIAN);
     try pt_writer.writeAll(&addrBinding(&client_addr));
 
     const pt_len = pt_fbs.seek;
@@ -834,9 +833,10 @@ const TOKEN_MAX_AGE_NS: i64 = 60 * std.time.ns_per_s;
 const RETRY_TOKEN_AD = "quic-zig retry token";
 const NEW_TOKEN_AD = "quic-zig new token";
 
-fn tokenFresh(timestamp: i64) bool {
-    const now: i64 = @intCast(sys.nanoTimestamp());
-    return timestamp <= now and timestamp >= now - TOKEN_MAX_AGE_NS;
+/// By the wall clock: hosts may share a key, and keep it across a reboot. It
+/// can run behind the clock that stamped the token, or have been set back.
+fn tokenFresh(timestamp: i64, now: i64) bool {
+    return @abs(now -| timestamp) <= TOKEN_MAX_AGE_NS;
 }
 
 /// The token's contents, if it is a fresh Retry token of ours for
@@ -887,7 +887,7 @@ pub fn validateRetryToken(
 
     // Read timestamp and check age
     const timestamp = pt_reader.takeInt(i64, ENDIAN) catch return null;
-    if (!tokenFresh(timestamp)) return null;
+    if (!tokenFresh(timestamp, sys.realtimeNs())) return null;
 
     const bound = pt_reader.takeArray(ADDR_BINDING_LEN) catch return null;
     if (!std.mem.eql(u8, bound, &addrBinding(&client_addr))) return null;
@@ -918,8 +918,7 @@ pub fn generateNewToken(
     var plaintext: [NEW_TOKEN_PLAINTEXT_LEN]u8 = undefined;
     var pt_fbs = io.fixedBufferStream(&plaintext);
     const pt_writer = &pt_fbs;
-    const now: i64 = @intCast(sys.nanoTimestamp());
-    try pt_writer.writeInt(i64, now, ENDIAN);
+    try pt_writer.writeInt(i64, sys.realtimeNs(), ENDIAN);
     try pt_writer.writeAll(&mappedIp(&client_addr));
 
     var ciphertext_buf: [NEW_TOKEN_PLAINTEXT_LEN]u8 = undefined;
@@ -970,7 +969,7 @@ pub fn validateNewToken(
     const pt_reader = &pt_fbs;
 
     const timestamp = pt_reader.takeInt(i64, ENDIAN) catch return false;
-    if (!tokenFresh(timestamp)) return false;
+    if (!tokenFresh(timestamp, sys.realtimeNs())) return false;
 
     const bound = pt_reader.takeArray(16) catch return false;
     if (!std.mem.eql(u8, bound, &mappedIp(&client_addr))) return false;
@@ -1301,6 +1300,34 @@ test "a token sealed under our key but not as a Retry token is rejected, whateve
     var new_token: [TOKEN_MAX_LEN]u8 = undefined;
     const n = try generateNewToken(&new_token, addr, key);
     try std.testing.expect(try validateRetryToken(new_token[0..n], &.{}, addr, key) == null);
+}
+
+test "address tokens: good for a minute by the wall clock, on any host and across reboots" {
+    defer sys.test_clock = null;
+    const key: [crypto.key_len]u8 = @splat(7);
+    const scid = [_]u8{ 9, 9, 9, 9 };
+    var addr = std.mem.zeroes(posix.sockaddr.storage);
+    addr.family = posix.AF.INET;
+    var retry_buf: [TOKEN_MAX_LEN]u8 = undefined;
+    var new_buf: [TOKEN_MAX_LEN]u8 = undefined;
+    const s = std.time.ns_per_s;
+    // One host has been up for an hour, the other for five minutes.
+    for ([_][2]i64{ .{ 3600 * s, 300 * s }, .{ 300 * s, 3600 * s } }) |uptimes| {
+        sys.test_clock = uptimes[0];
+        const retry_len = try generateRetryToken(&retry_buf, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &scid, addr, key);
+        const new_len = try generateNewToken(&new_buf, addr, key);
+        sys.test_clock = uptimes[1];
+        try std.testing.expect(try validateRetryToken(retry_buf[0..retry_len], &scid, addr, key) != null);
+        try std.testing.expect(validateNewToken(new_buf[0..new_len], addr, key));
+    }
+
+    const issued: i64 = 1_800_000_000 * s;
+    try std.testing.expect(tokenFresh(issued, issued + 60 * s));
+    try std.testing.expect(!tokenFresh(issued, issued + 61 * s));
+    try std.testing.expect(!tokenFresh(issued, issued + 86_400 * s));
+    // By a clock that runs behind the issuer's, or was set back.
+    try std.testing.expect(tokenFresh(issued, issued - 60 * s));
+    try std.testing.expect(!tokenFresh(issued, issued - 61 * s));
 }
 
 test "a Version Negotiation packet's remainder is its version list" {
