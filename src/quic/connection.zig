@@ -2033,6 +2033,127 @@ pub const Connection = struct {
         return if (self.mtu_discoverer.onProbeLost(pkt.pn, now)) .mtu_probe else .other;
     }
 
+    /// An ACK frame, with ECN counts or without.
+    fn processAck(self: *Connection, comptime kind: std.meta.Tag(Frame), ack: anytype, epoch: packet.Epoch, now: i64) !void {
+        const enc_level = epochToEncLevel(epoch);
+        var ranges_buf: [frame_mod.MAX_ACK_RANGES]frame_mod.AckRange = undefined;
+        const ack_ranges = ack.ack_ranges.slice(&ranges_buf);
+        if (self.pkt_handler.acksUnsentPacket(enc_level, ack.largest_ack, ack.first_ack_range, ack_ranges)) {
+            self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(@field(FrameType, @tagName(kind))), "ACK for unsent packet");
+            return error.ProtocolViolation;
+        }
+        const peer_tp = self.peer_params orelse transport_params.TransportParams{};
+
+        // Before the ACK takes its packets out of bytes_in_flight.
+        self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
+
+        defer self.ack_result.release(self.allocator);
+        try self.pkt_handler.onAckReceived(
+            enc_level,
+            ack.largest_ack,
+            ack.ack_delay,
+            @intCast(peer_tp.ack_delay_exponent),
+            ack_ranges,
+            ack.first_ack_range,
+            now,
+            &self.ack_result,
+        );
+        const result = &self.ack_result;
+
+        // Notify congestion controller, track key update ACKs, and PMTUD
+        for (result.acked.constSlice()) |pkt| {
+            if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
+                const new_mtu = self.mtu_discoverer.current_mtu;
+                self.packer.max_packet_size = new_mtu;
+                self.cc.setMaxDatagramSize(new_mtu);
+                self.pacer.max_datagram_size = new_mtu;
+                std.log.debug("PMTUD: probe ACK'd, MTU raised to {d}", .{new_mtu});
+            }
+            self.cc.onPacketAcked(pkt.size, pkt.time_sent, now);
+            for (pkt.getControlFrames()) |cf| switch (cf) {
+                .retire_connection_id => |seq| self.onRetireCidAcked(seq),
+                .reset_stream_at => |id| self.onResetAtAcked(id),
+                else => {},
+            };
+
+            // Stop including HANDSHAKE_DONE once a packet containing it is ACKed
+            if (pkt.has_handshake_done) {
+                self.packer.send_handshake_done = false;
+                self.handshake_done_pending = false;
+            }
+
+            // Update stream ack_offset for ACKed stream frames
+            for (pkt.getStreamFrames()) |sf| {
+                if (stream_mod.isBidi(sf.stream_id)) {
+                    if (self.streams.getStream(sf.stream_id)) |s| {
+                        try s.send.onAck(sf.offset, sf.length, sf.fin);
+                        // The last ACK of a closed stream is the moment
+                        // it stops being needed for retransmission.
+                        self.streams.disposeIfSettled(s);
+                    }
+                } else {
+                    if (self.streams.send_streams.get(sf.stream_id)) |s| {
+                        try s.onAck(sf.offset, sf.length, sf.fin);
+                        self.streams.disposeUniIfSettled(s);
+                    }
+                }
+            }
+
+            if (enc_level == .application) {
+                if (self.key_update) |*ku| {
+                    if (ku.first_sent_with_current) |first_pn| {
+                        if (pkt.pn >= first_pn) {
+                            ku.first_acked_with_current = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.onPacketsLost(result, now);
+
+        // QLOG: metrics_updated after ACK processing
+        if (self.qlog_writer) |*ql| {
+            const rs = &self.pkt_handler.rtt_stats;
+            ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
+        }
+
+        if (comptime kind == .ack_ecn) {
+            const space_idx = @backingInt(enc_level);
+            // ECN validation (RFC 9000 §13.4.2.1):
+            // Count how many newly-acked packets were ECN-marked
+            var newly_acked_ect0: u64 = 0;
+            for (result.acked.constSlice()) |pkt| {
+                if (pkt.ecn_marked) newly_acked_ect0 += 1;
+            }
+
+            // Validate ECN counts from peer
+            const ecn_valid = self.ecn_validator.validate(
+                ack.ecn_ect0,
+                ack.ecn_ect1,
+                ack.ecn_ce,
+                self.peer_ecn_ect0[space_idx],
+                self.peer_ecn_ect1[space_idx],
+                self.peer_ecn_ce[space_idx],
+                newly_acked_ect0,
+            );
+
+            // If valid and CE count increased, treat as congestion event
+            if (ecn_valid and ack.ecn_ce > self.peer_ecn_ce[space_idx]) {
+                std.log.debug("ECN: CE count increased {d} -> {d}, congestion signal", .{ self.peer_ecn_ce[space_idx], ack.ecn_ce });
+                self.cc.onCongestionEvent(now, now);
+            }
+            self.peer_ecn_ect0[space_idx] = ack.ecn_ect0;
+            self.peer_ecn_ect1[space_idx] = ack.ecn_ect1;
+            self.peer_ecn_ce[space_idx] = ack.ecn_ce;
+        }
+
+        self.maybeConfirmHandshake(enc_level, result.acked.count(), now);
+
+        // Update pacer
+        self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
+    }
+
     /// Process a single frame.
     pub fn processFrame(self: *Connection, frame: *const Frame, epoch: packet.Epoch, now: i64) !void {
         switch (frame.*) { // see app_frames
@@ -2045,211 +2166,7 @@ pub const Connection = struct {
             .padding => {},
             .ping => {},
 
-            .ack => |ack| {
-                const enc_level = epochToEncLevel(epoch);
-                var ranges_buf: [frame_mod.MAX_ACK_RANGES]frame_mod.AckRange = undefined;
-                const ack_ranges = ack.ack_ranges.slice(&ranges_buf);
-                if (self.pkt_handler.acksUnsentPacket(enc_level, ack.largest_ack, ack.first_ack_range, ack_ranges)) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.ack), "ACK for unsent packet");
-                    return error.ProtocolViolation;
-                }
-                const peer_tp = self.peer_params orelse transport_params.TransportParams{};
-
-                // Before the ACK takes its packets out of bytes_in_flight.
-                self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
-
-                defer self.ack_result.release(self.allocator);
-                try self.pkt_handler.onAckReceived(
-                    enc_level,
-                    ack.largest_ack,
-                    ack.ack_delay,
-                    @intCast(peer_tp.ack_delay_exponent),
-                    ack_ranges,
-                    ack.first_ack_range,
-                    now,
-                    &self.ack_result,
-                );
-                const result = &self.ack_result;
-
-                // Notify congestion controller, track key update ACKs, and PMTUD
-                for (result.acked.constSlice()) |pkt| {
-                    // Check if this is an MTU probe ACK
-                    if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
-                        // Probe succeeded — update packet size and congestion controller
-                        const new_mtu = self.mtu_discoverer.current_mtu;
-                        self.packer.max_packet_size = new_mtu;
-                        self.cc.setMaxDatagramSize(new_mtu);
-                        self.pacer.max_datagram_size = new_mtu;
-                        std.log.debug("PMTUD: probe ACK'd, MTU raised to {d}", .{new_mtu});
-                    }
-
-                    self.cc.onPacketAcked(pkt.size, pkt.time_sent, now);
-                    for (pkt.getControlFrames()) |cf| switch (cf) {
-                        .retire_connection_id => |seq| self.onRetireCidAcked(seq),
-                        .reset_stream_at => |id| self.onResetAtAcked(id),
-                        else => {},
-                    };
-
-                    // Update stream ack_offset for ACKed stream frames
-                    for (pkt.getStreamFrames()) |sf| {
-                        if (stream_mod.isBidi(sf.stream_id)) {
-                            if (self.streams.getStream(sf.stream_id)) |s| {
-                                try s.send.onAck(sf.offset, sf.length, sf.fin);
-                                // The last ACK of a closed stream is the moment
-                                // it stops being needed for retransmission.
-                                self.streams.disposeIfSettled(s);
-                            }
-                        } else {
-                            if (self.streams.send_streams.get(sf.stream_id)) |s| {
-                                try s.onAck(sf.offset, sf.length, sf.fin);
-                                self.streams.disposeUniIfSettled(s);
-                            }
-                        }
-                    }
-
-                    // Track whether a packet sent with current keys has been ACKed
-                    if (enc_level == .application) {
-                        if (self.key_update) |*ku| {
-                            if (ku.first_sent_with_current) |first_pn| {
-                                if (pkt.pn >= first_pn) {
-                                    ku.first_acked_with_current = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                self.onPacketsLost(result, now);
-
-                // QLOG: metrics_updated after ACK processing
-                if (self.qlog_writer) |*ql| {
-                    const rs = &self.pkt_handler.rtt_stats;
-                    ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
-                }
-
-                self.maybeConfirmHandshake(enc_level, result.acked.count(), now);
-
-                // Update pacer
-                self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
-            },
-
-            .ack_ecn => |ack| {
-                const enc_level = epochToEncLevel(epoch);
-                var ranges_buf: [frame_mod.MAX_ACK_RANGES]frame_mod.AckRange = undefined;
-                const ack_ranges = ack.ack_ranges.slice(&ranges_buf);
-                if (self.pkt_handler.acksUnsentPacket(enc_level, ack.largest_ack, ack.first_ack_range, ack_ranges)) {
-                    self.closeWithTransportError(@backingInt(TransportError.protocol_violation), @backingInt(FrameType.ack_ecn), "ACK for unsent packet");
-                    return error.ProtocolViolation;
-                }
-                const space_idx = @backingInt(enc_level);
-                const peer_tp = self.peer_params orelse transport_params.TransportParams{};
-
-                // Before the ACK takes its packets out of bytes_in_flight.
-                self.cc.app_limited = self.cc.windowUnderused(self.pkt_handler.bytes_in_flight);
-
-                defer self.ack_result.release(self.allocator);
-                try self.pkt_handler.onAckReceived(
-                    enc_level,
-                    ack.largest_ack,
-                    ack.ack_delay,
-                    @intCast(peer_tp.ack_delay_exponent),
-                    ack_ranges,
-                    ack.first_ack_range,
-                    now,
-                    &self.ack_result,
-                );
-                const result = &self.ack_result;
-
-                // Notify congestion controller, track key update ACKs, and PMTUD
-                for (result.acked.constSlice()) |pkt| {
-                    if (self.mtu_discoverer.onProbeAcked(pkt.pn, now)) {
-                        const new_mtu = self.mtu_discoverer.current_mtu;
-                        self.packer.max_packet_size = new_mtu;
-                        self.cc.setMaxDatagramSize(new_mtu);
-                        self.pacer.max_datagram_size = new_mtu;
-                        std.log.debug("PMTUD: probe ACK'd, MTU raised to {d}", .{new_mtu});
-                    }
-                    self.cc.onPacketAcked(pkt.size, pkt.time_sent, now);
-                    for (pkt.getControlFrames()) |cf| switch (cf) {
-                        .retire_connection_id => |seq| self.onRetireCidAcked(seq),
-                        .reset_stream_at => |id| self.onResetAtAcked(id),
-                        else => {},
-                    };
-
-                    // Stop including HANDSHAKE_DONE once a packet containing it is ACKed
-                    if (pkt.has_handshake_done) {
-                        self.packer.send_handshake_done = false;
-                        self.handshake_done_pending = false;
-                    }
-
-                    // Update stream ack_offset for ACKed stream frames
-                    for (pkt.getStreamFrames()) |sf| {
-                        if (stream_mod.isBidi(sf.stream_id)) {
-                            if (self.streams.getStream(sf.stream_id)) |s| {
-                                try s.send.onAck(sf.offset, sf.length, sf.fin);
-                                // The last ACK of a closed stream is the moment
-                                // it stops being needed for retransmission.
-                                self.streams.disposeIfSettled(s);
-                            }
-                        } else {
-                            if (self.streams.send_streams.get(sf.stream_id)) |s| {
-                                try s.onAck(sf.offset, sf.length, sf.fin);
-                                self.streams.disposeUniIfSettled(s);
-                            }
-                        }
-                    }
-
-                    if (enc_level == .application) {
-                        if (self.key_update) |*ku| {
-                            if (ku.first_sent_with_current) |first_pn| {
-                                if (pkt.pn >= first_pn) {
-                                    ku.first_acked_with_current = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                self.onPacketsLost(result, now);
-
-                // QLOG: metrics_updated after ACK_ECN processing
-                if (self.qlog_writer) |*ql| {
-                    const rs = &self.pkt_handler.rtt_stats;
-                    ql.metricsUpdated(now, rs.min_rtt, rs.smoothed_rtt, rs.latest_rtt, rs.rtt_var, self.cc.sendWindow(), self.pkt_handler.bytes_in_flight);
-                }
-
-                // ECN validation (RFC 9000 §13.4.2.1):
-                // Count how many newly-acked packets were ECN-marked
-                var newly_acked_ect0: u64 = 0;
-                for (result.acked.constSlice()) |pkt| {
-                    if (pkt.ecn_marked) newly_acked_ect0 += 1;
-                }
-
-                // Validate ECN counts from peer
-                const ecn_valid = self.ecn_validator.validate(
-                    ack.ecn_ect0,
-                    ack.ecn_ect1,
-                    ack.ecn_ce,
-                    self.peer_ecn_ect0[space_idx],
-                    self.peer_ecn_ect1[space_idx],
-                    self.peer_ecn_ce[space_idx],
-                    newly_acked_ect0,
-                );
-
-                // If valid and CE count increased, treat as congestion event
-                if (ecn_valid and ack.ecn_ce > self.peer_ecn_ce[space_idx]) {
-                    std.log.debug("ECN: CE count increased {d} -> {d}, congestion signal", .{ self.peer_ecn_ce[space_idx], ack.ecn_ce });
-                    self.cc.onCongestionEvent(now, now);
-                }
-                self.peer_ecn_ect0[space_idx] = ack.ecn_ect0;
-                self.peer_ecn_ect1[space_idx] = ack.ecn_ect1;
-                self.peer_ecn_ce[space_idx] = ack.ecn_ce;
-
-                self.maybeConfirmHandshake(enc_level, result.acked.count(), now);
-
-                // Update pacer
-                self.pacer.setBandwidth(self.cc.sendWindow(), &self.pkt_handler.rtt_stats);
-            },
+            inline .ack, .ack_ecn => |*ack, kind| try self.processAck(kind, ack, epoch, now),
 
             .reset_stream => |rs| {
                 // RFC 9000 §19.4: RESET_STREAM on a send-only stream, or on one of

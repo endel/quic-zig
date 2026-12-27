@@ -2298,6 +2298,28 @@ test "handshake: a client that closes before HANDSHAKE_DONE has reached it is he
     try testing.expectEqual(7, sconn.local_err.?.code);
 }
 
+test "handshake: HANDSHAKE_DONE is sent no more once it is acknowledged" {
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const sconn = p.mgr.entries.items[0].conn;
+    sys.test_clock.? += 25 * std.time.ns_per_ms; // the client acknowledges it by now
+    while (p.exchange()) {}
+
+    // The server's next packet is lost, and it probes.
+    const s = try sconn.openStream();
+    try s.send.writeData("x");
+    var buf: [MAX_DGRAM]u8 = undefined;
+    while (try sconn.send(&buf) > 0) {}
+    while (sconn.pkt_handler.pto_count == 0) {
+        sys.test_clock = sconn.nextTimeoutNs() orelse return error.TestUnexpectedResult;
+        _ = try sconn.fireTimers();
+    }
+    try testing.expect(!sconn.packer.send_handshake_done);
+}
+
 test "stream data in the packet that closes the connection still arrives" {
     // Our packer puts it behind the CONNECTION_CLOSE.
     sys.test_clock = 1_000 * std.time.ns_per_s;
