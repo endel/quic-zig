@@ -218,11 +218,13 @@ so these also cross a version boundary inside the relay.
   only logged, since an origin can't be told; the rest is a stream reset.
 - In its session with an origin the relay follows 64 streams: one for each
   subscription it passed on, and one for each group in flight. A subscriber
-  may have as many of them as are still free, or as the origin still allows
-  bidi streams if those are fewer. Past that a subscription is
+  may have as many of them as are still free. Past that a subscription is
   reset, and so is the group's stream to the subscriber. They are free again
   once the subscription or the group is over, or nobody takes it any more,
   whatever the origin does with its side. A stream past the 64 is reset.
+- Of the bidi streams an origin allows the relay, a subscriber may have as many
+  as are still free, up to 64. Each counts until it is closed at both ends,
+  even if its subscription is over: only then does the origin allow another.
 - What waits for a client is every byte its connection can't send yet, and
   1 KiB for each stream's own state. Past 1 MiB on one group or 8 MiB in all
   that group is reset and the subscription goes on. Past 9 MiB whatever else

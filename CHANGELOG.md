@@ -523,7 +523,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - Viewers of a publisher on `moq-lite-relay` could use up the streams the
   relay follows for it, one of them alone or many just by coming and going,
   and its groups then reached nobody. A viewer gets at most half of them, and
-  gives them back when it leaves.
+  gives them back when it leaves. It also gets at most half of the streams the
+  publisher allows, which subscribing and leaving in a loop used up.
 - A request that a `moq` or `moq.lite` session can't write no longer costs it
   a stream and a slot for good.
 - What one read of a `moq` or `moq.lite` session held past 16 events was lost,

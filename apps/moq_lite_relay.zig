@@ -84,6 +84,25 @@ const Subscription = struct {
     answered: bool = false,
 };
 
+/// The streams opened to an origin on behalf of one subscriber. Each counts
+/// until it is closed at both ends, which is when the origin allows another in
+/// its place.
+const Asked = struct {
+    streams: [lite_session.MAX_STREAMS]u64 = undefined,
+    len: usize = 0,
+
+    fn count(self: *Asked, origin: *quic.connection.Connection) usize {
+        var i = self.len;
+        while (i > 0) {
+            i -= 1;
+            if (origin.streams.getStream(self.streams[i]) != null) continue;
+            self.len -= 1;
+            self.streams[i] = self.streams[self.len];
+        }
+        return self.len;
+    }
+};
+
 /// One group stream being copied from an origin to a subscriber.
 const Flow = struct {
     active: bool = false,
@@ -178,6 +197,8 @@ const Relay = struct {
         /// publishes. A relay is a subscriber to everyone.
         discover_stream: ?u64 = null,
         next_sub_id: u64 = 0,
+        /// What was opened to it for each of the others.
+        asked: [MAX_CLIENTS]Asked = @splat(.{}),
     };
 
     clients: [MAX_CLIENTS]Client = @splat(.{}),
@@ -476,6 +497,15 @@ const Relay = struct {
             return;
         };
 
+        // A SUBSCRIBE that can't be written has used up its stream all the same.
+        const streams = &self.clients[origin].entry.?.conn.streams;
+        const next = streams.next_bidi_stream_id;
+        defer if (streams.next_bidi_stream_id != next) {
+            const asked = &self.clients[origin].asked[ci];
+            asked.streams[asked.len] = next;
+            asked.len += 1;
+        };
+
         // Subscribe upstream on the downstream subscriber's behalf, keeping
         // its delivery preferences.
         const up = self.clients[origin].sess.openSubscribe(.{
@@ -513,11 +543,12 @@ const Relay = struct {
     }
 
     /// The same for a subscription, which takes one of the bidi streams the
-    /// origin allows as well.
+    /// origin allows as well, and holds that until it is closed, over or not.
     fn maySubscribeAt(self: *Self, origin: usize, ci: usize) bool {
         const c = &self.clients[origin];
-        const streams = limits.bidiCredit(c.entry orelse return false, c.wt_session_id);
-        return limits.withinShare(self.slotsAt(origin, ci), @intCast(@min(c.sess.freeStreams(), streams)));
+        const entry = c.entry orelse return false;
+        const credit = @min(limits.bidiCredit(entry, c.wt_session_id), lite_session.MAX_STREAMS);
+        return self.hasRoomAt(origin, ci) and limits.withinShare(c.asked[ci].count(entry.conn), credit);
     }
 
     fn slotsAt(self: *Self, origin: usize, ci: usize) usize {
@@ -676,6 +707,7 @@ const Relay = struct {
         for (&self.watches) |*w| {
             if (w.active and w.ci == ci) w.active = false;
         }
+        for (&self.clients) |*c| c.asked[ci] = .{};
         self.clients[ci] = .{};
     }
 };
@@ -1184,6 +1216,55 @@ test "one subscriber leaves the others some of the streams an origin allows" {
         };
         try std.testing.expectEqual([_]usize{ 0, 4, 1 }, passed_on);
     }
+}
+
+test "one subscriber can't use up an origin's streams by ending what it asks for" {
+    // A stream is the origin's to give back, once it has closed its side as
+    // well. Until then one that was over counted for nobody.
+    const How = enum { fin, reset, unsent };
+    for (std.enums.values(How)) |how| for ([_]bool{ true, false }) |leaves| {
+        var t: TestRelay(3) = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.announce(0, .active, "alice");
+        const streams = &t.conns[0].streams;
+        const first = streams.next_bidi_stream_id;
+        streams.setMaxStreams(first / 4 + 8, 100);
+        const fc = &t.wts[0].sessions[0].fc;
+        if (how == .unsent) {
+            t.h3s[0].local_settings.wt_max_sessions_v13 = 2; // draft-13 §5.1: or there is none
+            t.h3s[0].peer_settings.wt_max_sessions_v13 = 2;
+            fc.raiseSendDataLimit(0);
+        }
+        var viewer = t.session(1);
+        for (0..16) |i| {
+            const sid = 4 + 4 * i;
+            try t.subscribe(1, sid, "alice", "x");
+            switch (how) {
+                .fin => try t.send(1, sid, "", true),
+                .reset => t.r.onStreamReset(&viewer, 0, sid, 0),
+                .unsent => try std.testing.expect(t.refused(1, sid)),
+            }
+        }
+        fc.raiseSendDataLimit(1 << 20);
+        try std.testing.expectEqual(@as(u64, 4), limits.bidiCredit(&t.entries[0], 0));
+        try t.subscribe(2, 4, "alice", "x");
+        try std.testing.expect(!t.refused(2, 4));
+
+        // It has them back once they are closed, and whoever comes in its
+        // place owes nothing.
+        if (leaves) {
+            t.r.onSessionClosed(&viewer, 0, 0, "");
+            t.r.start(&viewer, 0);
+        } else {
+            for (0..4) |i| streams.queueDisposal(first + 4 * i);
+            streams.drainDisposalQueue();
+        }
+        for (0..2) |i| {
+            try t.subscribe(1, 100 + 4 * i, "alice", "x");
+            try std.testing.expect(!t.refused(1, 100 + 4 * i));
+        }
+    };
 }
 
 test "a subscription that is over gives its slot at the origin back" {

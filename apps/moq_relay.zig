@@ -657,12 +657,6 @@ const Link = struct {
     fn openBidi(self: *Link) !u64 {
         return if (self.raw) self.s.openStream() else self.s.openBidiStream(self.wt_session_id, null);
     }
-    /// A request of the relay's own, on a stream opened for it.
-    fn request(self: *Link, message: []const u8) !u64 {
-        const sid = try self.openBidi();
-        try self.begin(sid, message);
-        return sid;
-    }
     /// The first bytes on a stream just opened. One that can't have them is
     /// reset, as nothing later would end it.
     fn begin(self: *Link, stream_id: u64, bytes: []const u8) !void {
@@ -2053,13 +2047,17 @@ const RelayHandler = struct {
         const c = &self.clients[to];
         if (c.streams.count() >= MAX_STREAMS_PER_CLIENT) return null;
         var l = self.link(to) orelse return null;
-        const sid = l.request(message) catch return null;
+        const sid = l.openBidi() catch return null;
         const sl = c.findOrAddSlot(sid) orelse {
             self.cancelRequest(to, sid);
             return null;
         };
-        sl.role = role;
         if (asker) |a| sl.asker = .{ .ci = a, .serial = self.clients[a].serial };
+        l.begin(sid, message) catch {
+            c.ignore(sl); // it counts until its peer has closed it too
+            return null;
+        };
+        sl.role = role;
         c.next_request_id += 2;
         return sid;
     }
@@ -5088,6 +5086,26 @@ test "one viewer's made-up tracks leave another a way to the publisher" {
         try pull(&tr, 1, 8, 1, false);
         try std.testing.expectEqual(@as(u64, 52), openedAt(&tr, 0));
     }
+}
+
+test "a request that can't be written counts against the viewer it was for" {
+    // It had used a stream of the publisher's all the same, and one viewer
+    // could use them all.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    var wt_client: NoCredit = undefined;
+    wt_client.init(&tr, 0);
+    defer wt_client.deinit();
+    try pull(&tr, 1, 8, 60, false);
+    try std.testing.expectEqual(@as(u64, 50), openedAt(&tr, 0));
+
+    var publisher = tr.session(0);
+    for (0..50) |i| tr.r.onStreamReset(&publisher, 0, 1 + 4 * i, 0);
+    try pull(&tr, 1, 8 + 4 * 60, 1, false);
+    try std.testing.expectEqual(@as(u64, 51), openedAt(&tr, 0));
 }
 
 test "a viewer that asks for many tracks at once gets each, in turn" {
