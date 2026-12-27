@@ -654,7 +654,7 @@ pub const Subscribe = struct {
         return out[0..n];
     }
 
-    fn applyParams(self: *Subscribe, params: []const Param, opts: DecodeOptions) !void {
+    fn applyParams(self: *Subscribe, params: []const Param, draft: version.Draft, opts: DecodeOptions) !void {
         self.forward = null;
         self.subscriber_priority = null;
         self.filter = null;
@@ -672,6 +672,7 @@ pub const Subscribe = struct {
             ParamType.SUBSCRIPTION_FILTER => self.filter = try filterFromParam(p.value, opts),
             ParamType.GROUP_ORDER => self.group_order = track.GroupOrder.fromInt(p.value.uint8) orelse
                 return Error.ProtocolViolation,
+            ParamType.FILL_PARAMETERS => self.fill = try Fill.decode(p.value.bytes, draft),
             else => {},
         };
     }
@@ -712,11 +713,7 @@ fn decodeSubscribeLike(payload: []const u8, ns_buf: *NamespaceBuf, draft: versio
         .track_name = try wire.readVarBytesZc(&fbs),
     };
     var params: [MAX_PARAMS]Param = undefined;
-    const parsed = try readParams(&fbs, &params, draft);
-    try s.applyParams(parsed, opts);
-    if (version.Rules.of(draft).fetch_range_in_filter) if (findParam(parsed, ParamType.FILL_PARAMETERS)) |v| {
-        s.fill = try Subscribe.Fill.decode(v.bytes, draft);
-    };
+    try s.applyParams(try readParams(&fbs, &params, draft), draft, opts);
     return s;
 }
 
@@ -775,12 +772,18 @@ pub fn decodeSubscribeOk(payload: []const u8, draft: version.Draft) !SubscribeOk
 
 // REQUEST_UPDATE (0x02, §9.10) ---------------------------------------------
 
+/// What changes of a subscription, by its SUBSCRIBE's parameters; null is
+/// what stays as it was.
 pub const RequestUpdate = struct {
     request_id: track.RequestId = 0,
     required_request_id_delta: u64 = 0,
     subscriber_priority: ?track.Priority = null,
     forward: ?bool = null,
+    /// No filter from now on is Absolute Start {0, 0}, which passes as much.
     filter: ?Filter = null,
+    fill: ?Subscribe.Fill = null,
+    object_timeout_ms: ?u64 = null,
+    subgroup_timeout_ms: ?u64 = null,
 };
 
 pub fn writeRequestUpdate(writer: anytype, u: RequestUpdate, draft: version.Draft) !void {
@@ -792,40 +795,45 @@ pub fn writeRequestUpdate(writer: anytype, u: RequestUpdate, draft: version.Draf
         try wire.writeVarInt(w, u.required_request_id_delta);
     }
 
+    const s: Subscribe = .{
+        .track_namespace = &.{},
+        .track_name = "",
+        .subscriber_priority = u.subscriber_priority,
+        .forward = u.forward,
+        .filter = u.filter,
+        .group_order = null,
+        .fill = u.fill,
+        .object_timeout_ms = u.object_timeout_ms,
+        .subgroup_timeout_ms = u.subgroup_timeout_ms,
+    };
     var params: [MAX_PARAMS]Param = undefined;
     var filter_buf: [32]u8 = undefined;
-    var n: usize = 0;
-    if (u.forward) |v| {
-        params[n] = .{ .type = ParamType.FORWARD, .value = .{ .uint8 = @intFromBool(v) } };
-        n += 1;
-    }
-    if (u.subscriber_priority) |v| {
-        params[n] = .{ .type = ParamType.SUBSCRIBER_PRIORITY, .value = .{ .uint8 = v } };
-        n += 1;
-    }
-    if (try filterParam(u.filter, draft, &filter_buf)) |fp| {
-        params[n] = fp;
-        n += 1;
-    }
-    try writeParams(w, params[0..n]);
+    var fill_buf: [64]u8 = undefined;
+    try writeParams(w, try s.buildParams(&params, &filter_buf, &fill_buf, draft));
     try writeEnvelope(writer, codes.MSG_REQUEST_UPDATE, scratch[0..fbs.seek]);
 }
 
 pub fn decodeRequestUpdate(payload: []const u8, draft: version.Draft) !RequestUpdate {
     var fbs = io.fixedBufferStream(payload);
-    var u = RequestUpdate{
-        .request_id = try wire.readVarInt(&fbs),
-        .required_request_id_delta = if (version.Rules.of(draft).required_request_id_delta)
-            try wire.readVarInt(&fbs)
-        else
-            0,
-    };
+    const request_id = try wire.readVarInt(&fbs);
+    const delta = if (version.Rules.of(draft).required_request_id_delta) try wire.readVarInt(&fbs) else 0;
     var params: [MAX_PARAMS]Param = undefined;
     const parsed = try readParams(&fbs, &params, draft);
-    if (findParam(parsed, ParamType.FORWARD)) |v| u.forward = v.uint8 != 0;
-    if (findParam(parsed, ParamType.SUBSCRIBER_PRIORITY)) |v| u.subscriber_priority = v.uint8;
-    if (findParam(parsed, ParamType.SUBSCRIPTION_FILTER)) |v| u.filter = try filterFromParam(v, .{});
-    return u;
+    var s: Subscribe = .{ .track_namespace = &.{}, .track_name = "" };
+    try s.applyParams(parsed, draft, .{});
+    if (s.filter == null and findParam(parsed, ParamType.LOCATION_FILTER) != null) {
+        s.filter = .{ .type = .absolute_start, .start = .{ .group = 0, .object = 0 } };
+    }
+    return .{
+        .request_id = request_id,
+        .required_request_id_delta = delta,
+        .subscriber_priority = s.subscriber_priority,
+        .forward = s.forward,
+        .filter = s.filter,
+        .fill = s.fill,
+        .object_timeout_ms = s.object_timeout_ms,
+        .subgroup_timeout_ms = s.subgroup_timeout_ms,
+    };
 }
 
 // PUBLISH (0x1D, §9.11) ----------------------------------------------------
@@ -1589,6 +1597,36 @@ test "REQUEST_UPDATE round-trip" {
     try testing.expectEqual(@as(u8, 7), u.subscriber_priority.?);
     try testing.expect(!u.forward.?);
     try testing.expectEqual(track.FilterType.next_group_start, u.filter.?.type);
+}
+
+test "a draft-22 REQUEST_UPDATE carries a fill and the delivery timeouts" {
+    var buf: [128]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    const sent: RequestUpdate = .{
+        .request_id = 4,
+        .fill = .{ .range = .{ .type = LocationFilter.RELATIVE_START, .start_group = 1 } },
+        .object_timeout_ms = 300,
+        .subgroup_timeout_ms = 900,
+    };
+    try writeRequestUpdate(&fbs, sent, .draft_22);
+    try testing.expectEqual(sent, try decodeRequestUpdate((try parseEnvelope(buf[0..fbs.seek])).env.payload, .draft_22));
+}
+
+test "a REQUEST_UPDATE that takes the filter away differs from one that leaves it" {
+    // draft-22's LOCATION_FILTER None was read as no change.
+    var buf: [16]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    try wire.writeVarInt(&fbs, 4);
+    try writeParams(&fbs, &.{.{ .type = ParamType.LOCATION_FILTER, .value = .{ .location_filter = .{} } }});
+    const f = (try decodeRequestUpdate(buf[0..fbs.seek], .draft_22)).filter orelse return error.Unchanged;
+    // §5.1.2 of draft-17: the same as none.
+    try testing.expectEqual(track.FilterType.absolute_start, f.type);
+    try testing.expectEqual(track.Location{ .group = 0, .object = 0 }, f.start.?);
+    try testing.expectEqual(@as(?Filter, null), (try decodeRequestUpdate(&.{ 4, 0 }, .draft_22)).filter);
+}
+
+test "a FORWARD that is neither 0 nor 1 is a protocol violation in an update too" {
+    try testing.expectError(Error.ProtocolViolation, decodeRequestUpdate(&.{ 4, 1, 0x10, 2 }, .draft_18));
 }
 
 test "PUBLISH round-trip" {

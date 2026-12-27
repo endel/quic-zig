@@ -84,6 +84,7 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   gets REQUEST_ERROR NOT_SUPPORTED instead of no answer.
 - `moq.object.writeFetchItem` and `readFetchItem`, `LocationFilter.resolve`,
   and `Subscribe.fill` for draft-22's FILL_PARAMETERS.
+- `moq.message.RequestUpdate` takes a fill and the delivery timeouts.
 - `moq.object.writeSubgroupObject` and `readSubgroupObject`, and
   `ClientSession.resetQuicStream` and `stopSendingQuicStream` for native-QUIC
   clients.
@@ -432,6 +433,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   publisher's SUBSCRIBE_OK; it waits up to 2 s for the alias.
 - The MoQ relay answers every REQUEST_UPDATE, as both drafts require, and
   resumes a publication that started paused once a subscriber wants objects.
+- The MoQ relay does what a REQUEST_UPDATE asks: a new filter, a delivery timeout
+  or a draft-22 fill got REQUEST_OK and nothing else. A paused subscription's
+  streams end at once, a resumed one goes on in the group under way, and an
+  update that fails ends its subscription.
 - NAMESPACE_DONE reaches subscribers even when another publisher holds a
   shorter prefix of the namespace, and the relay's group cache no longer mixes
   two groups that arrive at once.

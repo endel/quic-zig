@@ -273,13 +273,14 @@ const Sub = struct {
     client_idx: usize = 0,
     /// Its SUBSCRIBE's, which a joining FETCH names.
     request_id: u64 = 0,
-    /// Largest Object when it was answered: where a joining FETCH ends.
+    /// Largest Object when it was answered, or last resumed: where a joining
+    /// FETCH ends.
     joined_at: ?Location = null,
-    /// draft-22 FILL_PARAMETERS, and the filter a fill without its own
-    /// range takes, until SUBSCRIBE_OK goes out.
+    /// draft-22 FILL_PARAMETERS, for once SUBSCRIBE_OK has gone out.
     fill: ?moq_msg.Subscribe.Fill = null,
+    /// A fill without a range of its own takes this one.
     filter: ?moq_msg.Filter = null,
-    /// What its filter lets through (§3.3.1), fixed when it is answered.
+    /// What it lets through (§3.3.1), fixed when it is answered or updated.
     start: Location = .{ .group = 0, .object = 0 },
     end: ?Location = null,
     /// SUBSCRIBER_PRIORITY and GROUP_ORDER: how its streams are ranked.
@@ -301,12 +302,12 @@ const Sub = struct {
     /// until a REQUEST_UPDATE turns it on.
     forward: bool = true,
 
-    /// Fixes the range its filter gives against the Largest Object it was
+    /// Fixes the range its filter gives against the Largest Object `l` it is
     /// answered with. No filter passes everything.
-    fn setRange(self: *Sub) void {
+    fn setRange(self: *Sub, l: ?Location) void {
         const zero: Location = .{ .group = 0, .object = 0 };
         const f = self.filter orelse return;
-        const l = self.joined_at;
+        self.end = null;
         switch (f.type) {
             .latest_object => self.start = if (l) |x| .{ .group = x.group, .object = x.object +| 1 } else zero,
             .next_group_start => self.start = if (l) |x| .{ .group = (x.group +| 1) -| f.relative_groups, .object = 0 } else zero,
@@ -870,6 +871,7 @@ const StreamBuf = struct {
 const FwdState = struct {
     active: bool = false,
     header_parsed: bool = false,
+    group: u64 = 0,
     forwarded_pos: usize = 0, // byte offset in publisher stream (after subgroup header)
     track_idx: ?usize = null,
     track_gen: u32 = 0,
@@ -920,6 +922,11 @@ const FwdState = struct {
 
     fn indexOf(self: *const FwdState, sub_ci: usize, sid: u64) ?usize {
         for (self.outs[0..self.out_count], 0..) |o, i| if (o.sub_ci == sub_ci and o.sid == sid) return i;
+        return null;
+    }
+
+    fn resyncOf(self: *const FwdState, sub_ci: usize, sid: u64) ?usize {
+        for (self.resyncs.items, 0..) |rs, i| if (rs.ci == sub_ci and rs.sid == sid) return i;
         return null;
     }
 };
@@ -1507,6 +1514,7 @@ const RelayHandler = struct {
         const c = &self.clients[ci];
         if (c.getRole(stream_id) == .control) return l.closeWithError(moq_codes.SESSION_INTERNAL_ERROR, "control stream too large");
         self.abandonForward(ci, stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+        self.requestCancelled(ci, stream_id);
         l.stopSending(stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
         // A bidi stream the peer opened has our half too.
         if (stream_id & 0x2 == 0) l.reset(stream_id, moq_codes.STREAM_RESET_INTERNAL_ERROR);
@@ -1625,9 +1633,20 @@ const RelayHandler = struct {
         while (c.slotOf(stream_id)) |sl| {
             if (sl.role == .answered) return sl.buf.reset(); // our half is closed
             const parsed = moq_msg.parseEnvelope(sl.buf.slice()) catch |e| return self.unread(ci, stream_id, e, "message type");
+            // SUBSCRIBE_OK is the first answer on its stream (draft-22 §9.7).
+            if (parsed.env.type == moq_codes.MSG_REQUEST_UPDATE and self.unanswered(ci, stream_id)) return;
             self.handleRequest(ci, stream_id, parsed.env);
             c.consume(stream_id, parsed.consumed);
         }
+    }
+
+    /// Whether the request on this stream still waits for its answer.
+    fn unanswered(self: *RelayHandler, ci: usize, stream_id: u64) bool {
+        if (self.findSub(ci, stream_id)) |f| return !f.sub.answered;
+        for (&self.pending) |*p| if (p.active and p.client_idx == ci and p.stream_id == stream_id) return true;
+        for (&self.status_fwds) |*f| if (f.active and f.down_ci == ci and f.down_sid == stream_id) return true;
+        for (&self.fetch_fwds) |*f| if (f.active and f.down_ci == ci and f.down_sid == stream_id) return true;
+        return false;
     }
 
     fn handleRequest(self: *RelayHandler, ci: usize, stream_id: u64, env: moq_msg.Envelope) void {
@@ -1696,23 +1715,91 @@ const RelayHandler = struct {
         if (e != error.BufferTooShort) self.protocolViolation(ci, stream_id, what);
     }
 
-    /// §9.10: an update rides the stream of the subscription it changes.
-    /// Every update gets exactly one answer (draft-18 §10.10, draft-22 §9.5).
+    /// §9.10: an update rides the stream of the request it changes. Each gets
+    /// one answer (draft-18 §10.9, draft-22 §9.5): it is done, or it ends what
+    /// it was to change.
     fn handleRequestUpdate(self: *RelayHandler, ci: usize, stream_id: u64, payload: []const u8) void {
         const u = moq_msg.decodeRequestUpdate(payload, self.clients[ci].draft) catch |e| {
             std.debug.print("[relay] undecodable REQUEST_UPDATE client={d}: {t}\n", .{ ci, e });
             if (e == error.ProtocolViolation) return self.protocolViolation(ci, stream_id, "request update");
-            return self.sendRequestError(ci, stream_id, requestError(moq_codes.ERR_MALFORMED_TRACK, "undecodable REQUEST_UPDATE"));
+            return self.updateFailed(ci, stream_id, moq_codes.ERR_MALFORMED_TRACK, "undecodable REQUEST_UPDATE");
         };
-        var buf: [64]u8 = undefined;
-        var fbs = io_compat.fixedBufferStream(&buf);
-        if (moq_msg.writeRequestOk(&fbs, .{})) |_| self.sendToClient(ci, stream_id, buf[0..fbs.seek]) else |_| {}
-        const found = self.findSub(ci, stream_id) orelse return;
-        // Its streams from here on are ranked by the new priority.
-        if (u.subscriber_priority) |p| found.sub.priority = p;
-        if (u.forward) |fwd| found.sub.forward = fwd;
-        std.debug.print("[relay] REQUEST_UPDATE client={d} forward={?} priority={?d}\n", .{ ci, u.forward, u.subscriber_priority });
-        if (u.forward orelse false) self.resumeIfWanted(found.track);
+        std.debug.print("[relay] REQUEST_UPDATE client={d} forward={?} priority={?d} filter={?t}\n", .{
+            ci, u.forward, u.subscriber_priority, if (u.filter) |f| f.type else null,
+        });
+        if (self.findSub(ci, stream_id)) |f| return self.updateSub(f.track, f.sub, u);
+        // A SUBSCRIBE_TRACKS: for the tracks it is offered from here on.
+        for (&self.ns_subs) |*n| if (n.active and n.client_idx == ci and n.stream_id == stream_id) {
+            n.forward = u.forward orelse n.forward;
+        };
+        self.sendRequestOk(ci, stream_id, null);
+    }
+
+    fn updateSub(self: *RelayHandler, t: *Track, sub: *Sub, u: moq_msg.RequestUpdate) void {
+        const largest = t.largest();
+        const took_live = sub.forward and sub.wantsGroup(t.live.hdr.group);
+        // The streams it has keep the rank and the timeout they opened with.
+        if (u.subscriber_priority) |p| sub.priority = p;
+        if (u.object_timeout_ms) |ms| sub.object_timeout_ms = ms;
+        if (u.subgroup_timeout_ms) |ms| sub.subgroup_timeout_ms = ms;
+        if (u.filter) |f| {
+            sub.filter = f;
+            sub.setRange(largest);
+            sub.ends_ns = null;
+        }
+        if (u.forward) |forward| {
+            if (forward and !sub.forward) sub.joined_at = largest;
+            sub.forward = forward;
+        }
+        self.sendRequestOk(sub.client_idx, sub.stream_id, largest);
+
+        if (!sub.answered) return; // a watcher that hasn't taken the track yet
+        if (u.fill) |f| self.openFill(t, sub, f, u.request_id, largest);
+        if (u.filter == null and u.forward == null) return;
+        self.dropUnwanted(sub);
+        if (!took_live) {
+            // Up to the Largest Object it is the subscriber's to FETCH.
+            const next: Location = if (largest) |l| .{ .group = l.group, .object = l.object +| 1 } else sub.start;
+            self.joinLiveGroup(t, sub, if (next.order(sub.start) == .gt) next else sub.start);
+        }
+        self.resumeIfWanted(t);
+    }
+
+    /// Resets the streams of groups that `sub` no longer wants (draft-17
+    /// §10.4.3), and moves the end of one still catching up.
+    fn dropUnwanted(self: *RelayHandler, sub: *const Sub) void {
+        const fed = &self.clients[sub.client_idx].fed;
+        var k = fed.count();
+        while (k > 0) {
+            k -= 1;
+            if (fed.values()[k].sub_sid != sub.stream_id) continue;
+            const sid = fed.keys()[k];
+            const at = self.outputOf(sub.client_idx, sid).?;
+            if (!sub.forward or !sub.wantsGroup(at.fs.group)) {
+                self.resetOut(at.fs, at.i, moq_codes.STREAM_RESET_CANCELLED);
+            } else if (at.fs.resyncOf(sub.client_idx, sid)) |r| at.fs.resyncs.items[r].end = sub.end;
+        }
+    }
+
+    /// REQUEST_ERROR for an update, and the end of what it was for: of a
+    /// subscription with PUBLISH_DONE, of any other request with its stream
+    /// (draft-18 §10.9.1, draft-22 §9.5.1).
+    fn updateFailed(self: *RelayHandler, ci: usize, stream_id: u64, code: u64, reason: []const u8) void {
+        std.debug.print("[relay] REQUEST_ERROR → client {d}: code={d} {s}\n", .{ ci, code, reason });
+        self.sendRequestError(ci, stream_id, requestError(code, reason));
+        const f = self.findSub(ci, stream_id) orelse {
+            // A publication is its publisher's to end.
+            for (self.tracks[0..self.track_count]) |*t| {
+                if (t.active and t.publisher_idx == ci and t.pub_stream_id == stream_id) return;
+            }
+            self.requestWithdrawn(ci, stream_id);
+            return self.finishAnswered(ci, stream_id);
+        };
+        self.resetFed(ci, stream_id, moq_codes.STREAM_RESET_CANCELLED);
+        self.sendDone(f.sub, moq_codes.DONE_UPDATE_FAILED, reason);
+        f.track.removeSub(f.sub - &f.track.subs[0]);
+        self.releaseUpstream(f.track);
+        f.track.reapIfIdle();
     }
 
     fn failRequest(self: *RelayHandler, ci: usize, stream_id: u64, code: u64, reason: []const u8) void {
@@ -1876,16 +1963,7 @@ const RelayHandler = struct {
             const t = &self.tracks[ti];
             const largest = t.largest();
             if (t.publisher_idx != null or largest != null) {
-                var params: [1]moq_msg.Param = undefined;
-                var n: usize = 0;
-                if (largest) |at| {
-                    params[0] = .{ .type = moq_msg.ParamType.LARGEST_OBJECT, .value = .{ .location = at } };
-                    n = 1;
-                }
-                var buf: [64]u8 = undefined;
-                var fbs = io_compat.fixedBufferStream(&buf);
-                moq_msg.writeRequestOk(&fbs, .{ .params = params[0..n] }) catch return;
-                self.sendToClient(ci, stream_id, buf[0..fbs.seek]);
+                self.sendRequestOk(ci, stream_id, largest);
                 return self.finishAnswered(ci, stream_id);
             }
         }
@@ -2274,10 +2352,13 @@ const RelayHandler = struct {
         return .{ .error_code = code, .retry_interval_ms = retry_ms, .reason = reason };
     }
 
-    fn sendRequestOk(self: *RelayHandler, ci: usize, stream_id: u64) void {
+    fn sendRequestOk(self: *RelayHandler, ci: usize, stream_id: u64, largest: ?Location) void {
+        const params: []const moq_msg.Param = if (largest) |l| &.{
+            .{ .type = moq_msg.ParamType.LARGEST_OBJECT, .value = .{ .location = l } },
+        } else &.{};
         var buf: [64]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
-        moq_msg.writeRequestOk(&fbs, .{}) catch return;
+        moq_msg.writeRequestOk(&fbs, .{ .params = params }) catch return;
         self.sendToClient(ci, stream_id, buf[0..fbs.seek]);
     }
 
@@ -2342,7 +2423,7 @@ const RelayHandler = struct {
         slot.* = req;
         slot.active = true;
 
-        self.sendRequestOk(ci, stream_id);
+        self.sendRequestOk(ci, stream_id, null);
         std.debug.print("[relay] {s} client={d} prefix=\"{f}\"\n", .{
             if (msg_type == moq_codes.MSG_SUBSCRIBE_TRACKS) "SUBSCRIBE_TRACKS" else "SUBSCRIBE_NAMESPACE", ci, fmtString(slot.prefix()),
         });
@@ -2433,6 +2514,11 @@ const RelayHandler = struct {
                     const ok = moq_msg.decodePublishOk(parsed.env.payload, self.clients[ci].draft) catch moq_msg.PublishOk{};
                     f.sub.answered = true;
                     if (ok.forward) |fwd| f.sub.forward = fwd;
+                    if (ok.subscriber_priority) |p| f.sub.priority = p;
+                    if (ok.filter) |filter| {
+                        f.sub.filter = filter;
+                        f.sub.setRange(f.track.largest());
+                    }
                     std.debug.print("[relay] PUBLISH accepted by client {d} alias={d}\n", .{ ci, f.sub.alias });
                     self.startDelivery(f.track, f.sub);
                     self.resumeIfWanted(f.track);
@@ -2530,7 +2616,7 @@ const RelayHandler = struct {
             self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "namespace table full");
             return;
         }
-        self.sendRequestOk(ci, stream_id);
+        self.sendRequestOk(ci, stream_id, null);
         // §6.2: a relay holding a namespace MUST tell anyone subscribed to a
         // prefix of it — once, when it appears, not again per announcer.
         if (outcome == .added) self.announceNamespace(key[0..key_len], false);
@@ -2597,6 +2683,7 @@ const RelayHandler = struct {
             if (!self.isServed(p.ns_buf[0..p.ns_len], p.name_buf[0..p.name_len])) continue; // already leaving
             p.active = false;
             self.admitSubscriber(p.client_idx, p.stream_id, p.ns_buf[0..p.ns_len], p.name_buf[0..p.name_len], p.opts);
+            self.tryParseRequest(p.client_idx, p.stream_id); // what came behind its SUBSCRIBE
         }
     }
 
@@ -2973,6 +3060,11 @@ const RelayHandler = struct {
         while (si < t.sub_count) {
             if (t.subs[si].answered or self.answer(t, &t.subs[si])) si += 1 else t.removeSub(si);
         }
+        // What came behind their SUBSCRIBEs, which may end some of them.
+        while (si > 0) {
+            si -= 1;
+            if (si < t.sub_count) self.tryParseRequest(t.subs[si].client_idx, t.subs[si].stream_id);
+        }
         self.releaseUpstream(t);
     }
 
@@ -2981,7 +3073,7 @@ const RelayHandler = struct {
     fn answer(self: *RelayHandler, t: *Track, sub: *Sub) bool {
         sub.answered = true;
         sub.joined_at = t.largest();
-        sub.setRange();
+        sub.setRange(sub.joined_at);
         if (sub.joined_at) |l| if (sub.pastEnd(l.group) and !t.holdsAnyFor(sub) and
             moq_version.Rules.of(self.clients[sub.client_idx].draft).range_ends_subscription)
         {
@@ -3023,25 +3115,24 @@ const RelayHandler = struct {
         self.sendToClient(sub.client_idx, sub.stream_id, buf[0..fbs.seek]);
     }
 
-    /// draft-22 §3.4: a SUBSCRIBE with FILL_PARAMETERS gets its fill range as
-    /// a FETCH response under the SUBSCRIBE's Request ID; an empty range
-    /// opens no stream, and nor does a paused subscription. What the cache
-    /// doesn't reach back to is fetched upstream (§7.6).
-    fn openFill(self: *RelayHandler, t: *const Track, sub: *Sub) void {
-        const fill = sub.fill orelse return;
-        sub.fill = null;
+    /// draft-22 §3.4: FILL_PARAMETERS get their fill range as a FETCH response
+    /// under the Request ID of the SUBSCRIBE or update they came in, which was
+    /// answered with `largest`; an empty range opens no stream, and nor does a
+    /// paused subscription. What the cache doesn't reach back to is fetched
+    /// upstream (§7.6).
+    fn openFill(self: *RelayHandler, t: *const Track, sub: *Sub, fill: moq_msg.Subscribe.Fill, request_id: u64, largest: ?Location) void {
         if (!sub.forward) return;
         const range = fill.range orelse if (sub.filter) |f| f.toLocation() else moq_msg.LocationFilter{};
-        const r = range.resolve(sub.joined_at) orelse return;
+        const r = range.resolve(largest) orelse return;
         const descending = (fill.group_order orelse .ascending) == .descending;
         // Opened before the publisher answers: PUBLISH_DONE counts it (§9.9)
         // and may not wait for that.
         var l = self.link(sub.client_idx) orelse return;
-        const out = openFetchStream(&l, sub.request_id) orelse return;
+        const out = openFetchStream(&l, request_id) orelse return;
         sub.streams += 1;
         // §3.4.1: it has only its own stream to fail on.
         if (l.backlog() > MAX_SUB_BACKLOG) return l.reset(out, moq_codes.STREAM_RESET_EXCESSIVE_LOAD);
-        if (!t.holdsFrom(r.start) and self.forwardFetch(t, sub.client_idx, sub.stream_id, sub.request_id, r.start, r.end, descending, out)) return;
+        if (!t.holdsFrom(r.start) and self.forwardFetch(t, sub.client_idx, sub.stream_id, request_id, r.start, r.end, descending, out)) return;
         const n = self.serveFetch(&l, out, self.clients[sub.client_idx].draft, t, r.start, r.end, descending);
         std.debug.print("[relay] fill client={d} {d}/{d}..{d}/{d}: {!d} objects\n", .{ sub.client_idx, r.start.group, r.start.object, r.end.group, r.end.object, n });
     }
@@ -3169,10 +3260,7 @@ const RelayHandler = struct {
         fs.outs[i] = fs.outs[fs.out_count];
         _ = self.clients[o.sub_ci].fed.swapRemove(o.sid);
         if (!o.resyncing) return;
-        for (fs.resyncs.items, 0..) |*rs, k| if (rs.ci == o.sub_ci and rs.sid == o.sid) {
-            _ = fs.resyncs.swapRemove(k);
-            break;
-        };
+        if (fs.resyncOf(o.sub_ci, o.sid)) |k| _ = fs.resyncs.swapRemove(k);
     }
 
     fn removeOuts(self: *RelayHandler, fs: *FwdState) void {
@@ -3183,9 +3271,9 @@ const RelayHandler = struct {
     /// cached groups, so it starts playback without waiting for the next
     /// keyframe, and the rest of the group in flight.
     fn startDelivery(self: *RelayHandler, t: *Track, sub: *Sub) void {
-        self.openFill(t, sub);
+        if (sub.fill) |f| self.openFill(t, sub, f, sub.request_id, sub.joined_at);
         self.replayCachedGroups(t, sub);
-        self.joinLiveGroup(t, sub);
+        self.joinLiveGroup(t, sub, sub.start);
     }
 
     fn reserveOut(self: *RelayHandler, fs: *FwdState, sub_ci: usize) !void {
@@ -3214,13 +3302,13 @@ const RelayHandler = struct {
         return self.addOut(fs, from, sub.stream_id, .{ .sid = out, .sub_ci = sub.client_idx, .timeout_ms = sub.subgroup_timeout_ms });
     }
 
-    /// A subscriber answered while a group arrives is fed the rest of it
-    /// rather than left to wait for the next group's stream: a Next Object
-    /// join starts inside the group in flight.
-    fn joinLiveGroup(self: *RelayHandler, t: *Track, sub: *Sub) void {
+    /// A subscriber answered while a group arrives is fed what comes of it
+    /// from `start` on, rather than left to wait for the next group's stream:
+    /// a Next Object join starts inside the group in flight.
+    fn joinLiveGroup(self: *RelayHandler, t: *Track, sub: *Sub, start: Location) void {
         if (!sub.forward) return;
         const owner = t.live_owner orelse return;
-        if (t.live.overflowed or !sub.wantsGroup(t.live.hdr.group)) return;
+        if (t.live.overflowed or !sub.wantsGroup(t.live.hdr.group) or start.group > t.live.hdr.group) return;
         const sl = self.clients[owner.ci].slotOf(owner.sid) orelse return;
         const fs = &sl.fwd;
         if (!fs.header_parsed) return;
@@ -3230,9 +3318,9 @@ const RelayHandler = struct {
         fs.resyncs.append(self.alloc, .{
             .ci = sub.client_idx,
             .sid = o.sid,
-            .it = t.live.from(sub.start),
+            .it = t.live.from(start),
             .alias = sub.alias,
-            .start = sub.start,
+            .start = start,
             .end = sub.end,
         }) catch return self.resetOut(fs, fs.out_count - 1, moq_codes.STREAM_RESET_INTERNAL_ERROR);
         self.feedResyncs(fs, owner.ci, owner.sid, false);
@@ -3594,6 +3682,7 @@ const RelayHandler = struct {
             const t = &self.tracks[ti];
             fs.track_idx = ti;
             fs.track_gen = t.gen;
+            fs.group = h.group;
 
             // Initialize the live cache for this group on the track.
             t.live.reset();
@@ -5887,6 +5976,323 @@ test "a REQUEST_UPDATE is answered" {
     try std.testing.expect(!tr.r.tracks[0].subs[0].forward);
 }
 
+/// The Largest Object client 1's last REQUEST_OK on its stream `sid` gave.
+fn updatedAt(tr: *TestRelay, sid: u64) !?Location {
+    var data: []const u8 = tr.conns[1].streams.getStream(sid).?.send.write_buffer.items;
+    var at: ?Location = null;
+    while (data.len > 0) {
+        const p = try moq_msg.parseEnvelope(data);
+        data = data[p.consumed..];
+        if (p.env.type != moq_codes.MSG_REQUEST_OK) continue;
+        var params: [2]moq_msg.Param = undefined;
+        const ok = try moq_msg.decodeRequestOk(p.env.payload, &params, tr.r.clients[1].draft);
+        at = if (ok.params.len > 0) ok.params[0].value.location else null;
+    }
+    return at;
+}
+
+/// Object `id` of the group on the publisher's stream `sid`, after `id - 1`.
+fn publishObject(tr: *TestRelay, sid: u64, id: u64, payload: []const u8, fin: bool) !void {
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_obj.writeSubgroupObject(&fbs, .{ .id = id, .payload = payload }, id - 1, false);
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, sid, buf[0..fbs.seek], fin);
+}
+
+test "a REQUEST_UPDATE's filter is what its subscriber gets from then on" {
+    // It was answered REQUEST_OK, and nothing came of it.
+    for (moq_version.PREFERRED) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        _ = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t" });
+        try publishGroup(&tr, 2, 1, &.{"a"}, true);
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{
+            .request_id = 10,
+            .filter = .{ .type = .absolute_range, .start = .{ .group = 3, .object = 0 }, .end_group_delta = 0 },
+        });
+        try std.testing.expectEqual(@as(?Location, .{ .group = 1, .object = 0 }), try updatedAt(&tr, 8));
+        for (2..5) |g| try publishGroup(&tr, 4 * g + 2, g, &.{"b"}, true);
+        try std.testing.expectEqual(@as(usize, 2), tr.conns[1].streams.send_streams.count());
+        var ids: [2]u64 = undefined;
+        var payloads: [2][]const u8 = undefined;
+        try std.testing.expectEqual(@as(u64, 3), (try relayedObjects(&tr, 7, &ids, &payloads)).hdr.group);
+    }
+}
+
+test "a subscription widened in the middle of a group gets the rest of it" {
+    // From past the Largest Object it is told: up to there it is the
+    // subscriber's to FETCH (draft-17 §9.10.1).
+    for (moq_version.PREFERRED) |draft| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        _ = try subscribeRange(&tr, 1, 1, null);
+        try publishGroup(&tr, 2, 1, &.{"a"}, true);
+        try publishGroup(&tr, 6, 2, &.{ "b", "c" }, false);
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{
+            .request_id = 10,
+            .filter = .{ .type = .absolute_start, .start = .{ .group = 0, .object = 0 } },
+        });
+        try std.testing.expectEqual(@as(?Location, .{ .group = 2, .object = 1 }), try updatedAt(&tr, 8));
+        try publishObject(&tr, 6, 2, "d", true);
+        var ids: [4]u64 = undefined;
+        var payloads: [4][]const u8 = undefined;
+        const got = try relayedObjects(&tr, 7, &ids, &payloads);
+        try std.testing.expectEqual(@as(u64, 2), got.hdr.group);
+        try std.testing.expectEqualSlices(u64, &.{2}, ids[0..got.n]);
+        // The range it had was over; this one has no end.
+        waitHeld(&tr);
+        try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 8));
+    }
+}
+
+test "a range moved while its last group arrives ends that group where it says now" {
+    // Only draft-22 can end one inside a group; this subscriber joined it
+    // under way, so it is written what passes, object by object.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    _ = namedTrack(&tr);
+    try publishGroup(&tr, 2, 1, &.{ "a", "b" }, false);
+    const from: Location = .{ .group = 1, .object = 0 };
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .request_id = 8,
+        .track_namespace = test_ns,
+        .track_name = "t",
+        .filter = .{ .type = .absolute_range, .start = from, .end_group_delta = 0, .end_object = 0 },
+    });
+    try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .filter = .{ .type = .absolute_start, .start = from } });
+    try publishObject(&tr, 2, 2, "c", true);
+    var ids: [4]u64 = undefined;
+    var payloads: [4][]const u8 = undefined;
+    const got = try relayedObjects(&tr, 3, &ids, &payloads);
+    try std.testing.expectEqual(@as(u64, 0), ids[0]);
+    try std.testing.expectEqual(@as(u64, 2), ids[got.n - 1]);
+    try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
+}
+
+test "a subscription paused, or narrowed past a group, has its stream reset" {
+    // It was fed the rest of it, however long that went on.
+    for ([_]moq_msg.RequestUpdate{
+        .{ .forward = false },
+        .{ .filter = .{ .type = .absolute_start, .start = .{ .group = 3, .object = 0 } } },
+    }) |update| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        _ = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t" });
+        try publishGroup(&tr, 2, 1, &.{"a"}, false);
+        const ss = tr.conns[1].streams.send_streams.get(3).?;
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, update);
+        try std.testing.expectEqual(moq_codes.STREAM_RESET_CANCELLED, ss.reset_err orelse return error.StillFed);
+        try publishObject(&tr, 2, 1, "b", true);
+        try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
+    }
+}
+
+test "a resumed subscription goes on from the Largest Object it is told" {
+    // The rest of the group in flight never came, and a joining FETCH ended
+    // where it had subscribed, not here (§5.1 of drafts 17 and 18).
+    for (moq_version.PREFERRED) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        _ = namedTrack(&tr);
+        try publishGroup(&tr, 2, 1, &.{"a"}, false);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t", .forward = false });
+        try publishObject(&tr, 2, 1, "b", false);
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .forward = true });
+        try std.testing.expectEqual(@as(?Location, .{ .group = 1, .object = 1 }), try updatedAt(&tr, 8));
+        try publishObject(&tr, 2, 2, "c", true);
+        var ids: [4]u64 = undefined;
+        var payloads: [4][]const u8 = undefined;
+        const got = try relayedObjects(&tr, 3, &ids, &payloads);
+        try std.testing.expectEqualSlices(u64, &.{2}, ids[0..got.n]);
+
+        if (moq_version.Rules.of(draft).fetch_range_in_filter) continue; // no joining FETCH
+        try sendRequest(&tr, 1, 12, moq_msg.writeFetch, moq_msg.Fetch{
+            .request_id = 12,
+            .body = .{ .relative_joining = .{ .joining_request_id = 8, .joining_start = 0 } },
+        });
+        var items: [4]moq_obj.FetchItem = undefined;
+        const joined = try fetched(&tr, 7, &items);
+        try std.testing.expectEqual(@as(usize, 2), joined.len);
+        try expectFetched(joined[1], 1, 1, "b");
+    }
+}
+
+test "an update that comes before its SUBSCRIBE_OK is answered after it" {
+    // SUBSCRIBE_OK is the first response on its stream. REQUEST_OK went out
+    // at once, and for a SUBSCRIBE held until someone publishes, for nothing.
+    for ([_]enum { announced, pushed }{ .announced, .pushed }) |how| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t", .rendezvous_timeout_ms = 500 });
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .forward = false });
+        switch (how) {
+            .announced => {
+                try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+                try std.testing.expectEqual(@as(usize, 0), tr.conns[1].streams.getStream(8).?.send.write_buffer.items.len);
+                const up = tr.r.tracks[tr.r.findTrack("ns/", "t").?].pub_stream_id.?;
+                var buf: [64]u8 = undefined;
+                var fbs = io_compat.fixedBufferStream(&buf);
+                try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 7 });
+                var publisher = tr.session(0);
+                tr.r.onStreamData(&publisher, up, buf[0..fbs.seek], false);
+            },
+            .pushed => try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .request_id = 8, .track_namespace = test_ns, .track_name = "t", .track_alias = 7 }),
+        }
+        var types: [4]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{ moq_codes.MSG_SUBSCRIBE_OK, moq_codes.MSG_REQUEST_OK }, sentTypes(tr.conns[1], 8, &types));
+        try std.testing.expect(!tr.r.tracks[tr.r.findTrack("ns/", "t").?].subs[0].forward);
+    }
+}
+
+test "a request whose stream the relay gives up is over" {
+    // The stream was reset, and what it had asked for stood.
+    for ([_]bool{ true, false }) |held| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        const t = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+            .request_id = 8,
+            .track_namespace = if (held) &.{"later"} else test_ns,
+            .track_name = "t",
+            .rendezvous_timeout_ms = 500,
+        });
+        var subscriber = tr.session(1);
+        if (held) {
+            var buf: [16]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try moq_msg.writeRequestUpdate(&fbs, .{ .request_id = 10 }, .draft_18);
+            var many: [1024]u8 = undefined;
+            const n = many.len - many.len % fbs.seek;
+            for (many[0..n], 0..) |*b, i| b.* = buf[i % fbs.seek];
+            for (0..MAX_STREAM_BUF / n + 1) |_| tr.r.onStreamData(&subscriber, 8, many[0..n], false);
+        } else {
+            var part: [4096]u8 = @splat(0);
+            part[0..3].* = .{ moq_codes.MSG_REQUEST_UPDATE, 0xff, 0xff };
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+            tr.r.alloc = failing.allocator();
+            tr.r.onStreamData(&subscriber, 8, &part, false);
+            tr.r.alloc = std.testing.allocator;
+        }
+        try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.reset_err != null);
+        try std.testing.expectEqual(@as(usize, 0), t.sub_count);
+        for (&tr.r.pending) |*p| try std.testing.expect(!p.active);
+    }
+}
+
+test "a REQUEST_UPDATE that can't be done ends its subscription" {
+    // It got its error, and the subscription went on as it was (draft-17
+    // §9.10.1 has it over).
+    for (moq_version.PREFERRED) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        const t = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t" });
+        try publishGroup(&tr, 2, 1, &.{"a"}, false);
+        var buf: [16]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeEnvelope(&fbs, moq_codes.MSG_REQUEST_UPDATE, &.{10});
+        var subscriber = tr.session(1);
+        tr.r.onStreamData(&subscriber, 8, buf[0..fbs.seek], false);
+        var types: [4]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{ moq_codes.MSG_SUBSCRIBE_OK, moq_codes.MSG_REQUEST_ERROR, moq_codes.MSG_PUBLISH_DONE }, sentTypes(tr.conns[1], 8, &types));
+        try std.testing.expectEqual(moq_codes.DONE_UPDATE_FAILED, (try sentPublishDone(&tr, 8)).?.status_code);
+        try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.fin_queued);
+        try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.reset_err != null);
+        try std.testing.expectEqual(@as(usize, 0), t.sub_count);
+    }
+}
+
+test "a draft-22 REQUEST_UPDATE with FILL_PARAMETERS gets a fill stream" {
+    // Under the update's own Request ID (§3.4), unless it pauses.
+    for ([_]bool{ true, false }) |forward| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        _ = namedTrack(&tr);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 8, .track_namespace = test_ns, .track_name = "t", .forward = false });
+        try publishGroup(&tr, 2, 3, &.{ "a", "b" }, true);
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{
+            .request_id = 10,
+            .forward = forward,
+            .fill = .{ .range = .{ .type = moq_msg.LocationFilter.RELATIVE_START, .start_group = 1 } },
+        });
+        const ss = tr.conns[1].streams.send_streams.get(3) orelse {
+            try std.testing.expect(!forward);
+            continue;
+        };
+        try std.testing.expect(forward);
+        var fbs = io_compat.fixedBufferStream(@as([]const u8, ss.write_buffer.items));
+        try std.testing.expectEqual(@as(u64, 10), try moq_obj.readFetchStreamHeader(&fbs));
+        var items: [4]moq_obj.FetchItem = undefined;
+        const got = try fetched(&tr, 3, &items);
+        try std.testing.expectEqual(@as(usize, 2), got.len);
+        try expectFetched(got[1], 3, 1, "b");
+    }
+}
+
+test "a watcher's PUBLISH_OK says what it wants of the track" {
+    // Only its FORWARD was read; drafts 17 and 18 have it carry a filter and
+    // a priority as well.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18 }) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        const t = namedTrack(&tr);
+        try publishGroup(&tr, 2, 1, &.{"a"}, true);
+        if (draft == .draft_17) {
+            try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = test_ns, .options = .publish });
+        } else {
+            try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .track_namespace_prefix = test_ns });
+        }
+        try sendRequest(&tr, 1, t.subs[0].stream_id, moq_msg.writePublishOk, moq_msg.PublishOk{
+            .subscriber_priority = 9,
+            .filter = .{ .type = .absolute_start, .start = .{ .group = 3, .object = 0 } },
+        });
+        try std.testing.expectEqual(@as(u8, 9), t.subs[0].priority);
+        try std.testing.expectEqual(@as(usize, 0), tr.conns[1].streams.send_streams.count());
+        try publishGroup(&tr, 6, 2, &.{"b"}, true);
+        try publishGroup(&tr, 10, 3, &.{"c"}, true);
+        try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
+    }
+}
+
+test "a FORWARD that changes for a namespace changes what is offered next" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .track_namespace_prefix = test_ns });
+    try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .forward = false });
+    try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .request_id = 8, .track_namespace = test_ns, .track_name = "t", .track_alias = 7 });
+    const sub = tr.r.tracks[tr.r.findTrack("ns/", "t").?].subs[0];
+    const offer = try moq_msg.parseEnvelope(tr.conns[1].streams.getStream(sub.stream_id).?.send.write_buffer.items);
+    var ns_buf: moq_msg.NamespaceBuf = undefined;
+    try std.testing.expectEqual(@as(?bool, false), (try moq_msg.decodePublish(offer.env.payload, &ns_buf, .draft_18)).forward);
+}
+
 test "a subscription the relay has ended answers no update, and gives its slot back" {
     // The answer went out past the FIN behind PUBLISH_DONE, which closes the
     // subscriber's connection, and the slot stayed: a client's 512th
@@ -7583,7 +7989,7 @@ test "a group or FETCH that can't be sent whole is reset, not carried on past th
                 try publishGroup(&tr, 2, 1, &.{ "a", "b" }, false);
                 sub.forward = true;
                 wt_client.grant(6);
-                tr.r.joinLiveGroup(t, sub);
+                tr.r.joinLiveGroup(t, sub, sub.start);
             },
             .cached, .cached_from => {
                 sub.forward = false;

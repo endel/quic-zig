@@ -151,6 +151,8 @@ pub const DONE_GOING_AWAY: u64 = 0x4;
 /// draft-17's; draft-18 swapped it with TOO_FAR_BEHIND, which
 /// `version.Rules.done_too_far_behind` carries.
 pub const DONE_EXPIRED: u64 = 0x5;
+/// A REQUEST_UPDATE failed, which ends the subscription it was for.
+pub const DONE_UPDATE_FAILED: u64 = 0x8;
 
 // Data stream reset codes (draft-17 §10.4.3, draft-18 §3.3.3).
 pub const STREAM_RESET_INTERNAL_ERROR: u64 = 0x0;
