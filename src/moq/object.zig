@@ -378,7 +378,7 @@ pub fn writeFetchItemHead(writer: anytype, item: FetchItem, c: *FetchCursor) !vo
             const ids = try c.encodeIds(r.at);
             try wire.writeVarInt(writer, @backingInt(r.kind));
             // Both fields are on the wire: the kind's value has both bits.
-            try wire.writeVarInt(writer, ids.group orelse 0);
+            try wire.writeVarInt(writer, ids.group orelse r.at.group);
             try wire.writeVarInt(writer, ids.object orelse r.at.object);
             c.at = r.at;
         },
@@ -734,6 +734,22 @@ test "fetch objects round-trip in every draft's encoding" {
         .{ .object = .{ .group = 6, .subgroup = null, .id = 2, .payload = "e" } },
     };
     for ([_]version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| try fetchRoundTrip(d, false, &items);
+}
+
+test "a draft-17 range that ends in the last object's group names that group" {
+    // It named group 0. Drafts since can't end one there at all.
+    const at: track.Location = .{ .group = 7, .object = 5 };
+    const items = [_]FetchItem{
+        .{ .object = .{ .group = 7, .id = 1, .payload = "x" } },
+        .{ .end_of_range = .{ .kind = .unknown, .at = at } },
+        .{ .object = .{ .group = 7, .id = 6, .payload = "y" } },
+    };
+    try fetchRoundTrip(.draft_17, false, &items);
+    var buf: [16]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    var c: FetchCursor = .{ .deltas = true, .at = .{ .group = 7, .object = 1 } };
+    try testing.expectError(Error.InvalidObjectHeader, writeFetchItem(&fbs, items[1], &c));
+    try testing.expectEqual(@as(usize, 0), fbs.seek);
 }
 
 test "draft-18 fetch objects carry IDs as deltas" {
