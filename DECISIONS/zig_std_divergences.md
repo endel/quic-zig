@@ -45,6 +45,7 @@ contributions" in `CLAUDE.md`.
 | 13 | Large allocations go straight to the kernel | `src/quic/stream.zig` (`SendLedger`) | send buffers kept for reuse | maybe: design question |
 | 14 | `std.os.linux.getauxval` under libc | `src/sys.zig` (`hwcap`) | `std.c.getauxval` instead | no: fixed on master |
 | 15 | AES-GCM in two passes | `src/quic/aes_gcm.zig` (`ctrGhash`) | CTR and GHASH in one loop; open writes before it verifies | yes: perf |
+| 16 | A UDP send's EINVAL is a "programmer bug" | `src/sys.zig` (`sendto`) | an error like any other | yes: robustness bug |
 
 Not a std divergence, but related: std picks the AES and GHASH
 implementation at **compile time** from the target's CPU features.
@@ -578,6 +579,29 @@ aes-128-gcm -bytes 16384` at 6.0 GB/s (OpenSSL 3.0.13) on the same core.
 **Upstream-shaped report:** std's AES-GCM could hash and encrypt in one
 loop. Writing plaintext before the tag is checked is a design choice std
 made the other way, so that half is a question, not a bug.
+
+## 16. A UDP send's EINVAL is called a programmer bug
+
+**std 0.17.1** (`lib/std/Io/Threaded.zig`, `netSendOnePosix` and
+`netSendManyPosix`): EINVAL goes to `errnoBug`, which panics in Debug builds
+and returns `error.Unexpected` in the others. On Linux it is also what a send
+to port 0 gets (`udp_sendmsg`), and a peer can put 0 in its datagram's source
+port: answering that ends the process. macOS says EADDRNOTAVAIL there, which
+is an ordinary error. 0.15's `posix.sendto` returned
+`error.UnreachableAddress` for EINVAL; the move to `Io` lost it.
+
+**Ours:** `sys.sendto` returns `error.Unexpected`, also for the errors that
+only a caller's mistake can cause (EDESTADDRREQ, EISCONN, EOPNOTSUPP). So does
+`sys.accept` for EOPNOTSUPP, which accept(2) counts among the new connection's
+own errors that Linux may report there; std has `errnoBug` for it.
+
+**Reproduce:** on Linux, send a datagram to port 0; the test is "an answer to
+port 0 is an error, not the end of the process" in `src/sys.zig`.
+
+**Master (26 Dec 2026, 793dd66fef):** unchanged, in all three functions.
+
+**Upstream-shaped report:** return an error for EINVAL from a send. Raise it
+as a robustness issue, without exploit details.
 
 ## Verifying the copies still match std
 

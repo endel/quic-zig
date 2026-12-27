@@ -399,16 +399,15 @@ pub fn sendto(
         .ALREADY => return error.WouldBlock,
         .BADF => unreachable, // always a race condition
         .CONNRESET => return error.ConnectionResetByPeer,
-        .DESTADDRREQ => unreachable, // non-null dest_addr required
         .FAULT => unreachable,
         .INTR => return error.Unexpected,
-        .INVAL => unreachable,
-        .ISCONN => unreachable,
+        // Nothing can be sent there, as to port 0. A peer picks the port it
+        // is answered on, so this is about one datagram and not a bug.
+        .INVAL, .ADDRNOTAVAIL => return error.Unexpected,
         .MSGSIZE => return error.MessageTooBig,
         .NOBUFS => return error.SystemResources,
         .NOMEM => return error.SystemResources,
         .NOTSOCK => return error.FileDescriptorNotASocket,
-        .OPNOTSUPP => unreachable,
         .PIPE => return error.BrokenPipe,
         .AFNOSUPPORT => return error.AddressFamilyNotSupported,
         .LOOP => return error.Unexpected,
@@ -601,7 +600,8 @@ pub fn accept(sock: socket_t) AcceptError!socket_t {
         .MFILE => return error.ProcessFdQuotaExceeded,
         .NFILE => return error.SystemFdQuotaExceeded,
         .NOBUFS, .NOMEM => return error.SystemResources,
-        .OPNOTSUPP => unreachable,
+        // Linux may give the new connection's own error, this one too: accept(2).
+        .OPNOTSUPP => return error.Unexpected,
         .PROTO => return error.ProtocolFailure,
         else => |err| return unexpected(err),
     }
@@ -1144,6 +1144,13 @@ test "udpSocket round-trips a datagram over loopback" {
         break;
     }
     try std.testing.expectEqualStrings("ping", buf[0..n]);
+}
+
+test "an answer to port 0 is an error, not the end of the process" {
+    const tx = try udpSocket(posix.AF.INET, .{});
+    defer close(tx);
+    const to: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try std.testing.expectError(error.Unexpected, sendto(tx, "x", 0, @ptrCast(&to), @sizeOf(posix.sockaddr.in)));
 }
 
 test "a UDP socket on Windows queues more than the 64 KB it would by default" {
