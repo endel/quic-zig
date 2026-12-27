@@ -103,6 +103,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   stream you leave paused counts against `initial_max_streams_uni`. Code that
   reads `Connection.streams.recv_streams` itself calls
   `streams.releaseRecvStream(id)` when it is done with a stream.
+- `Config.cert_path` and `key_path` have no default: a server given neither
+  them nor `tls_config` fails with `error.NoCertificate`. They named the test
+  certificate, whose key is in this repo for anyone to read.
 - `quic-lb` opens a UDP socket towards the backends for each client address,
   up to 4096, so answers reach the right client whatever connection IDs it
   uses: two browsers on one backend used to break each other. Backends must

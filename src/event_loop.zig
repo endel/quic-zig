@@ -119,8 +119,10 @@ fn bindUdp(addr: net.Address, options: sys.UdpSocketOptions) !posix.socket_t {
 pub const Config = struct {
     address: []const u8 = "127.0.0.1",
     port: u16 = 4433,
-    cert_path: []const u8 = "interop/certs/server.crt",
-    key_path: []const u8 = "interop/certs/server.key",
+    /// PEM files: the certificate, any intermediates after it, and its key.
+    /// A server needs both, or `tls_config`.
+    cert_path: ?[]const u8 = null,
+    key_path: ?[]const u8 = null,
     max_datagram_frame_size: u64 = 65536,
     webtransport_max_sessions: u64 = 4,
     /// draft-ietf-webtrans-http3-13 §5.3-§5.6 session flow control: the window
@@ -3560,9 +3562,11 @@ pub const OwnedTlsMaterial = struct {
     /// What `config.cert_path` and `key_path` name, and a TLS config that
     /// points into it, with a session ticket key drawn here.
     pub fn load(alloc: std.mem.Allocator, config: *const Config) !struct { OwnedTlsMaterial, tls13.TlsConfig } {
-        const cert_pem = try sys.readFileAlloc(alloc, config.cert_path, 8192);
+        const cert_path = config.cert_path orelse return error.NoCertificate;
+        const key_path = config.key_path orelse return error.NoCertificate;
+        const cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
         errdefer alloc.free(cert_pem);
-        const key_pem = try sys.readFileAlloc(alloc, config.key_path, 8192);
+        const key_pem = try sys.readFileAlloc(alloc, key_path, 8192);
         errdefer alloc.free(key_pem);
 
         // A chain too: Let's Encrypt's fullchain.pem, say.
@@ -6828,9 +6832,16 @@ test "Server: socket options, ALPN and connection cap come from Config" {
         .send_buffer_size = 150_000,
         .max_connections = 1000,
         .alpn = &alpn,
+        .cert_path = "interop/certs/server.crt",
+        .key_path = "interop/certs/server.key",
     });
     defer a.deinit();
-    var b = try S.init(testing.allocator, &handler, .{ .port = 29415, .reuse_port = true });
+    var b = try S.init(testing.allocator, &handler, .{
+        .port = 29415,
+        .reuse_port = true,
+        .cert_path = "interop/certs/server.crt",
+        .key_path = "interop/certs/server.key",
+    });
     defer b.deinit();
 
     try testing.expectEqual(@as(usize, 1000), a.conn_mgr.max_connections);
@@ -6844,16 +6855,24 @@ test "Server: socket options, ALPN and connection cap come from Config" {
     try testing.expect(rcvbuf != try getRcvBuf(b.sockfd));
 }
 
+test "Server: without a certificate there is no server" {
+    var handler = TestH3Handler{};
+    const S = Server(TestH3Handler);
+    try testing.expectError(error.NoCertificate, S.init(testing.allocator, &handler, .{ .port = 0 }));
+    try testing.expectError(error.NoCertificate, S.init(testing.allocator, &handler, .{ .port = 0, .cert_path = "interop/certs/server.crt" }));
+    try testing.expectError(error.NoCertificate, S.init(testing.allocator, &handler, .{ .port = 0, .key_path = "interop/certs/server.key" }));
+}
+
 test "Server: serves on a socket it is given" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // no dup for sockets
     var handler = TestH3Handler{};
     const S = Server(TestH3Handler);
-    var a = try S.init(testing.allocator, &handler, .{ .port = 29416 });
+    var a = try S.init(testing.allocator, &handler, .{ .port = 29416, .tls_config = makeTestTlsConfig() });
     // A dup of a's socket, as a replacement server after a restart would get.
     const fd = std.c.fcntl(a.sockfd, posix.F.DUPFD_CLOEXEC, @as(c_int, 0));
     try testing.expect(fd >= 0);
     a.deinit();
-    var b = try S.init(testing.allocator, &handler, .{ .socket = fd, .port = 1 });
+    var b = try S.init(testing.allocator, &handler, .{ .socket = fd, .port = 1, .tls_config = makeTestTlsConfig() });
     defer b.deinit();
     try testing.expectEqual(fd, b.sockfd);
     try testing.expectEqual(@as(u16, 29416), b.port());
@@ -6863,10 +6882,10 @@ test "Server: port 0 takes one the kernel picks, which port() names for siblings
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest; // no SO_REUSEPORT
     var handler = TestH3Handler{};
     const S = Server(TestH3Handler);
-    var a = try S.init(testing.allocator, &handler, .{ .port = 0, .reuse_port = true });
+    var a = try S.init(testing.allocator, &handler, .{ .port = 0, .reuse_port = true, .tls_config = makeTestTlsConfig() });
     defer a.deinit();
     try testing.expect(a.port() != 0);
-    var b = try S.init(testing.allocator, &handler, .{ .port = a.port(), .reuse_port = true });
+    var b = try S.init(testing.allocator, &handler, .{ .port = a.port(), .reuse_port = true, .tls_config = makeTestTlsConfig() });
     defer b.deinit();
     try testing.expectEqual(a.port(), b.port());
 }
@@ -6874,7 +6893,7 @@ test "Server: port 0 takes one the kernel picks, which port() names for siblings
 test "Server: port 0 puts the HTTP/1.1 listener and Alt-Svc on the port UDP got" {
     var handler = TestH3Handler{};
     const S = Server(TestH3Handler);
-    var s = try S.init(testing.allocator, &handler, .{ .port = 0, .http1 = .{ .tls = false } });
+    var s = try S.init(testing.allocator, &handler, .{ .port = 0, .http1 = .{ .tls = false }, .tls_config = makeTestTlsConfig() });
     defer s.deinit();
     const h1 = &s.http1_server.?;
     try testing.expectEqual(s.port(), h1.port());
@@ -6887,9 +6906,9 @@ test "Server and Client sockets send with DF set, IPv4 and dual-stack" {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos and builtin.target.os.tag != .windows) return error.SkipZigTest;
     var handler = TestH3Handler{};
     const S = Server(TestH3Handler);
-    var v4 = try S.init(testing.allocator, &handler, .{ .port = 29417 });
+    var v4 = try S.init(testing.allocator, &handler, .{ .port = 29417, .tls_config = makeTestTlsConfig() });
     defer v4.deinit();
-    var dual = try S.init(testing.allocator, &handler, .{ .port = 29418, .ipv6 = true });
+    var dual = try S.init(testing.allocator, &handler, .{ .port = 29418, .ipv6 = true, .tls_config = makeTestTlsConfig() });
     defer dual.deinit();
     var client_handler = CheckingClient{};
     var client = try Client(CheckingClient).init(testing.allocator, &client_handler, .{ .port = 29417, .skip_cert_verify = true });

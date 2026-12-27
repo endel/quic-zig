@@ -318,7 +318,11 @@ fn runUser(gpa: std.mem.Allocator, o: Opts) !Result {
     const handler = try gpa.create(UServer);
     handler.* = .{ .workload = o.workload };
     const server = try gpa.create(event_loop.Server(UServer));
-    server.* = try event_loop.Server(UServer).init(gpa, handler, .{ .port = o.port });
+    server.* = try event_loop.Server(UServer).init(gpa, handler, .{
+        .port = o.port,
+        .cert_path = "interop/certs/server.crt",
+        .key_path = "interop/certs/server.key",
+    });
     const port = server.port();
     (try std.Thread.spawn(.{}, serve, .{server})).detach();
 
