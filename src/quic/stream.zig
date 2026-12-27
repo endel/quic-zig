@@ -539,6 +539,10 @@ pub const ReceiveStream = struct {
     conn_counted: u64 = 0,
     conn_credited: u64 = 0,
 
+    /// The offset up to which its WebTransport session has given the peer's
+    /// credit back. That layer's to keep; nothing here reads it.
+    session_credited: u64 = 0,
+
     /// The connection's; null for a stream built outside a StreamsMap.
     ledger: ?*SendLedger = null,
 

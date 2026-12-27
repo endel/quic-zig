@@ -571,8 +571,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   answer took. Echoing 1 MB over TLS left a connection holding 3 MB until it
   closed.
 - A WebTransport session with a limit of its own (WT_MAX_DATA) no longer runs
-  out of it for good after streams are reset or stopped: what they never sent
-  counted as sent.
+  out of it for good, in either direction, after streams are reset or stopped:
+  what was never sent, or never read, counted against it.
 - Safari can send more than 16 MB in a WebTransport session: it waits for
   credit that a server gave it once and never raised.
 

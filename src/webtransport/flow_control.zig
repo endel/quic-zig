@@ -211,12 +211,11 @@ pub const SessionFlowControl = struct {
         if (self.data.shouldSendBlocked()) |limit| self.data_blocked_pending = limit;
     }
 
-    /// Session bytes delivered to the application, which earns the peer more
-    /// credit. §5.6.4 counts these without the stream header, which is already
-    /// gone by the time a stream joins a session. The draft names no error for
-    /// a peer that overruns the limit, so nothing here can fail: an overrun
-    /// raises the window rather than the connection.
-    pub fn recordReceived(self: *SessionFlowControl, len: usize) void {
+    /// Session bytes delivered to the application, or that never will be,
+    /// which earns the peer more credit. The draft names no error for a peer
+    /// that overruns the limit, so nothing here can fail: an overrun raises
+    /// the window rather than the connection.
+    pub fn recordReceived(self: *SessionFlowControl, len: u64) void {
         self.data.addBytesRead(len);
     }
 

@@ -875,19 +875,10 @@ pub const WebTransportConnection = struct {
     pub fn resetStream(self: *WebTransportConnection, stream_id: u64, error_code: u32) void {
         if (self.gone_streams.contains(stream_id)) return; // already reset with WT_SESSION_GONE
         const h3_code = appErrorCodeToH3(error_code);
-        if (self.quic.streams.getStream(stream_id)) |stream| {
-            if (!stream.send.fin_sent) {
-                self.resetDataStream(&stream.send, self.wt_bidi_streams.get(stream_id), h3_code);
-            }
-            stream.recv.stopSending(h3_code);
-            return;
+        if (self.quic.streams.getSendStream(stream_id)) |ss| {
+            if (!ss.fin_sent) self.resetDataStream(ss, self.sessionOf(stream_id), h3_code);
         }
-        if (self.quic.streams.send_streams.get(stream_id)) |send_stream| {
-            if (!send_stream.fin_sent) {
-                self.resetDataStream(send_stream, self.wt_uni_streams.get(stream_id), h3_code);
-            }
-        }
-        self.stopUniStream(stream_id, h3_code);
+        self.stopRecv(stream_id, h3_code);
     }
 
     /// Resets the send side of a data stream of `session_id`. One we opened
@@ -904,20 +895,28 @@ pub const WebTransportConnection = struct {
     /// Unlike resetStream(), this does NOT reset the send side.
     pub fn stopSending(self: *WebTransportConnection, stream_id: u64, error_code: u32) void {
         if (self.gone_streams.contains(stream_id)) return;
-        const h3_code = appErrorCodeToH3(error_code);
-        if (self.quic.streams.getStream(stream_id)) |stream| {
-            stream.recv.stopSending(h3_code);
-            return;
-        }
-        self.stopUniStream(stream_id, h3_code);
+        self.stopRecv(stream_id, appErrorCodeToH3(error_code));
     }
 
-    /// STOP_SENDING on one of the peer's uni streams. A paused one is let go
-    /// of here: nothing reads it any more to come upon its end.
-    fn stopUniStream(self: *WebTransportConnection, stream_id: u64, h3_code: u64) void {
-        const recv_stream = self.quic.streams.recv_streams.get(stream_id) orelse return;
-        recv_stream.stopSending(h3_code);
-        if (self.paused_streams.contains(stream_id)) self.quic.streams.releaseRecvStream(stream_id);
+    /// STOP_SENDING on a stream, if the peer sends on it. A paused uni stream
+    /// is let go of here: nothing reads it any more to come upon its end.
+    fn stopRecv(self: *WebTransportConnection, stream_id: u64, h3_code: u64) void {
+        const recv = self.quic.streams.getRecvStream(stream_id) orelse return;
+        recv.stopSending(h3_code);
+        if (!stream_mod.isBidi(stream_id) and self.paused_streams.contains(stream_id)) self.quic.streams.releaseRecvStream(stream_id);
+        if (self.sessionOf(stream_id)) |session_id| self.credit(recv, session_id);
+    }
+
+    /// Gives the peer back the session credit it spent on a stream: for what
+    /// was read and, once nobody wants the rest and the peer has said where it
+    /// ends, for all of it. §5.4 has the peer count it at that final size.
+    fn credit(self: *WebTransportConnection, recv: *stream_mod.ReceiveStream, session_id: u64) void {
+        const unwanted = recv.reset_err != null or recv.stop_sending_err != null;
+        const upto = if (unwanted) recv.sorter.fin_offset orelse recv.bytes_read else recv.bytes_read;
+        if (upto == recv.session_credited) return;
+        const session = self.getSession(session_id) orelse return; // limited or not, see `grantsCredit`
+        session.fc.recordReceived(upto - recv.session_credited);
+        recv.session_credited = upto;
     }
 
     fn setCloseReason(self: *WebTransportConnection, session: *Session, reason: []const u8) void {
@@ -1656,6 +1655,7 @@ pub const WebTransportConnection = struct {
         try self.h3.excluded_streams.put(stream_id, {});
         if (self.getSession(session_id)) |session| session.fc.uni.peerOpened();
         recv_stream.consume(prefix_len);
+        recv_stream.session_credited = prefix_len; // §5.4: a header costs nothing
 
         return self.admitStream(stream_id, session_id);
     }
@@ -1749,6 +1749,7 @@ pub const WebTransportConnection = struct {
         if (self.getSession(session_id)) |session| session.fc.bidi.peerOpened();
 
         stream.recv.consume(prefix_len);
+        stream.recv.session_credited = prefix_len; // §5.4: a header costs nothing
         return if (try self.admitStream(stream_id, session_id)) |ev| .{ .wt = ev } else .done;
     }
 
@@ -1849,8 +1850,7 @@ pub const WebTransportConnection = struct {
     }
 
     /// The next of what arrived on a session's stream, counted against the
-    /// session's §5.6.4 window. The stream header is not counted: it is
-    /// consumed before the stream joins a session, which is what §5.4 requires.
+    /// session's §5.6.4 window.
     ///
     /// The `fin` field is set when the peer has finished sending (FIN received
     /// and all data consumed). A final event with empty data + fin=true is
@@ -1866,7 +1866,7 @@ pub const WebTransportConnection = struct {
             self.fin_delivered.putAssumeCapacity(stream_id, {});
             self.quic.streams.releaseRecvStream(stream_id);
         }
-        if (self.getSession(session_id)) |session| session.fc.recordReceived(data.len); // limited or not, see `grantsCredit`
+        self.credit(recv, session_id);
         return .{ .stream_data = .{ .stream_id = stream_id, .data = data, .fin = fin } };
     }
 
@@ -1879,7 +1879,9 @@ pub const WebTransportConnection = struct {
     fn abortOf(self: *WebTransportConnection, stream_id: u64, session_id: u64) !?WtEvent {
         if (self.held_streams.contains(stream_id)) return null;
         const streams = &self.quic.streams;
-        const reset = if (streams.getRecvStream(stream_id)) |r| r.reset_err else null;
+        const rcv = streams.getRecvStream(stream_id);
+        if (rcv) |r| self.credit(r, session_id);
+        const reset = if (rcv) |r| r.reset_err else null;
         if (reset != null) streams.releaseRecvStream(stream_id);
         const snd = streams.getSendStream(stream_id);
         const stop = if (snd) |s| s.peer_stop_sending else null;
@@ -5508,6 +5510,55 @@ test "WT flow control: what the application reads slides our data grant forward,
         var frames: [2]h3_frame.H3Frame = undefined;
         try testing.expectEqualDeep(&[_]h3_frame.H3Frame{.{ .wt_max_data = 1900 }}, try collectCapsules(send.write_buffer.items[start..], &frames));
     }
+}
+
+test "WT flow control: a peer has back what it spent on a stream that nobody reads to its end" {
+    // §5.4 has it count the stream at its final size, however much of that came.
+    const End = enum { reset, reset_at, stopped_at_its_end, ended_once_stopped, reset_once_stopped };
+    const Opened = enum { uni, bidi, by_us };
+    for (std.enums.values(End)) |end| for (std.enums.values(Opened)) |opened| {
+        errdefer std.debug.print("{t}, {t}\n", .{ end, opened });
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initServerWith(.{ .streams = 8, .data = 1000 });
+        defer setup.deinit();
+        const conn = &setup.quic_conn;
+        const send = &conn.streams.getStream(session_id).?.send;
+        try testing.expectEqual(null, try setup.wt.poll()); // the first grants
+        send.send_offset = send.write_offset;
+        const start = send.write_buffer.items.len;
+
+        var bytes: [16 + 900]u8 = @splat('x');
+        const id: u64, const header = switch (opened) {
+            .uni => .{ 6, buildWtUniPrefix(&bytes, session_id) }, // 2 is the control stream
+            .bidi => .{ 4, buildWtBidiPrefix(&bytes, session_id) },
+            .by_us => .{ try setup.wt.openBidiStream(session_id, null), 0 },
+        };
+        const size = header + 900;
+        const Frame = @import("../quic/frame.zig").Frame;
+        const first: Frame = .{ .stream = .{ .stream_id = id, .offset = 0, .length = header + 10, .data = bytes[0 .. header + 10], .fin = false } };
+        const rest: Frame = .{ .stream = .{ .stream_id = id, .offset = header + 10, .length = 890, .data = bytes[header + 10 .. size], .fin = true } };
+        const reset: Frame = .{ .reset_stream = .{ .stream_id = id, .error_code = 0, .final_size = size, .reliable_size = if (end == .reset_at) header + 10 else 0 } };
+
+        try conn.processFrame(&first, .application, 0);
+        if (end != .reset_at) _ = try pollClassified(&setup, id);
+        switch (end) {
+            .reset, .reset_at => try conn.processFrame(&reset, .application, 0),
+            else => {
+                try setup.wt.pauseStream(id);
+                if (end != .stopped_at_its_end) setup.wt.stopSending(id, 0);
+                try conn.processFrame(if (end == .reset_once_stopped) &reset else &rest, .application, 0);
+                if (end == .stopped_at_its_end) {
+                    _ = try pollClassified(&setup, id);
+                    try testing.expectEqual(start, send.write_buffer.items.len); // paused holds the peer back
+                    setup.wt.stopSending(id, 0);
+                }
+            },
+        }
+        for (0..2) |_| _ = try pollClassified(&setup, id);
+        var frames: [2]h3_frame.H3Frame = undefined;
+        try testing.expectEqualDeep(&[_]h3_frame.H3Frame{.{ .wt_max_data = 1900 }}, try collectCapsules(send.write_buffer.items[start..], &frames));
+        try testing.expectEqual(900, setup.wt.getSession(session_id).?.fc.data.bytes_read); // once
+    };
 }
 
 test "WT flow control: a credit past what a capsule can say is granted as the most it can" {
