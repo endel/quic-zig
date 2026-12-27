@@ -2234,6 +2234,32 @@ test "http1: over TLS, what arrives while the last answer goes out is no error, 
     try testing.expectEqual(until, conn.deadline.at_ms);
 }
 
+test "http1: what a closing connection is still sent is not kept" {
+    var h: Harness = undefined;
+    try h.init(29728, .{ .tls = false });
+    defer h.deinit();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connectWith(h.port, false, 16 * 1024);
+    try c.send("GET /hello HTTP/1.1\r\nHost: a\r\n\r\n");
+    _ = try h.head(&c);
+
+    // Its client reads nothing, so once the kernel is full the answer waits.
+    const conn = h.server.http1_server.?.conns.?;
+    const junk: [16 * 1024]u8 = @splat(0);
+    while (conn.sock.buffered() < 64 * 1024) conn.sock.write(&junk);
+    // A head refused at its second read, the first still here.
+    var bad = "BAD\r\n\r\n".*;
+    conn.onSocketData(bad[0..3]);
+    conn.onSocketData(bad[3..]);
+    try testing.expect(conn.sock.state == .flushing);
+
+    const kept = conn.in.items.len;
+    var more: [16 * 1024]u8 = @splat('x');
+    conn.onSocketData(&more);
+    try testing.expectEqual(kept, conn.in.items.len);
+}
+
 test "http1: an answer without a length goes chunked, paced by onHttpWritable" {
     var h: HeadHarness = undefined;
     try h.init(29551, .{ .tls = false });

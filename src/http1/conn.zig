@@ -637,11 +637,11 @@ pub const Conn = struct {
     // ─── Socket events ───────────────────────────────────────────────
 
     pub fn onSocketData(self: *Conn, data: []u8) void {
+        // Closing, its last answer on the way out: nobody reads this, and
+        // over TLS it may start inside a record.
+        if (!self.sock.isOpen()) return;
         if (self.phase == .ws_open or self.phase == .ws_closing) self.ws.rx_bytes +|= data.len;
         if (self.tls) |t| {
-            // Closing, its last answer on the way out: nobody reads this,
-            // and it may start inside a record.
-            if (!self.sock.isOpen()) return;
             // What a record held is taken before the next is opened, so a
             // body doesn't gather here on its way to the handler. Two things
             // wait for the read's end, as a peer may send a record for every
