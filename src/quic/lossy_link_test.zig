@@ -1779,6 +1779,33 @@ test "handshake: 0-RTT sent before a HelloRetryRequest still arrives, as 1-RTT" 
     try testing.expect(r.recv.read() == null and r.recv.finished);
 }
 
+/// A NewSessionTicket as another server might send it.
+fn newSessionTicket(max_early_data: u32) [26]u8 {
+    return [_]u8{ 4, 0, 0, 22 } ++
+        [_]u8{ 0, 0, 0, 60, 0, 0, 0, 0 } ++ // lifetime, age_add
+        [_]u8{ 0, 0, 1, 'T' } ++ // nonce, ticket
+        [_]u8{ 0, 8, 0, 42, 0, 4 } ++ // extensions: early_data
+        std.mem.toBytes(std.mem.nativeToBig(u32, max_early_data));
+}
+
+test "handshake: a ticket that comes before HANDSHAKE_DONE is kept too" {
+    // BoringSSL's servers, having taken 0-RTT, don't wait for the client's Finished.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.start(serverTls(), .{}, .{}, clientTls());
+    defer p.deinit();
+    _ = p.exchange();
+    const sconn = p.mgr.entries.items[0].conn;
+    try testing.expect(p.client.isEstablished() and !sconn.isEstablished());
+    try sconn.crypto_streams.getStream(3).writeData(&newSessionTicket(0xffffffff));
+    var buf: [MAX_DGRAM]u8 = undefined;
+    const n = try sconn.send(&buf);
+    p.client.handleDatagram(buf[0..n], .{ .to = p.c_addr, .from = p.s_addr, .datagram_size = n });
+    try testing.expect(!p.client.handshake_confirmed);
+    try testing.expectEqualStrings("T", if (p.client.session_ticket) |*t| t.getTicket() else "");
+}
+
 test "handshake: 0-RTT that a server refuses arrives as 1-RTT, whatever it allows now" {
     // A restarted server has another ticket key, and may allow less than the
     // one the ticket is from, whose limits the client went by so far.

@@ -374,6 +374,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A server or client can be freed from the callback that finds `isStopped()`
   true. On macOS a poll of its own could still be queued, and ran on the freed
   memory.
+- A client keeps a session ticket that comes before the server confirms the
+  handshake, as BoringSSL's servers send it after 0-RTT. It was dropped.
 
 ## 0.6.0
 

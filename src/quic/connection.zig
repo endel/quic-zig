@@ -2658,6 +2658,13 @@ pub const Connection = struct {
         return fed;
     }
 
+    /// Takes over the session ticket TLS has read, if any.
+    fn keepTicket(self: *Connection, hs: *const tls13.Tls13Handshake) void {
+        const ticket = hs.received_ticket orelse return;
+        self.session_ticket = ticket;
+        std.log.debug("stored session ticket (lifetime={d}s)", .{ticket.lifetime});
+    }
+
     /// Advance the TLS 1.3 handshake by reading contiguous crypto data.
     fn advanceHandshake(self: *Connection) !void {
         // Allow post-handshake messages (NST) even after handshake_confirmed
@@ -2686,10 +2693,7 @@ pub const Connection = struct {
                     };
                     switch (action) {
                         .complete => {
-                            if (hs.received_ticket) |ticket| {
-                                self.session_ticket = ticket;
-                                std.log.debug("stored session ticket from server (lifetime={d}s)", .{ticket.lifetime});
-                            }
+                            self.keepTicket(hs);
                             break;
                         },
                         ._continue => continue,
@@ -2845,7 +2849,10 @@ pub const Connection = struct {
                 .wait_for_data => if (!self.feedCrypto(hs, level)) break,
                 .complete => {
                     // Skip if already connected (duplicate .complete from post-handshake messages)
-                    if (self.state == .connected) break;
+                    if (self.state == .connected) {
+                        self.keepTicket(hs);
+                        break;
+                    }
 
                     self.state = .connected;
                     self.ecn_validator.start();
@@ -2895,11 +2902,7 @@ pub const Connection = struct {
                     // Client: Keep Handshake keys until HANDSHAKE_DONE received (RFC 9001 §4.9.2)
                     // This allows the client to ACK server's Handshake retransmissions under loss
 
-                    // Store received session ticket if any
-                    if (hs.received_ticket) |ticket| {
-                        self.session_ticket = ticket;
-                        std.log.debug("stored session ticket (lifetime={d}s)", .{ticket.lifetime});
-                    }
+                    self.keepTicket(hs);
 
                     // Initialize KeyUpdateManager from TLS traffic secrets (RFC 9001 Section 6)
                     if (hs.key_schedule.computed_app) {
