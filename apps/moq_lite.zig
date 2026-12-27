@@ -41,6 +41,40 @@ fn print(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 
+/// The groups made up for one subscriber, a frame at a time.
+const Groups = struct {
+    stream: ?u64 = null,
+    /// The next group's.
+    seq: u64 = 0,
+    frames: u64 = 0,
+
+    /// Sends one frame, in a new group once this one has `per_group`.
+    fn send(self: *Groups, sess: anytype, sub_id: u64, per_group: u64, tick_ms: i64, payload: []const u8) !void {
+        if (self.stream == null or self.frames >= per_group) {
+            self.end(sess);
+            self.stream = try sess.openGroup(.{ .subscribe_id = sub_id, .sequence = self.seq });
+            self.seq += 1;
+            self.frames = 0;
+        }
+        // A subscriber that stopped this group may want the next, and half a
+        // frame may have gone out.
+        errdefer {
+            sess.resetStream(self.stream.?, lite_session.ResetCode.INTERNAL);
+            self.stream = null;
+        }
+        try sess.sendFrame(self.stream.?, .{
+            .timestamp_delta = if (self.frames == 0) 0 else tick_ms,
+            .payload = payload,
+        });
+        self.frames += 1;
+    }
+
+    fn end(self: *Groups, sess: anytype) void {
+        if (self.stream) |g| sess.finishGroup(g);
+        self.stream = null;
+    }
+};
+
 // ─────────────────────────────────────────────────────────────────────
 // Peer — event_loop handler and moq-lite transport in one type, so the
 // session does not need a back-pointer fixed up on every callback.
@@ -78,9 +112,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
         announce_stream: ?u64 = null,
         subscriber_stream: ?u64 = null,
         subscriber_id: u64 = 0,
-        group_stream: ?u64 = null,
-        group_seq: u64 = 0,
-        frame_in_group: u64 = 0,
+        groups: Groups = .{},
         last_tick_ms: i64 = 0,
 
         // --- transport seam ------------------------------------------
@@ -257,8 +289,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
                     if (self.subscriber_stream == f.stream_id) {
                         print("unsubscribed\n", .{});
                         self.subscriber_stream = null;
-                        if (self.group_stream) |g| self.sess.finishGroup(g);
-                        self.group_stream = null;
+                        self.groups.end(&self.sess);
                     }
                 },
                 .probe => |p| print("probe: {d} bps, {d} ms rtt\n", .{ p.probe.bitrate, p.probe.rtt_ms }),
@@ -297,7 +328,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             }
             self.subscriber_stream = stream_id;
             self.subscriber_id = sub.id;
-            self.sess.sendSubscribeResponse(stream_id, .{ .ok = .{ .group = self.group_seq } }) catch {};
+            self.sess.sendSubscribeResponse(stream_id, .{ .ok = .{ .group = self.groups.seq } }) catch {};
             print("serving subscription {d}\n", .{sub.id});
         }
 
@@ -310,27 +341,16 @@ fn Peer(comptime proto: event_loop.Protocol) type {
             self.cur = cs;
             defer self.cur = null;
 
-            // One group per ten ticks, mirroring moq-clock's group-per-minute
-            // shape without the wait.
-            if (self.group_stream == null or self.frame_in_group >= 10) {
-                if (self.group_stream) |g| self.sess.finishGroup(g);
-                self.group_stream = self.sess.openGroup(.{
-                    .subscribe_id = self.subscriber_id,
-                    .sequence = self.group_seq,
-                }) catch return;
-                self.group_seq += 1;
-                self.frame_in_group = 0;
-            }
-
             var buf: [64]u8 = undefined;
             const payload = std.fmt.bufPrint(&buf, "tick {d}", .{self.frames_seen}) catch return;
             self.frames_seen += 1;
-            self.sess.sendFrame(self.group_stream.?, .{
-                .timestamp_delta = if (self.frame_in_group == 0) 0 else 1000,
-                .payload = payload,
-            }) catch return;
-            self.frame_in_group += 1;
-            print("sent {s} in group {d}\n", .{ payload, self.group_seq - 1 });
+            // One group per ten ticks, mirroring moq-clock's group-per-minute
+            // shape without the wait.
+            self.groups.send(&self.sess, self.subscriber_id, 10, 1000, payload) catch |e| {
+                print("{s} not sent: {t}\n", .{ payload, e });
+                return;
+            };
+            print("sent {s} in group {d}\n", .{ payload, self.groups.seq - 1 });
         }
     };
 }
@@ -395,9 +415,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
             // The subscription we are serving, if any.
             sub_stream: ?u64 = null,
             sub_id: u64 = 0,
-            group_stream: ?u64 = null,
-            group_seq: u64 = 0,
-            frame_in_group: u64 = 0,
+            groups: Groups = .{},
             last_tick_ms: i64 = 0,
         };
 
@@ -553,7 +571,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
                     }
                     c.sub_stream = sr.stream_id;
                     c.sub_id = sub.id;
-                    c.sess.sendSubscribeResponse(sr.stream_id, .{ .ok = .{ .group = c.group_seq } }) catch {};
+                    c.sess.sendSubscribeResponse(sr.stream_id, .{ .ok = .{ .group = c.groups.seq } }) catch {};
                     print("client {d}: serving {s}/{s} as subscription {d}\n", .{
                         i, sub.broadcast, sub.track, sub.id,
                     });
@@ -567,8 +585,7 @@ fn Server(comptime proto: event_loop.Protocol) type {
                     if (c.sub_stream == f.stream_id) {
                         print("client {d}: unsubscribed\n", .{i});
                         c.sub_stream = null;
-                        if (c.group_stream) |g| c.sess.finishGroup(g);
-                        c.group_stream = null;
+                        c.groups.end(&c.sess);
                     }
                 },
                 else => {},
@@ -588,23 +605,9 @@ fn Server(comptime proto: event_loop.Protocol) type {
             self.cur_idx = i;
             defer self.cur = null;
 
-            if (c.group_stream == null or c.frame_in_group >= FRAMES_PER_GROUP) {
-                if (c.group_stream) |g| c.sess.finishGroup(g);
-                c.group_stream = c.sess.openGroup(.{
-                    .subscribe_id = c.sub_id,
-                    .sequence = c.group_seq,
-                }) catch return;
-                c.group_seq += 1;
-                c.frame_in_group = 0;
-            }
-
             var buf: [64]u8 = undefined;
             const payload = std.fmt.bufPrint(&buf, "{d}", .{now}) catch return;
-            c.sess.sendFrame(c.group_stream.?, .{
-                .timestamp_delta = if (c.frame_in_group == 0) 0 else TICK_MS,
-                .payload = payload,
-            }) catch return;
-            c.frame_in_group += 1;
+            c.groups.send(&c.sess, c.sub_id, FRAMES_PER_GROUP, TICK_MS, payload) catch return;
         }
     };
 }
@@ -788,4 +791,36 @@ fn serveMain(
 
     try server.run();
     return 0;
+}
+
+test "a group its subscriber stopped doesn't keep the next one from starting" {
+    const Transport = struct {
+        opened: u64 = 0,
+        /// Freed since, as a stream is that its reader stopped.
+        gone: ?u64 = null,
+        finished: ?u64 = null,
+
+        pub fn openUni(self: *@This()) !u64 {
+            defer self.opened += 1;
+            return self.opened * 4 + 3;
+        }
+        pub fn write(self: *@This(), id: u64, _: []const u8) !void {
+            if (self.gone == id) return error.StreamNotFound;
+        }
+        pub fn finish(self: *@This(), id: u64) void {
+            self.finished = id;
+        }
+        pub fn reset(_: *@This(), _: u64, _: u64) void {}
+    };
+    var t: Transport = .{};
+    var sess = lite_session.Session(*Transport).init(&t);
+    var groups: Groups = .{};
+    for (0..3) |_| try groups.send(&sess, 0, 2, 200, "x");
+    try std.testing.expectEqual(@as(?u64, 3), t.finished); // two frames, then the next group
+    try std.testing.expectEqual(@as(u64, 2), groups.seq);
+
+    t.gone = groups.stream;
+    try std.testing.expectError(error.StreamNotFound, groups.send(&sess, 0, 2, 200, "x"));
+    try groups.send(&sess, 0, 2, 200, "x");
+    try std.testing.expectEqual(@as(u64, 3), groups.seq);
 }
