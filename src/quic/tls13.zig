@@ -512,7 +512,7 @@ pub fn buildCertificateRequest(buf: []u8, auth: *const ClientAuth) error{BufferT
     var exts_len: usize = 4 + 2 + sig.len;
     if (auth.authorities.len > 0) exts_len += 4 + auth.authorities.len;
     const total = 4 + 1 + 2 + exts_len;
-    if (buf.len < total or total - 4 > std.math.maxInt(u24)) return error.BufferTooSmall;
+    if (buf.len < total or exts_len > std.math.maxInt(u16)) return error.BufferTooSmall;
     buf[0] = @backingInt(tls.HandshakeType.certificate_request);
     std.mem.writeInt(u24, buf[1..4], @intCast(total - 4), .big);
     buf[4] = 0; // certificate_request_context
@@ -7060,6 +7060,18 @@ test "parseCertificateRequest and parseCertificateList reject malformed input" {
     try std.testing.expectEqual(@as(usize, 1), (try parseCertificateList(&one, &chain)).?.len);
     const three = [_]u8{ 0, 0, 0, 18, 0, 0, 1, 0xaa, 0, 0, 0, 0, 1, 0xbb, 0, 0, 0, 0, 1, 0xcc, 0, 0 };
     try std.testing.expectError(error.BadCertificate, parseCertificateList(&three, &chain));
+}
+
+test "a CertificateRequest with more authorities than its extensions may hold can't be built" {
+    // RFC 8446 §4.3.2: 2^16-1 bytes of extensions.
+    const all = try std.testing.allocator.alloc(u8, 70_000);
+    defer std.testing.allocator.free(all);
+    @memset(all, 0);
+    var buf: [80_000]u8 = undefined;
+    const rest = (try buildCertificateRequest(&buf, &.{ .ca_bundle = undefined, .authorities = all[0..1] })).len - 7 - 1;
+    _ = try buildCertificateRequest(&buf, &.{ .ca_bundle = undefined, .authorities = all[0 .. 0xffff - rest] });
+    try std.testing.expectError(error.BufferTooSmall, buildCertificateRequest(&buf, &.{ .ca_bundle = undefined, .authorities = all[0 .. 0x10000 - rest] }));
+    try std.testing.expectError(error.BufferTooSmall, buildCertificateRequest(&buf, &.{ .ca_bundle = undefined, .authorities = all }));
 }
 
 test "client: a CertificateRequest whose signature_algorithms claim more than there is is a DecodeError" {
