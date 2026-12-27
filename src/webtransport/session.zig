@@ -430,10 +430,13 @@ pub const WebTransportConnection = struct {
     /// Call it once the server's SETTINGS are in (draft-13 §7.1): they pick
     /// the upgrade token, and a strict draft-16 server resets a CONNECT that
     /// names the wrong one. Before them it sends "webtransport".
+    ///
+    /// Past the sessions the server allows, or our own `MAX_SESSIONS`, it
+    /// sends nothing and fails with `error.TooManySessions`.
     pub fn connectWithHeaders(self: *WebTransportConnection, authority: []const u8, path: []const u8, extra_headers: []const qpack.Header) !u64 {
-        if (self.active_session_count >= self.peerMaxSessions()) return error.TooManySessions;
+        if (self.active_session_count >= @min(self.peerMaxSessions(), MAX_SESSIONS)) return error.TooManySessions;
         const session_id = try self.h3.sendConnectRequestWithHeaders(upgradeToken(self.h3.peer_settings), authority, path, extra_headers);
-        _ = self.allocateSession(session_id, .connecting) orelse return error.TooManySessions;
+        _ = self.allocateSession(session_id, .connecting).?; // counted above
         self.active_session_count += 1;
         return session_id;
     }
@@ -2424,6 +2427,18 @@ test "WT integration: session limit enforced" {
     // Next connect should fail
     const result = wt.connect("example.com", "/wt");
     try testing.expectError(error.TooManySessions, result);
+}
+
+test "WT client: a connect past our own slots opens no stream" {
+    var setup: WtTestSetup = undefined;
+    _ = try setup.initClient();
+    defer setup.deinit();
+    setup.h3.peer_settings.webtransport_max_sessions = MAX_SESSIONS + 1;
+    for (1..MAX_SESSIONS) |_| _ = try setup.wt.connect("example.com", "/wt");
+
+    const next = setup.quic_conn.streams.next_bidi_stream_id;
+    try testing.expectError(error.TooManySessions, setup.wt.connect("example.com", "/wt"));
+    try testing.expectEqual(next, setup.quic_conn.streams.next_bidi_stream_id);
 }
 
 test "WT integration: closeSession sends CLOSE frame and FIN" {
