@@ -1342,6 +1342,7 @@ pub fn Server(comptime Handler: type) type {
         http1_server: ?http1.Server,
         /// HTTP/3 requests offered at their head (`onHttpHead`), not yet answered.
         h3_streams: if (takes_heads) std.AutoHashMapUnmanaged(StreamKey, *H3Stream) else void = if (takes_heads) .empty else {},
+        h3_streams_removed: usize = 0,
         /// The HTTP/3 exchanges' (`Exchange.mailbox`).
         mailbox: if (takes_heads) Mailbox else void,
         /// `Config.min_body_rate` and `stall_timeout_ms`, for `h3_streams`.
@@ -2836,9 +2837,17 @@ pub fn Server(comptime Handler: type) type {
             }
 
             fn release(self: *H3Stream) void {
-                _ = self.server.h3_streams.remove(.{ .conn = self.session.id(), .stream = self.stream_id });
+                const server = self.server;
+                _ = server.h3_streams.remove(.{ .conn = self.session.id(), .stream = self.stream_id });
+                // As `StreamsMap.clearTombstones`: lookups probe through what
+                // removals leave behind.
+                server.h3_streams_removed += 1;
+                if (server.h3_streams_removed > server.h3_streams.capacity() / 4) {
+                    server.h3_streams_removed = 0;
+                    server.h3_streams.rehash(std.hash_map.AutoContext(StreamKey){});
+                }
                 self.session.entry.exchanges.remove(&self.node);
-                self.server.allocator.destroy(self);
+                server.allocator.destroy(self);
             }
 
             /// Over before it was answered, on a connection that goes on.
@@ -6644,6 +6653,25 @@ test "a connection's end costs the requests it has open, not all the server has"
     }
     // Milliseconds, or 15 s with a look at them all for each that goes.
     try testing.expect(sys.nanoTimestamp() - began < std.time.ns_per_s);
+}
+
+test "requests that came and went leave none to search through" {
+    var handler = UnansweringServer{};
+    var server = try Server(UnansweringServer).init(testing.allocator, &handler, .{ .port = 0, .tls_config = makeTestTlsConfig() });
+    defer server.deinit();
+    var entry: ConnEntry = .{ .conn = undefined, .id = 1 };
+    var session = Session{ .entry = &entry };
+    // Many at once, then as many again one by one.
+    for (0..1000) |i| server.startStream(&session, 4 * i, &get_request);
+    server.endConnection(&session);
+    for (1000..5000) |i| {
+        server.startStream(&session, 4 * i, &get_request);
+        server.endConnection(&session);
+    }
+    const slots = server.h3_streams.capacity();
+    var removed: usize = 0;
+    for (server.h3_streams.metadata.?[0..slots]) |m| removed += @intFromBool(m.isTombstone());
+    try testing.expect(removed <= slots / 4);
 }
 
 test "e2e: over HTTP/3, a streamed answer its client stops reading is reset after stall_timeout_ms" {
