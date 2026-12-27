@@ -4498,11 +4498,16 @@ pub const Connection = struct {
     }
 
     /// Open a new bidirectional stream.
+    ///
+    /// Keep its `stream_id`, not the pointer: the peer can end any stream
+    /// (STOP_SENDING), and one that is over is freed at the end of the event
+    /// loop's pass (`streams.drainDisposalQueue`).
     pub fn openStream(self: *Connection) !*stream_mod.Stream {
         return self.streams.openBidiStream();
     }
 
-    /// Open a new unidirectional stream.
+    /// Open a new unidirectional stream. As with `openStream`, keep its
+    /// `stream_id`, not the pointer.
     pub fn openUniStream(self: *Connection) !*stream_mod.SendStream {
         return self.streams.openUniStream();
     }
