@@ -74,7 +74,7 @@
 | 10.1.2 | Deferring Idle Timeout | ✅ Done | Keep-alive PINGs; see 10.1 for what restarts the timer |
 | 10.2 | Immediate Close | ✅ Done | CONNECTION_CLOSE frame |
 | 10.2.1 | Closing Connection State | ✅ Done | Resends CONNECTION_CLOSE on the 1st, 2nd, 4th, 8th… packet received, not on every one; 3×PTO drain, 3 minutes at most. A handshake that never finished keeps its own deadline there, and `stop()` waits 3 s at most |
-| 10.2.2 | Draining Connection State | ✅ Done | Proper draining state after close |
+| 10.2.2 | Draining Connection State | ✅ Done | Proper draining state after close. What follows the CONNECTION_CLOSE in its packet is still read, and can't reopen the connection |
 | 10.2.3 | Immediate Close during Handshake | ✅ Done | Can close at any handshake stage. An application's close leaves Initial and Handshake packets as a transport CONNECTION_CLOSE with APPLICATION_ERROR, and as itself (0x1d, the application's code) only in 1-RTT |
 | 10.3 | Stateless Reset | ✅ Done | HMAC-SHA256 tokens, generation, detection |
 | 10.3.1 | Detecting a Stateless Reset | ✅ Done | Undecryptable short header checked against peer tokens → draining; server indexes tokens for resets with a random DCID |

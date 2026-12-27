@@ -1435,6 +1435,7 @@ pub const Connection = struct {
             }
             if (frame.isAckEliciting()) ack_eliciting = true;
             try self.processFrame(&frame, .application, now);
+            if (self.state == .closing) break; // as in `recv`
             remaining = remaining[frame_len..];
         }
         try self.pkt_handler.onPacketReceived(.application, header.packet_number, ack_eliciting, now, info.ecn, payload.len);
@@ -1765,6 +1766,9 @@ pub const Connection = struct {
                 }
             }
             try self.processFrame(&frame, epoch, now);
+            // Closed by a datagram's handler, which hears no more. A peer's
+            // close is read past: our packer puts stream data behind it.
+            if (self.state == .closing) break;
 
             remaining = remaining[frame_len..];
         }
@@ -2629,7 +2633,7 @@ pub const Connection = struct {
                     return error.ProtocolViolation;
                 }
                 self.handshake_confirmed = true;
-                self.state = .connected;
+                if (!self.hasEnded()) self.state = .connected;
                 self.ecn_validator.start();
 
                 // Drop Initial and Handshake packet number spaces and encryption keys
@@ -2745,6 +2749,8 @@ pub const Connection = struct {
             }
             return;
         }
+        // A Finished that came with a CONNECTION_CLOSE connects nothing.
+        if (self.hasEnded()) return;
 
         std.log.debug("advanceHandshake: state={}, iterations starting", .{@backingInt(hs.state)});
 
@@ -4299,6 +4305,11 @@ pub const Connection = struct {
         return !ss.hasUnackedData();
     }
 
+    /// Closed by us or the peer, for good: closing, draining or terminated.
+    fn hasEnded(self: *const Connection) bool {
+        return self.state == .closing or self.state == .draining or self.state == .terminated;
+    }
+
     /// Into `.closing` or `.draining`, until `closingEnd`.
     fn beginClosing(self: *Connection, state: State, now: i64) void {
         if (self.handshakeDeadline()) |at| self.closing_limit = @min(self.closing_limit, at);
@@ -4315,7 +4326,7 @@ pub const Connection = struct {
 
     /// Close the connection gracefully with an application error.
     pub fn close(self: *Connection, error_code: u64, reason: []const u8) void {
-        if (self.state == .closing or self.state == .draining or self.state == .terminated) return;
+        if (self.hasEnded()) return;
         self.beginClosing(.closing, @intCast(sys.nanoTimestamp()));
         self.local_err = .init(true, error_code, reason);
         self.pending_frames.push(.{ .connection_close = .{
@@ -4445,7 +4456,7 @@ pub const Connection = struct {
 
     /// Close the connection with a transport error (RFC 9000 §10.2).
     pub fn closeWithTransportError(self: *Connection, error_code: u64, frame_type: u64, reason: []const u8) void {
-        if (self.state == .closing or self.state == .draining or self.state == .terminated) return;
+        if (self.hasEnded()) return;
         self.beginClosing(.closing, @intCast(sys.nanoTimestamp()));
         self.local_err = .init(false, error_code, reason);
         self.pending_frames.push(.{ .connection_close = .{
@@ -4732,7 +4743,7 @@ pub const Connection = struct {
     /// event loop asks every connection each pass, and one read serves them all.
     pub fn nextTimeoutNsAt(self: *const Connection, now: i64) ?i64 {
         var earliest = self.nextOnTimeoutNs();
-        if (self.state == .terminated or self.state == .closing or self.state == .draining) return earliest;
+        if (self.hasEnded()) return earliest;
 
         // ACK alarm: if we have pending ACKs to send (delayed ACK timer),
         // include the alarm deadline so the event loop wakes up in time (RFC 9000 §13.2.1).
@@ -7116,6 +7127,74 @@ test "a peer's close reason outlives the packet it came in" {
         @memset(&reason, 0);
         try std.testing.expectEqualStrings("going away\r\n", conn.local_err.?.reason());
     }
+}
+
+test "a HANDSHAKE_DONE behind a CONNECTION_CLOSE doesn't bring the connection back" {
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    try connectInto(conn, std.testing.allocator, "example.com", .{}, null, null);
+    defer conn.deinit();
+    const from = conn.paths[0].peer_addr;
+    var buf: [100]u8 = undefined;
+    const n = try testPacketToward(conn, .one_rtt, "\x1c\x00\x00\x00" ++ "\x1e", &buf);
+    conn.handleDatagram(buf[0..n], .{ .to = from, .from = from, .datagram_size = n });
+    try std.testing.expectEqual(State.draining, conn.state);
+}
+
+test "a datagram handler that closes the connection is not called again" {
+    const Handler = struct {
+        conn: *Connection,
+        calls: usize = 0,
+        fn onDatagram(_: []const u8, ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.conn.close(7, "");
+        }
+    };
+    for ([_]packet.PacketType{ .one_rtt, .zero_rtt }) |kind| {
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.local_params.max_datagram_frame_size = 1200;
+        var handler: Handler = .{ .conn = &conn };
+        conn.datagram_recv_callback = Handler.onDatagram;
+        conn.datagram_recv_ctx = &handler;
+        const from = conn.paths[0].peer_addr;
+        var buf: [100]u8 = undefined;
+        const n = try testPacketToward(&conn, kind, "\x31\x03one" ++ "\x31\x03two", &buf);
+        conn.handleDatagram(buf[0..n], .{ .to = from, .from = from, .datagram_size = n });
+        try std.testing.expectEqual(@as(usize, 1), handler.calls);
+    }
+}
+
+/// A packet to `conn` with `frames` in it as they are: a peer may put together
+/// what our packer never would. 1-RTT, or 0-RTT to a server.
+fn testPacketToward(conn: *Connection, kind: packet.PacketType, frames: []const u8, out: []u8) !usize {
+    _ = try testPingToward(conn, out); // sets the keys
+    const cid = conn.scid[0..conn.scid_len];
+    const seal = if (conn.is_server)
+        (try quic_crypto.deriveInitialKeyMaterial(cid, conn.version, false))[1]
+    else
+        (try quic_crypto.deriveInitialKeyMaterial(cid, conn.version, true))[1];
+    var w: std.Io.Writer = .fixed(out);
+    if (kind == .zero_rtt) {
+        conn.state = .handshake;
+        conn.handshake_confirmed = false;
+        conn.early_data_open = conn.pkt_num_spaces[2].crypto_open;
+        try w.writeByte(0xd0);
+        try w.writeInt(u32, conn.version, .big);
+        try w.writeByte(@intCast(cid.len));
+        try w.writeAll(cid);
+        try w.writeByte(0); // no SCID
+        try w.writeInt(u16, 0x4000 | @as(u16, @intCast(1 + frames.len + 16)), .big);
+    } else {
+        try w.writeByte(0x40);
+        try w.writeAll(cid);
+    }
+    try w.writeByte(0); // packet number
+    const head = w.buffered().len;
+    const n = head + seal.encryptPayload(0, out[0..head], frames, out[head..]);
+    seal.applyHeaderProtection(out[0..n], head - 1, 1);
+    return n;
 }
 
 /// Sets `conn` up to open 1-RTT packets under keys derived from its SCID,

@@ -1336,6 +1336,47 @@ test "handshake: a server's stream data leaves with its first flight, its contro
     try testing.expectEqual(@as(usize, 1), pings);
 }
 
+test "handshake: a client that closes as it finishes leaves no connected server" {
+    // Its Handshake packet holds both the Finished and the CONNECTION_CLOSE.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var h: HalfOpen = undefined;
+    try h.init(serverTls());
+    defer h.deinit();
+    const sconn = h.server();
+    var buf: [MAX_DGRAM]u8 = undefined;
+    while (true) {
+        const m = try sconn.send(&buf);
+        if (m == 0) break;
+        h.client.handleDatagram(buf[0..m], .{ .to = addr(40000), .from = addr(4433), .datagram_size = m });
+    }
+    try testing.expect(h.client.isEstablished() and !sconn.isEstablished());
+
+    h.client.close(0, "");
+    const n = try h.client.send(&buf);
+    var resp: [MAX_DGRAM]u8 = undefined;
+    _ = h.mgr.recvDatagram(buf[0..try shortHeaderStart(buf[0..n])], addr(40000), addr(4433), 0, &resp);
+    try testing.expectEqual(connection.State.draining, sconn.state);
+}
+
+test "stream data in the packet that closes the connection still arrives" {
+    // Our packer puts it behind the CONNECTION_CLOSE.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const s = try p.client.openStream();
+    try s.send.writeData("bye");
+    p.client.close(0, "");
+    _ = p.exchange();
+    const sconn = p.mgr.entries.items[0].conn;
+    try testing.expectEqual(connection.State.draining, sconn.state);
+    const got = (sconn.streams.getStream(s.stream_id) orelse return error.TestUnexpectedResult).recv.read() orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("bye", got);
+}
+
 /// Sends `data` on a new stream from `sender`, runs the pair until quiet, and
 /// says whether `receiver` read all of it.
 fn sendAndRead(p: *Pair, sender: *connection.Connection, receiver: *connection.Connection, data: []const u8) !bool {
