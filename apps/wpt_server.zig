@@ -29,7 +29,7 @@ const WptHandler = struct {
     // Fields
     allocator: std.mem.Allocator,
     session_state: std.AutoHashMap(StateKey, SessionInfo),
-    stash: std.StringHashMap([]const u8),
+    stash: std.array_hash_map.String([]const u8) = .empty,
     uni_echo_streams: std.AutoHashMap(StateKey, u64),
     echo: Echo,
 
@@ -101,9 +101,9 @@ const WptHandler = struct {
         fh_streams: u64 = 0,
         fh_bytes: u64 = 0,
         fh_held: bool = false,
-        /// `unbounded=1`: queue past the peer's credit rather than hold. That
-        /// is the bug's memory reproduction; the default is how an
-        /// application should behave.
+        /// `unbounded=1`: queue past the peer's credit, up to `max_unsent`,
+        /// rather than hold. That is the bug's memory reproduction; the
+        /// default is how an application should behave.
         fh_unbounded: bool = false,
         /// `single=1`: one long stream instead of a FIN'd stream per chunk.
         /// Only this can outgrow the peer's credit without bound; a stream
@@ -121,7 +121,7 @@ const WptHandler = struct {
         deferred_ticks: u16 = 0,
         deferred_code: u32 = 0,
         deferred_reason_buf: [256]u8 = undefined,
-        deferred_reason_len: u8 = 0,
+        deferred_reason_len: u16 = 0,
 
         fn getPath(self: *const SessionInfo) []const u8 {
             return self.path[0..self.path_len];
@@ -140,7 +140,6 @@ const WptHandler = struct {
         return .{
             .allocator = allocator,
             .session_state = std.AutoHashMap(StateKey, SessionInfo).init(allocator),
-            .stash = std.StringHashMap([]const u8).init(allocator),
             .uni_echo_streams = std.AutoHashMap(StateKey, u64).init(allocator),
             .echo = .{ .allocator = allocator },
         };
@@ -156,7 +155,7 @@ const WptHandler = struct {
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.*);
         }
-        self.stash.deinit();
+        self.stash.deinit(self.allocator);
     }
 
     /// Parse handler name from path like "/webtransport/handlers/echo.py"
@@ -467,9 +466,12 @@ const WptHandler = struct {
                     session.streamSendCapacity(sid) orelse 0
                 else
                     session.sendCapacity(wts.session_id);
-                info.fh_held = !info.fh_unbounded and cap < info.fh_size;
+                const full = conn.streams.send_streams.count() >= max_unfinished or conn.sendBufferedBytes() >= max_unsent;
+                info.fh_held = full or (!info.fh_unbounded and cap < info.fh_size);
                 if (info.fh_held) {
-                    session.notifyWritable(wts.session_id, info.fh_stream, info.fh_size) catch {};
+                    // A wait for credit that is there would be met at once,
+                    // over and over: when `full`, the next poll looks again.
+                    if (!full) session.notifyWritable(wts.session_id, info.fh_stream, info.fh_size) catch {};
                     break;
                 }
                 const sid = info.fh_stream orelse (session.openUniStream(wts.session_id, null) catch |err| {
@@ -521,14 +523,21 @@ const WptHandler = struct {
         }
     }
 
+    /// What one client can have us hold for it: streams of ours that it has
+    /// yet to finish, and bytes unsent. Its credit is no limit, since it can
+    /// grant all there is and then take nothing.
+    const max_unfinished = 1000;
+    const max_unsent = 32 * 1024 * 1024;
+
     /// Open as many of the owed uni streams as the peer's current credit
-    /// allows, and come back for the rest when MAX_STREAMS raises it.
+    /// allows, and come back for the rest when MAX_STREAMS raises it or the
+    /// peer has finished some.
     fn openOwedStreams(self: *WptHandler, session: *event_loop.Session) void {
         const wtc = session.entry.wt_conn orelse return;
         for (&wtc.sessions) |*wts| {
             if (!wts.occupied or wts.state != .active) continue;
             const info = self.session_state.getPtr(keyFor(session, wts.session_id)) orelse continue;
-            while (info.streams_owed > 0) {
+            while (info.streams_owed > 0 and session.entry.conn.streams.send_streams.count() < max_unfinished) {
                 const stream_id = session.openUniStream(wts.session_id, null) catch {
                     session.sendKeepAlive();
                     break; // out of credit; try again next poll
@@ -656,6 +665,7 @@ const WptHandler = struct {
     pub fn onStreamReset(self: *WptHandler, session: *event_loop.Session, session_id: u64, stream_id: u64, error_code: u32) void {
         const info = self.session_state.get(keyFor(session, session_id)) orelse return;
         std.log.info("[wpt] stream {d} reset by client, code {d}", .{ stream_id, error_code });
+        if (self.uni_echo_streams.fetchRemove(keyFor(session, stream_id))) |echo| session.resetStream(echo.value, error_code);
         if (info.handler != .abort_echo) return;
 
         const out = session.openUniStream(session_id, null) catch return;
@@ -665,8 +675,11 @@ const WptHandler = struct {
         session.closeStream(out);
     }
 
+    /// The closes `query.py` can be asked about.
+    const max_stashed = 256;
+
     pub fn onSessionClosed(self: *WptHandler, session: *event_loop.Session, session_id: u64, error_code: u32, reason: []const u8, abrupt: bool) void {
-        const info = self.session_state.get(keyFor(session, session_id)) orelse return;
+        const info = (self.session_state.fetchRemove(keyFor(session, session_id)) orelse return).value;
         // Log CONNECT stream state for debugging
         var recv_finished: bool = false;
         var send_fin_sent: bool = false;
@@ -685,7 +698,7 @@ const WptHandler = struct {
         if (info.handler == .client_close) {
             const token = info.getToken();
             if (token.len > 0) {
-                var buf: [512]u8 = undefined;
+                var buf: [1200]u8 = undefined; // a reason is 1024 bytes at most
                 const json = std.fmt.bufPrint(&buf, "{{\"close_code\":{d},\"close_reason\":\"{s}\",\"abruptly\":{}}}", .{
                     error_code, reason, abrupt,
                 }) catch return;
@@ -696,19 +709,19 @@ const WptHandler = struct {
                     return;
                 };
 
-                // Remove old entry if present
-                if (self.stash.fetchRemove(key)) |old| {
-                    self.allocator.free(old.key);
-                    self.allocator.free(old.value);
+                // Remove old entry if present, or the oldest when full
+                const oldest: ?usize = if (self.stash.count() < max_stashed) null else 0;
+                if (self.stash.getIndex(key) orelse oldest) |i| {
+                    const old = [_][]const u8{ self.stash.keys()[i], self.stash.values()[i] };
+                    self.stash.orderedRemoveAt(i);
+                    for (old) |bytes| self.allocator.free(bytes);
                 }
-                self.stash.put(key, val) catch {
+                self.stash.put(self.allocator, key, val) catch {
                     self.allocator.free(key);
                     self.allocator.free(val);
                 };
             }
         }
-
-        _ = self.session_state.remove(keyFor(session, session_id));
     }
 
     /// Its entry is freed after this, and the next connection may get the
@@ -865,4 +878,103 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     std.debug.print("Listening on https://0.0.0.0:{d}\n\n", .{port});
     try server.run();
+}
+
+const testing = std.testing;
+
+/// The server, and a client whose session 0 asks for a path. Nothing is on
+/// the wire: what is written to the client stays unsent.
+const TestServer = struct {
+    client: @import("echo.zig").TestClient,
+    handler: WptHandler,
+    session: event_loop.Session,
+
+    fn init(self: *TestServer) !void {
+        try self.client.init();
+        self.handler = .init(testing.allocator);
+        self.session = .{ .entry = &self.client.entry };
+        _ = try self.conn().streams.getOrCreateStream(0);
+    }
+
+    fn deinit(self: *TestServer) void {
+        self.handler.deinit();
+        self.client.deinit();
+    }
+
+    fn conn(self: *TestServer) *quic.connection.Connection {
+        return self.client.entry.conn;
+    }
+
+    fn connect(self: *TestServer, path: []const u8) *WptHandler.SessionInfo {
+        self.client.wt.sessions[0].state = .connecting;
+        self.handler.onConnectRequest(&self.session, 0, path, &.{});
+        return self.handler.session_state.getPtr(WptHandler.keyFor(&self.session, 0)).?;
+    }
+};
+
+test "server-close gives a reason of 256 characters" {
+    var s: TestServer = undefined;
+    try s.init();
+    defer s.deinit();
+    const reason: [256]u8 = @splat('r');
+    _ = s.connect("/server-close?code=7&reason=" ++ reason);
+    s.handler.onPollComplete(&s.session);
+    try testing.expectEqualStrings(&reason, s.client.wt.sessions[0].close_reason);
+}
+
+test "streams a client asks for wait while it has a thousand unfinished" {
+    var s: TestServer = undefined;
+    try s.init();
+    defer s.deinit();
+    s.conn().streams.setMaxStreams(100, 5000);
+    const info = s.connect("/server-create-multiple-streams?count=4000");
+    for (0..3) |_| s.handler.onPollComplete(&s.session);
+    try testing.expectEqual(1000, s.conn().streams.send_streams.count());
+    try testing.expectEqual(3000, info.streams_owed);
+}
+
+test "a firehose has only so much waiting for a client" {
+    for ([_][]const u8{ "/firehose?size=65536", "/firehose?size=65536&unbounded=1&single=1" }) |path| {
+        var s: TestServer = undefined;
+        try s.init();
+        defer s.deinit();
+        // Credit for all of it: that isn't what stops it.
+        s.conn().streams.setMaxStreams(100, 5000);
+        s.conn().conn_flow_ctrl.base.send_window = 1 << 40;
+        const info = s.connect(path);
+        for (0..60) |_| {
+            info.fh_next_ns = sys.nanoTimestamp() - 95 * std.time.ns_per_ms;
+            s.handler.onPollComplete(&s.session);
+        }
+        try testing.expect(info.fh_held);
+        try testing.expect(s.session.sendBufferedBytes() <= 33 << 20);
+    }
+}
+
+test "query.py is told of the latest closes, however long the reason" {
+    var s: TestServer = undefined;
+    try s.init();
+    defer s.deinit();
+    const reason: [1024]u8 = @splat('r');
+    var path_buf: [64]u8 = undefined;
+    for (0..1000) |i| {
+        _ = s.connect(try std.fmt.bufPrint(&path_buf, "/client-close?token={d}", .{i}));
+        s.handler.onSessionClosed(&s.session, 0, 7, &reason, false);
+        try testing.expectEqual(0, s.handler.session_state.count());
+    }
+    try testing.expectEqual(null, s.handler.stash.get("0"));
+    try testing.expectEqualStrings("{\"close_code\":7,\"close_reason\":\"" ++ reason ++ "\",\"abruptly\":false}", s.handler.stash.get("999").?);
+}
+
+test "a uni stream that is reset takes its echo with it" {
+    var s: TestServer = undefined;
+    try s.init();
+    defer s.deinit();
+    _ = s.connect("/echo");
+    _ = try s.conn().streams.getOrCreateRecvStream(2);
+    s.handler.onStreamData(&s.session, 2, "half", false);
+    const echo = s.handler.uni_echo_streams.get(WptHandler.keyFor(&s.session, 2)).?;
+    s.handler.onStreamReset(&s.session, 0, 2, 9);
+    try testing.expectEqual(0, s.handler.uni_echo_streams.count());
+    try testing.expect(s.conn().streams.getSendStream(echo).?.resetRequested());
 }

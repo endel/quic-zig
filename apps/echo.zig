@@ -98,13 +98,13 @@ pub const Echo = struct {
 
 /// A client on session 0, with nothing on the wire: it is sent only what a
 /// test takes for it.
-const TestClient = struct {
+pub const TestClient = struct {
     entry: quic.connection_manager.ConnEntry,
     h3: quic.h3.H3Connection,
     wt: quic.webtransport.WebTransportConnection,
     echo: Echo = .{ .allocator = testing.allocator },
 
-    fn init(self: *TestClient) !void {
+    pub fn init(self: *TestClient) !void {
         const conn = try relay_test.conn();
         self.* = .{
             .h3 = .init(testing.allocator, conn, true),
@@ -116,7 +116,7 @@ const TestClient = struct {
         self.wt.sessions[0].state = .active;
     }
 
-    fn deinit(self: *TestClient) void {
+    pub fn deinit(self: *TestClient) void {
         self.echo.deinit();
         self.wt.deinit();
         self.h3.deinit();

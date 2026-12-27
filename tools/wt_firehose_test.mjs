@@ -5,9 +5,10 @@
 //        [--url URL] [--seconds N]
 //
 // Start a server first — `zig-out/bin/wpt-server` serves /firehose?size=N.
-// It holds at the peer's credit; &unbounded=1 queues past it instead. With a
-// stream per chunk that is still bounded, by MAX_STREAMS; add &single=1 for
-// one long stream, which is the server-memory side of the reproduction.
+// It holds at the peer's credit; &unbounded=1 queues up to 32 MiB past it
+// instead. With a stream per chunk MAX_STREAMS may stop it first; add
+// &single=1 for one long stream, which is the server-memory side of the
+// reproduction.
 // The page reads every stream to EOF and the runner reports where, if
 // anywhere, delivery stopped. Exits 1 on a stall.
 
