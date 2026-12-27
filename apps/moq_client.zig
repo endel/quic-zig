@@ -197,21 +197,13 @@ const MoqClientHandler = struct {
             h.track_alias, track_name, h.group, h.subgroup,
         });
 
-        // Read objects from remainder.
-        const rest = data[fbs.seek..];
-        var off: usize = 0;
-        while (off < rest.len) {
-            var obj_fbs = io_compat.fixedBufferStream(rest[off..]);
-            const obj_reader = &obj_fbs;
-            const obj_id = moq_wire.readVarInt(obj_reader) catch break;
-            const payload_len = moq_wire.readVarInt(obj_reader) catch break;
-            const plen: usize = @intCast(payload_len);
-            const hdr_len = obj_fbs.seek;
-            if (off + hdr_len + plen > rest.len) break;
-            const payload = rest[off + hdr_len .. off + hdr_len + plen];
-            std.debug.print("[MoQ] Object track=\"{s}\" group={d} obj={d} payload=\"{s}\"\n", .{ track_name, h.group, obj_id, payload });
+        var rest = data[fbs.seek..];
+        var prev: ?u64 = null;
+        while (moq_obj.readSubgroupObject(rest, prev, h.per_object_properties) catch null) |r| {
+            std.debug.print("[MoQ] Object track=\"{s}\" group={d} obj={d} payload=\"{s}\"\n", .{ track_name, h.group, r.object.id, r.object.payload });
             if (self.trackByAlias(h.track_alias)) |ts| ts.objects_received += 1;
-            off += hdr_len + plen;
+            prev = r.object.id;
+            rest = rest[r.consumed..];
         }
     }
 
@@ -440,4 +432,30 @@ pub fn main(init: std.process.Init.Minimal) !void {
     });
     defer client.deinit();
     try client.run();
+}
+
+test "an object longer than what came of it is left alone" {
+    // Its length is the relay's word, and near 2^64 it overflowed the sum it
+    // was checked with.
+    var h: MoqClientHandler = .{ .ns_parts = &.{"ns"}, .track_name = "t", .draft = .draft_18, .track_count = 1 };
+    h.tracks[0] = .{ .ns_parts = h.ns_parts, .name = "t", .alias = 1 };
+    for ([_]u64{ 2, std.math.maxInt(u64) }) |len| {
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_obj.writeSubgroupHeader(&fbs, .{
+            .track_alias = 1,
+            .group = 1,
+            .subgroup = 0,
+            .publisher_priority = 128,
+            .end_of_group = false,
+            .per_object_properties = false,
+        }, .draft_18);
+        try moq_obj.writeSubgroupObject(&fbs, .{ .id = 0, .payload = "whole" }, null, false);
+        try moq_wire.writeVarInt(&fbs, 0); // the next ID
+        try moq_wire.writeVarInt(&fbs, len);
+        try fbs.writeByte('x');
+        h.tracks[0].objects_received = 0;
+        h.handleDataStream(3, buf[0..fbs.seek]);
+        try std.testing.expectEqual(@as(u64, 1), h.tracks[0].objects_received);
+    }
 }
