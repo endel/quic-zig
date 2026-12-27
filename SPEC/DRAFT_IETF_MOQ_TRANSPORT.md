@@ -264,6 +264,12 @@ cosmetic — a peer that sends a filter type nobody defined is told which of
 the two it did, and `subscribe-error` no longer passes on a message we
 never parsed.
 
+`moq-relay` closes the session the same way over a bidi stream that begins
+with a REQUEST_UPDATE, REQUEST_OK, REQUEST_ERROR or PUBLISH_DONE (§3.3), or
+that carries a second request, which must be the first message on a stream of
+its own (§10, Table 5). A request it refuses is over: the REQUEST_ERROR comes
+with a FIN (§3.3.2).
+
 Known and deliberately not implemented:
 
 - The varint stays leading-ones, but draft-18 makes the **7-byte form

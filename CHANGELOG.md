@@ -138,6 +138,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   holds; the demo pages now ask for Absolute Start {0, 0} to get them. On
   drafts 17 and 18 a subscription ends with its range, once all of it has
   been sent, and a range already over is refused with INVALID_RANGE.
+- The MoQ relay takes one request on a stream, and closes the session of a
+  client that sends a second one there. A request it refuses gets its FIN
+  along with the REQUEST_ERROR.
 - The MoQ relay allocates as traffic needs: it starts at 7 MB resident instead
   of 318 MB, and its binary is 8.7 MB instead of 177 MB. It takes 256
   clients, 1024 tracks and 1024 subscribers per track.
