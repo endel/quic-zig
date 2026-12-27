@@ -2124,17 +2124,11 @@ pub const Tls13Handshake = struct {
         pos += session_id_len; // skip session_id echo
 
         if (pos + 3 > body.len) return error.DecodeError;
-        const cipher_suite_raw = readU16(body[pos..]);
+        const cipher_suite = body[pos..][0..2];
         pos += 2;
-        // RFC 8446 4.1.3: one we offered, or illegal_parameter.
-        var offered: [2]u8 = undefined;
-        writeU16(&offered, cipher_suite_raw);
-        self.negotiated_cipher_suite = selectCipherSuite(&offered, self.config.cipher_suite_only) orelse
-            return error.IllegalParameter;
-        if (self.hrr_seen and self.negotiated_cipher_suite != self.hrr_cipher_suite) return error.IllegalParameter;
-
         pos += 1; // compression_method = 0
 
+        var version: ?u16 = null;
         var found_key_share = false;
         var exts: Extensions = try .init(body[pos..]);
         while (try exts.next()) |e| switch (e.kind) {
@@ -2162,9 +2156,15 @@ pub const Tls13Handshake = struct {
                     return error.IllegalParameter;
                 self.using_psk = true;
             },
+            @backingInt(tls.ExtensionType.supported_versions) => version = try chosenVersion(e.data),
             else => {},
         };
 
+        try requireTls13(version);
+        // RFC 8446 4.1.3: one we offered, or illegal_parameter.
+        self.negotiated_cipher_suite = selectCipherSuite(cipher_suite, self.config.cipher_suite_only) orelse
+            return error.IllegalParameter;
+        if (self.hrr_seen and self.negotiated_cipher_suite != self.hrr_cipher_suite) return error.IllegalParameter;
         if (!found_key_share) return error.NoKeyShare;
 
         // Update transcript with ServerHello
@@ -2236,10 +2236,10 @@ pub const Tls13Handshake = struct {
         var pos: usize = 2 + 32;
         pos += 1 + @as(usize, body[pos]); // legacy_session_id_echo
         if (pos + 3 > body.len) return error.DecodeError;
-        self.hrr_cipher_suite = selectCipherSuite(body[pos..][0..2], self.config.cipher_suite_only) orelse
-            return error.IllegalParameter;
+        const cipher_suite = body[pos..][0..2];
         pos += 3;
 
+        var version: ?u16 = null;
         var group: ?tls.NamedGroup = null;
         var cookie: ?[]const u8 = null;
         var exts: Extensions = try .init(body[pos..]);
@@ -2253,8 +2253,12 @@ pub const Tls13Handshake = struct {
                 if (c.len == 0) return error.DecodeError;
                 cookie = c;
             },
+            @backingInt(tls.ExtensionType.supported_versions) => version = try chosenVersion(e.data),
             else => {},
         };
+        try requireTls13(version);
+        self.hrr_cipher_suite = selectCipherSuite(cipher_suite, self.config.cipher_suite_only) orelse
+            return error.IllegalParameter;
         // One of ours that we sent no share for; a retry changing nothing is illegal.
         if (group) |g| {
             if (g != .x25519 and g != .secp256r1) return error.IllegalParameter;
@@ -2571,6 +2575,7 @@ pub const Tls13Handshake = struct {
         if (cm_len > body.len - pos) return error.DecodeError;
         pos += cm_len;
 
+        var offers_tls13 = false;
         var found_key_share = false;
         var key_share_count: usize = 0;
         var lists_x25519 = false;
@@ -2580,6 +2585,10 @@ pub const Tls13Handshake = struct {
         var psk_offer: ?[]const u8 = null;
         var exts: Extensions = try .init(body[pos..]);
         while (try exts.next()) |e| switch (e.kind) {
+            @backingInt(tls.ExtensionType.supported_versions) => {
+                if (e.data.len < 3 or e.data.len % 2 == 0 or e.data[0] != e.data.len - 1) return error.DecodeError;
+                offers_tls13 = containsU16(e.data[1..], tls13_version);
+            },
             @backingInt(tls.ExtensionType.key_share) => {
                 // client_shares_len(2) + [named_group(2) + key_len(2) + key(...)]
                 // Prefer X25519, fall back to secp256r1 (P-256)
@@ -2608,12 +2617,8 @@ pub const Tls13Handshake = struct {
             },
             @backingInt(tls.ExtensionType.supported_groups) => {
                 const groups = try u16List(e.data);
-                var i: usize = 0;
-                while (i < groups.len) : (i += 2) switch (readU16(groups[i..])) {
-                    @backingInt(tls.NamedGroup.x25519) => lists_x25519 = true,
-                    @backingInt(tls.NamedGroup.secp256r1) => lists_p256 = true,
-                    else => {},
-                };
+                lists_x25519 = containsU16(groups, @backingInt(tls.NamedGroup.x25519));
+                lists_p256 = containsU16(groups, @backingInt(tls.NamedGroup.secp256r1));
             },
             @backingInt(tls.ExtensionType.quic_transport_parameters) => try self.recordPeerTransportParams(e.data),
             @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => {
@@ -2646,6 +2651,8 @@ pub const Tls13Handshake = struct {
             else => {},
         };
 
+        // RFC 8446 §4.2.1; there is no older TLS over QUIC (RFC 9001 §4.2).
+        if (!offers_tls13) return error.UnsupportedVersion;
         // RFC 9001 §8.1, also for a client that names none.
         if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
@@ -3410,6 +3417,29 @@ fn u16List(data: []const u8) error{DecodeError}![]const u8 {
     const list = try lengthPrefixed(data);
     if (list.len == 0 or list.len % 2 != 0) return error.DecodeError;
     return list;
+}
+
+fn containsU16(list: []const u8, value: u16) bool {
+    var i: usize = 0;
+    while (i + 2 <= list.len) : (i += 2) {
+        if (readU16(list[i..]) == value) return true;
+    }
+    return false;
+}
+
+const tls13_version: u16 = @backingInt(tls.ProtocolVersion.tls_1_3);
+
+/// The version a server's supported_versions chose.
+fn chosenVersion(data: []const u8) error{DecodeError}!u16 {
+    if (data.len != 2) return error.DecodeError;
+    return readU16(data);
+}
+
+/// RFC 8446 §4.2.1: a server that names no version there speaks TLS 1.2 or
+/// older, and one that names another chose what we didn't offer.
+fn requireTls13(chosen: ?u16) error{ UnsupportedVersion, IllegalParameter }!void {
+    const version = chosen orelse return error.UnsupportedVersion;
+    if (version != tls13_version) return error.IllegalParameter;
 }
 
 // ─── Message builders ────────────────────────────────────────────────
@@ -4897,6 +4927,57 @@ test "an extension that comes twice in a hello or EncryptedExtensions is an Ille
             try std.testing.expectError(error.IllegalParameter, client.step());
         }
     }
+}
+
+test "server: a ClientHello that doesn't offer TLS 1.3 is refused" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var buf: [2048]u8 = undefined;
+    const ch = try testClientHello(&buf, test_client_config);
+    var out: [2048]u8 = undefined;
+    var server: Tls13Handshake = undefined;
+    const T = struct { versions: ?[]const u8, err: ?anyerror = null };
+    for ([_]T{
+        .{ .versions = "\x02\x03\x04" },
+        .{ .versions = "\x06\x7a\x7a\x03\x04\x03\x03" }, // after GREASE, and before TLS 1.2
+        .{ .versions = null, .err = error.UnsupportedVersion }, // TLS 1.2 or older
+        .{ .versions = "\x04\x7a\x7a\x03\x03", .err = error.UnsupportedVersion },
+        .{ .versions = "", .err = error.DecodeError },
+        .{ .versions = "\x00", .err = error.DecodeError },
+        .{ .versions = "\x03\x03\x04\x03", .err = error.DecodeError },
+        .{ .versions = "\x03\x03\x04", .err = error.DecodeError },
+        .{ .versions = "\x02\x03\x04\x03", .err = error.DecodeError },
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const r = testServerAnswer(&server, &certs, withExtension(&out, ch, .supported_versions, false, t.versions));
+        if (t.err) |err| try std.testing.expectError(err, r) else _ = try r;
+    }
+}
+
+test "client: a ServerHello or HelloRetryRequest that doesn't choose TLS 1.3 is refused" {
+    var sh_buf: [256]u8 = undefined;
+    var hrr_buf: [256]u8 = undefined;
+    const T = struct { version: ?[]const u8, err: ?anyerror = null };
+    for ([_][]const u8{
+        testServerHello(&sh_buf, &.{}, null),
+        try buildServerHello(&hrr_buf, &tls.hello_retry_request_sequence, .x25519, &.{}, "", false, .aes_128_gcm_sha256),
+    }, 0..) |msg, i| for ([_]T{
+        .{ .version = "\x03\x04" },
+        .{ .version = null, .err = error.UnsupportedVersion }, // TLS 1.2 or older
+        .{ .version = "\x03\x03", .err = error.IllegalParameter },
+        .{ .version = "\x7f\x1d", .err = error.IllegalParameter },
+        .{ .version = "\x03", .err = error.DecodeError },
+        .{ .version = "\x03\x04\x03", .err = error.DecodeError },
+    }, 0..) |t, k| {
+        errdefer std.debug.print("message {d}, case {d}\n", .{ i, k });
+        var config = test_client_config;
+        if (i == 1) config.key_share_groups = &.{};
+        var client = Tls13Handshake.initClient(config, .{});
+        _ = try client.step();
+        var out: [256]u8 = undefined;
+        client.provideData(withExtension(&out, msg, .supported_versions, true, t.version));
+        if (t.err) |err| try std.testing.expectError(err, client.step()) else _ = try client.step();
+    };
 }
 
 test "client: a CertificateVerify longer than its signature is a DecodeError" {
@@ -6725,6 +6806,25 @@ fn misfitExtensions(out: []u8, msg: []const u8, at: usize, way: usize) ?[]u8 {
     @memcpy(out[0..msg.len], msg);
     @memcpy(out[msg.len..len], tail);
     writeU16(out[at..], readU16(msg[at..]) + counted);
+    std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
+    return out[0..len];
+}
+
+/// `msg` with extension `ext`'s data replaced, or the extension left out if
+/// null, written to `out`.
+fn withExtension(out: []u8, msg: []const u8, ext: tls.ExtensionType, server_hello: bool, data: ?[]const u8) []u8 {
+    const block = helloExtensionBlock(msg, server_hello);
+    const at = helloExtension(msg, ext, server_hello).? - 4;
+    const end = at + 4 + readLen(msg[at + 2 ..]);
+    @memcpy(out[0..at], msg[0..at]);
+    var len = at;
+    if (data) |d| {
+        len = writeExtHeader(out, at, @backingInt(ext), d.len) + d.len;
+        @memcpy(out[len - d.len .. len], d);
+    }
+    @memcpy(out[len..][0 .. msg.len - end], msg[end..]);
+    len += msg.len - end;
+    writeU16(out[block..], @intCast(len - block - 2));
     std.mem.writeInt(u24, out[1..4], @intCast(len - 4), .big);
     return out[0..len];
 }

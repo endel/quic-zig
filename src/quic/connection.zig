@@ -2647,6 +2647,30 @@ pub const Connection = struct {
         std.log.debug("stored session ticket (lifetime={d}s)", .{ticket.lifetime});
     }
 
+    /// The code to close with when TLS fails: its alert, as a CRYPTO_ERROR
+    /// (RFC 9001 §4.8).
+    fn tlsErrorCode(err: tls13.HandshakeError) u64 {
+        const alert: tls.Alert.Description = switch (err) {
+            error.BadCertificate => .bad_certificate,
+            error.UnexpectedMessage => .unexpected_message,
+            error.DecodeError => .decode_error,
+            error.BadCertificateVerify, error.BadFinished => .decrypt_error,
+            error.NoKeyShare, error.HandshakeFailure => .handshake_failure,
+            error.UnsupportedVersion => .protocol_version,
+            error.NoApplicationProtocol => .no_application_protocol,
+            error.MissingExtension => .missing_extension,
+            error.UnknownCa => .unknown_ca,
+            error.CertificateExpired => .certificate_expired,
+            error.CertificateRequired => .certificate_required,
+            error.IllegalParameter => .illegal_parameter,
+            error.UnsupportedExtension => .unsupported_extension,
+            error.InternalError, error.KeyScheduleError => .internal_error,
+            // The transport's own, not one of TLS (RFC 9000 §7.4).
+            error.TransportParameterError => return @backingInt(TransportError.transport_parameter_error),
+        };
+        return TransportError.cryptoError(@backingInt(alert));
+    }
+
     /// Advance the TLS 1.3 handshake by reading contiguous crypto data.
     fn advanceHandshake(self: *Connection) !void {
         // Allow post-handshake messages (NST) even after handshake_confirmed
@@ -2658,12 +2682,7 @@ pub const Connection = struct {
                 var nst_iters: usize = 0;
                 while (nst_iters < 10) : (nst_iters += 1) {
                     const action = hs.step() catch |err| {
-                        // RFC 9001 §4.8: post-handshake TLS errors
-                        const tls_alert: u64 = @backingInt(switch (err) {
-                            error.UnexpectedMessage => tls.Alert.Description.unexpected_message,
-                            else => tls.Alert.Description.internal_error,
-                        });
-                        self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "post-handshake TLS error");
+                        self.closeWithTransportError(tlsErrorCode(err), @backingInt(FrameType.crypto), "post-handshake TLS error");
                         return;
                     };
                     switch (action) {
@@ -2695,30 +2714,7 @@ pub const Connection = struct {
             const action = hs.step() catch |err| {
                 // The peer's doing, such as a certificate we don't trust.
                 std.log.warn("TLS 1.3 handshake error: {}", .{err});
-                // RFC 9000 §7.4: TransportParameterError is a QUIC transport error, not TLS
-                if (err == error.TransportParameterError) {
-                    self.closeWithTransportError(@backingInt(TransportError.transport_parameter_error), @backingInt(FrameType.crypto), "transport parameter error");
-                    return;
-                }
-                // RFC 9001 §4.8: map TLS errors to CRYPTO_ERROR (0x100 + TLS alert code)
-                const tls_alert: u64 = @backingInt(switch (err) {
-                    error.BadCertificate => tls.Alert.Description.bad_certificate,
-                    error.BadCertificateVerify => tls.Alert.Description.decrypt_error,
-                    error.UnexpectedMessage => tls.Alert.Description.unexpected_message,
-                    error.DecodeError => tls.Alert.Description.decode_error,
-                    error.BadFinished => tls.Alert.Description.decrypt_error,
-                    error.NoKeyShare => tls.Alert.Description.handshake_failure,
-                    error.NoApplicationProtocol => tls.Alert.Description.no_application_protocol,
-                    error.MissingExtension => tls.Alert.Description.missing_extension,
-                    error.HandshakeFailure => tls.Alert.Description.handshake_failure,
-                    error.UnknownCa => tls.Alert.Description.unknown_ca,
-                    error.CertificateExpired => tls.Alert.Description.certificate_expired,
-                    error.CertificateRequired => tls.Alert.Description.certificate_required,
-                    error.IllegalParameter => tls.Alert.Description.illegal_parameter,
-                    error.UnsupportedExtension => tls.Alert.Description.unsupported_extension,
-                    else => tls.Alert.Description.internal_error,
-                });
-                self.closeWithTransportError(TransportError.cryptoError(tls_alert), @backingInt(FrameType.crypto), "TLS handshake failure");
+                self.closeWithTransportError(tlsErrorCode(err), @backingInt(FrameType.crypto), "TLS handshake failure");
                 return;
             };
             std.log.debug("advanceHandshake: step {d} produced action={s}", .{ iterations, @tagName(action) });
@@ -7931,6 +7927,25 @@ test "CRYPTO data past the ClientHello at the Initial level is PROTOCOL_VIOLATIO
     try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = data[0 .. hello.len + fake.len] } }, .initial, 0);
     try conn.advanceHandshake();
     try std.testing.expectEqual(@as(u64, @backingInt(TransportError.protocol_violation)), conn.local_err.?.code);
+}
+
+test "a ClientHello that doesn't offer TLS 1.3 is answered with protocol_version" {
+    const addr = makeIpv4Addr(192, 0, 2, 7, 5000);
+    const odcid: [8]u8 = @splat(0x0d);
+    const conn = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(conn);
+    const config: tls13.TlsConfig = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .alpn = &.{"h3"} };
+    try Connection.acceptInto(conn, std.testing.allocator, .{ .packet_type = .initial, .version = protocol.SUPPORTED_VERSIONS[0], .dcid = &odcid, .scid = &odcid }, addr, addr, true, .{}, config, null, null);
+    defer conn.deinit();
+
+    var client = tls13.Tls13Handshake.initClient(config, .{ .initial_source_connection_id = .init(&odcid) });
+    _ = try client.step();
+    const hello = client.out_buf[0..client.out_len];
+    const versions = std.mem.indexOf(u8, hello, &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04 }).?;
+    hello[versions + 6] = 0x03; // TLS 1.2
+    try conn.processFrame(&.{ .crypto = .{ .offset = 0, .data = hello } }, .initial, 0);
+    try conn.advanceHandshake();
+    try std.testing.expectEqual(0x0100 + 70, conn.local_err.?.code);
 }
 
 test "CRYPTO data TLS can't be handed for want of memory ends the handshake" {
