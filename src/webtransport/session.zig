@@ -229,9 +229,13 @@ pub const WebTransportConnection = struct {
 
     // Next peer-initiated bidi stream ID to examine for WT type prefix.
     // Peer-initiated bidi IDs are sequential: server sees 0, 4, 8, 12...
-    // This counter advances as streams are identified, giving O(1) discovery
+    // This counter advances past each once, giving O(1) discovery
     // per new stream — same pattern as quic-go's nextStreamToAccept.
     next_peer_bidi_to_examine: u64 = 0,
+
+    /// Those it passed before their header was all in, examined again on each
+    /// poll. No more than the peer has open.
+    waiting_bidi: std.ArrayListUnmanaged(u64) = .empty,
 
     // A session's capsule bytes not yet parsed, by its CONNECT stream.
     capsule_bufs: std.AutoHashMap(u64, h3_frame.StreamBuffer),
@@ -286,6 +290,7 @@ pub const WebTransportConnection = struct {
             entry.value_ptr.deinit(self.allocator);
         }
         self.capsule_bufs.deinit();
+        self.waiting_bidi.deinit(self.allocator);
         self.held_streams.deinit(self.allocator);
         self.fin_delivered.deinit();
         self.reset_delivered.deinit();
@@ -1589,14 +1594,25 @@ pub const WebTransportConnection = struct {
     /// Classify the peer's bidi streams, which H3 leaves alone until this has
     /// (`H3Connection.defer_peer_bidi`): a WT stream is registered, anything
     /// else handed to H3 unread. A stream whose preamble has not all arrived
-    /// waits without holding up the ones after it.
+    /// waits without holding up the ones after it. Never twice: what a session
+    /// leaves unread on its streams as it ends would pass for a preamble.
     fn identifyWtBidiStreams(self: *WebTransportConnection) !?WtEvent {
+        var i: usize = 0;
+        while (i < self.waiting_bidi.items.len) {
+            const c = try self.classifyBidi(self.waiting_bidi.items[i]);
+            if (c == .waiting) i += 1 else _ = self.waiting_bidi.orderedRemove(i);
+            switch (c) {
+                .waiting, .done => {},
+                .closed => return null,
+                .wt => |ev| return ev,
+            }
+        }
         const highest = self.quic.streams.highest_peer_bidi_stream_id orelse return null;
-        var settled = true; // every stream below `id` is classified
-        var id = self.next_peer_bidi_to_examine;
-        while (id <= highest) : (id += 4) {
+        while (self.next_peer_bidi_to_examine <= highest) {
+            const id = self.next_peer_bidi_to_examine;
             const c = try self.classifyBidi(id);
-            if (c == .waiting) settled = false else if (settled) self.next_peer_bidi_to_examine = id + 4;
+            if (c == .waiting) try self.waiting_bidi.append(self.allocator, id);
+            self.next_peer_bidi_to_examine = id + 4;
             switch (c) {
                 .waiting, .done => {},
                 .closed => return null,
@@ -1615,7 +1631,11 @@ pub const WebTransportConnection = struct {
 
         const session_id, const prefix_len = switch (peekPreamble(&stream.recv, WT_BIDI_STREAM_TYPE)) {
             .other => return self.handToH3(stream_id),
-            .short => return if (stream.recv.reset_err != null or stream.recv.allReceived()) self.handToH3(stream_id) else .waiting,
+            .short => {
+                const r = &stream.recv;
+                if (r.reset_err == null and !r.allReceived() and !r.reliablyReceived()) return .waiting;
+                return self.handToH3(stream_id); // no more of it will come
+            },
             .wt => |p| .{ p.session_id, p.len },
         };
 
@@ -4060,6 +4080,65 @@ test "WT: bidi streams are classified before H3 reads them, however their bytes 
         r.wt = r.wt or later.wt;
         r.request = r.request or later.request;
         try testing.expect(r.wt and !r.request);
+    }
+}
+
+test "WT: a bidi stream short of its header waits, those opened after it are looked at once" {
+    var setup: WtTestSetup = undefined;
+    const session_id = try setup.initServer();
+    defer setup.deinit();
+    const map = &setup.quic_conn.streams;
+    var header: [16]u8 = undefined;
+    const len = buildWtBidiPrefix(&header, session_id);
+
+    const s4 = try map.getOrCreateStream(4);
+    try s4.recv.handleStreamFrame(0, header[0..1], false);
+    try (try map.getOrCreateStream(400)).recv.handleStreamFrame(0, header[0..len], false);
+    for (2..100) |i| try map.getStream(i * 4).?.recv.handleStreamFrame(0, header[0..len], false);
+    try testing.expect(!(try pollClassified(&setup, 4)).wt);
+    try testing.expectEqual(@as(u64, 404), setup.wt.next_peer_bidi_to_examine);
+
+    try s4.recv.handleStreamFrame(1, header[1..len], false);
+    try testing.expect((try pollClassified(&setup, 4)).wt);
+}
+
+test "WT: a bidi stream reset short of its header is not waited for" {
+    var setup: WtTestSetup = undefined;
+    _ = try setup.initServer();
+    defer setup.deinit();
+    const s4 = try setup.quic_conn.streams.getOrCreateStream(4);
+    try s4.recv.handleStreamFrame(0, &.{0x40}, false);
+    try s4.recv.handleResetStreamAt(7, 9, 1); // RESET_STREAM_AT: that byte, then the reset
+    _ = try pollClassified(&setup, 4);
+    try testing.expectEqual(@as(?u64, 7), s4.recv.reset_err);
+}
+
+test "WT: what an ended session's stream still holds opens no stream, closes nothing and is no request" {
+    var header: [16]u8 = undefined;
+    const len = buildWtBidiPrefix(&header, 0);
+    var request: [512]u8 = undefined;
+    const request_len = buildConnectRequest(&request, "/forged");
+    for ([_][]const u8{
+        &.{ 0x40, 0x41, 0x04, 'x' }, // a header naming session 4
+        &.{ 0x40, 0x41, 0x01 }, // one naming no session there can be
+        request[0..request_len],
+    }) |left| {
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initServer();
+        defer setup.deinit();
+        try injectConnect(&setup, 4);
+        try setup.wt.acceptSession(4);
+
+        const s12 = try setup.quic_conn.streams.getOrCreateStream(12); // and 8, its header still to come
+        try s12.recv.handleStreamFrame(0, header[0..len], false);
+        try testing.expect((try pollClassified(&setup, 12)).wt);
+        try s12.recv.handleStreamFrame(len, left, false);
+        setup.wt.closeSession(session_id);
+
+        const r = try pollClassified(&setup, 12);
+        try testing.expect(!r.wt and !r.request);
+        try testing.expect(!setup.h3.stream_bufs.contains(12));
+        try testing.expect(setup.quic_conn.local_err == null);
     }
 }
 

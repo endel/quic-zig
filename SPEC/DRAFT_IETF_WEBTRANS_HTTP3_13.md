@@ -360,6 +360,10 @@ stream that never was one, is reset with `WT_SESSION_GONE`. Datagrams wait in
 the connection's receive queue, 32 by default; past that they are dropped, and
 counted in `datagrams_dropped_incoming`.
 
+**A bidi stream's header is read once.** One still short of it waits without
+holding up those opened after it, and what a session leaves unread on its
+streams as it ends is never taken for another header.
+
 **A server refuses a session with a status, never a capsule (§3.3).**
 `rejectSession(id, status)` answers the CONNECT with a 3xx–5xx and its FIN;
 the connection's other sessions are untouched. A close capsule there would
