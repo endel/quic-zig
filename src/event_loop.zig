@@ -2020,7 +2020,7 @@ pub fn Server(comptime Handler: type) type {
                 entry.handing_over = false;
                 if (self.endsHere(entry.conn)) continue;
                 // Its requests' streams stay on this server: they end here.
-                self.dropStreams(entry.id);
+                dropStreams(entry);
                 if (self.endsHere(entry.conn)) continue; // by an `onHttpGone`
                 self.dropSocket(entry); // on this loop: its next server opens its own
                 mgr.detach(entry, h.to);
@@ -2759,6 +2759,8 @@ pub fn Server(comptime Handler: type) type {
             body_window: ?http.BodyWindow,
             /// Since when its answer has waited for the client to make room.
             stalled_ms: ?i64 = null,
+            /// In its connection's `exchanges`.
+            node: std.DoublyLinkedList.Node = .{},
 
             /// Below this much unsent, `onHttpWritable` says go on.
             const writable_mark = 64 * 1024;
@@ -2779,6 +2781,7 @@ pub fn Server(comptime Handler: type) type {
 
             fn release(self: *H3Stream) void {
                 _ = self.server.h3_streams.remove(.{ .conn = self.session.id(), .stream = self.stream_id });
+                self.session.entry.exchanges.remove(&self.node);
                 self.server.allocator.destroy(self);
             }
 
@@ -2890,6 +2893,7 @@ pub fn Server(comptime Handler: type) type {
                 self.allocator.destroy(st);
                 return session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
             };
+            session.entry.exchanges.append(&st.node);
             self.handler.onHttpHead(&st.ex);
             const live = self.h3Stream(session, stream_id) orelse return; // answered already
             live.ex.method = "";
@@ -2971,14 +2975,12 @@ pub fn Server(comptime Handler: type) type {
             }
         }
 
-        /// `onHttpGone` for every exchange on connection `conn`.
-        fn dropStreams(self: *Self, conn: u64) void {
+        /// `onHttpGone` for every exchange of `entry`'s. Always the first: one
+        /// may end others.
+        fn dropStreams(entry: *ConnEntry) void {
             if (comptime !takes_heads) return;
-            while (self.h3_streams.count() > 0) {
-                var it = self.h3_streams.iterator();
-                const st = while (it.next()) |e| {
-                    if (e.key_ptr.conn == conn) break e.value_ptr.*;
-                } else return;
+            while (entry.exchanges.first) |node| {
+                const st: *H3Stream = @fieldParentPtr("node", node);
                 st.hearGone();
             }
         }
@@ -3031,7 +3033,7 @@ pub fn Server(comptime Handler: type) type {
         /// The handler's last word on a connection before its entry goes:
         /// each WebTransport session it still holds ends, then the connection.
         fn endConnection(self: *Self, session: *Session) void {
-            self.dropStreams(session.id());
+            dropStreams(session.entry);
             if (session.entry.wt_conn) |wtc| {
                 while (wtc.nextLostSession()) |ev| switch (ev) {
                     .session_closed => |c| self.dispatchSessionClosed(session, c.session_id, c.error_code, c.reason, c.abrupt),
@@ -6425,6 +6427,42 @@ test "e2e: over HTTP/3, onHttpGone may abort the other requests that are timing 
     try testing.expectEqual(@as(usize, 3), server_handler.heads);
     try testing.expectEqual(@as(u32, 1), server_handler.gone);
     try testing.expectEqual(@as(u32, 0), e2e.server.h3_streams.count());
+}
+
+/// Answers no request, and counts those that are gone.
+const UnansweringServer = struct {
+    pub const protocol: Protocol = .h3;
+    gone: usize = 0,
+
+    pub fn onHttpHead(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(self: *@This(), _: *Exchange) void {
+        self.gone += 1;
+    }
+};
+
+test "a connection's end costs the requests it has open, not all the server has" {
+    const gpa = std.heap.smp_allocator; // the testing one is most of the time
+    var handler = UnansweringServer{};
+    var server = try Server(UnansweringServer).init(gpa, &handler, .{ .port = 0, .tls_config = makeTestTlsConfig() });
+    defer server.deinit();
+    const entries = try gpa.alloc(ConnEntry, 256);
+    defer gpa.free(entries);
+    for (entries, 1..) |*e, id| {
+        e.* = .{ .conn = undefined, .id = id };
+        var session = Session{ .entry = e };
+        for (0..100) |i| server.startStream(&session, 4 * i, &get_request);
+    }
+
+    const began = sys.nanoTimestamp();
+    for (entries, 1..) |*e, n| {
+        var session = Session{ .entry = e };
+        server.endConnection(&session);
+        try testing.expectEqual(100 * n, handler.gone);
+    }
+    // Milliseconds, or 15 s with a look at them all for each that goes.
+    try testing.expect(sys.nanoTimestamp() - began < std.time.ns_per_s);
 }
 
 test "e2e: over HTTP/3, a streamed answer its client stops reading is reset after stall_timeout_ms" {

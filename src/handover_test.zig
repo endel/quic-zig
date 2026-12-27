@@ -880,6 +880,12 @@ fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
         fn asked(self: *Self) bool {
             return self.handlers[0].heads == 1;
         }
+        fn askedThere(self: *Self) bool {
+            return self.handlers[1].heads == 1;
+        }
+        fn goneThere(self: *Self) bool {
+            return self.handlers[1].gone == 1;
+        }
         fn gone(self: *Self) bool {
             return self.handlers[0].gone == 1;
         }
@@ -1002,6 +1008,9 @@ const AskingClient = struct {
     const conn_config: connection.ConnectionConfig = .{ .initial_max_stream_data_bidi_local = 64 * 1024 };
 
     pub fn onConnected(_: *AskingClient, session: *ClientSession) void {
+        ask(session);
+    }
+    fn ask(session: *ClientSession) void {
         _ = session.sendRequest(&.{
             .{ .name = ":method", .value = "GET" },
             .{ .name = ":scheme", .value = "https" },
@@ -1031,6 +1040,25 @@ test "handover: a finished answer its client doesn't read is let go where the co
     try testing.expect(!f.nothingUnsent());
     try f.runUntil(F.nothingUnsent, 5000);
     for (f.handlers) |h| try testing.expectEqual(@as(u32, 0), h.gone);
+}
+
+test "handover: a request is the server's it came to, and only that one hears it is gone" {
+    const F = PairFixture(HeadServer, AskingClient);
+    var f: F = undefined;
+    try f.init(29588);
+    defer f.deinit();
+    try f.runUntil(F.asked, 10_000);
+    var s: Session = .{ .entry = f.servers[0].conn_mgr.entries.items[0] };
+    try s.handOver(&.{2});
+    try f.runUntil(F.handed, 3000);
+    _ = try f.servers[1].adopt(f.handlers[0].handover.?);
+
+    var c = f.client.clientSession();
+    AskingClient.ask(&c);
+    try f.runUntil(F.askedThere, 3000);
+    f.client.stop();
+    try f.runUntil(F.goneThere, 5000);
+    try testing.expectEqual(@as(u32, 1), f.handlers[0].gone);
 }
 
 test "handover: a connection closed on hearing its requests are gone stays and closes where it is" {

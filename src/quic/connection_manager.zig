@@ -199,6 +199,9 @@ pub const ConnEntry = struct {
     /// The owner's own, for this connection's I/O: a server's connected
     /// socket for it (`Config.connected_sockets`).
     io: ?*anyopaque = null,
+    /// The owner's own: the requests a server's handler has open
+    /// (`onHttpHead`), oldest first. Empty whenever it changes owner.
+    exchanges: std.DoublyLinkedList = .{},
 
     /// Asked to move to another server at the end of the pass; see
     /// `ConnectionManager.requestHandover`. Nothing more of it is polled.
