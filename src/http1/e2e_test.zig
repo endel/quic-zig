@@ -2113,6 +2113,58 @@ test "http1: a chunked request isn't offered; a half-closed peer still gets its 
     try testing.expect(h.handler.pending == null);
 }
 
+/// Sends `piece`, and waits until all `unread` bytes so far are in and seen to.
+fn trickle(h: *ExchangeHarness, c: *TestClient, conn: *Conn, piece: []const u8) !void {
+    const want = conn.in.items.len + piece.len;
+    try c.send(piece);
+    for (0..100_000) |_| {
+        if (conn.in.items.len == want) return;
+        try h.step();
+    }
+    return error.Timeout;
+}
+
+test "http1: a request that comes in pieces is gone through once, not again for each" {
+    var h: ExchangeHarness = undefined;
+    try h.init(29805, .{ .tls = false });
+    defer h.deinit();
+    defer h.handler.raw_received.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    // Blank lines may come first.
+    try c.send("\r\n\r\nPOST /wait HTTP/1.1\r\nHost: x\r\n");
+    for (0..100_000) |_| {
+        if (h.server.http1_server.?.conns) |conn| if (conn.in.items.len > 0) break;
+        try h.step();
+    } else return error.Timeout;
+    const conn = h.server.http1_server.?.conns.?;
+    try trickle(&h, &c, conn, "X: aaaa\r\n");
+
+    // An end put where there was none, and then a request spoilt, go unseen.
+    const at = std.mem.indexOf(u8, conn.in.items, "aaaa").?;
+    @memcpy(conn.in.items[at..][0..4], "\r\n\r\n");
+    try trickle(&h, &c, conn, "Content-Length: 3\r\n");
+    try testing.expectEqual(@as(u32, 0), h.handler.offers);
+    @memcpy(conn.in.items[at..][0..4], "aaaa");
+    try trickle(&h, &c, conn, "\r\n");
+    conn.in.items[4] = ' ';
+    try trickle(&h, &c, conn, "a");
+    try testing.expect(conn.phase == .head);
+    conn.in.items[4] = 'P';
+    try c.send("bcGET /now HTTP/1.1\r\nHost: x\r\n\r\n");
+    try h.spinUntil(&h, exchangePending);
+    try testing.expectEqualStrings("abc", h.handler.body_buf[0..h.handler.body_len]);
+
+    // The next one starts afresh.
+    h.handler.pending.?.respond(200, "", "ok");
+    h.handler.pending = null;
+    _ = try h.head(&c);
+    try testing.expectEqualStrings("ok", try h.bytes(&c, 2));
+    _ = try h.head(&c);
+    try testing.expectEqualStrings("now", try h.bytes(&c, 3));
+}
+
 test "http1: a client's reset is told to the handler that has yet to answer" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]bool{ false, true }, [_]u16{ 29800, 29801 }) |use_tls, port| {

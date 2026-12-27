@@ -543,6 +543,12 @@ pub const Conn = struct {
     /// buffer), and only what is left over is copied.
     in: std.ArrayList(u8) = .empty,
     in_pos: usize = 0,
+    /// How much of the unread input has been searched for the end of a head,
+    /// in vain.
+    head_searched: usize = 0,
+    /// The request an exchange waits for the body of: not parsed again until
+    /// all of it is there.
+    awaited: struct { head: usize = 0, total: usize = 0 } = .{},
     phase: Phase = .head,
     deadline: timers.Deadline = .{ .callback = onDeadline },
     /// The request body on its way in, against `Config.min_body_rate`.
@@ -1000,8 +1006,19 @@ pub const Conn = struct {
     /// Handles the request head at the start of `buf`, if all of it has
     /// arrived; returns its length.
     fn processHead(self: *Conn, buf: []u8) ?usize {
+        if (buf.len < self.awaited.total) {
+            if (self.body_window) |*w| w.got = buf.len - self.awaited.head;
+            return null;
+        }
+        const limits: parser.Limits = .{};
+        if (buf.len <= limits.max_head and parser.findHeadEnd(buf, self.head_searched) == null) {
+            self.head_searched = buf.len;
+            return null;
+        }
+        self.head_searched = 0;
+        self.awaited = .{};
         var hb: [100]Header = undefined;
-        const parsed = parser.parseRequest(buf, &hb, .{}) catch |err| {
+        const parsed = parser.parseRequest(buf, &hb, limits) catch |err| {
             const status: u16 = switch (err) {
                 error.HeadTooLarge => 431,
                 error.TooManyHeaders => 431,
@@ -1011,7 +1028,10 @@ pub const Conn = struct {
             };
             self.respond(status, parser.reason(status), .close, null);
             return null;
-        } orelse return null;
+        } orelse {
+            self.head_searched = buf.len; // blank lines, ahead of the head
+            return null;
+        };
         self.server.timers.clear(&self.deadline);
         self.answer_queued = false;
         const head = &parsed.head;
@@ -1042,6 +1062,7 @@ pub const Conn = struct {
             const total = parsed.len + @as(usize, @intCast(head.content_length orelse 0));
             if (buf.len < total) {
                 // The head is parsed again once the body is in.
+                self.awaited = .{ .head = parsed.len, .total = total };
                 if (self.body_window == null) self.body_window = .start(timers.nowMs(), self.server.config.stall_timeout_ms);
                 self.body_window.?.got = buf.len - parsed.len;
                 self.armBodyWindow();
