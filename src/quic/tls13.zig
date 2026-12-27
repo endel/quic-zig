@@ -2628,10 +2628,10 @@ pub const Tls13Handshake = struct {
         pos += cm_len;
 
         var offers_tls13 = false;
-        var found_key_share = false;
-        var key_share_count: usize = 0;
-        var lists_x25519 = false;
-        var lists_p256 = false;
+        var listed_groups: ?[]const u8 = null;
+        var key_share_count: ?usize = null;
+        var shares_x25519 = false;
+        var shares_p256 = false;
         var sni: ?[]const u8 = null;
         var sig_algs: ?[]const u8 = null;
         var has_psk_modes = false;
@@ -2645,35 +2645,25 @@ pub const Tls13Handshake = struct {
             },
             @backingInt(tls.ExtensionType.key_share) => {
                 // client_shares_len(2) + [named_group(2) + key_len(2) + key(...)]
-                // Prefer X25519, fall back to secp256r1 (P-256)
-                var found_x25519 = false;
-                var found_p256 = false;
                 var shares = try lengthPrefixed(e.data);
-                while (shares.len > 0) {
+                var count: usize = 0;
+                while (shares.len > 0) : (count += 1) {
                     if (shares.len < 4 or readLen(shares[2..]) > shares.len - 4) return error.DecodeError;
                     const group = readU16(shares);
                     const key = shares[4..][0..readLen(shares[2..])];
                     shares = shares[4 + key.len ..];
                     if (key.len == 0) return error.DecodeError;
-                    key_share_count += 1;
                     if (group == @backingInt(tls.NamedGroup.x25519) and key.len == 32) {
                         self.peer_x25519_public = key[0..32].*;
-                        found_x25519 = true;
+                        shares_x25519 = true;
                     } else if (group == @backingInt(tls.NamedGroup.secp256r1) and key.len == 65) {
                         self.peer_p256_public = key[0..65].*;
-                        found_p256 = true;
+                        shares_p256 = true;
                     }
                 }
-                if (found_x25519 or found_p256) {
-                    self.negotiated_group = if (found_x25519) .x25519 else .secp256r1;
-                    found_key_share = true;
-                }
+                key_share_count = count;
             },
-            @backingInt(tls.ExtensionType.supported_groups) => {
-                const groups = try u16List(e.data);
-                lists_x25519 = containsU16(groups, @backingInt(tls.NamedGroup.x25519));
-                lists_p256 = containsU16(groups, @backingInt(tls.NamedGroup.secp256r1));
-            },
+            @backingInt(tls.ExtensionType.supported_groups) => listed_groups = try u16List(e.data),
             @backingInt(tls.ExtensionType.quic_transport_parameters) => try self.recordPeerTransportParams(e.data),
             @backingInt(tls.ExtensionType.application_layer_protocol_negotiation) => {
                 // The client's first that is one of ours.
@@ -2733,17 +2723,25 @@ pub const Tls13Handshake = struct {
             return error.MissingExtension;
         }
 
+        // RFC 8446 §9.2.
+        const groups = listed_groups orelse return error.MissingExtension;
+        if (key_share_count == null) return error.MissingExtension;
+        const lists_x25519 = containsU16(groups, @backingInt(tls.NamedGroup.x25519));
+        const lists_p256 = containsU16(groups, @backingInt(tls.NamedGroup.secp256r1));
+        const shared: ?tls.NamedGroup = if (lists_x25519 and shares_x25519) .x25519 else if (lists_p256 and shares_p256) .secp256r1 else null;
+
         if (self.hrr_seen) {
             if (!std.mem.eql(u8, &self.first_hello, &try keptOnRetry(body))) return error.IllegalParameter;
             // RFC 8446 4.1.2: one share, in the group asked for, and no
             // early_data (4.2.10).
-            if (!found_key_share or key_share_count != 1 or self.negotiated_group != self.hrr_group.?) return error.IllegalParameter;
+            if (key_share_count != 1 or shared != self.hrr_group.?) return error.IllegalParameter;
             if (self.early_data_offered) return error.IllegalParameter;
-        } else if (!found_key_share) {
+        }
+        self.negotiated_group = shared orelse {
             // OpenSSL's `-groups A:B` sends a share for A alone.
             const group: tls.NamedGroup = if (lists_x25519) .x25519 else if (lists_p256) .secp256r1 else return error.NoKeyShare;
             return self.serverSendHelloRetryRequest(msg, group);
-        }
+        };
 
         // Try to process PSK extension if present and we have a ticket key.
         // A ticket carries no client identity: with client auth, always a full handshake.
@@ -7362,6 +7360,36 @@ test "server: a ClientHello with no group in common still fails" {
 
     var server: Tls13Handshake = undefined;
     try std.testing.expectError(error.NoKeyShare, testServerAnswer(&server, &certs, ch));
+}
+
+test "server: only a group the client lists is used, whatever it sends a share for" {
+    // RFC 8446 §4.1.1: supported_groups says what the client supports.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var buf: [2048]u8 = undefined;
+    var out: [2048]u8 = undefined;
+    const ch = try testClientHello(&buf, test_client_config); // an X25519 share
+
+    var server: Tls13Handshake = undefined;
+    const hrr = try testServerAnswer(&server, &certs, withExtension(&out, ch, .supported_groups, false, "\x00\x02\x00\x17"));
+    try std.testing.expectEqualSlices(u8, &tls.hello_retry_request_sequence, hrr[6..38]);
+    try std.testing.expectEqual(@as(u16, @backingInt(tls.NamedGroup.secp256r1)), readU16(hrr[helloExtension(hrr, .key_share, true).?..]));
+
+    try std.testing.expectError(error.NoKeyShare, testServerAnswer(&server, &certs, withExtension(&out, ch, .supported_groups, false, "\x00\x02\x00\x18")));
+}
+
+test "server: supported_groups without key_share, or the other way round, is missing_extension" {
+    // RFC 8446 §9.2.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    var buf: [2048]u8 = undefined;
+    var out: [2048]u8 = undefined;
+    const ch = try testClientHello(&buf, test_client_config);
+    for ([_]tls.ExtensionType{ .supported_groups, .key_share }) |missing| {
+        errdefer std.debug.print("without {t}\n", .{missing});
+        var server: Tls13Handshake = undefined;
+        try std.testing.expectError(error.MissingExtension, testServerAnswer(&server, &certs, withExtension(&out, ch, missing, false, null)));
+    }
 }
 
 test "server: no cipher suite in common is a handshake_failure, not protocol_version" {

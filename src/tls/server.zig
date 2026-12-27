@@ -647,7 +647,7 @@ pub const Conn = struct {
         const client_groups = ch.supported_groups orelse return error.MissingExtension;
         const shares = ch.key_shares orelse return error.MissingExtension;
         const chosen: ?KeyShare = for (config.groups) |g| {
-            if (findKeyShare(shares, g)) |ks| break ks;
+            if (containsU16(client_groups, @backingInt(g))) if (findKeyShare(shares, g)) |ks| break ks;
         } else null;
         const share = chosen orelse {
             if (retry) return error.IllegalParameter;
@@ -2006,6 +2006,27 @@ test "a second ClientHello that isn't the first with another share is rejected" 
             try expectAlert(&conn, .illegal_parameter);
         }
     }
+}
+
+test "only a group the client lists is used, whatever it sends a share for" {
+    // RFC 8446 §4.1.1: supported_groups says what the client supports.
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries };
+    {
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator, .groups = &.{@backingInt(Group.secp256r1)} }; // an X25519 share
+        defer client.deinit();
+        try client.handshake(&conn);
+        try testing.expect(client.got_hrr);
+        try testing.expectEqual(Group.secp256r1, conn.keyExchangeGroup().?);
+    }
+    var conn = Conn.init(testing.allocator, &config);
+    defer conn.deinit();
+    var client: MiniClient = .{ .gpa = testing.allocator, .groups = &.{0x0018} };
+    defer client.deinit();
+    try testing.expectError(error.HandshakeFailure, client.handshake(&conn));
 }
 
 test "no group in common is a handshake_failure" {
