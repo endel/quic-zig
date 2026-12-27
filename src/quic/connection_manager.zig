@@ -502,7 +502,7 @@ pub const ConnectionManager = struct {
     /// never finish, then costs no state, and established connections keep
     /// their room under `max_connections`.
     max_handshakes: usize = DEFAULT_MAX_CONNECTIONS / 4,
-    /// Half-open connections, as far as `route` has seen; see `openHandshakes`.
+    /// Half-open connections.
     handshakes: usize = 0,
 
     /// Handshakes one source may hold open on an address it has proven,
@@ -1170,6 +1170,7 @@ pub const ConnectionManager = struct {
             // Version negotiation (RFC 9000 §6). Only for a datagram as large
             // as a real Initial, so it cannot amplify a spoofed small one.
             if (header.version != 0 and !protocol.isSupportedVersion(header.version)) {
+                if (current_entry != null) break; // a connection's datagram, not a new client's
                 if (bytes.len < MIN_INITIAL_DATAGRAM) return .{ .dropped = {} };
                 if (!self.reply_limits.version_negotiation.allow(sys.nanoTimestamp())) return .{ .dropped = {} };
                 var vn_fbs = io.fixedBufferStream(out_buf);
@@ -1245,7 +1246,7 @@ pub const ConnectionManager = struct {
                 const token = header.token orelse &[_]u8{};
                 const need_retry = self.require_retry or
                     (if (self.retry_threshold) |n| self.entries.items.len >= n else false) or
-                    self.openHandshakes() >= self.max_handshakes;
+                    self.handshakes >= self.max_handshakes;
                 if (token.len > 0) {
                     retry_token = packet.validateRetryToken(token, header.dcid, from, self.retry_token_key) catch null;
                     if (retry_token) |*vt| {
@@ -1336,9 +1337,8 @@ pub const ConnectionManager = struct {
         self.refused_full_warned_at = now;
     }
 
-    /// Answer an Initial we will not serve with CONNECTION_REFUSED (RFC 9000
-    /// 5.2.2), sealed with the Initial keys its own DCID derives, so the
-    /// client fails fast instead of retransmitting into silence.
+    /// Called for every datagram a connection gets: a server's handshake ends
+    /// while it reads one.
     fn noteHandshakeDone(self: *ConnectionManager, e: *ConnEntry) void {
         if (e.handshaking and e.conn.state == .connected) self.endHandshake(e);
     }
@@ -1356,14 +1356,6 @@ pub const ConnectionManager = struct {
             _ = self.source_handshakes.remove(source);
             self.noteRemovals(1);
         }
-    }
-
-    /// Half-open connections, recounted at the cap: a handshake can also
-    /// finish outside `route`, when a held packet is replayed later.
-    fn openHandshakes(self: *ConnectionManager) usize {
-        if (self.handshakes < self.max_handshakes) return self.handshakes;
-        for (self.entries.items) |e| self.noteHandshakeDone(e);
-        return self.handshakes;
     }
 
     /// Whether `pkt`, an unknown client's first packet, opens under the
@@ -1384,6 +1376,9 @@ pub const ConnectionManager = struct {
         return true;
     }
 
+    /// Answer an Initial we will not serve with CONNECTION_REFUSED (RFC 9000
+    /// 5.2.2), sealed with the Initial keys its own DCID derives, so the
+    /// client fails fast instead of retransmitting into silence.
     fn refuse(self: *ConnectionManager, header: packet.Header, out_buf: []u8) RecvAction {
         if (!self.reply_limits.refusal.allow(sys.nanoTimestamp())) return .{ .dropped = {} };
         const len = writeRefusal(header, out_buf) catch return .{ .dropped = {} };
@@ -2375,6 +2370,30 @@ test "past max_handshakes a new client gets Retry, and is served once it echoes 
     }
     n = third.len;
     try std.testing.expect(mgr.recvDatagram(buf[0..n], addr, addr, 0, &out) == .processed);
+}
+
+test "a handshake is counted done with the datagram that ends it, whatever follows in there" {
+    // The count is all a new client's Initial looks at once the cap is reached.
+    const alloc = std.testing.allocator;
+    var mgr = testManager(alloc);
+    defer mgr.deinit();
+    const addr = std.mem.zeroes(posix.sockaddr.storage);
+    var out: [1500]u8 = undefined;
+    var buf: [1500]u8 = undefined;
+    const client = try clientInitial(alloc, &buf);
+    defer destroyClient(alloc, client.conn);
+    // Behind its packet, one of a version nobody has.
+    @memcpy(buf[client.len..][0..6], "\xc0\x0a\x1a\x2a\x3a\x08");
+    @memset(buf[client.len + 6 ..][0..24], 0);
+    var copy = buf;
+    try std.testing.expect(mgr.recvDatagram(copy[0..client.len], addr, addr, 0, &out) == .processed);
+    try std.testing.expectEqual(@as(usize, 1), mgr.handshakes);
+
+    // As if the client's packet were its Finished.
+    mgr.entries.items[0].conn.state = .connected;
+    copy = buf;
+    try std.testing.expect(mgr.recvDatagram(copy[0 .. client.len + 30], addr, addr, 0, &out) == .processed);
+    try std.testing.expectEqual(@as(usize, 0), mgr.handshakes);
 }
 
 test "past retry_threshold a new client gets Retry, and is served once it echoes the token" {
