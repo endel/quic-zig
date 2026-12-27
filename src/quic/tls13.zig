@@ -368,10 +368,16 @@ const X509Extensions = struct {
         return if (self.key_usage) |ku| ku & 0x0400 != 0 else true;
     }
 
-    /// Whether a leaf's key may sign a handshake (RFC 8446 §4.4.2.2), and
-    /// for `purpose`: what keyUsage and extendedKeyUsage say where present.
-    fn leafMayServe(self: X509Extensions, purpose: Purpose) bool {
-        if (self.key_usage) |ku| if (ku & 0x8000 == 0) return false;
+    /// Whether a leaf's key may sign a handshake: digitalSignature, bit 0,
+    /// where there is a keyUsage (RFC 8446 §4.4.2.2).
+    fn hasDigitalSignature(self: X509Extensions) bool {
+        return if (self.key_usage) |ku| ku & 0x8000 != 0 else true;
+    }
+
+    /// Whether extendedKeyUsage, where there is one, lists `purpose`. RFC 5280
+    /// has it on leaves; on a CA it limits what that CA may issue, as the
+    /// CA/Browser Forum's rules, Go and OpenSSL have it.
+    fn allows(self: X509Extensions, purpose: Purpose) bool {
         return if (self.purposes) |listed| listed.contains(purpose) else true;
     }
 
@@ -566,11 +572,11 @@ pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bun
     return walkChain(null, chain, bundle, now_s);
 }
 
-/// `verifyPeerChain` for a chain whose leaf has to be good for `purpose`:
-/// digitalSignature in its keyUsage, and the purpose (or
-/// anyExtendedKeyUsage) in its extendedKeyUsage, each when the extension is
-/// present. Keeps a CA's client certificates from passing for servers', and
-/// the other way round.
+/// `verifyPeerChain` for a chain that has to be good for `purpose`:
+/// digitalSignature in the leaf's keyUsage, and the purpose (or
+/// anyExtendedKeyUsage) in the extendedKeyUsage of every certificate, the
+/// trust anchor's included, each when the extension is present. Keeps a CA's
+/// client certificates from passing for servers', and the other way round.
 pub fn verifyPeerChainFor(purpose: Purpose, chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!Certificate.Parsed {
     return walkChain(purpose, chain, bundle, now_s);
 }
@@ -583,15 +589,14 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
         if (!certificateWellFormed(der)) return error.BadCertificate;
         cert.* = (Certificate{ .buffer = der, .index = 0 }).parse() catch return error.BadCertificate;
         if (now_s < cert.validity.not_before or now_s > cert.validity.not_after) return error.CertificateExpired;
+        const exts = parseX509Extensions(der);
+        if (exts.unusable) return error.BadCertificate;
+        if (purpose) |p| if (!exts.allows(p)) return error.BadCertificate;
         if (i > 0) {
             if (!std.mem.eql(u8, certs[i - 1].issuer(), cert.subject())) return error.BadCertificate;
-            if (!issuerConstraintsOk(der, i)) return error.BadCertificate;
-        } else {
-            const exts = parseX509Extensions(der);
-            if (exts.unusable) return error.BadCertificate;
-            if (purpose) |p| if (!exts.leafMayServe(p)) return error.BadCertificate;
-        }
-        verifyAnchored(bundle, cert.*, i, now_s) catch |err| {
+            if (exts.is_ca != true or !exts.mayIssueAt(i)) return error.BadCertificate;
+        } else if (purpose != null and !exts.hasDigitalSignature()) return error.BadCertificate;
+        verifyAnchored(purpose, bundle, cert.*, i, now_s) catch |err| {
             if (err == error.UnknownCa) continue;
             refused += 1;
             if (refused < max_anchor_refusals) continue;
@@ -616,7 +621,7 @@ const max_anchor_refusals = 3;
 /// Checks that the trust anchor `cert` names as its issuer signed it, `depth`
 /// certificates above the leaf. UnknownCa, before any signature is looked at,
 /// when there is no such anchor or it may not issue certificates.
-fn verifyAnchored(bundle: *const Certificate.Bundle, cert: Certificate.Parsed, depth: usize, now_s: i64) error{ UnknownCa, BadCertificate }!void {
+fn verifyAnchored(purpose: ?Purpose, bundle: *const Certificate.Bundle, cert: Certificate.Parsed, depth: usize, now_s: i64) error{ UnknownCa, BadCertificate }!void {
     const at = bundle.find(cert.issuer()) orelse return error.UnknownCa;
     const bytes = bundle.bytes.items[at..];
     const der = bytes[0..(readTlv(bytes, 0, bytes.len) orelse return error.UnknownCa).end];
@@ -629,6 +634,7 @@ fn verifyAnchored(bundle: *const Certificate.Bundle, cert: Certificate.Parsed, d
     // X.509 v1 can't say it is a CA; whoever trusts one here has said so.
     const is_ca = exts.is_ca orelse (anchor.version != .v3);
     if (exts.unusable or !is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
+    if (purpose) |p| if (!exts.allows(p)) return error.UnknownCa;
     cert.verify(anchor, now_s) catch return error.BadCertificate;
 }
 
@@ -647,7 +653,7 @@ pub fn chainError(err: anyerror) ChainError {
 pub fn clientLeafUsageOk(leaf_der: []const u8) bool {
     if (!certificateWellFormed(leaf_der)) return false;
     const exts = parseX509Extensions(leaf_der);
-    return !exts.unusable and exts.leafMayServe(.client_auth);
+    return !exts.unusable and exts.hasDigitalSignature() and exts.allows(.client_auth);
 }
 
 /// The leaf of a Certificate message body (RFC 8446 §4.4.2) and up to
@@ -5561,6 +5567,33 @@ test "verifyPeerChain: a limit that can't be read refuses the certificate" {
         &.{ b.isCa(), b.extendedKeyUsage(false, &.{2}), b.extendedKeyUsage(false, &.{1}) },
         &.{ b.isCa(), b.dnsName("a.test"), b.dnsName("b.test") },
     }) |extensions| try judgeEach(b, extensions, false);
+}
+
+test "verifyPeerChainFor: a CA for one purpose issues for no other" {
+    // Go, OpenSSL and browsers read extendedKeyUsage so on a CA, a root's too.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const leaf = b.certificate(.{ .subject = "leaf", .issuer = "ca", .key = 3, .signer = 2 });
+    for ([_][]const u8{ &.{1}, &.{2}, &.{ 1, 2 }, &.{0} }) |listed| for (0..2) |at| {
+        const plain: []const []const u8 = &.{b.isCa()};
+        const limited: []const []const u8 = &.{ b.isCa(), b.extendedKeyUsage(false, listed) };
+        const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = if (at == 0) limited else plain });
+        const ca = b.certificate(.{ .subject = "ca", .issuer = "root", .key = 2, .signer = 1, .extensions = if (at == 1) limited else plain });
+        const bundle = try b.bundle(&.{root});
+        for ([_]Purpose{ .server_auth, .client_auth }, [_]u8{ 1, 2 }) |purpose, id| {
+            const ok = listed[0] == 0 or std.mem.indexOfScalar(u8, listed, id) != null;
+            const refusal: ChainError = if (at == 0) error.UnknownCa else error.BadCertificate;
+            if (verifyPeerChainFor(purpose, &.{ leaf, ca }, &bundle, sys.realtimeSeconds())) |_| {
+                try std.testing.expect(ok);
+            } else |err| {
+                try std.testing.expect(!ok);
+                try std.testing.expectEqual(refusal, err);
+            }
+        }
+        // Whoever asks for no purpose isn't told of one.
+        try judge(&.{ leaf, ca }, &bundle);
+    };
 }
 
 test "client: a server's certificate has to be good for a server" {

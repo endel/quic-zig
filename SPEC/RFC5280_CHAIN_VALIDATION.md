@@ -29,7 +29,8 @@
   and a leaf's `digitalSignature` (RFC 8446 §4.4.2.2)
 - **Extended Key Usage (§4.2.1.12)**: when present, a server's leaf must list
   `id-kp-serverAuth` and a client's `id-kp-clientAuth`, or either
-  `anyExtendedKeyUsage`
+  `anyExtendedKeyUsage`. So must each CA above it that has the extension, the
+  trust anchor included: the RFC leaves that open, Go and OpenSSL ask for it
 - **Critical extensions (§4.2)**: a certificate with one that is not acted on
   is refused, wherever in the chain it is. Acted on: those above and
   subjectAltName. A critical certificatePolicies passes, since no policy is
