@@ -2051,7 +2051,7 @@ pub fn Server(comptime Handler: type) type {
                 entry.handing_over = false;
                 if (self.endsHere(entry.conn)) continue;
                 // Its requests' streams stay on this server: they end here.
-                dropStreams(entry);
+                dropStreams(entry, true);
                 if (self.endsHere(entry.conn)) continue; // by an `onHttpGone`
                 self.dropSocket(entry); // on this loop: its next server opens its own
                 mgr.detach(entry, h.to);
@@ -2782,7 +2782,7 @@ pub fn Server(comptime Handler: type) type {
 
         fn dispatchRequestCancelled(self: *Self, session: *Session, stream_id: u64, error_code: u64) void {
             if (comptime takes_heads) {
-                if (self.h3Stream(session, stream_id)) |st| st.hearGone();
+                if (self.h3Stream(session, stream_id)) |st| st.abandon(.request_cancelled);
             }
             if (@hasDecl(Handler, "onRequestCancelled")) self.handler.onRequestCancelled(session, stream_id, error_code);
         }
@@ -2839,6 +2839,12 @@ pub fn Server(comptime Handler: type) type {
                 _ = self.server.h3_streams.remove(.{ .conn = self.session.id(), .stream = self.stream_id });
                 self.session.entry.exchanges.remove(&self.node);
                 self.server.allocator.destroy(self);
+            }
+
+            /// Over before it was answered, on a connection that goes on.
+            fn abandon(self: *H3Stream, code: h3.H3Error) void {
+                self.session.resetRequest(self.stream_id, @backingInt(code));
+                self.hearGone();
             }
 
             fn hearGone(self: *H3Stream) void {
@@ -3016,9 +3022,7 @@ pub fn Server(comptime Handler: type) type {
                 }
             }
             for (doomed[0..n]) |d| {
-                const st = self.h3_streams.get(d.key) orelse continue;
-                st.session.resetRequest(st.stream_id, @backingInt(d.code));
-                st.hearGone();
+                if (self.h3_streams.get(d.key)) |st| st.abandon(d.code);
             }
         }
 
@@ -3047,13 +3051,13 @@ pub fn Server(comptime Handler: type) type {
             }
         }
 
-        /// `onHttpGone` for every exchange of `entry`'s. Always the first: one
-        /// may end others.
-        fn dropStreams(entry: *ConnEntry) void {
+        /// `onHttpGone` for every exchange of `entry`'s, reset if the connection
+        /// `goes_on`. Always the first: one may end others.
+        fn dropStreams(entry: *ConnEntry, goes_on: bool) void {
             if (comptime !takes_heads) return;
             while (entry.exchanges.first) |node| {
                 const st: *H3Stream = @fieldParentPtr("node", node);
-                st.hearGone();
+                if (goes_on) st.abandon(.request_cancelled) else st.hearGone();
             }
         }
 
@@ -3106,7 +3110,7 @@ pub fn Server(comptime Handler: type) type {
         /// The handler's last word on a connection before its entry goes:
         /// each WebTransport session it still holds ends, then the connection.
         fn endConnection(self: *Self, session: *Session) void {
-            dropStreams(session.entry);
+            dropStreams(session.entry, false);
             if (session.entry.wt_conn) |wtc| {
                 while (wtc.nextLostSession()) |ev| switch (ev) {
                     .session_closed => |c| self.dispatchSessionClosed(session, c.session_id, c.error_code, c.reason, c.abrupt),
@@ -6821,6 +6825,50 @@ test "e2e: over HTTP/3, a request answered before its body is in stops being sen
         try runUntil(&e2e.loop, &Upload{ .conn = e2e.client.conn, .id = &client_handler.stream_id }, Upload.over, 10_000);
         try testing.expect(e2e.server.conn_mgr.entries.items[0].conn.getStats().bytes_received < body.len / 4);
     }
+}
+
+/// Answers at once with more than its client takes, and leaves it there.
+const StuckServer = struct {
+    pub const protocol: Protocol = .h3;
+    gone: u32 = 0,
+
+    pub fn onHttpHead(_: *@This(), ex: *Exchange) void {
+        ex.sendHead(200, &.{}, null) catch unreachable;
+        ex.write(&@as([256 * 1024]u8, @splat('x'))) catch unreachable;
+    }
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(self: *@This(), _: *Exchange) void {
+        self.gone += 1;
+    }
+};
+
+/// Resets its half of a request once the answer begins, and says no more.
+const HalfResetClient = struct {
+    pub const protocol: Protocol = .h3;
+    stream_id: ?u64 = null,
+
+    pub fn onConnected(self: *@This(), session: *ClientSession) void {
+        const h3c = session.h3_conn.?;
+        const stream = h3c.quic_conn.openStream() catch unreachable;
+        h3c.writeHeadersFrame(&stream.send, &requestTo("POST", "/")) catch unreachable;
+        self.stream_id = stream.stream_id;
+    }
+    pub fn onHeaders(_: *@This(), session: *ClientSession, stream_id: u64, _: []const qpack.Header) void {
+        session.h3_conn.?.quic_conn.streams.getStream(stream_id).?.send.reset(@backingInt(H3Error.request_cancelled));
+    }
+    pub fn onData(_: *@This(), _: *ClientSession, _: u64, _: usize) void {}
+};
+
+test "e2e: over HTTP/3, the answer to a request its client reset ends too, and holds up no drain" {
+    var client_handler = HalfResetClient{};
+    var server_handler = StuckServer{};
+    var e2e: E2e(StuckServer, HalfResetClient) = undefined;
+    try e2e.initWith(29815, &server_handler, &client_handler, null, .{ .initial_max_stream_data_bidi_local = 1024 });
+    defer e2e.deinit();
+    try runUntilCount(&e2e.loop, &server_handler.gone, 1, 10_000);
+    e2e.server.drain(.{});
+    try runUntil(&e2e.loop, &e2e.server, Server(StuckServer).isDrained, 3000);
 }
 
 /// Answers with the host a request names, looked for as over HTTP/1.1.

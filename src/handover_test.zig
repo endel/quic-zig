@@ -1046,7 +1046,7 @@ test "handover: a finished answer its client doesn't read is let go where the co
     for (f.handlers) |h| try testing.expectEqual(@as(u32, 0), h.gone);
 }
 
-test "handover: a request is the server's it came to, and only that one hears it is gone" {
+test "handover: a request ends with the server it came to, and only that one hears it is gone" {
     const F = PairFixture(HeadServer, AskingClient);
     var f: F = undefined;
     try f.init(29588);
@@ -1056,6 +1056,9 @@ test "handover: a request is the server's it came to, and only that one hears it
     try s.handOver(&.{2});
     try f.runUntil(F.handed, 3000);
     _ = try f.servers[1].adopt(f.handlers[0].handover.?);
+
+    // Reset: its client waits for no answer, and no drain for the client.
+    try testing.expect(!f.servers[1].conn_mgr.entries.items[0].h3_conn.?.hasOpenRequests());
 
     var c = f.client.clientSession();
     AskingClient.ask(&c);
