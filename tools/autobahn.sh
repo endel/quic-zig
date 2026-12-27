@@ -34,7 +34,7 @@ PORT="${AUTOBAHN_PORT:-$((9001 + TLS))}"
 # ReleaseSafe: fast enough for the 16 MiB cases, and still panics on UB.
 zig build ws-echo-server -Doptimize=ReleaseSafe -p "$OUT/zig-out" || exit 1
 
-server_args=(--port "$PORT" --address 0.0.0.0 --cert interop/certs/server.crt --key interop/certs/server.key)
+server_args=(--autobahn --port "$PORT" --address 0.0.0.0 --cert interop/certs/server.crt --key interop/certs/server.key)
 scheme=wss
 agent=quic-zig-tls
 if [ "$TLS" = 0 ]; then

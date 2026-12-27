@@ -4,10 +4,11 @@
 //!
 //!   zig build run-ws-echo-server -- [--port 4433] [--plain] [--static DIR]
 //!                                   [--address 0.0.0.0] [--cert F --key F]
+//!                                   [--autobahn]
 //!
-//! `--plain` serves ws:// and http:// instead of wss:// and https://; it is
-//! what the Autobahn test suite connects to. Message limits are raised for
-//! its 16 MiB cases.
+//! `--plain` serves ws:// and http:// instead of wss:// and https://.
+//! `--autobahn` raises the message limits for that suite's 16 MiB cases:
+//! each connection may then have the server hold 192 MiB for it.
 
 const std = @import("std");
 const quic = @import("quic");
@@ -68,6 +69,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var key_path: []const u8 = browser_files.key_path;
     var static_dir: ?[]const u8 = null;
     var plain = false;
+    var websocket: quic.http1.WebSocketConfig = .{};
 
     var args = quic.sys.argsIterator(init.args);
     _ = args.next();
@@ -84,6 +86,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (args.next()) |v| static_dir = v;
         } else if (std.mem.eql(u8, arg, "--plain")) {
             plain = true;
+        } else if (std.mem.eql(u8, arg, "--autobahn")) {
+            websocket.max_message_size = 64 << 20;
+            websocket.max_send_buffer = 128 << 20;
         }
     }
 
@@ -98,7 +103,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .http1 = .{
             .static_dir = static_dir,
             .tls = !plain,
-            .websocket = .{ .max_message_size = 64 << 20, .max_send_buffer = 128 << 20 },
+            .websocket = websocket,
         },
     });
     defer server.deinit();
