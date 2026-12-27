@@ -2458,15 +2458,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.streams_blocked_bidi), "STREAMS_BLOCKED_BIDI exceeds 2^60");
                     return error.ProtocolViolation;
                 }
-                // RFC 9000 §4.6: the peer wants streams it has no credit for.
-                // Echoing the limit it is already sitting at unblocks nothing —
-                // grant what its closed streams have earned. With nothing to
-                // grant, our last MAX_STREAMS was probably lost, so resend it.
-                if (self.streams.flushMaxStreams(true)) |new_max| {
-                    self.pending_frames.push(.{ .max_streams_bidi = new_max });
-                } else if (val < self.streams.max_incoming_bidi_streams) {
-                    self.pending_frames.push(.{ .max_streams_bidi = self.streams.max_incoming_bidi_streams });
-                }
+                if (self.answerStreamsBlocked(true, val)) |max| self.pending_frames.push(.{ .max_streams_bidi = max });
             },
             .streams_blocked_uni => |val| {
                 // RFC 9000 §19.14: STREAMS_BLOCKED must not exceed 2^60
@@ -2474,12 +2466,7 @@ pub const Connection = struct {
                     self.closeWithTransportError(@backingInt(TransportError.stream_limit_error), @backingInt(FrameType.streams_blocked_uni), "STREAMS_BLOCKED_UNI exceeds 2^60");
                     return error.ProtocolViolation;
                 }
-                // Same as the bidi case above.
-                if (self.streams.flushMaxStreams(false)) |new_max| {
-                    self.pending_frames.push(.{ .max_streams_uni = new_max });
-                } else if (val < self.streams.max_incoming_uni_streams) {
-                    self.pending_frames.push(.{ .max_streams_uni = self.streams.max_incoming_uni_streams });
-                }
+                if (self.answerStreamsBlocked(false, val)) |max| self.pending_frames.push(.{ .max_streams_uni = max });
             },
 
             .new_connection_id => |ncid| {
@@ -3186,6 +3173,18 @@ pub const Connection = struct {
         self.pkt_num_spaces[2].crypto_open = open;
         self.pkt_num_spaces[2].crypto_seal = seal;
         std.log.debug("installAppKeys: keys installed for space 2", .{});
+    }
+
+    /// RFC 9000 §4.6: the MAX_STREAMS for a peer that has opened all the `at`
+    /// streams it knows it may. Echoing the limit it is already sitting at
+    /// unblocks nothing: it gets what its closed streams have earned. With
+    /// nothing to grant, our last MAX_STREAMS was probably lost, so resend it.
+    fn answerStreamsBlocked(self: *Connection, comptime bidi: bool, at: u64) ?u64 {
+        // The grant is final as it is returned: only when its frame is sure to fit.
+        if (!self.pending_frames.hasRoomFor(1)) return null;
+        if (self.streams.flushMaxStreams(bidi)) |new_max| return new_max;
+        const max = if (bidi) self.streams.max_incoming_bidi_streams else self.streams.max_incoming_uni_streams;
+        return if (at < max) max else null;
     }
 
     /// STREAM_DATA_BLOCKED and RESET_STREAM for one stream we send on, bidi or
@@ -6733,6 +6732,28 @@ test "STREAMS_BLOCKED below our limit resends it, and grants nothing twice" {
     // At the real limit with no closed streams there is nothing to give.
     try conn.processFrame(&.{ .streams_blocked_bidi = 9 }, .application, 0);
     try std.testing.expect(conn.pending_frames.pop() == null);
+}
+
+test "STREAMS_BLOCKED with the control queue full keeps the credit for later" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.streams.setMaxIncomingStreams(4, 4);
+    _ = try conn.streams.getOrCreateStream(12);
+    _ = try conn.streams.getOrCreateRecvStream(14);
+    conn.streams.consumed_bidi_streams = 3;
+    conn.streams.consumed_uni_streams = 3;
+
+    var seq: u64 = 0;
+    while (conn.pending_frames.hasRoomFor(1)) : (seq += 1) conn.pending_frames.push(.{ .retire_connection_id = seq });
+    try conn.processFrame(&.{ .streams_blocked_bidi = 4 }, .application, 0);
+    try conn.processFrame(&.{ .streams_blocked_uni = 4 }, .application, 0);
+    try std.testing.expectEqual(@as(u64, 4), conn.streams.max_incoming_bidi_streams);
+    try std.testing.expectEqual(@as(u64, 4), conn.streams.max_incoming_uni_streams);
+
+    while (conn.pending_frames.pop()) |f| try std.testing.expect(f == .retire_connection_id);
+    conn.queueFlowControlUpdates();
+    try std.testing.expectEqual(@as(u64, 7), conn.pending_frames.pop().?.max_streams_bidi);
+    try std.testing.expectEqual(@as(u64, 7), conn.pending_frames.pop().?.max_streams_uni);
 }
 
 test "streams a peer opens, abandons and asks more of between two sends do not pile up" {
