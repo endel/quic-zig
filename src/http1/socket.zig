@@ -77,7 +77,7 @@ fn threadReadBuf() ?*[read_buffer_size]u8 {
     return thread_read_buf;
 }
 /// A library can't ignore SIGPIPE for its host process: MSG_NOSIGNAL on
-/// Linux, SO_NOSIGPIPE on Darwin.
+/// Linux, SO_NOSIGPIPE on Darwin (`setNoSigpipe`).
 const send_flags: c_int = if (builtin.target.os.tag == .linux) std.posix.MSG.NOSIGNAL else 0;
 /// Owners stop producing output above this.
 pub const high_water = 256 * 1024;
@@ -140,7 +140,6 @@ pub fn Socket(comptime Owner: type) type {
         pub fn init(self: *Self, owner: *Owner, loop: *xev.Loop, t: *timers.Timers, alloc: std.mem.Allocator, tcp: xev.TCP) !void {
             self.* = .{ .tcp = tcp, .loop = loop, .timers = t, .alloc = alloc, .owner = owner };
             if (!shared_read_buf) self.own_read_buf = try alloc.create([read_buffer_size]u8);
-            setNoSigpipe(tcp.fd);
             // A response is often a head write then a body write; with Nagle
             // the second waits on the client's delayed ACK (~40 ms on Linux).
             setNoDelay(tcp.fd);
@@ -150,7 +149,6 @@ pub fn Socket(comptime Owner: type) type {
         /// the fd there, and reads nothing until the queue says to.
         pub fn initQueued(self: *Self, owner: *Owner, cell: *queue.Cell, t: *timers.Timers, alloc: std.mem.Allocator, sock: std.posix.socket_t) void {
             self.* = .{ .tcp = xev.TCP.initFd(sock), .loop = undefined, .timers = t, .alloc = alloc, .owner = owner, .cell = cell };
-            setNoSigpipe(sock);
             setNoDelay(sock);
         }
 
@@ -644,7 +642,9 @@ pub fn tcpRtt(fd: std.posix.socket_t) ?u64 {
     return @as(u64, std.mem.readInt(u32, info[at..][0..4], builtin.cpu.arch.endian())) * unit_ns;
 }
 
-fn setNoSigpipe(fd: std.posix.socket_t) void {
+/// For a listener: what it accepts inherits it, a connection that has ended
+/// by then included, on which macOS sets nothing any more.
+pub fn setNoSigpipe(fd: std.posix.socket_t) void {
     if (comptime builtin.target.os.tag.isDarwin()) {
         const one: c_int = 1;
         _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.c.SO.NOSIGPIPE, std.mem.asBytes(&one), @sizeOf(c_int));

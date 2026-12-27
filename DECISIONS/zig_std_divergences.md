@@ -46,6 +46,7 @@ contributions" in `CLAUDE.md`.
 | 14 | `std.os.linux.getauxval` under libc | `src/sys.zig` (`hwcap`) | `std.c.getauxval` instead | no: fixed on master |
 | 15 | AES-GCM in two passes | `src/quic/aes_gcm.zig` (`ctrGhash`) | CTR and GHASH in one loop; open writes before it verifies | yes: perf |
 | 16 | A UDP send's EINVAL is a "programmer bug" | `src/sys.zig` (`sendto`) | an error like any other | yes: robustness bug |
+| 17 | macOS's EINVAL for a socket option is unreachable | `src/sys.zig` (`setsockopt`) | an error like any other | yes: robustness bug |
 
 Not a std divergence, but related: std picks the AES and GHASH
 implementation at **compile time** from the target's CPU features.
@@ -602,6 +603,36 @@ port 0 is an error, not the end of the process" in `src/sys.zig`.
 
 **Upstream-shaped report:** return an error for EINVAL from a send. Raise it
 as a robustness issue, without exploit details.
+
+## 17. macOS answers EINVAL to an option on a connection that has ended
+
+**std 0.17.1** (`lib/std/posix.zig`, `setsockopt`): `.INVAL => unreachable`,
+which ends a Debug or ReleaseSafe process and is undefined behaviour in the
+others. macOS sets nothing on a socket that is shut in both directions, and
+says EINVAL. `accept` still returns a connection whose peer has reset it, or
+just closed it on a Unix socket, so TCP_NODELAY on a socket fresh from
+`accept` is enough, at the choice of whoever connects. A size of 0 for
+SO_RCVBUF or SO_SNDBUF gets EINVAL there too. Linux sets the option in all
+three cases. `std.Io.Threaded` has `errnoBug` for the same error, but sets
+options only on sockets it has just opened.
+
+std's `E` for Darwin also has no name for 102, which is EOPNOTSUPP there: its
+`OPNOTSUPP` is 45, ENOTSUP. Setting TCP_NODELAY on a Unix socket gives 102, so
+no `.OPNOTSUPP` prong matches it, and printing it with `{t}` panics.
+
+**Ours:** `sys.setsockopt` returns `error.Unexpected` for EINVAL, nothing here
+calls std's, and `sys.unexpected` prints an errno by number. SO_NOSIGPIPE
+can't be set on such a connection either, so the HTTP/1.1 listener has it:
+what it accepts inherits it.
+
+**Reproduce:** on macOS, connect, close with a zero SO_LINGER, accept, then
+set TCP_NODELAY. The test is "an option macOS won't set is an error, not the
+end of the process" in `src/sys.zig`.
+
+**Master (26 Dec 2026, f914f9f602):** unchanged, the missing name included.
+
+**Upstream-shaped report:** return an error for EINVAL from `setsockopt`, and
+add the errno. Raise it as a robustness issue, without exploit details.
 
 ## Verifying the copies still match std
 

@@ -202,7 +202,24 @@ pub const invalid_socket: socket_t = if (is_windows) windows.INVALID_SOCKET else
 
 pub fn setsockopt(sock: socket_t, level: i32, optname: u32, opt: []const u8) SetSockOptError!void {
     if (is_windows) return windows.setsockopt(sock, level, optname, opt);
-    return posix.setsockopt(sock, level, optname, opt);
+    const rc = c.setsockopt(sock, level, optname, opt.ptr, @intCast(opt.len));
+    switch (posix.errno(rc)) {
+        .SUCCESS => return,
+        .BADF => unreachable, // always a race condition
+        .FAULT => unreachable,
+        // Also what macOS says of a connection that has ended, which
+        // accept() may still hand out: the peer's doing, not a bug.
+        .INVAL => return error.Unexpected,
+        .NOTSOCK => return error.FileDescriptorNotASocket,
+        .DOM => return error.TimeoutTooBig,
+        .ISCONN => return error.AlreadyConnected,
+        .NOPROTOOPT => return error.InvalidProtocolOption,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .PERM => return error.PermissionDenied,
+        .NODEV => return error.NoDevice,
+        .OPNOTSUPP => return error.OperationUnsupported,
+        else => |err| return unexpected(err),
+    }
 }
 
 /// Let a restarted server bind its port straight away. A no-op on Windows,
@@ -781,7 +798,8 @@ pub fn argsIterator(args: std.process.Args) std.process.Args.Iterator {
 
 fn unexpected(err: posix.E) error{Unexpected} {
     if (builtin.mode == .debug) {
-        std.log.warn("sys: unexpected errno: {t}", .{err});
+        // Not by name: std has none for some, as macOS's EOPNOTSUPP.
+        std.log.warn("sys: unexpected errno: {d}", .{@backingInt(err)});
     }
     return error.Unexpected;
 }
@@ -1179,6 +1197,39 @@ test "outOfDescriptors tells a lack of them from nobody to accept" {
         } else c._errno().* = @backingInt(errno);
         try std.testing.expectEqual(refused, outOfDescriptors());
     }
+}
+
+test "an option macOS won't set is an error, not the end of the process" {
+    if (comptime is_windows) return error.SkipZigTest;
+    const refuses = comptime builtin.target.os.tag.isDarwin();
+    const net = @import("sockaddr.zig");
+    const listener = try socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    defer close(listener);
+    var at = try net.Address.parseIp4("127.0.0.1", 0);
+    try bind(listener, &at.any, at.getOsSockLen());
+    try listen(listener, 1);
+    var len: socklen_t = @sizeOf(net.Address);
+    try getsockname(listener, &at.any, &len);
+
+    // A client that left with a reset. accept() has the connection all the
+    // same, and macOS sets nothing on one that has ended.
+    const client = try socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    const connected = connect(client, &at.any, at.getOsSockLen());
+    const linger: c.linger = .{ .onoff = 1, .linger = 0 };
+    const lingers = setsockopt(client, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger));
+    close(client);
+    try std.testing.expect(connected);
+    try lingers;
+    const conn = try accept(listener);
+    defer close(conn);
+    var buf: [1]u8 = undefined;
+    try std.testing.expectError(error.ConnectionResetByPeer, recvfrom(conn, &buf, 0, null, null));
+    const late = setsockopt(conn, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1)));
+    if (refuses) try std.testing.expectError(error.Unexpected, late) else try late;
+
+    // Nor a buffer of no size, which a config may ask for.
+    const none = setsockopt(listener, posix.SOL.SOCKET, posix.SO.RCVBUF, &std.mem.toBytes(@as(c_int, 0)));
+    if (refuses) try std.testing.expectError(error.Unexpected, none) else try none;
 }
 
 test "a UDP socket on Windows queues more than the 64 KB it would by default" {

@@ -668,7 +668,7 @@ test "steerReuseportGroup: the kernel delivers by server id, in bind order, and 
     while (bound < n) : (bound += 1) {
         const fd = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, 0);
         group[bound] = fd;
-        try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT, std.mem.asBytes(&@as(c_int, 1)));
+        try sys.setReusePort(fd);
         const addr = try net.Address.parseIp4("127.0.0.1", port);
         try sys.bind(fd, &addr.any, addr.getOsSockLen());
         if (port == 0) {

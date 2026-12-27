@@ -3563,6 +3563,85 @@ test "shared: an accept with no descriptor left is tried again, with nobody else
     }
 }
 
+/// Counts the SIGPIPEs raised, each the end of a host process that doesn't
+/// expect them; Zig's own startup code ignores them.
+const Sigpipe = struct {
+    var raised: std.atomic.Value(u32) = .init(0);
+    was: posix.Sigaction,
+
+    fn watch() Sigpipe {
+        raised.store(0, .monotonic);
+        var s: Sigpipe = undefined;
+        posix.sigaction(.PIPE, &.{ .handler = .{ .handler = count }, .mask = posix.sigemptyset(), .flags = 0 }, &s.was);
+        return s;
+    }
+
+    fn unwatch(s: *const Sigpipe) void {
+        posix.sigaction(.PIPE, &s.was, null);
+    }
+
+    fn count(_: posix.SIG) callconv(.c) void {
+        _ = raised.fetchAdd(1, .monotonic);
+    }
+};
+
+const Where = union(enum) { port: u16, path: []const u8 };
+
+/// Clients that ask for something and are gone, with a reset, before
+/// anyone has accepted them.
+fn leaveEarly(where: Where) !void {
+    for (0..3) |_| {
+        var c: TestClient = .{};
+        defer c.deinit();
+        switch (where) {
+            .port => |port| try c.connect(port, false),
+            .path => |path| try c.connectUnix(path),
+        }
+        try c.send("GET /who HTTP/1.1\r\nHost: a\r\n\r\n");
+        const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
+        try sys.setsockopt(c.fd, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger));
+    }
+    sys.sleepNs(50 * std.time.ns_per_ms);
+}
+
+test "http1: a client gone before it is accepted harms nobody: TCP, TLS, a Unix socket" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const sigpipe = Sigpipe.watch();
+    defer sigpipe.unwatch();
+    const path = "/tmp/quic-zig-e2e-29736.sock";
+    for ([_]Where{ .{ .port = 29734 }, .{ .port = 29735 }, .{ .path = path } }, [_]bool{ false, true, false }) |where, use_tls| {
+        const port = if (where == .port) where.port else 29736;
+        var h: Harness = undefined;
+        try h.init(port, .{ .tls = use_tls, .unix_path = if (where == .path) path else null });
+        defer h.deinit();
+        try leaveEarly(where);
+        var c: TestClient = .{};
+        defer c.deinit();
+        if (where == .path) try c.connectUnix(path) else try c.connect(port, use_tls);
+        if (use_tls) try h.handshake(&c);
+        try c.send("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        try testing.expect(std.mem.startsWith(u8, try h.head(&c), "HTTP/1.1 200"));
+        try testing.expectEqual(@as(u32, 0), Sigpipe.raised.load(.monotonic));
+    }
+}
+
+test "shared: a client gone before it is accepted harms nobody" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    const sigpipe = Sigpipe.watch();
+    defer sigpipe.unwatch();
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.create(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    try leaveEarly(.{ .port = h.pool.port() });
+    try h.start();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.pool.port(), false);
+    try c.send("GET /long HTTP/1.1\r\nHost: a\r\n\r\n");
+    try testing.expectEqual(long_answer.len, (try nextAnswer(&c)).body.len);
+    try testing.expectEqual(@as(u32, 0), Sigpipe.raised.load(.monotonic));
+}
+
 test "http1: an accept with no descriptor left pauses the listener, which comes back" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var h: Harness = undefined;

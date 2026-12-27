@@ -3405,7 +3405,7 @@ fn setBufferSize(fd: posix.socket_t, comptime which: enum { recv, send }, n: u32
     try sys.setsockopt(fd, posix.SOL.SOCKET, opt, std.mem.asBytes(&v));
     if (builtin.target.os.tag != .linux or bufferSize(fd, opt) >= n) return;
     const force: u32 = if (which == .recv) 33 else 32; // SO_RCVBUFFORCE, SO_SNDBUFFORCE
-    posix.setsockopt(fd, posix.SOL.SOCKET, force, std.mem.asBytes(&v)) catch {};
+    sys.setsockopt(fd, posix.SOL.SOCKET, force, std.mem.asBytes(&v)) catch {};
     const got = bufferSize(fd, opt);
     // Linux reports twice what it grants: half of it is bookkeeping.
     if (got < n) log.warn("UDP {s} buffer is {d} KB, not the {d} KB asked for: raise net.core.{s}mem_max", .{
