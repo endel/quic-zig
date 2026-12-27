@@ -270,10 +270,10 @@ non-strict. `./tools/autobahn.sh` reruns it, and CI runs it too; see
 ### Graceful shutdown
 
 `stop()` sends CONNECTION_CLOSE to every connection, waits out their closing
-period (3×PTO), and `run()` returns. Like the rest of the server it runs on the
-loop thread, so a signal handler or another thread calls `requestStop()`
-instead, which wakes the loop to stop. Signal handling is the application's
-responsibility:
+period (3×PTO, 3 s at most), and `run()` returns. Like the rest of the server
+it runs on the loop thread, so a signal handler or another thread calls
+`requestStop()` instead, which wakes the loop to stop. Signal handling is the
+application's responsibility:
 
 ```zig
 const std = @import("std");

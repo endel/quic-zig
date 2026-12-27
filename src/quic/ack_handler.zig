@@ -8,6 +8,7 @@ const ranges = @import("ranges.zig");
 const RangeSet = ranges.RangeSet;
 const rtt_mod = @import("rtt.zig");
 const RttStats = rtt_mod.RttStats;
+const MAX_PTO = rtt_mod.MAX_PTO;
 const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
 const AckRange = frame_mod.AckRange;
@@ -37,9 +38,6 @@ const DEFAULT_MAX_ACK_DELAY: i64 = 25_000_000;
 /// value we advertise has to cover the timer firing late (RFC 9000 18.2),
 /// and ours fire a fraction of a millisecond past their deadline.
 const ACK_ALARM_LEAD: i64 = 1_000_000;
-
-/// Maximum PTO (60 seconds in nanoseconds).
-const MAX_PTO: i64 = 60_000_000_000;
 
 /// Maximum PTO for Initial/Handshake spaces (3 seconds in nanoseconds).
 /// Caps backoff to ensure timely retransmission under extreme packet loss.

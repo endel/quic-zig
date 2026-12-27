@@ -69,11 +69,11 @@
 | 9.6.3 | Interaction of Client Migration and Preferred Address | ✅ Done | Reuses existing migration infrastructure |
 | 9.7 | Use of IPv6 Flow Label and Migration | ❌ N/A | Not applicable (IPv6 flow label is OS-level) |
 | **10** | **Connection Termination** | | |
-| 10.1 | Idle Timeout | ✅ Done | Negotiated min(local, peer), 30s default. Restarted by a packet received, or by the first ack-eliciting packet sent after one, never by later sends. A handshake not done 10 s after its first packet closes the connection the same way (`handshake_timeout`) |
+| 10.1 | Idle Timeout | ✅ Done | Negotiated min(local, peer), 30s default, or 3×PTO where that is longer, which stops at 3 minutes (RFC 9002 §6.2.1). Restarted by a packet received, or by the first ack-eliciting packet sent after one, never by later sends. A handshake not done 10 s after its first packet closes the connection the same way (`handshake_timeout`) |
 | 10.1.1 | Liveness Testing | ✅ Done | PING frames |
 | 10.1.2 | Deferring Idle Timeout | ✅ Done | Keep-alive PINGs; see 10.1 for what restarts the timer |
 | 10.2 | Immediate Close | ✅ Done | CONNECTION_CLOSE frame |
-| 10.2.1 | Closing Connection State | ✅ Done | Resends CONNECTION_CLOSE on the 1st, 2nd, 4th, 8th… packet received, not on every one; 3×PTO drain |
+| 10.2.1 | Closing Connection State | ✅ Done | Resends CONNECTION_CLOSE on the 1st, 2nd, 4th, 8th… packet received, not on every one; 3×PTO drain, 3 minutes at most. A handshake that never finished keeps its own deadline there, and `stop()` waits 3 s at most |
 | 10.2.2 | Draining Connection State | ✅ Done | Proper draining state after close |
 | 10.2.3 | Immediate Close during Handshake | ✅ Done | Can close at any handshake stage. An application's close leaves Initial and Handshake packets as a transport CONNECTION_CLOSE with APPLICATION_ERROR, and as itself (0x1d, the application's code) only in 1-RTT |
 | 10.3 | Stateless Reset | ✅ Done | HMAC-SHA256 tokens, generation, detection |
@@ -257,7 +257,7 @@
 | 6.1.1 | Packet Threshold | ✅ Done | kPacketThreshold = 3 |
 | 6.1.2 | Time Threshold | ✅ Done | 9/8 × max(srtt, latest_rtt) |
 | 6.2 | Probe Timeout | | |
-| 6.2.1 | Computing PTO | ✅ Done | srtt + max(4×rttvar, 1ms) + ack_delay; no Application-space timer before handshake confirmation |
+| 6.2.1 | Computing PTO | ✅ Done | srtt + max(4×rttvar, 1ms) + ack_delay, 60 s at most with or without backoff, since the peer's timing sets it; no Application-space timer before handshake confirmation |
 | 6.2.2 | Handshakes and New Paths | ✅ Done | No ack_delay for Initial/Handshake. The client's anti-deadlock probe (6.2.2.1) is the handshake-space PTO, armed with nothing in flight and backed off like any other |
 | 6.2.3 | Speeding Up Handshake Completion | ✅ Done | |
 | 6.2.4 | Sending Probe Packets | ✅ Done | PTO probes prefer data retransmit; CRYPTO data is resent only while a packet carrying it is in flight, else the probe is a PING. Probes bypass the congestion window. Past the record limit (the largest window so far in full-size packets, plus 1024) nothing else ack-eliciting goes out, and a probe is a bare PING that keeps no record. With only control frames in flight (a lost MAX_STREAM_DATA and nothing behind it) the probe is a PING too: an ACK-only one would never have the loss declared |

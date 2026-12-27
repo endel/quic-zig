@@ -16,6 +16,7 @@ const Frame = frame_mod.Frame;
 const FrameType = frame_mod.FrameType;
 const TransportError = frame_mod.TransportError;
 const ack_handler = @import("ack_handler.zig");
+const rtt_mod = @import("rtt.zig");
 const congestion = @import("congestion.zig");
 const flow_control = @import("flow_control.zig");
 const stream_mod = @import("stream.zig");
@@ -956,6 +957,10 @@ pub const Connection = struct {
 
     // Connection close state (RFC 9000 Section 10)
     closing_start_time: i64 = 0,
+    /// Ends the closing or draining period sooner than 3x PTO: a handshake
+    /// that never finished keeps its deadline, and an owner about to give up
+    /// its socket sets its own.
+    closing_limit: i64 = std.math.maxInt(i64),
     /// A close `closeBy` scheduled, made when `at` comes unless one came first.
     close_deadline: ?struct { at: i64, code: u64 } = null,
     close_pkt_buf: [1500]u8 = undefined,
@@ -2606,15 +2611,13 @@ pub const Connection = struct {
                     cc.reason.len,
                     std.zig.fmtString(cc.reason[0..@min(cc.reason.len, ConnectionError.max_reason)]),
                 });
-                self.state = .draining;
-                self.closing_start_time = now;
+                self.beginClosing(.draining, now);
                 self.local_err = .init(false, cc.error_code, cc.reason);
             },
 
             .application_close => |ac| {
                 std.log.debug("peer APPLICATION_CLOSE: error_code=0x{x}, reason_len={d}", .{ ac.error_code, ac.reason.len });
-                self.state = .draining;
-                self.closing_start_time = now;
+                self.beginClosing(.draining, now);
                 self.local_err = .init(true, ac.error_code, ac.reason);
             },
 
@@ -3983,36 +3986,31 @@ pub const Connection = struct {
         self.ecn_validator.reset();
     }
 
-    /// Check for timeouts and maintenance tasks.
     /// The idle timeout in force: at least 3x the base PTO, so that probes get
     /// a chance to be answered (RFC 9000 10.1), and while a packet is in
-    /// flight long enough to cover the PTO backoff, up to 5 doublings. Past
-    /// that it would keep a dead peer's connection for minutes.
+    /// flight long enough to cover the PTO backoff, up to 5 doublings and
+    /// `MAX_PTO`. Past that it would keep a dead peer's connection for minutes.
     fn effectiveIdleNs(self: *const Connection) i64 {
         const base_pto = self.pkt_handler.rtt_stats.pto();
         var effective_idle = @max(self.idle_timeout_ns, 3 * base_pto);
         const app_idx = @backingInt(ack_handler.EncLevel.application);
         if (self.handshake_confirmed and self.pkt_handler.sent[app_idx].ack_eliciting_in_flight > 0) {
             const shift: u6 = @intCast(@min(self.pkt_handler.pto_count, 5));
-            effective_idle = @max(effective_idle, 3 * (base_pto << shift));
+            effective_idle = @max(effective_idle, 3 * @min(base_pto << shift, rtt_mod.MAX_PTO));
         }
         return effective_idle;
     }
 
+    /// Check for timeouts and maintenance tasks.
     pub fn onTimeout(self: *Connection) !void {
         if (self.state == .terminated) return;
 
         const now: i64 = @intCast(sys.nanoTimestamp());
 
-        // Closing/draining: wait 3×PTO then terminate (RFC 9000 §10.2)
-        if (self.state == .closing or self.state == .draining) {
-            if (self.closing_start_time > 0) {
-                const pto_ns = self.pkt_handler.rtt_stats.pto();
-                const drain_timeout = 3 * pto_ns;
-                if (now - self.closing_start_time > drain_timeout) {
-                    self.state = .terminated;
-                    std.log.debug("connection terminated after draining period", .{});
-                }
+        if (self.closingEnd()) |end| {
+            if (now >= end) {
+                self.state = .terminated;
+                std.log.debug("connection terminated after draining period", .{});
             }
             return;
         }
@@ -4300,11 +4298,24 @@ pub const Connection = struct {
         return !ss.hasUnackedData();
     }
 
+    /// Into `.closing` or `.draining`, until `closingEnd`.
+    fn beginClosing(self: *Connection, state: State, now: i64) void {
+        if (self.handshakeDeadline()) |at| self.closing_limit = @min(self.closing_limit, at);
+        self.state = state;
+        self.closing_start_time = now;
+    }
+
+    /// When a closing or draining connection is over: after 3x PTO (RFC 9000
+    /// §10.2), or at `closing_limit`. Null for one that is neither.
+    fn closingEnd(self: *const Connection) ?i64 {
+        if (self.state != .closing and self.state != .draining) return null;
+        return @min(self.closing_start_time + 3 * self.pkt_handler.rtt_stats.pto(), self.closing_limit);
+    }
+
     /// Close the connection gracefully with an application error.
     pub fn close(self: *Connection, error_code: u64, reason: []const u8) void {
         if (self.state == .closing or self.state == .draining or self.state == .terminated) return;
-        self.state = .closing;
-        self.closing_start_time = @intCast(sys.nanoTimestamp());
+        self.beginClosing(.closing, @intCast(sys.nanoTimestamp()));
         self.local_err = .init(true, error_code, reason);
         self.pending_frames.push(.{ .connection_close = .{
             .error_code = error_code,
@@ -4434,8 +4445,7 @@ pub const Connection = struct {
     /// Close the connection with a transport error (RFC 9000 §10.2).
     pub fn closeWithTransportError(self: *Connection, error_code: u64, frame_type: u64, reason: []const u8) void {
         if (self.state == .closing or self.state == .draining or self.state == .terminated) return;
-        self.state = .closing;
-        self.closing_start_time = @intCast(sys.nanoTimestamp());
+        self.beginClosing(.closing, @intCast(sys.nanoTimestamp()));
         self.local_err = .init(false, error_code, reason);
         self.pending_frames.push(.{ .connection_close = .{
             .error_code = error_code,
@@ -4703,9 +4713,10 @@ pub const Connection = struct {
     }
 
     /// When a connection still in its handshake gives up on it; null once
-    /// the handshake is done or the limit is off.
+    /// it is not, or when the limit is off.
     fn handshakeDeadline(self: *const Connection) ?i64 {
-        if (self.handshake_timeout_ns == 0 or self.state == .connected) return null;
+        if (self.handshake_timeout_ns == 0) return null;
+        if (self.state != .first_flight and self.state != .handshake) return null;
         return self.creation_time +| self.handshake_timeout_ns;
     }
 
@@ -4752,19 +4763,9 @@ pub const Connection = struct {
     pub inline fn nextOnTimeoutNs(self: *const Connection) ?i64 {
         if (self.state == .terminated) return null;
 
-        var earliest: ?i64 = null;
+        if (self.closingEnd()) |end| return end;
 
-        // Closing/draining: 3×PTO from closing_start_time
-        if (self.state == .closing or self.state == .draining) {
-            if (self.closing_start_time > 0) {
-                const pto_ns = self.pkt_handler.rtt_stats.pto();
-                const deadline = self.closing_start_time + 3 * pto_ns;
-                return deadline;
-            }
-            return null;
-        }
-
-        earliest = self.handshakeDeadline();
+        var earliest = self.handshakeDeadline();
         if (self.close_deadline) |d| {
             if (earliest == null or d.at < earliest.?) earliest = d.at;
         }
@@ -5019,8 +5020,7 @@ pub const Connection = struct {
         if (self.state == .closing or self.state == .draining or self.state == .terminated) return false;
         if (!self.matchesStatelessReset(datagram)) return false;
         std.log.info("stateless reset received, draining", .{});
-        self.state = .draining;
-        self.closing_start_time = @intCast(sys.nanoTimestamp());
+        self.beginClosing(.draining, @intCast(sys.nanoTimestamp()));
         self.received_stateless_reset = true;
         self.local_err = .init(false, 0, "stateless reset");
         return true;
@@ -8515,6 +8515,57 @@ test "a connection still in its handshake after handshake_timeout closes" {
     done.creation_time = now - 11 * std.time.ns_per_s;
     try done.onTimeout();
     try std.testing.expectEqual(State.connected, done.state);
+}
+
+test "a half-open connection ends at its handshake deadline, closing or not" {
+    // Closing lasts 3x PTO, and that follows when the peer acknowledges: two
+    // packets kept a connection 98 s that had 10 s for its handshake.
+    const s: i64 = std.time.ns_per_s;
+    const start = 1_000 * s;
+    defer sys.test_clock = null;
+    const addr = makeIpv4Addr(192, 0, 2, 7, 5000);
+    const odcid: [8]u8 = @splat(0x0d);
+    for ([_]bool{ false, true }) |peer_closes| {
+        sys.test_clock = start;
+        const conn = try std.testing.allocator.create(Connection);
+        defer std.testing.allocator.destroy(conn);
+        try Connection.acceptInto(conn, std.testing.allocator, .{ .packet_type = .initial, .version = protocol.SUPPORTED_VERSIONS[0], .dcid = &odcid, .scid = &odcid }, addr, addr, true, .{}, null, null, null);
+        defer conn.deinit();
+
+        sys.test_clock = start + 9 * s;
+        conn.pkt_handler.rtt_stats.updateRtt(9 * s, 0, false);
+        if (peer_closes) {
+            try conn.processFrame(&.{ .connection_close = .{ .error_code = 0, .frame_type = 0, .reason = &.{} } }, .initial, start + 9 * s);
+        } else conn.closeWithTransportError(0x0a, 0, "");
+        try std.testing.expectEqual(start + 10 * s, conn.nextTimeoutNs().?);
+        sys.test_clock = start + 10 * s;
+        try conn.onTimeout();
+        try std.testing.expectEqual(State.terminated, conn.state);
+    }
+}
+
+test "a silent connection, or a closed one, is gone in 3 minutes whatever its peer's timing" {
+    // Both wait 3x PTO: one ACK an hour late kept a silent connection for
+    // days, a packet of ours still in flight, and a closed one for hours.
+    const s: i64 = std.time.ns_per_s;
+    const start = 10_000 * s;
+    defer sys.test_clock = null;
+    for ([_]bool{ false, true }) |closed| {
+        sys.test_clock = start;
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.state = .connected;
+        conn.handshake_confirmed = true;
+        conn.last_packet_received_time = start;
+        conn.pkt_handler.rtt_stats.updateRtt(3600 * s, 0, true);
+        conn.pkt_handler.sent[2].ack_eliciting_in_flight = 1;
+        conn.pkt_handler.pto_count = 5;
+        if (closed) conn.close(0, "");
+        try std.testing.expectEqual(start + 180 * s, conn.nextTimeoutNs().?);
+        sys.test_clock = start + 181 * s;
+        try conn.onTimeout();
+        try std.testing.expectEqual(State.terminated, conn.state);
+    }
 }
 
 test "client anti-deadlock: once its Initial is acknowledged, one padded probe per PTO" {

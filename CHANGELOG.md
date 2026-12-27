@@ -185,6 +185,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `onDatagram` is called as the packet is read on native QUIC and on
   WebTransport clients too, as WebTransport servers do: before the pass's
   `onPollComplete`, not after it.
+- `Server.stop()`, `Client.stop()` and `ClientSession.closeConnection()` wait
+  3 s at most for QUIC connections to finish closing. A peer that acknowledged
+  late could stretch that to hours.
 
 ### Fixed
 

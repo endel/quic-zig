@@ -7,6 +7,11 @@ const TIMER_GRANULARITY: i64 = 1_000_000;
 /// Default initial RTT (100 ms) as nanoseconds, per RFC 9002.
 const DEFAULT_INITIAL_RTT: i64 = 100_000_000;
 
+/// The longest PTO, backed off or not: 60 s. The peer has a say in it, by
+/// when it acknowledges and the max_ack_delay it advertises, and how long a
+/// silent or a closed connection is kept is counted in PTOs.
+pub const MAX_PTO: i64 = 60_000_000_000;
+
 /// RTT statistics tracker following RFC 9002 Section 5.
 ///
 /// Maintains smoothed RTT, RTT variance, minimum RTT, and latest RTT.
@@ -73,12 +78,13 @@ pub const RttStats = struct {
         self.smoothed_rtt = @divTrunc(7 * self.smoothed_rtt, 8) + @divTrunc(adjusted_rtt, 8);
     }
 
-    /// Calculate the Probe Timeout (PTO) value per RFC 9002 Section 6.2.1.
+    /// Calculate the Probe Timeout (PTO) value per RFC 9002 Section 6.2.1,
+    /// `MAX_PTO` at most.
     pub fn pto(self: *const RttStats) i64 {
         if (!self.has_measurement) {
             return 2 * DEFAULT_INITIAL_RTT;
         }
-        return self.smoothed_rtt + @max(4 * self.rtt_var, TIMER_GRANULARITY) + self.max_ack_delay;
+        return @min(self.smoothed_rtt + @max(4 * self.rtt_var, TIMER_GRANULARITY) + self.max_ack_delay, MAX_PTO);
     }
 
     /// Calculate the PTO without ACK delay (for Initial/Handshake spaces).

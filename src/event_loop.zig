@@ -1003,6 +1003,18 @@ const Shutdown = struct {
     }
 };
 
+/// The longest `stop()` waits for a connection's closing period. That is
+/// 3x PTO, which follows how late the peer acknowledges, and it only repeats
+/// the CONNECTION_CLOSE to one that missed it.
+const stop_wait_ns = 3 * std.time.ns_per_s;
+
+/// Closes `conn` for an owner that goes once it is over, or cuts short the
+/// closing period it is in.
+fn closeToStop(conn: *connection.Connection, error_code: u64, reason: []const u8) void {
+    conn.close(error_code, reason);
+    conn.closing_limit = @min(conn.closing_limit, sys.nanoTimestamp() + stop_wait_ns);
+}
+
 /// Begin one connection's HTTP/3 shutdown; see `Session.drainConnection`.
 /// Its sessions get WT_DRAIN_SESSION now and the connection its GOAWAY once
 /// the peer has acked what its CONNECT streams carry, or 3 PTO on: Firefox
@@ -1841,22 +1853,20 @@ pub fn Server(comptime Handler: type) type {
         /// a Close with 1001 (going away), sent if its socket takes it at
         /// once, and the handler `onWsClose(1001)`; other TCP connections are
         /// dropped. The CONNECTION_CLOSEs are flushed before this returns.
-        /// Once the connections' closing periods are over, the loop exits,
-        /// or on a shared loop the server takes itself off it: keep running
-        /// it until `isStopped()`. Callable from a handler callback, `onPass`
-        /// included: the pass it is called in finishes first. Loop thread
-        /// only: from a signal handler or another thread, see `requestStop()`.
+        /// Once the connections' closing periods are over, 3 PTO or 3 s if
+        /// that is less, the loop exits, or on a shared loop the server takes
+        /// itself off it: keep running it until `isStopped()`. Callable from
+        /// a handler callback, `onPass` included: the pass it is called in
+        /// finishes first. Loop thread only: from a signal handler or another
+        /// thread, see `requestStop()`.
         pub fn stop(self: *Self) void {
             self.stopping = true;
             if (self.http1_server) |*h1| h1.stop();
             self.conn_mgr.refuse_new = true; // or arrivals keep stop() from finishing
             self.conn_mgr.hand_new = null;
             for (self.conn_mgr.entries.items) |entry| {
-                const conn = entry.conn;
-                if (!conn.isClosed() and conn.state != .closing and conn.state != .draining) {
-                    const code: u64 = if (entry.h3_conn != null) @backingInt(h3.H3Error.no_error) else 0;
-                    conn.close(code, "server shutdown");
-                }
+                const code: u64 = if (entry.h3_conn != null) @backingInt(h3.H3Error.no_error) else 0;
+                closeToStop(entry.conn, code, "server shutdown");
             }
             // close() only queues the frame. Waiting for the loop to send it
             // is fine when the caller goes on to run(), and silently wrong
@@ -2053,7 +2063,7 @@ pub fn Server(comptime Handler: type) type {
             conn.datagram_recv_callback = null;
             entry.datagram_handler_ctx = null;
             if (entry.h3_initialized) self.takeDatagrams(entry);
-            if (self.stopping) conn.close(0, "server shutdown");
+            if (self.stopping) closeToStop(conn, 0, "server shutdown");
             self.armWake();
             return .{ .entry = entry };
         }
@@ -4013,7 +4023,7 @@ pub const ClientSession = struct {
 
     pub fn closeConnection(self: *ClientSession) void {
         defer self.wake();
-        self.conn.close(0, "");
+        closeToStop(self.conn, 0, "");
         if (self.stopping) |flag| flag.* = true;
     }
 
@@ -4604,19 +4614,17 @@ pub fn Client(comptime Handler: type) type {
         }
 
         /// Closes the connection and puts the CONNECTION_CLOSE on the wire.
-        /// See the note on the server's stop() for why it flushes here.
+        /// See the note on the server's stop() for why it flushes here, and
+        /// for how long the closing period lasts.
         ///
         /// On a shared loop, keep running the loop until `isStopped()` before
         /// `deinit()`: the closing period still needs the loop. Loop thread
         /// only: from a signal handler or another thread, see `requestStop()`.
         pub fn stop(self: *Self) void {
             self.stopping = true;
-            const conn = self.conn;
-            if (!conn.isClosed() and conn.state != .closing and conn.state != .draining) {
-                conn.close(0, "client shutdown");
-            }
+            closeToStop(self.conn, 0, "client shutdown");
             self.flush();
-            if (self.shared_loop != null and self.started and conn.isClosed()) self.finishStop(null);
+            if (self.shared_loop != null and self.started and self.conn.isClosed()) self.finishStop(null);
         }
 
         /// `stop()`, for a signal handler or another thread, on a client
@@ -5536,6 +5544,29 @@ test "stop() turns away a client that arrives while it finishes" {
     server.deinit();
     try server_stopped;
     try testing.expectEqual(@as(usize, 0), hb.received);
+}
+
+test "stop() waits 3 s at most for a connection, whatever its peer's timing" {
+    // It waits out their closing periods, and those are 3x PTO: a client that
+    // acknowledged late could hold a shutdown up for hours.
+    var sh = HelloServer{};
+    var ch = CheckingClient{};
+    var e: E2e(HelloServer, CheckingClient) = undefined;
+    try e.init(29574, &sh, &ch);
+    defer e.deinit();
+    try runUntil(&e.loop, &ch, CheckingClient.done, 10_000);
+
+    const conns = [_]*connection.Connection{ e.server.conn_mgr.entries.items[0].conn, e.client.conn };
+    for (conns) |c| c.pkt_handler.rtt_stats.updateRtt(3600 * std.time.ns_per_s, 0, true);
+    conns[0].close(0, ""); // closing already when stop() comes
+    e.server.stop();
+    e.client.stop();
+    var waits: [2]i64 = undefined;
+    for (conns, &waits) |c, *wait| {
+        wait.* = c.nextTimeoutNs().? - sys.nanoTimestamp();
+        c.pkt_handler.rtt_stats = .{}; // the teardown need not see it
+    }
+    for (waits) |wait| try testing.expect(wait <= 3 * std.time.ns_per_s);
 }
 
 test "Client: closeConnection from a handler arms the run loop's exit" {
