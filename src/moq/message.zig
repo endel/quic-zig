@@ -31,6 +31,10 @@ pub const Error = error{
     /// A value the draft says MUST close the session with
     /// PROTOCOL_VIOLATION rather than be answered with REQUEST_ERROR.
     ProtocolViolation,
+    /// A request with a Range Filter, for REQUEST_ERROR INVALID_FILTER: a
+    /// peer may send none, as our SETUP has no MAX_FILTER_RANGES (draft-22
+    /// §9.1.6).
+    InvalidFilter,
 } || wire.Error;
 
 // Envelope I/O -------------------------------------------------------------
@@ -343,7 +347,8 @@ pub fn writeParams(writer: anytype, params: []const Param) !void {
                 try wire.writeVarInt(writer, l.group);
                 try wire.writeVarInt(writer, l.object);
             },
-            .bytes => |b| try wire.writeVarBytes(writer, b),
+            // A namespace says its own length.
+            .bytes => |b| if (p.type == ParamType.TRACK_NAMESPACE_PREFIX) try writer.writeAll(b) else try wire.writeVarBytes(writer, b),
             .location_filter => |lf| try lf.write(writer),
         }
     }
@@ -385,6 +390,14 @@ pub fn readParams(fbs: *io.FixedBufferStream([]const u8), out: []Param, draft: v
 fn findParam(params: []const Param, t: u64) ?ParamValue {
     for (params) |p| if (p.type == t) return p.value;
     return null;
+}
+
+/// An empty one is no filter (draft-22 §8.6).
+fn refuseRangeFilters(params: []const Param) !void {
+    for (params) |p| switch (p.type) {
+        ParamType.SUBGROUP_FILTER...ParamType.TRACK_PROPERTY_FILTER => if (p.value.bytes.len > 0) return Error.InvalidFilter,
+        else => {},
+    };
 }
 
 // Subscription Filter (§5.1.2) — the SUBSCRIPTION_FILTER parameter's value.
@@ -599,7 +612,8 @@ pub const Subscribe = struct {
             if (bytes.len == 0) return f;
             var fbs = io.fixedBufferStream(bytes);
             var ps: [MAX_PARAMS]Param = undefined;
-            for (try readParams(&fbs, &ps, draft)) |p| switch (p.type) {
+            const params = try readParams(&fbs, &ps, draft);
+            for (params) |p| switch (p.type) {
                 ParamType.LOCATION_FILTER => f.range = p.value.location_filter,
                 ParamType.GROUP_ORDER => f.group_order = track.GroupOrder.fromInt(p.value.uint8) orelse
                     return Error.ProtocolViolation,
@@ -608,6 +622,7 @@ pub const Subscribe = struct {
                 else => return Error.ProtocolViolation,
             };
             if (fbs.seek != bytes.len) return Error.ProtocolViolation;
+            try refuseRangeFilters(params);
             return f;
         }
     };
@@ -655,6 +670,7 @@ pub const Subscribe = struct {
     }
 
     fn applyParams(self: *Subscribe, params: []const Param, draft: version.Draft, opts: DecodeOptions) !void {
+        try refuseRangeFilters(params);
         self.forward = null;
         self.subscriber_priority = null;
         self.filter = null;
@@ -784,6 +800,9 @@ pub const RequestUpdate = struct {
     fill: ?Subscribe.Fill = null,
     object_timeout_ms: ?u64 = null,
     subgroup_timeout_ms: ?u64 = null,
+    /// TRACK_NAMESPACE_PREFIX (0x34, since draft-18): the prefix a namespace
+    /// subscription moves to, as its raw tuple (`wire.readTuple`).
+    namespace_prefix: ?[]const u8 = null,
 };
 
 pub fn writeRequestUpdate(writer: anytype, u: RequestUpdate, draft: version.Draft) !void {
@@ -809,7 +828,12 @@ pub fn writeRequestUpdate(writer: anytype, u: RequestUpdate, draft: version.Draf
     var params: [MAX_PARAMS]Param = undefined;
     var filter_buf: [32]u8 = undefined;
     var fill_buf: [64]u8 = undefined;
-    try writeParams(w, try s.buildParams(&params, &filter_buf, &fill_buf, draft));
+    var n = (try s.buildParams(&params, &filter_buf, &fill_buf, draft)).len;
+    if (u.namespace_prefix) |p| {
+        params[n] = .{ .type = ParamType.TRACK_NAMESPACE_PREFIX, .value = .{ .bytes = p } };
+        n += 1;
+    }
+    try writeParams(w, params[0..n]);
     try writeEnvelope(writer, codes.MSG_REQUEST_UPDATE, scratch[0..fbs.seek]);
 }
 
@@ -833,6 +857,7 @@ pub fn decodeRequestUpdate(payload: []const u8, draft: version.Draft) !RequestUp
         .fill = s.fill,
         .object_timeout_ms = s.object_timeout_ms,
         .subgroup_timeout_ms = s.subgroup_timeout_ms,
+        .namespace_prefix = if (findParam(parsed, ParamType.TRACK_NAMESPACE_PREFIX)) |v| v.bytes else null,
     };
 }
 
@@ -1112,6 +1137,7 @@ pub fn decodeFetch(payload: []const u8, ns_buf: *NamespaceBuf, draft: version.Dr
 
     var params: [MAX_PARAMS]Param = undefined;
     const parsed = try readParams(&fbs, &params, draft);
+    try refuseRangeFilters(parsed);
     if (findParam(parsed, ParamType.SUBSCRIBER_PRIORITY)) |v| f.subscriber_priority = v.uint8;
     if (findParam(parsed, ParamType.GROUP_ORDER)) |v| {
         f.group_order = track.GroupOrder.fromInt(v.uint8) orelse return Error.ProtocolViolation;
@@ -1307,6 +1333,7 @@ pub fn decodeSubscribeNamespace(payload: []const u8, ns_buf: *NamespaceBuf, draf
     };
     var params: [MAX_PARAMS]Param = undefined;
     const parsed = try readParams(&fbs, &params, draft);
+    try refuseRangeFilters(parsed);
     if (findParam(parsed, ParamType.FORWARD)) |v| s.forward = v.uint8 != 0;
     return s;
 }
@@ -1623,6 +1650,28 @@ test "a REQUEST_UPDATE that takes the filter away differs from one that leaves i
     try testing.expectEqual(track.FilterType.absolute_start, f.type);
     try testing.expectEqual(track.Location{ .group = 0, .object = 0 }, f.start.?);
     try testing.expectEqual(@as(?Filter, null), (try decodeRequestUpdate(&.{ 4, 0 }, .draft_22)).filter);
+}
+
+test "a REQUEST_UPDATE's new namespace prefix is read" {
+    // A caller that can't do it has to know, to refuse it.
+    var buf: [32]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    try writeRequestUpdate(&fbs, .{ .request_id = 4, .namespace_prefix = "\x02\x01a\x01b" }, .draft_18);
+    try testing.expectEqualSlices(u8, &.{ 0x02, 0, 8, 4, 1, 0x34, 2, 1, 'a', 1, 'b' }, buf[0..fbs.seek]);
+    const u = try decodeRequestUpdate((try parseEnvelope(buf[0..fbs.seek])).env.payload, .draft_18);
+    try testing.expectEqualStrings("\x02\x01a\x01b", u.namespace_prefix.?);
+}
+
+test "an empty Range Filter is no filter, any other is refused" {
+    // draft-22 §8.6, and §9.1.6: we send no MAX_FILTER_RANGES.
+    var buf: [16]u8 = undefined;
+    for ([_][]const u8{ &.{}, &.{ 0, 3, 2 } }) |value| {
+        var fbs = io.fixedBufferStream(&buf);
+        try wire.writeVarInt(&fbs, 4);
+        try writeParams(&fbs, &.{.{ .type = ParamType.OBJECTID_FILTER, .value = .{ .bytes = value } }});
+        const u = decodeRequestUpdate(buf[0..fbs.seek], .draft_22);
+        if (value.len == 0) _ = try u else try testing.expectError(Error.InvalidFilter, u);
+    }
 }
 
 test "a FORWARD that is neither 0 nor 1 is a protocol violation in an update too" {

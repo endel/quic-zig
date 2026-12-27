@@ -337,8 +337,9 @@ Locations against a Largest Object. FILL_PARAMETERS is a length, then a
 counted parameter block, as aiomoqt writes it; the draft says only "encoded
 as if they were Parameters for a separate message".
 
-Not implemented for draft-22: PUBLISH_STATE_NOTIFY (0x22), range filters
-beyond decoding them, MAX_FILTER_RANGES, and MAX_REQUEST_UPDATES.
+Not implemented for draft-22: PUBLISH_STATE_NOTIFY (0x22), MAX_REQUEST_UPDATES,
+and Range Filters. Our SETUP has no MAX_FILTER_RANGES, so a request with one is
+refused with INVALID_FILTER (§9.1.6).
 
 draft-23 (2 Nov 2026) makes the control-message length a varint and
 REQUEST_OK replaces FETCH_OK; no runner peer speaks it yet.
@@ -422,7 +423,7 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
 - The relay's own upstream subscription is not told FORWARD=0 when no subscriber wants objects; they are dropped at the relay instead.
 - The upstream SUBSCRIBE carries NEW_GROUP_REQUEST, but not the subscriber's filter: whoever subscribes later is served from it too. It asks for Largest Object while everyone waiting for it wants only what is new, and otherwise has no filter, which can make the publisher send all it holds of the track.
 - Each subscriber gets only what its own filter passes: whole groups on live streams, and object by object when the relay replays its cache. A live stream that opens inside a subscriber's start group is forwarded whole, and a draft-22 Absolute Range's end object is not cut on live streams.
-- A REQUEST_UPDATE is done and answered with LARGEST_OBJECT, or refused, which ends the subscription with UPDATE_FAILED. One that overtakes the SUBSCRIBE's own answer waits for it. A resumed or widened subscription joins the group in flight past that Largest Object: what it had missed up to there is its to FETCH, or on draft-22 to fill, and nothing cached is replayed. Streams of groups it no longer wants, all of them once it is paused, are reset with CANCELLED. A new priority or timeout is for the streams opened from then on. NEW_GROUP_REQUEST goes no further than the relay, which reads no Track Properties and so can't tell whether the track has DYNAMIC_GROUPS (§9.20.19).
+- A REQUEST_UPDATE is done and answered with LARGEST_OBJECT, or refused, which ends the subscription with UPDATE_FAILED. One that overtakes the SUBSCRIBE's own answer waits for it. A resumed or widened subscription joins the group in flight past that Largest Object: what it had missed up to there is its to FETCH, or on draft-22 to fill, and nothing cached is replayed. Streams of groups it no longer wants, all of them once it is paused, are reset with CANCELLED. A new priority or timeout is for the streams opened from then on. A new TRACK_NAMESPACE_PREFIX is refused with NOT_SUPPORTED, and the namespace subscription ends with it. NEW_GROUP_REQUEST goes no further than the relay, which reads no Track Properties and so can't tell whether the track has DYNAMIC_GROUPS (§9.20.19).
 - On drafts 17 and 18 a subscription gets PUBLISH_DONE (SUBSCRIPTION_ENDED) 2 s after a group past its range has come, since groups of the range may have been overtaken by it, and once the streams it still has open have closed (§10.11). A range that is over before it is asked for is refused with INVALID_RANGE, unless the relay holds some of it, which it sends.
 - Output streams are ranked by subscriber priority, then publisher priority, then group in the subscription's group order, as negative send orders: below every stream without one, so control and request streams are never queued behind objects. FETCH and fill streams have none, so they go ahead of live data.
 - SUBGROUP_DELIVERY_TIMEOUT resets an output stream not all acknowledged in time after its publisher's FIN; OBJECT_DELIVERY_TIMEOUT is checked when a held stream or datagram is released, the one point the relay waits before handing data to QUIC. Only the subscriber's values are used: the publisher's Track and Object Properties are not read. Neither timeout is forwarded upstream (§9.20.4).

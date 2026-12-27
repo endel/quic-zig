@@ -18,6 +18,7 @@ const moq_msg = quic.moq.message;
 const moq_codes = quic.moq.message_codes;
 const moq_obj = quic.moq.object;
 const moq_version = quic.moq.version;
+const relay_test = @import("relay_test.zig");
 
 pub const std_options: std.Options = .{ .log_level = .debug };
 
@@ -94,7 +95,7 @@ const Client = struct {
 
     fn handleSubscribe(self: *Client, session: *event_loop.Session, stream_id: u64, payload: []const u8) void {
         var ns_buf: moq_msg.NamespaceBuf = undefined;
-        const sub = moq_msg.decodeSubscribe(payload, &ns_buf, self.draft) catch return;
+        const sub = moq_msg.decodeSubscribe(payload, &ns_buf, self.draft) catch |e| return refuse(session, stream_id, e);
         std.debug.print("[MoQ] SUBSCRIBE ns_parts={d} name=\"{f}\"\n", .{ sub.track_namespace.len, std.zig.fmtString(sub.track_name) });
 
         const alias: u64 = self.subscriber_count + 1;
@@ -117,6 +118,18 @@ const Client = struct {
 
         // Publish first object immediately.
         self.publishOneTick(conn);
+    }
+
+    fn refuse(session: *event_loop.Session, stream_id: u64, e: anyerror) void {
+        const stream = session.entry.conn.streams.getStream(stream_id) orelse return;
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        moq_msg.writeRequestError(&fbs, .{
+            .error_code = if (e == error.InvalidFilter) moq_codes.ERR_INVALID_FILTER else moq_codes.ERR_MALFORMED_TRACK,
+        }) catch return;
+        stream.send.writeData(buf[0..fbs.seek]) catch return;
+        stream.send.close();
+        std.debug.print("[MoQ] Refused SUBSCRIBE: {t}\n", .{e});
     }
 
     fn publishOneTick(self: *Client, conn: *@import("quic").connection.Connection) void {
@@ -265,4 +278,39 @@ pub fn main(init: std.process.Init.Minimal) !void {
     });
     defer server.deinit();
     try server.run();
+}
+
+test "a SUBSCRIBE the server can't do is refused, not left unanswered" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const conn = try relay_test.conn();
+    defer relay_test.free(conn);
+    var entry: quic.connection_manager.ConnEntry = .{ .conn = conn };
+    var session: event_loop.Session = .{ .entry = &entry };
+    var handler: MoqServerHandler = .{ .alloc = alloc };
+    defer handler.clients.deinit(alloc);
+    try handler.clients.put(alloc, session.id(), .{ .draft = .draft_22 });
+
+    // Request ID 0, namespace "n", track "t": a Range Filter, then no parameters where one is due.
+    const head = [_]u8{ 0, 1, 1, 'n', 1, 't' };
+    const Case = struct { params: []const u8, code: u64 };
+    for ([_]Case{
+        .{ .params = &.{ 1, moq_msg.ParamType.SUBGROUP_FILTER, 2, 0, 1 }, .code = moq_codes.ERR_INVALID_FILTER },
+        .{ .params = &.{1}, .code = moq_codes.ERR_MALFORMED_TRACK },
+    }, 0..) |c, i| {
+        const sid = 4 * i;
+        const stream = try conn.streams.getOrCreateStream(sid);
+        var payload: [16]u8 = undefined;
+        @memcpy(payload[0..head.len], &head);
+        @memcpy(payload[head.len..][0..c.params.len], c.params);
+        var buf: [32]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeEnvelope(&fbs, moq_codes.MSG_SUBSCRIBE, payload[0 .. head.len + c.params.len]);
+        handler.onStreamData(&session, sid, buf[0..fbs.seek], false);
+
+        const answer = try moq_msg.parseEnvelope(stream.send.write_buffer.items);
+        try testing.expectEqual(moq_codes.MSG_REQUEST_ERROR, answer.env.type);
+        try testing.expectEqual(c.code, (try moq_msg.decodeRequestError(answer.env.payload)).error_code);
+        try testing.expect(stream.send.fin_queued);
+    }
 }

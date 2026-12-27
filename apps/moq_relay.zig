@@ -55,6 +55,7 @@ const PUBLISHER_WAIT_MS: u64 = 60_000;
 /// When a client refused for want of room may ask again (§9.4.2).
 const RETRY_MS: u64 = 1000;
 const DUMP_HEAD_BYTES: usize = 48; // of an undecodable message, for the log
+const NO_RANGE_FILTERS = "Range Filters are not supported";
 /// What one stream may have waiting: past this it is refused, not cut short.
 /// A control message is at most 64 KiB; a data stream waits only while its
 /// alias is unknown.
@@ -1722,11 +1723,13 @@ const RelayHandler = struct {
         const u = moq_msg.decodeRequestUpdate(payload, self.clients[ci].draft) catch |e| {
             std.debug.print("[relay] undecodable REQUEST_UPDATE client={d}: {t}\n", .{ ci, e });
             if (e == error.ProtocolViolation) return self.protocolViolation(ci, stream_id, "request update");
+            if (e == error.InvalidFilter) return self.updateFailed(ci, stream_id, moq_codes.ERR_INVALID_FILTER, NO_RANGE_FILTERS);
             return self.updateFailed(ci, stream_id, moq_codes.ERR_MALFORMED_TRACK, "undecodable REQUEST_UPDATE");
         };
         std.debug.print("[relay] REQUEST_UPDATE client={d} forward={?} priority={?d} filter={?t}\n", .{
             ci, u.forward, u.subscriber_priority, if (u.filter) |f| f.type else null,
         });
+        if (u.namespace_prefix != null) return self.updateFailed(ci, stream_id, moq_codes.ERR_NOT_SUPPORTED, "a prefix can't be changed");
         if (self.findSub(ci, stream_id)) |f| return self.updateSub(f.track, f.sub, u);
         // A SUBSCRIBE_TRACKS: for the tracks it is offered from here on.
         for (&self.ns_subs) |*n| if (n.active and n.client_idx == ci and n.stream_id == stream_id) {
@@ -2374,6 +2377,7 @@ const RelayHandler = struct {
             what, ci, e, payload.len, payload[0..@min(payload.len, DUMP_HEAD_BYTES)],
         });
         if (e == error.ProtocolViolation) return self.protocolViolation(ci, stream_id, what);
+        if (e == error.InvalidFilter) return self.failRequest(ci, stream_id, moq_codes.ERR_INVALID_FILTER, NO_RANGE_FILTERS);
         self.failRequest(ci, stream_id, moq_codes.ERR_MALFORMED_TRACK, what);
     }
 
@@ -6291,6 +6295,70 @@ test "a FORWARD that changes for a namespace changes what is offered next" {
     const offer = try moq_msg.parseEnvelope(tr.conns[1].streams.getStream(sub.stream_id).?.send.write_buffer.items);
     var ns_buf: moq_msg.NamespaceBuf = undefined;
     try std.testing.expectEqual(@as(?bool, false), (try moq_msg.decodePublish(offer.env.payload, &ns_buf, .draft_18)).forward);
+}
+
+/// Client 1 sends a draft-22 request on its stream 8 that has one parameter:
+/// `ns` and `name` are what is ahead of it, if anything.
+fn sendWithParam(tr: *TestRelay, msg_type: u64, ns: ?[]const []const u8, name: ?[]const u8, param: moq_msg.Param) !void {
+    var payload: [64]u8 = undefined;
+    var w = io_compat.fixedBufferStream(&payload);
+    try moq_wire.writeVarInt(&w, 8);
+    if (ns) |n| try moq_wire.writeTuple(&w, n);
+    if (name) |n| try moq_wire.writeVarBytes(&w, n);
+    try moq_msg.writeParams(&w, &.{param});
+    var buf: [128]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writeEnvelope(&fbs, msg_type, payload[0..w.seek]);
+    _ = try tr.conns[1].streams.getOrCreateStream(8);
+    var s = tr.session(1);
+    tr.r.onStreamData(&s, 8, buf[0..fbs.seek], false);
+}
+
+test "a request with a Range Filter is refused, as the relay takes none" {
+    // MAX_FILTER_RANGES is 0 unless a SETUP says more (draft-22 §9.1.6). It
+    // was granted, and what came was not filtered.
+    const Kind = enum { subscribe, fill, fetch, subscribe_tracks, update };
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("kind: {t}\n", .{kind});
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        _ = namedTrack(&tr);
+        try publishGroup(&tr, 2, 1, &.{"a"}, true);
+        const range: moq_msg.Param = .{ .type = moq_msg.ParamType.SUBGROUP_FILTER, .value = .{ .bytes = &.{ 0, 1, 1 } } };
+        switch (kind) {
+            .subscribe => try sendWithParam(&tr, moq_codes.MSG_SUBSCRIBE, test_ns, "t", range),
+            .fill => try sendWithParam(&tr, moq_codes.MSG_SUBSCRIBE, test_ns, "t", .{
+                .type = moq_msg.ParamType.FILL_PARAMETERS,
+                .value = .{ .bytes = &.{ 1, moq_msg.ParamType.SUBGROUP_FILTER, 3, 0, 1, 1 } },
+            }),
+            .fetch => try sendWithParam(&tr, moq_codes.MSG_FETCH, test_ns, "t", range),
+            .subscribe_tracks => try sendWithParam(&tr, moq_codes.MSG_SUBSCRIBE_TRACKS, test_ns, null, range),
+            .update => {
+                try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = 6, .track_namespace = test_ns, .track_name = "t" });
+                try sendWithParam(&tr, moq_codes.MSG_REQUEST_UPDATE, null, null, range);
+            },
+        }
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_INVALID_FILTER), try sentError(&tr, 1, 8));
+        try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.fin_queued);
+    }
+}
+
+test "a REQUEST_UPDATE that moves a namespace subscription's prefix is refused, and ends it" {
+    // It got REQUEST_OK, and the prefix stood. Drafts 18 and 22 have the
+    // request over once an update to it fails.
+    for ([_]moq_version.Draft{ .draft_18, .draft_22 }) |draft| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = test_ns });
+        try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .namespace_prefix = "\x01\x01b" });
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_NOT_SUPPORTED), try sentError(&tr, 1, 8));
+        try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.fin_queued);
+        for (&tr.r.ns_subs) |*n| try std.testing.expect(!n.active);
+    }
 }
 
 test "a subscription the relay has ended answers no update, and gives its slot back" {

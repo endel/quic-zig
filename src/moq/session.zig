@@ -280,7 +280,13 @@ pub fn Session(comptime Transport: type) type {
                     return if (n > 0) n else e;
                 };
                 s.parsed += parsed.consumed;
-                const ev = self.classify(stream_id, s, parsed.env, &self.ns_bufs[n]) catch continue;
+                const ev = self.classify(stream_id, s, parsed.env, &self.ns_bufs[n]) catch |e| {
+                    if (e == Error.InvalidFilter) self.refuseRequest(stream_id, .{
+                        .error_code = codes.ERR_INVALID_FILTER,
+                        .reason = "Range Filters are not supported",
+                    }) catch {};
+                    continue;
+                };
                 if (ev) |e| {
                     out[n] = e;
                     n += 1;
@@ -577,6 +583,30 @@ test "cancelling a request terminates both directions of its stream" {
     try testing.expectEqual(ResetCode.CANCELLED, t.last_reset.?.code);
     try testing.expectEqual(sid, t.last_stop_sending.?.id);
     try testing.expectEqual(@as(?StreamKind, null), s.kindOf(sid));
+}
+
+test "a SUBSCRIBE with a Range Filter is refused with INVALID_FILTER" {
+    // draft-22 §9.1.6. Skipped, it would leave the peer waiting.
+    var t = FakeTransport{};
+    var s = TestSession.init(&t);
+    s.draft = .draft_22;
+
+    var payload: [64]u8 = undefined;
+    var w = io.fixedBufferStream(&payload);
+    try wire.writeVarInt(&w, 1);
+    try wire.writeTuple(&w, &.{"ns"});
+    try wire.writeVarBytes(&w, "t");
+    try msg.writeParams(&w, &.{.{ .type = msg.ParamType.SUBGROUP_FILTER, .value = .{ .bytes = &.{ 0, 1 } } }});
+    var buf: [128]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    try msg.writeEnvelope(&fbs, codes.MSG_SUBSCRIBE, payload[0..w.seek]);
+
+    var events: [4]Event = undefined;
+    try testing.expectEqual(@as(usize, 0), try s.onStreamData(1, buf[0..fbs.seek], false, &events));
+    const answer = try msg.parseEnvelope(t.written[0..t.written_len]);
+    try testing.expectEqual(codes.MSG_REQUEST_ERROR, answer.env.type);
+    try testing.expectEqual(codes.ERR_INVALID_FILTER, (try msg.decodeRequestError(answer.env.payload)).error_code);
+    try testing.expectEqualSlices(u64, &.{1}, t.finished[0..t.finished_len]);
 }
 
 test "an undecodable message is skipped, not fatal" {

@@ -141,6 +141,7 @@ pub const ERR_UNINTERESTED: u64 = 0x20;
 pub const ERR_PREFIX_OVERLAP: u64 = 0x30;
 pub const ERR_NAMESPACE_TOO_LARGE: u64 = 0x31;
 pub const ERR_INVALID_JOINING_REQUEST_ID: u64 = 0x32;
+pub const ERR_INVALID_FILTER: u64 = 0x36;
 
 // PUBLISH_DONE status codes (§9.13).
 pub const DONE_INTERNAL_ERROR: u64 = 0x0;

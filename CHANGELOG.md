@@ -437,6 +437,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   or a draft-22 fill got REQUEST_OK and nothing else. A paused subscription's
   streams end at once, a resumed one goes on in the group under way, and an
   update that fails ends its subscription.
+- The MoQ relay and `moq.session.Session` refuse a draft-22 request with a Range
+  Filter, which nothing here applies: it was granted, and everything sent. The
+  relay also refuses to move a namespace subscription to another prefix.
 - NAMESPACE_DONE reaches subscribers even when another publisher holds a
   shorter prefix of the namespace, and the relay's group cache no longer mixes
   two groups that arrive at once.
