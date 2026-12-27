@@ -490,7 +490,7 @@ pub const RawConn = struct {
         self.paused = false;
         const c = self.conn();
         // Output over high water: onSocketWritable resumes once it drains.
-        if (c.phase != .raw or c.sock.buffered() > socket.high_water) return;
+        if (c.phase != .raw or !c.sock.isOpen() or c.sock.buffered() > socket.high_water) return;
         c.sock.read_paused = false;
         c.server.timers.defer_(&c.resume_cb);
     }

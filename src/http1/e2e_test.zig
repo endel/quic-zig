@@ -2344,6 +2344,37 @@ test "http1: a request passed on and then answered doesn't hide the next one" {
     }
 }
 
+test "http1: a raw connection ended for want of memory isn't resumed" {
+    var h: RawHarness = undefined;
+    try h.init(29817, .{ .tls = false });
+    defer h.deinit();
+    defer h.handler.received.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    const request = "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi";
+    try c.send(request);
+    _ = try h.bytes(&c, request.len);
+    const conn = h.server.http1_server.?.conns.?;
+    const raw = h.handler.raw.?;
+    raw.pauseReading();
+    try c.send("more"); // ends the read under way
+    while (conn.sock.reading) try h.step();
+    var full: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    conn.sock.alloc = full.allocator();
+    const more_than_the_kernel_takes = try testing.allocator.alloc(u8, 16 << 20);
+    defer testing.allocator.free(more_than_the_kernel_takes);
+    try testing.expectError(error.Closed, raw.write(more_than_the_kernel_takes));
+    raw.resumeReading();
+    // It would run once the connection is freed.
+    try testing.expect(!conn.resume_cb.queued);
+    try h.spinUntil(&h, rawClosed);
+}
+
+fn rawClosed(h: *RawHarness) bool {
+    return h.handler.closes == 1;
+}
+
 test "http1: a client's end, come while an exchange waited, reaches the raw handler it is passed to" {
     for ([_]u16{ 29810, 29811 }, [_]bool{ false, true }) |port, use_tls| {
         var h: ExchangeHarness = undefined;
