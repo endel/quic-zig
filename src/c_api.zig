@@ -14,12 +14,15 @@ const ConnEntry = quic.connection_manager.ConnEntry;
 /// SESSION_CLOSED says the session ended abruptly: the peer reset its CONNECT
 /// stream, or the connection ended under it, so the code is 0. Every session
 /// a client had gets one SESSION_CLOSED, by its own id, before the client's
-/// CLIENT_DISCONNECTED, which is its last event.
+/// CLIENT_DISCONNECTED, which is its last event. A session's streams end with
+/// it, and have no events of their own after that.
 ///
 /// The extended fields are the code (u32) on SESSION_CLOSED, the stream id
 /// (u64) on BIDI_STREAM and UNI_STREAM, whose id is the session's, and the
-/// session id (u64) on the events whose id is a stream's: STREAM_DATA and
-/// STREAM_WRITABLE. Types are added at the end; skip one you don't know.
+/// session id (u64) on the events whose id is a stream's: STREAM_DATA,
+/// STREAM_WRITABLE, and STREAM_RESET and STOP_SENDING, which have the client's
+/// WebTransport error code (u32) after it, 0 for one that isn't WebTransport's.
+/// Types are added at the end; skip one you don't know.
 const EventType = enum(u8) {
     none = 0,
     connect_request = 1,
@@ -33,6 +36,13 @@ const EventType = enum(u8) {
     client_disconnected = 9,
     /// `qz_stream_writable` found no room on the stream, and there is now.
     stream_writable = 10,
+    /// The client gave its half of the stream up: no more STREAM_DATA comes, and
+    /// some of what it had sent may be missing. On a bidi stream our half stays
+    /// open until it is closed or reset.
+    stream_reset = 11,
+    /// The client wants no more of the stream: our half is reset, and what is
+    /// written to it from here on goes nowhere.
+    stop_sending = 12,
 };
 
 const HEADER_SIZE: usize = 24;
@@ -47,8 +57,8 @@ const QueuedEvent = struct {
     client_id: u64 = 0,
     id1: u64 = 0, // session_id or stream_id depending on event type
     // Extended fields (event-type specific):
-    error_code: u32 = 0, // SESSION_CLOSED
-    extra_id: u64 = 0, // stream_id for BIDI/UNI, session_id for STREAM_DATA/WRITABLE
+    error_code: u32 = 0, // SESSION_CLOSED, STREAM_RESET, STOP_SENDING
+    extra_id: u64 = 0, // stream_id for BIDI/UNI, session_id for what is about a stream
     data: ?[]u8 = null, // owned copy — freed when event is consumed
     /// Bytes of `data` already delivered, in parts.
     sent: usize = 0,
@@ -70,6 +80,7 @@ const QueuedEvent = struct {
         return switch (self.event_type) {
             .session_closed => 4,
             .bidi_stream, .uni_stream, .stream_data, .stream_writable => 8,
+            .stream_reset, .stop_sending => 12,
             else => 0,
         };
     }
@@ -108,6 +119,11 @@ const QueuedEvent = struct {
             .bidi_stream, .uni_stream, .stream_data, .stream_writable => {
                 std.mem.writeInt(u64, out[offset..][0..8], self.extra_id, .little);
                 offset += 8;
+            },
+            .stream_reset, .stop_sending => {
+                std.mem.writeInt(u64, out[offset..][0..8], self.extra_id, .little);
+                std.mem.writeInt(u32, out[offset + 8 ..][0..4], self.error_code, .little);
+                offset += 12;
             },
             else => {},
         }
@@ -419,6 +435,27 @@ pub const CApiHandler = struct {
             .data = data_copy,
         });
         self.holdBack(session, client_id, stream_id);
+    }
+
+    pub fn onStreamReset(self: *CApiHandler, session: *event_loop.Session, session_id: u64, stream_id: u64, error_code: u32) void {
+        self.streamAborted(.stream_reset, session, session_id, stream_id, error_code);
+    }
+
+    pub fn onStopSending(self: *CApiHandler, session: *event_loop.Session, session_id: u64, stream_id: u64, error_code: u32) void {
+        self.streamAborted(.stop_sending, session, session_id, stream_id, error_code);
+    }
+
+    /// No `holdBack`: there are two of these at most for a stream, and its
+    /// opening does that.
+    fn streamAborted(self: *CApiHandler, event_type: EventType, session: *event_loop.Session, session_id: u64, stream_id: u64, error_code: u32) void {
+        const client_id = self.getOrAssignClientId(session.entry) catch return outOfMemory(session);
+        self.push(session, .{
+            .event_type = event_type,
+            .client_id = client_id,
+            .id1 = stream_id,
+            .extra_id = session_id,
+            .error_code = error_code,
+        });
     }
 
     pub fn onDatagram(self: *CApiHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
@@ -1255,9 +1292,17 @@ test "c_api: an event about a stream names its session" {
     send.send_offset = send.write_offset;
     c.conn.total_packets_sent += 1;
     h.pollWaits();
+    h.onStreamReset(&s, 4, id, 7);
+    h.onStopSending(&s, 4, id, 7);
 
     var buf: [64]u8 = undefined;
-    for ([_]struct { EventType, u64, u64 }{ .{ .stream_data, 2, 0 }, .{ .stream_data, id, 4 }, .{ .stream_writable, id, 4 } }) |want| {
+    for ([_]struct { EventType, u64, u64 }{
+        .{ .stream_data, 2, 0 },
+        .{ .stream_data, id, 4 },
+        .{ .stream_writable, id, 4 },
+        .{ .stream_reset, id, 4 },
+        .{ .stop_sending, id, 4 },
+    }) |want| {
         const ev: HostEvent = .read(buf[0..qz_server_poll(&ws, &buf, buf.len)]);
         try testing.expectEqual(want, .{ ev.kind, ev.id, std.mem.readInt(u64, ev.rest[0..8], .little) });
     }
@@ -1507,8 +1552,9 @@ const Loopback = struct {
         }
     }
 
-    /// The host's next event of this kind; it takes what comes before too.
-    fn next(self: *Loopback, kind: EventType) !HostEvent {
+    /// The host's next event of this kind, or of any; it takes what comes
+    /// before too.
+    fn next(self: *Loopback, kind: ?EventType) !HostEvent {
         const deadline = quic.sys.nanoTimestamp() + 10 * std.time.ns_per_s;
         while (quic.sys.nanoTimestamp() < deadline) {
             const n = qz_server_poll(self.ws, &self.buf, self.buf.len);
@@ -1517,7 +1563,7 @@ const Loopback = struct {
                 continue;
             }
             const ev: HostEvent = .read(self.buf[0..n]);
-            if (ev.kind == kind) return ev;
+            if (kind == null or ev.kind == kind) return ev;
         }
         return error.Timeout;
     }
@@ -1684,4 +1730,45 @@ test "c_api: a host can close one client's connection" {
     try testing.expectEqual(@as(u64, 1), (try lo.next(.client_disconnected)).client);
     try testing.expectEqual(@as(u32, 0), qz_server_connection_count(lo.ws));
     try testing.expectEqual(@as(u64, 0x107), lo.client.conn.local_err.?.code);
+}
+
+test "c_api: a host is told of a stream its client resets or stops" {
+    var lo: Loopback = undefined;
+    try lo.init(29847);
+    defer lo.deinit();
+    const session_id = try lo.open();
+    var cs = lo.client.clientSession();
+
+    // Each half of one stream. The codes take a whole u32.
+    const id = try cs.openBidiStream(session_id, null);
+    try cs.sendStreamData(id, "hello");
+    _ = try lo.next(.stream_data);
+    cs.stopSending(id, 70_000);
+    try expectAbort(try lo.next(.stop_sending), id, session_id, 70_000);
+    try testing.expectEqual(ERR_STREAM, qz_stream_writable(lo.ws, 1, id, 1));
+    cs.resetStream(id, 0xffff_ffff);
+    try expectAbort(try lo.next(.stream_reset), id, session_id, 0xffff_ffff);
+    try lo.quiet(); // once each
+
+    // One the host opened.
+    const ours = qz_stream_open_uni(lo.ws, 1, session_id);
+    try testing.expectEqual(ERR_OK, qz_stream_send(lo.ws, 1, ours, "hello", 5));
+    try lo.until(Loopback.reached);
+    cs.stopSending(ours, 7);
+    try expectAbort(try lo.next(.stop_sending), ours, session_id, 7);
+
+    // A stream left open ends with its session: the next event is the client's
+    // end, as it leaves after its last session.
+    try cs.sendStreamData(try cs.openBidiStream(session_id, null), "hello");
+    _ = try lo.next(.stream_data);
+    cs.closeSession(session_id);
+    _ = try lo.next(.session_closed);
+    try testing.expectEqual(.client_disconnected, (try lo.next(null)).kind);
+}
+
+fn expectAbort(ev: HostEvent, id: u64, session_id: u64, code: u32) !void {
+    try testing.expectEqual(id, ev.id);
+    try testing.expectEqual(@as(usize, 12), ev.rest.len);
+    try testing.expectEqual(session_id, std.mem.readInt(u64, ev.rest[0..8], .little));
+    try testing.expectEqual(code, std.mem.readInt(u32, ev.rest[8..12], .little));
 }

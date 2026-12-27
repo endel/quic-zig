@@ -108,6 +108,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   unsent, and `qz_client_close` closes one client's connection. `qz_stream_send`
   still takes everything, so a host has to ask first, or a client that stops
   reading costs it the memory for all it sends.
+- C API: STREAM_RESET (11) and STOP_SENDING (12) events, with the client's error
+  code. A host that kept something for each stream was never told of one that
+  ended this way.
 
 ### Changed
 
