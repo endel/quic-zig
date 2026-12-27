@@ -73,7 +73,9 @@ pub const H3Event = union(enum) {
     },
     shutdown_complete: void,
     /// Server: the peer abandoned a request stream — RESET_STREAM on its
-    /// request, or STOP_SENDING on our response. Reported once per stream.
+    /// request, or STOP_SENDING on our response. Client: the server reset the
+    /// response, or we gave it up as malformed (H3_MESSAGE_ERROR) or too large
+    /// (H3_EXCESSIVE_LOAD). Reported once per stream.
     request_cancelled: struct { stream_id: u64, error_code: u64 },
     /// A `notifyWritable` wait on this stream was met.
     writable: u64,
@@ -237,9 +239,12 @@ pub const H3Connection = struct {
 
     /// Per-stream position inside a DATA or skipped frame.
     frame_progress: std.AutoHashMapUnmanaged(u64, FrameProgress) = .empty,
-    /// Server: body bytes still owed on each request that declared a
-    /// content-length (RFC 9114 §4.1.2).
+    /// Body bytes still owed on each message that declared a content-length
+    /// (RFC 9114 §4.1.2).
     body_owed: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Client: requests answered without content, whatever content-length the
+    /// response gives: HEAD, and CONNECT.
+    no_content: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     /// Streams reclaimed since the per-stream maps' tombstones were cleared.
     removed_since_rehash: usize = 0,
@@ -293,6 +298,7 @@ pub const H3Connection = struct {
         self.response_states.deinit(self.allocator);
         self.frame_progress.deinit(self.allocator);
         self.body_owed.deinit(self.allocator);
+        self.no_content.deinit(self.allocator);
     }
 
     fn encoderInstructions(self: *H3Connection, data: []const u8) !void {
@@ -534,13 +540,6 @@ pub const H3Connection = struct {
         return n;
     }
 
-    /// DATA past the declared content-length.
-    fn bodyMismatch(self: *H3Connection, rs: *stream_mod.ReceiveStream, buf: *StreamBuffer, header_len: usize) error{H3MessageError} {
-        self.consumeRequestBytes(rs, buf, header_len);
-        self.closeWithError(.message_error, "request body longer than its content-length");
-        return error.H3MessageError;
-    }
-
     /// The send side of a request stream the response can still be written to.
     fn responseStream(self: *H3Connection, stream_id: u64) !*stream_mod.SendStream {
         const stream = self.quic_conn.streams.getStream(stream_id) orelse return error.StreamNotFound;
@@ -551,6 +550,11 @@ pub const H3Connection = struct {
 
     /// QPACK-encode `headers` into a HEADERS frame on `send`.
     pub fn writeHeadersFrame(self: *H3Connection, send: *stream_mod.SendStream, headers: []const qpack.Header) !void {
+        if (!self.is_server) for (headers) |h| if (std.mem.eql(u8, h.name, ":method")) {
+            const bare = std.mem.eql(u8, h.value, "HEAD") or std.mem.eql(u8, h.value, "CONNECT");
+            if (bare) try self.no_content.put(self.allocator, send.stream_id, {});
+            break;
+        };
         var stack_buf: [4096]u8 = undefined;
         const need = qpack.maxEncodedLen(headers);
         const block_buf = if (need <= stack_buf.len) stack_buf[0..] else try self.allocator.alloc(u8, need);
@@ -789,6 +793,7 @@ pub const H3Connection = struct {
             _ = self.response_states.remove(id);
             _ = self.frame_progress.remove(id);
             _ = self.body_owed.remove(id);
+            _ = self.no_content.remove(id);
             if (self.stream_bufs.fetchRemove(id)) |kv| {
                 var buf = kv.value;
                 buf.deinit(self.allocator);
@@ -808,7 +813,7 @@ pub const H3Connection = struct {
             clear(&self.headers_received_streams);
             clear(&self.stream_bufs);
             const ctx: std.hash_map.AutoContext(u64) = .{};
-            inline for (.{ &self.cancelled_streams, &self.paused_bodies, &self.response_states, &self.frame_progress, &self.body_owed }) |m| {
+            inline for (.{ &self.cancelled_streams, &self.paused_bodies, &self.response_states, &self.frame_progress, &self.body_owed, &self.no_content }) |m| {
                 if (m.capacity() > 0) m.rehash(ctx);
             }
         }
@@ -1289,7 +1294,8 @@ pub const H3Connection = struct {
         return true;
     }
 
-    /// Validate response pseudo-headers per RFC 9114 §4.1, §4.3.
+    /// Validate response pseudo-headers per RFC 9114 §4.1, §4.3: one :status,
+    /// three digits from 100 (RFC 9110 §15).
     fn validateResponseHeaders(headers: []const qpack.Header) bool {
         if (!fieldsValid(headers)) return false;
         var status_count: u8 = 0;
@@ -1298,11 +1304,10 @@ pub const H3Connection = struct {
         for (headers) |h| {
             if (h.name.len > 0 and h.name[0] == ':') {
                 if (pseudo_done) return false;
-                if (std.mem.eql(u8, h.name, ":status")) {
-                    status_count += 1;
-                } else {
-                    return false; // responses must only have :status
-                }
+                if (!std.mem.eql(u8, h.name, ":status")) return false; // responses must only have :status
+                status_count += 1;
+                if (h.value.len != 3 or h.value[0] == '0') return false;
+                for (h.value) |c| if (!std.ascii.isDigit(c)) return false;
             } else {
                 pseudo_done = true;
             }
@@ -1329,8 +1334,13 @@ pub const H3Connection = struct {
     fn pollBidiStream(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream) !?H3Event {
         // Skip streams owned by the WebTransport layer
         if (self.excluded_streams.contains(stream_id)) return null;
-        if (self.defer_peer_bidi and !stream_mod.isLocal(stream_id, self.is_server) and
-            !self.stream_bufs.contains(stream_id)) return null;
+        const peers = !stream_mod.isLocal(stream_id, self.is_server);
+        if (self.defer_peer_bidi and peers and !self.stream_bufs.contains(stream_id)) return null;
+        // RFC 9114 §6.1: only an extension's, and WebTransport took its own.
+        if (!self.is_server and peers) {
+            self.closeWithError(.stream_creation_error, "bidirectional stream from a server");
+            return error.H3StreamCreationError;
+        }
 
         // The peer can walk away from the response after its request is
         // complete, so this is checked on finished streams too.
@@ -1394,7 +1404,10 @@ pub const H3Connection = struct {
                     },
                     .skip => if (self.skipBuffered(stream_id, fp, buf, rs)) continue,
                 } else if (buf.unread().len > 0) {
-                    switch (try self.parseRequestFrame(stream_id, rs, buf)) {
+                    switch (self.parseRequestFrame(stream_id, stream, buf) catch |err| switch (err) {
+                        error.MalformedResponse => return self.giveUp(stream_id, stream, .message_error),
+                        else => |e| return e,
+                    }) {
                         .event => |ev| return ev,
                         .progressed => continue,
                         .need_more => {},
@@ -1413,7 +1426,7 @@ pub const H3Connection = struct {
             }
             // Before a byte of the response, e.g. a request the server
             // rejected: still news to whoever waits.
-            return if (rs.reset_err) |code| self.reportCancelled(stream_id, code) else self.reportFinished(stream_id);
+            return if (rs.reset_err) |code| self.reportCancelled(stream_id, code) else self.giveUp(stream_id, stream, .message_error);
         };
         const unannounced = self.is_server and !self.headers_received_streams.contains(stream_id);
         // RFC 9114 §4.1.1: the peer cancelled. Everything that could be
@@ -1429,9 +1442,13 @@ pub const H3Connection = struct {
             self.closeWithError(.frame_error, "request stream ended mid-frame");
             return error.H3FrameError;
         }
-        if ((self.body_owed.get(stream_id) orelse 0) != 0) {
-            self.closeWithError(.message_error, "request body shorter than its content-length");
-            return error.H3MessageError;
+        const phase = self.headers_received_streams.get(stream_id);
+        const short = (self.body_owed.get(stream_id) orelse 0) != 0;
+        if (short or (!self.is_server and (phase == null or phase == .interim))) {
+            switch (self.malformed("message cut short")) {
+                error.MalformedResponse => return self.giveUp(stream_id, stream, .message_error),
+                error.H3MessageError => |e| return e,
+            }
         }
         if (unannounced) {
             try self.dropUnannounced(stream_id, stream, .request_incomplete);
@@ -1441,7 +1458,8 @@ pub const H3Connection = struct {
     }
 
     /// Handle the frame at the front of a request stream's buffer.
-    fn parseRequestFrame(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, buf: *StreamBuffer) !FrameStep {
+    fn parseRequestFrame(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream, buf: *StreamBuffer) !FrameStep {
+        const rs = &stream.recv;
         const hdr = h3_frame.parseHeader(buf.unread()) catch {
             self.closeWithError(.frame_unexpected, "HTTP/2 frame type on request stream");
             return error.H3FrameUnexpected;
@@ -1461,7 +1479,7 @@ pub const H3Connection = struct {
                     return error.H3FrameUnexpected;
                 }
                 if (self.body_owed.getPtr(stream_id)) |owed| {
-                    if (hdr.length > owed.*) return self.bodyMismatch(rs, buf, hdr.len);
+                    if (hdr.length > owed.*) return self.malformed("body longer than its content-length");
                     owed.* -= hdr.length;
                 }
                 self.consumeRequestBytes(rs, buf, hdr.len);
@@ -1469,11 +1487,11 @@ pub const H3Connection = struct {
                 return .progressed;
             },
             .headers => {
-                if (hdr.length > MAX_HEADERS_FRAME) return self.refuseHeaderSection(stream_id, rs, buf);
+                if (hdr.length > MAX_HEADERS_FRAME) return self.refuseHeaderSection(stream_id, stream);
                 const total = hdr.len + @as(usize, @intCast(hdr.length));
                 if (buf.unread().len < total) return .need_more;
                 const ev = self.handleHeadersFrame(stream_id, rs, buf, buf.unread()[hdr.len..total], total) catch |err| switch (err) {
-                    error.FieldSectionTooLarge, error.TooManyHeaders => return self.refuseHeaderSection(stream_id, rs, buf),
+                    error.FieldSectionTooLarge, error.TooManyHeaders => return self.refuseHeaderSection(stream_id, stream),
                     else => |e| return e,
                 } orelse return .progressed;
                 return .{ .event = ev };
@@ -1529,8 +1547,7 @@ pub const H3Connection = struct {
         }
         if (phase == .final) {
             if (!fieldsValid(hdrs) or (self.body_owed.get(stream_id) orelse 0) != 0) {
-                self.closeWithError(.message_error, "invalid trailer field or short body");
-                return error.H3MessageError;
+                return self.malformed("invalid trailer field or short body");
             }
             try self.headers_received_streams.put(stream_id, .trailers);
             return null;
@@ -1541,19 +1558,13 @@ pub const H3Connection = struct {
             validateRequestHeaders(hdrs)
         else
             validateResponseHeaders(hdrs);
-        if (!valid) {
-            self.closeWithError(.message_error, "invalid pseudo-headers");
-            return error.H3MessageError;
-        }
+        if (!valid) return self.malformed("invalid pseudo-headers");
 
-        try self.headers_received_streams.put(stream_id, if (!self.is_server and isInformational(hdrs)) .interim else .final);
-        if (self.is_server) {
-            const declared = contentLength(hdrs) catch {
-                self.closeWithError(.message_error, "invalid content-length");
-                return error.H3MessageError;
-            };
-            if (declared) |n| try self.body_owed.put(self.allocator, stream_id, n);
-        }
+        const interim = !self.is_server and isInformational(hdrs);
+        try self.headers_received_streams.put(stream_id, if (interim) .interim else .final);
+        if (!interim) if (contentLength(hdrs) catch return self.malformed("invalid content-length")) |n| {
+            if (self.is_server or self.mayHaveContent(stream_id, hdrs)) try self.body_owed.put(self.allocator, stream_id, n);
+        };
 
         // Check for Extended CONNECT (:method=CONNECT + :protocol)
         var method: ?[]const u8 = null;
@@ -1598,33 +1609,62 @@ pub const H3Connection = struct {
         } };
     }
 
-    /// RFC 9114 4.2.2: a header section past what we decode fails its stream,
-    /// not the connection. A server answers a request it has not surfaced
-    /// with 431 and stops reading it; anything else — a response, trailers —
-    /// is cancelled and reported as `request_cancelled`.
-    fn refuseHeaderSection(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream, buf: *StreamBuffer) !FrameStep {
-        // The rest of the buffer is the refused message's.
-        self.consumeRequestBytes(rs, buf, buf.unread().len);
-        buf.deinit(self.allocator);
-        buf.* = .{};
+    /// Whether a response with these final headers has the content its
+    /// content-length tells of (RFC 9110 §8.6).
+    fn mayHaveContent(self: *const H3Connection, stream_id: u64, headers: []const qpack.Header) bool {
+        if (self.no_content.contains(stream_id)) return false;
+        for (headers) |h| if (std.mem.eql(u8, h.name, ":status")) {
+            return !std.mem.eql(u8, h.value, "204") and !std.mem.eql(u8, h.value, "304");
+        };
+        return true;
+    }
+
+    /// RFC 9114 §4.1.2: a message that isn't well formed fails its stream, or
+    /// the connection if we like. A client gives up the one response
+    /// (`giveUp`), as its other requests may be anyone's; a server the client.
+    fn malformed(self: *H3Connection, reason: []const u8) error{ H3MessageError, MalformedResponse } {
+        if (!self.is_server) return error.MalformedResponse;
+        self.closeWithError(.message_error, reason);
+        return error.H3MessageError;
+    }
+
+    /// Cancel a message we will not take, and report it.
+    fn giveUp(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream, code: H3Error) !?H3Event {
+        try self.dropBuffered(stream_id, &stream.recv);
+        self.cancelRequest(stream_id, @backingInt(code));
+        return self.reportCancelled(stream_id, @backingInt(code));
+    }
+
+    /// Let go of what came of a message nobody will read on.
+    fn dropBuffered(self: *H3Connection, stream_id: u64, rs: *stream_mod.ReceiveStream) !void {
+        if (self.stream_bufs.getPtr(stream_id)) |buf| {
+            self.consumeRequestBytes(rs, buf, buf.unread().len);
+            buf.deinit(self.allocator);
+            buf.* = .{};
+        }
         // RFC 9204 4.4.2: with nothing inserted there is nothing to release.
         if (self.qpack_decoder) |d| if (d.dynamic.insert_count > 0) {
             d.cancelStream(stream_id);
             try self.flushDecoderInstructions();
         };
+    }
 
-        const code = @backingInt(H3Error.excessive_load);
+    /// RFC 9114 4.2.2: a header section past what we decode fails its stream,
+    /// not the connection. A server answers a request it has not surfaced
+    /// with 431 and stops reading it; anything else — a response, trailers —
+    /// is cancelled and reported as `request_cancelled`.
+    fn refuseHeaderSection(self: *H3Connection, stream_id: u64, stream: *stream_mod.Stream) !FrameStep {
         if (!self.is_server or self.headers_received_streams.contains(stream_id)) {
-            self.cancelRequest(stream_id, code);
-            const ev = try self.reportCancelled(stream_id, code) orelse return .refused;
+            const ev = try self.giveUp(stream_id, stream, .excessive_load) orelse return .refused;
             return .{ .event = ev };
         }
+        try self.dropBuffered(stream_id, &stream.recv);
         try self.finished_streams.put(stream_id, {});
         // RFC 9114 4.1: the response is complete without the rest of the
         // request, so H3_NO_ERROR asks the client to stop sending it.
-        rs.stopSending(@backingInt(H3Error.no_error));
+        stream.recv.stopSending(@backingInt(H3Error.no_error));
         self.sendResponse(stream_id, &.{.{ .name = ":status", .value = "431" }}, null) catch
-            self.cancelRequest(stream_id, code);
+            self.cancelRequest(stream_id, @backingInt(H3Error.excessive_load));
         return .refused;
     }
 
@@ -1755,6 +1795,7 @@ test "H3Connection: init and deinit" {
     conn.response_states = .empty;
     conn.frame_progress = .empty;
     conn.body_owed = .empty;
+    conn.no_content = .empty;
     conn.qpack_scratch_owned = false;
     conn.headers_buf_owned = false;
     conn.qpack_decoder = null;
@@ -3438,16 +3479,99 @@ test "H3: a response may follow 1xx responses, but not another final one" {
     }
 }
 
-test "H3: a response stream ended before its first byte is reported finished" {
-    var quic_conn = createTestQuicConn(false);
-    defer quic_conn.deinit();
-    var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
-    defer h3.deinit();
-    const sid = try testClientRequest(&quic_conn, &h3);
-    try quic_conn.streams.getStream(sid).?.recv.handleStreamFrame(0, &.{}, true);
+test "H3 client: a malformed response fails its request, not the connection" {
+    // RFC 9114 §4.1.2. Taken for whole, a cut-off response passes for a short one.
+    const Case = struct { method: []const u8 = "GET", interim: bool = false, status: []const u8 = "", length: []const u8 = "", body: []const u8 = "", ok: bool = false };
+    const cases = [_]Case{
+        .{ .status = "200", .length = "5", .body = "hello", .ok = true },
+        .{ .status = "200", .body = "hello", .ok = true },
+        .{ .status = "999", .interim = true, .ok = true },
+        .{ .status = "200", .length = "99", .body = "hello" },
+        .{ .status = "200", .length = "99" },
+        .{ .status = "200", .length = "3", .body = "hello" },
+        .{ .status = "200", .length = "+5", .body = "hello" },
+        .{ .status = "abc" },
+        .{ .status = "20" },
+        .{ .status = "2000" },
+        .{ .status = "099" },
+        .{}, // nothing before the FIN
+        .{ .interim = true },
+        // Those have no content, whatever length they give (RFC 9110 §8.6).
+        .{ .method = "HEAD", .status = "200", .length = "99", .ok = true },
+        .{ .status = "204", .length = "99", .ok = true },
+        .{ .status = "304", .length = "99", .ok = true },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s} answered {s}, content-length {s}, {d} bytes\n", .{ c.method, c.status, c.length, c.body.len });
+        var quic_conn = createTestQuicConn(false);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
+        defer h3.deinit();
+        try h3.initConnection();
+        try injectPeerControlStream(&quic_conn, &h3);
+        const target = [_]qpack.Header{
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":path", .value = "/" },
+            .{ .name = ":authority", .value = "example.com" },
+        };
+        const request = [_]qpack.Header{.{ .name = ":method", .value = c.method }} ++ target;
+        const sid = try h3.sendRequest(&request, null);
+        const other = try h3.sendRequest(&request, null);
 
-    var tags: [8]std.meta.Tag(H3Event) = undefined;
-    try testing.expectEqualSlices(std.meta.Tag(H3Event), &.{.finished}, try pollTags(&h3, &tags));
+        var buf: [512]u8 = undefined;
+        var pos: usize = 0;
+        if (c.interim) pos += buildHeadersFrame(&buf, &.{.{ .name = ":status", .value = "103" }});
+        const head = [_]qpack.Header{ .{ .name = ":status", .value = c.status }, .{ .name = "content-length", .value = c.length } };
+        if (c.status.len > 0) pos += buildHeadersFrame(buf[pos..], head[0..if (c.length.len > 0) 2 else 1]);
+        if (c.body.len > 0) pos += buildDataFrame(buf[pos..], c.body);
+        try injectBidiStreamData(&quic_conn, sid, buf[0..pos], true);
+        const stream = quic_conn.streams.getStream(sid).?;
+
+        const message_error = @backingInt(H3Error.message_error);
+        var sink: [64]u8 = undefined;
+        const last = while (try h3.poll()) |ev| switch (ev) {
+            .headers => {},
+            .data => _ = h3.recvBody(&sink),
+            .finished, .request_cancelled => break ev,
+            else => return error.UnexpectedEvent,
+        } else return error.NothingToldOfIt;
+        if (c.ok) {
+            try testing.expectEqual(sid, last.finished);
+        } else {
+            try testing.expect(last == .request_cancelled);
+            try testing.expectEqual(sid, last.request_cancelled.stream_id);
+            try testing.expectEqual(message_error, last.request_cancelled.error_code);
+            try testing.expectEqual(message_error, stream.recv.stop_sending_err.?);
+            try testing.expectEqual(stream.recv.bytes_read, stream.recv.consumed());
+        }
+        try testing.expectEqual(@as(?H3Event, null), try h3.poll());
+
+        // The request beside it is answered as if nothing had happened.
+        pos = buildHeadersFrame(&buf, &.{.{ .name = ":status", .value = "200" }});
+        try injectBidiStreamData(&quic_conn, other, buf[0..pos], true);
+        try testing.expectEqual(other, (try h3.poll()).?.headers.stream_id);
+        try testing.expectEqual(other, (try h3.poll()).?.finished);
+    }
+}
+
+test "H3 client: a bidi stream the server opens is H3_STREAM_CREATION_ERROR" {
+    const Frame = @import("../quic/frame.zig").Frame;
+    var response: [64]u8 = undefined;
+    const len = buildHeadersFrame(&response, &.{.{ .name = ":status", .value = "200" }});
+    for ([_]Frame{
+        .{ .stream = .{ .stream_id = 1, .offset = 0, .length = len, .data = response[0..len], .fin = true } },
+        .{ .stream = .{ .stream_id = 1, .offset = 0, .length = 0, .data = "", .fin = false } },
+        .{ .reset_stream = .{ .stream_id = 1, .error_code = 0, .final_size = 0 } },
+    }) |f| {
+        var quic_conn = createTestQuicConn(false);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, false);
+        defer h3.deinit();
+        _ = try testClientRequest(&quic_conn, &h3);
+        try quic_conn.processFrame(&f, .application, 0);
+        try testing.expectError(error.H3StreamCreationError, h3.poll());
+        try testing.expectEqual(@backingInt(H3Error.stream_creation_error), quic_conn.local_err.?.code);
+    }
 }
 
 test "H3 streaming: response frames out of order are refused" {

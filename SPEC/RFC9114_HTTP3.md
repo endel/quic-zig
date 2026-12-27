@@ -101,7 +101,7 @@ Field characters (§4.1.2) are checked by `fieldsValid` on every header
 and trailer section, using RFC 9113 §8.2.1's ranges. A name must be visible
 lowercase ASCII (no 0x00–0x20, `A`–`Z` or 0x7f–0xff). A value must not
 contain NUL, CR or LF, and that includes pseudo-header values. A violation
-closes the connection with `H3_MESSAGE_ERROR`.
+makes the message malformed (§4.3 below).
 
 Caveats:
 - Leading or trailing whitespace in values is accepted.
@@ -141,9 +141,11 @@ Not done: our own sends are not checked against the peer's
 ## §4.3 HTTP Control Data — ✅ Done
 
 Pseudo-header validation lives in `validateRequestHeaders` and
-`validateResponseHeaders` (`src/h3/connection.zig`). Violations close the
-connection with `H3_MESSAGE_ERROR`; §8 allows a stream error to be treated
-as a connection error. Rules enforced:
+`validateResponseHeaders` (`src/h3/connection.zig`). A malformed message
+(§4.1.2) is `H3_MESSAGE_ERROR`: a server closes the connection, which §8
+allows, and a client cancels that one request, reported as
+`request_cancelled`, since the connection's other requests may be anyone's.
+Rules enforced:
 
 - Pseudo-headers must appear before regular fields.
 - Requests: exactly one `:method`. Non-CONNECT requests require a
@@ -160,7 +162,9 @@ as a connection error. Rules enforced:
   `:method=CONNECT`, `:protocol`, `:scheme`, `:path`, and for http and
   https an `:authority`.
 - `:status` is rejected in requests.
-- Responses: exactly one `:status`, no other pseudo-headers.
+- Responses: exactly one `:status`, three digits from 100, no other
+  pseudo-headers. A response stream has to carry a final header section
+  before it ends.
 - Header names must be lowercase (rejects any ASCII `A`-`Z`).
 - `te` header: only value `"trailers"` is permitted.
 - Unknown pseudo-headers are rejected.
@@ -178,9 +182,10 @@ carry `protocol`, `authority`, `path`, and the full header list.
 `sendConnectResponse()` / `sendConnectResponseWithHeaders()` write the
 response headers but leave the stream open.
 
-A `content-length` on either kind is held to as on any other request
-(§4.1.2): digits only, every copy the same, and DATA that adds up to it. A
-session's CONNECT is the exception, as its DATA carries capsules, which the
+A `content-length` on either kind is held to as on any other message
+(§4.1.2): digits only, every copy the same, and DATA that adds up to it. The
+responses that have no content whatever it says are exempt: to HEAD and
+CONNECT, and 204 and 304 (RFC 9110 §8.6). A session's CONNECT is the exception, as its DATA carries capsules, which the
 WebTransport layer reads. A proxy still has to refuse a CONNECT it doesn't
 mean to serve: passed on to HTTP/1.1, what its content is depends on the
 server that reads it.
@@ -294,7 +299,10 @@ codes + QPACK §6 codes match the spec values (connection.zig:1451).
 ## §6.1 Bidirectional Streams — ✅ Done
 
 Client-initiated bidi streams carry requests. Server poll loop iterates
-`quic_conn.streams.streams` and attempts to parse H3 frames from each.
+`quic_conn.streams.streams` and attempts to parse H3 frames from each. A bidi
+stream the server opens is `H3_STREAM_CREATION_ERROR` to our client, unless
+it is a WebTransport session's; one that ended before it could say so passes
+for one, when WebTransport is in use.
 
 ## §6.2 Unidirectional Streams — ✅ Done
 
@@ -410,7 +418,9 @@ points:
 | `H3_SETTINGS_ERROR` | Reserved HTTP/2 settings ID |
 | `H3_MISSING_SETTINGS` | First frame on control stream is not SETTINGS |
 | `H3_ID_ERROR` | GOAWAY ID increases, or server sends non-bidi GOAWAY ID |
-| `H3_MESSAGE_ERROR` | Malformed pseudo-headers |
+| `H3_MESSAGE_ERROR` | Malformed message (§4.3) |
+| `H3_STREAM_CREATION_ERROR` | Second critical stream of a type, push stream from a client, bidi stream from a server |
+| `H3_EXCESSIVE_LOAD` | Header section past our limits; QPACK encoder stream that inserts out of proportion; decoder stream given no credit |
 | `H3_REQUEST_REJECTED` | Stream above local GOAWAY during shutdown |
 | `QPACK_DECOMPRESSION_FAILED` | QPACK decoder error on request stream |
 | `QPACK_ENCODER_STREAM_ERROR` | Peer violates encoder stream rules |

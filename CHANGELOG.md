@@ -98,6 +98,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Changed
 
+- An HTTP/3 client hears of a malformed response through `onRequestCancelled`,
+  with `H3_MESSAGE_ERROR`: a `:status` that isn't three digits, no final header
+  section, a body that isn't as long as its content-length. A response cut
+  short used to end in `onFinished` like a whole one.
 - A peer may open another unidirectional stream once one of its earlier ones
   has been read to its end or refused, not as soon as its FIN arrives: a
   stream you leave paused counts against `initial_max_streams_uni`. Code that

@@ -5157,8 +5157,9 @@ pub fn Client(comptime Handler: type) type {
                     .writable => |sid| {
                         if (@hasDecl(Handler, "onWritable")) self.handler.onWritable(&session, sid, sid);
                     },
-                    // The server reset our request: H3_REQUEST_REJECTED says
-                    // it was never processed and may be retried elsewhere.
+                    // The server reset our request (H3_REQUEST_REJECTED says
+                    // it was never processed and may be retried elsewhere),
+                    // or its answer was no HTTP response (H3_MESSAGE_ERROR).
                     .request_cancelled => |rc| {
                         if (@hasDecl(Handler, "onRequestCancelled")) {
                             self.handler.onRequestCancelled(&session, rc.stream_id, rc.error_code);

@@ -1680,7 +1680,12 @@ pub const WebTransportConnection = struct {
             .short => {
                 const r = &stream.recv;
                 if (r.reset_err == null and !r.allReceived() and !r.reliablyReceived()) return .waiting;
-                return self.handToH3(stream_id); // no more of it will come
+                // No more of it will come. From a server it was a session's,
+                // since HTTP/3 has none of its own (RFC 9114 §6.1).
+                if (self.is_server) return self.handToH3(stream_id);
+                stream.send.reset(WEBTRANSPORT_BUFFERED_STREAM_REJECTED);
+                self.quic.streams.releaseRecvStream(stream_id);
+                return .done;
             },
             .wt => |p| .{ p.session_id, p.len },
         };
@@ -4391,6 +4396,37 @@ test "WT: a resumed stream gives what arrived in its pause, the reset after it t
         try testing.expectEqualStrings("held", data.data);
         try testing.expectEqual(@as(u32, 7), (try setup.wt.poll()).?.stream_reset.error_code);
         try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
+    }
+}
+
+test "WT client: what the server's bidi streams may be" {
+    const Case = struct { bytes: []const u8, reset: bool, fatal: bool = false };
+    for ([_]Case{
+        // A session's, given up before its header arrived, or halfway.
+        .{ .bytes = "", .reset = true },
+        .{ .bytes = "\x40", .reset = true },
+        // HTTP/3 has none (RFC 9114 §6.1).
+        .{ .bytes = "\x01\x01\x00", .reset = false, .fatal = true },
+    }) |c| {
+        var setup: WtTestSetup = undefined;
+        const session_id = try setup.initClient();
+        defer setup.deinit();
+        const stream = try setup.quic_conn.streams.getOrCreateStream(1);
+        if (c.bytes.len > 0) try stream.recv.handleStreamFrame(0, c.bytes, false);
+        if (c.reset) try stream.recv.handleResetStream(0, c.bytes.len);
+
+        if (c.fatal) {
+            try testing.expectError(error.H3StreamCreationError, setup.wt.poll());
+            continue;
+        }
+        try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
+        try testing.expect(setup.quic_conn.local_err == null);
+        // Over on our side too, so the server may open another.
+        try testing.expect(stream.send.reset_err != null);
+        stream.send.reset_stream_sent = true;
+        setup.quic_conn.streams.closeIfDone(stream);
+        try testing.expectEqual(@as(u64, 1), setup.quic_conn.streams.consumed_bidi_streams);
+        try testing.expect(setup.wt.sessionActive(session_id));
     }
 }
 

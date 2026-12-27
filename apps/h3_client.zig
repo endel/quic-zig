@@ -54,6 +54,11 @@ const H3Client = struct {
             session.closeConnection();
         }
     }
+
+    pub fn onRequestCancelled(_: *H3Client, session: *event_loop.ClientSession, stream_id: u64, error_code: u64) void {
+        std.debug.print("H3: no response on stream {d}: error 0x{x}\n", .{ stream_id, error_code });
+        session.closeConnection();
+    }
 };
 
 pub fn main(init: std.process.Init.Minimal) !void {

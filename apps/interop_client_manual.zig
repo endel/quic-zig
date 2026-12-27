@@ -611,12 +611,13 @@ fn downloadH3(
 
     // Read responses — use time-based timeout (60s)
     var completed: usize = 0;
+    var cancelled: usize = 0;
     var total_bytes_received: usize = 0;
     var key_update_done = false;
     const h3_download_start = sys.nanoTimestamp();
     const h3_download_timeout_ns: i128 = 60 * std.time.ns_per_s;
 
-    while (completed < urls.len and (sys.nanoTimestamp() - h3_download_start) < h3_download_timeout_ns) {
+    while (completed + cancelled < urls.len and (sys.nanoTimestamp() - h3_download_start) < h3_download_timeout_ns) {
         // Exit early if connection is dead
         if (conn.isClosed() or conn.isDraining()) {
             std.log.warn("H3: connection terminated during download, completed {d}/{d}", .{ completed, urls.len });
@@ -697,7 +698,11 @@ fn downloadH3(
                 .headers => |hdr| {
                     std.log.info("H3: response headers on stream {d}", .{hdr.stream_id});
                 },
-                .settings, .goaway, .connect_request, .shutdown_complete, .request_cancelled, .writable => {},
+                .request_cancelled => |rc| {
+                    cancelled += 1;
+                    std.log.err("H3: stream {d} cancelled, error 0x{x}", .{ rc.stream_id, rc.error_code });
+                },
+                .settings, .goaway, .connect_request, .shutdown_complete, .writable => {},
             }
         }
     }
