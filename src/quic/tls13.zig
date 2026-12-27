@@ -4107,9 +4107,14 @@ pub fn parsePemCertChain(alloc: std.mem.Allocator, pem_data: []const u8) ![][]co
 
     if (count == 0) return error.DecodeError;
 
-    const chain = try alloc.alloc([]u8, count);
+    const chain = try alloc.alloc([]const u8, count);
+    var read: usize = 0;
+    errdefer {
+        for (chain[0..read]) |der| alloc.free(der);
+        alloc.free(chain);
+    }
     var search: usize = 0;
-    for (0..count) |i| {
+    while (read < count) : (read += 1) {
         const begin_idx = std.mem.indexOf(u8, pem_data[search..], begin_marker) orelse return error.DecodeError;
         const abs_begin = search + begin_idx + begin_marker.len;
         const end_idx = std.mem.indexOf(u8, pem_data[abs_begin..], end_marker) orelse return error.DecodeError;
@@ -4128,14 +4133,14 @@ pub fn parsePemCertChain(alloc: std.mem.Allocator, pem_data: []const u8) ![][]co
 
         const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(clean[0..clean_len]) catch return error.DecodeError;
         const cert_buf = try alloc.alloc(u8, decoded_len);
+        errdefer alloc.free(cert_buf);
         std.base64.standard.Decoder.decode(cert_buf, clean[0..clean_len]) catch return error.DecodeError;
-        chain[i] = cert_buf;
+        chain[read] = cert_buf;
 
         search = abs_begin + end_idx + end_marker.len;
     }
 
-    // Return as [][]const u8
-    return @ptrCast(chain);
+    return chain;
 }
 
 pub fn parsePemPrivateKey(pem_data: []const u8, out: []u8) ![]const u8 {
@@ -4319,6 +4324,24 @@ test "parsePemCert: rejects a section larger than the scratch buffer" {
     @memcpy(pem[begin.len + 9000 ..], end);
     var out: [16384]u8 = undefined;
     try std.testing.expectError(error.DecodeError, parsePemCert(&pem, &out));
+}
+
+test "parsePemCertChain: a broken certificate frees the ones before it" {
+    const one = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    for ([_][]const u8{
+        one ++ "-----BEGIN CERTIFICATE-----\nAA*A\n-----END CERTIFICATE-----\n",
+        one ++ "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n",
+        one ++ "-----BEGIN CERTIFICATE-----\nAAAA\n",
+    }) |pem| try std.testing.expectError(error.DecodeError, parsePemCertChain(std.testing.allocator, pem));
+
+    const T = struct {
+        fn readAndFree(gpa: std.mem.Allocator) !void {
+            const chain = try parsePemCertChain(gpa, one ++ one);
+            for (chain) |der| gpa.free(der);
+            gpa.free(chain);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, T.readAndFree, .{});
 }
 
 test "a private key with a length changed or its end missing is an error, not a crash" {
