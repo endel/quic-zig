@@ -139,8 +139,7 @@ const Result = struct {
     negotiated_len: usize = 0,
 
     fn setMsg(self: *Result, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.msg_buf, fmt, args) catch self.msg_buf[0..0];
-        self.msg_len = s.len;
+        self.msg_len = printCut(&self.msg_buf, fmt, args);
     }
     fn message(self: *const Result) []const u8 {
         return self.msg_buf[0..self.msg_len];
@@ -153,6 +152,13 @@ const Result = struct {
         return self.negotiated[0..self.negotiated_len];
     }
 };
+
+/// Prints what fits in `buf`: a peer's text in it may be of any length.
+fn printCut(buf: []u8, comptime fmt: []const u8, args: anytype) usize {
+    var w: std.Io.Writer = .fixed(buf);
+    w.print(fmt, args) catch {};
+    return w.end;
+}
 
 const Role = enum { idle, publisher, subscriber, ns_subscriber };
 
@@ -531,8 +537,7 @@ fn Peer(comptime proto: event_loop.Protocol) type {
         fn fail(self: *Self, comptime fmt: []const u8, args: anytype) void {
             if (self.failed) return;
             self.failed = true;
-            const s = std.fmt.bufPrint(&self.fail_reason, fmt, args) catch self.fail_reason[0..0];
-            self.fail_reason_len = s.len;
+            self.fail_reason_len = printCut(&self.fail_reason, fmt, args);
         }
 
         // --- transport seam for moq_session.Session ---
@@ -1106,16 +1111,15 @@ fn Peer(comptime proto: event_loop.Protocol) type {
 /// How a connection ended before SETUP, from its CONNECTION_CLOSE, either
 /// side's. A CRYPTO_ERROR names its TLS alert (RFC 9001 §4.8).
 fn setCloseMsg(result: *Result, e: *const quic.connection.ConnectionError) void {
-    const r = e.reason()[0..@min(e.reason().len, 64)];
-    const sep: []const u8 = if (r.len > 0) ": " else "";
-    const reason = std.zig.fmtString(r); // the peer's bytes, inside a YAML string
+    const reason = e.reason();
+    const sep: []const u8 = if (reason.len > 0) ": " else "";
     if (!e.is_app and e.code >= 0x100 and e.code <= 0x1ff) {
         const alert: std.crypto.tls.Alert.Description = @enumFromInt(@as(u8, @intCast(e.code - 0x100)));
         const name = std.enums.tagName(std.crypto.tls.Alert.Description, alert) orelse "unknown";
-        return result.setMsg("connection closed before SETUP: TLS alert {d} {s}{s}{f}", .{ e.code - 0x100, name, sep, reason });
+        return result.setMsg("connection closed before SETUP: TLS alert {d} {s}{s}{s}", .{ e.code - 0x100, name, sep, reason });
     }
     const kind = if (e.is_app) "application" else "transport";
-    result.setMsg("connection closed before SETUP: {s} error 0x{x}{s}{f}", .{ kind, e.code, sep, reason });
+    result.setMsg("connection closed before SETUP: {s} error 0x{x}{s}{s}", .{ kind, e.code, sep, reason });
 }
 
 /// The test extensions for one object: the integer one a random varint,
@@ -1740,36 +1744,36 @@ fn out(comptime fmt: []const u8, args: anytype) void {
     sys.stdout().writeAll(s) catch {};
 }
 
-fn reportTap(
-    index: usize,
-    case: TestCase,
-    r: *const Result,
-    relay_url: []const u8,
-) void {
+fn reportTap(index: usize, case: TestCase, r: *const Result, relay_url: []const u8) void {
+    var buf: [2048]u8 = undefined; // the longest is 1.2 KB, every byte of the relay's escaped
+    var w: std.Io.Writer = .fixed(&buf);
+    writeTap(&w, index, case, r, relay_url) catch {};
+    sys.stdout().writeAll(w.buffered()) catch {};
+}
+
+/// The message and the version may be the relay's own words: escaped, they can
+/// end neither their string nor their line.
+fn writeTap(w: *std.Io.Writer, index: usize, case: TestCase, r: *const Result, relay_url: []const u8) !void {
     switch (r.outcome) {
-        .pass => out("ok {d} - {s}\n", .{ index, case.name() }),
-        .skip => {
-            out("ok {d} - {s} # SKIP {s}\n", .{ index, case.name(), r.message() });
-            return;
-        },
-        .fail => out("not ok {d} - {s}\n", .{ index, case.name() }),
+        .pass => try w.print("ok {d} - {s}\n", .{ index, case.name() }),
+        .skip => return w.print("ok {d} - {s} # SKIP {f}\n", .{ index, case.name(), std.zig.fmtString(r.message()) }),
+        .fail => try w.print("not ok {d} - {s}\n", .{ index, case.name() }),
     }
 
     // YAML diagnostics, indented two spaces relative to the test point.
-    out("  ---\n", .{});
-    out("  duration_ms: {d}\n", .{r.duration_ms});
-    if (r.msg_len > 0) out("  message: \"{s}\"\n", .{r.message()});
-    out("  implementation_version: \"quic-zig/{s}\"\n", .{VERSION});
-    if (case.specRevision()) |rev| out("  test_spec_revision: {d}\n", .{rev});
+    try w.writeAll("  ---\n");
+    try w.print("  duration_ms: {d}\n", .{r.duration_ms});
+    if (r.msg_len > 0) try w.print("  message: \"{f}\"\n", .{std.zig.fmtString(r.message())});
+    try w.print("  implementation_version: \"quic-zig/{s}\"\n", .{VERSION});
+    if (case.specRevision()) |rev| try w.print("  test_spec_revision: {d}\n", .{rev});
     if (r.negotiated_len > 0) {
-        out("  sessions:\n", .{});
-        out("    client:\n", .{});
-        out("      moqt_version: \"{s}\"\n", .{r.negotiatedSlice()});
-        out("      transport: \"{s}\"\n", .{
+        try w.writeAll("  sessions:\n    client:\n");
+        try w.print("      moqt_version: \"{f}\"\n", .{std.zig.fmtString(r.negotiatedSlice())});
+        try w.print("      transport: \"{s}\"\n", .{
             if (std.mem.startsWith(u8, relay_url, "moqt://")) "quic" else "webtransport-h3",
         });
     }
-    out("  ...\n", .{});
+    try w.writeAll("  ...\n");
 }
 
 fn envFlag(name: [*:0]const u8) bool {
@@ -1900,6 +1904,44 @@ fn opensRequest(draft: moq_version.Draft, msg_type: u64) bool {
         moq_codes.MSG_SUBSCRIBE_TRACKS => rules.has_subscribe_tracks,
         else => msg_type == rules.subscribe_namespace_code,
     };
+}
+
+test "what a relay says stays inside the string that reports it" {
+    // A quote and newlines in its reason wrote lines of its own, `ok 1` among
+    // them, into what the runner reads.
+    const said = "x\"\n  ...\nok 1 - announce-only\n";
+    const R = Runner(.quic);
+    var results: [3]Result = @splat(.{});
+    for (&results) |*r| r.setNegotiated(said);
+    var legs: [1]R.Leg = .{.{}};
+    legs[0].peer.got_request_error = true;
+    legs[0].peer.error_reason_len = said.len;
+    @memcpy(legs[0].peer.error_reason[0..said.len], said);
+    R.judge(.announce_only, &legs, &results[0]);
+    legs[0].peer.onSessionClosed(undefined, 0, 7, said);
+    results[1].setMsg("{s}", .{legs[0].peer.fail_reason[0..legs[0].peer.fail_reason_len]});
+    setCloseMsg(&results[2], &.init(true, 7, said));
+
+    for (&results) |*r| {
+        var buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeTap(&w, 1, .announce_only, r, "https://relay.example/");
+        try std.testing.expectEqual(@as(usize, 10), std.mem.countScalar(u8, w.buffered(), '\n'));
+        const escaped = "x\\\"\\n  ...\\nok 1 - announce-only\\n\"\n";
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, w.buffered(), escaped));
+    }
+}
+
+test "a relay's long reason is cut short, not lost with the message it is in" {
+    const long: [1024]u8 = @splat('r');
+    var peer: Peer(.webtransport) = .{};
+    peer.onSessionClosed(undefined, 0, 7, &long);
+    try std.testing.expect(std.mem.startsWith(u8, peer.fail_reason[0..peer.fail_reason_len], "session closed: code=7 reason=rrr"));
+
+    const unprintable: [64]u8 = @splat(1);
+    var r: Result = .{};
+    setCloseMsg(&r, &.init(true, 7, &unprintable));
+    try std.testing.expect(std.mem.startsWith(u8, r.message(), "connection closed before SETUP: application error 0x7: "));
 }
 
 test "the requests a relay can open toward a client" {
