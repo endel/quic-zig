@@ -14,6 +14,7 @@
 //   openssl s_client -tls1_3 -connect 127.0.0.1:8443 -cert c.pem -key c.key
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const quic = @import("quic");
 const sys = quic.sys;
@@ -21,6 +22,11 @@ const tls13 = quic.tls13;
 const tls_server = quic.tls_server;
 
 const log = std.log.scoped(.tls_echo);
+
+/// Each connection has a thread.
+const max_connections = 64;
+/// A client that has sent nothing, or taken nothing, for this long is gone.
+const patience_s = 30;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.smp_allocator;
@@ -81,9 +87,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try sys.listen(listener, 128);
     log.info("listening on 127.0.0.1:{d}", .{port});
 
+    var live: std.atomic.Value(u32) = .init(0);
     while (true) {
-        const fd = sys.accept(listener) catch continue;
-        const t = std.Thread.spawn(.{}, serve, .{ gpa, &config, fd }) catch {
+        if (live.load(.acquire) >= max_connections) {
+            sys.sleepNs(10 * std.time.ns_per_ms);
+            continue;
+        }
+        const fd = sys.accept(listener) catch {
+            sys.sleepNs(10 * std.time.ns_per_ms); // no descriptor left, say
+            continue;
+        };
+        _ = live.fetchAdd(1, .acquire);
+        const t = std.Thread.spawn(.{}, serve, .{ gpa, &config, fd, &live }) catch {
+            _ = live.fetchSub(1, .release);
             sys.close(fd);
             continue;
         };
@@ -91,8 +107,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 }
 
-fn serve(gpa: std.mem.Allocator, config: *const tls_server.Config, fd: sys.socket_t) void {
+fn setTimeouts(fd: sys.socket_t) void {
+    const limit = if (builtin.target.os.tag == .windows) @as(u32, patience_s * 1000) else posix.timeval{ .sec = patience_s, .usec = 0 };
+    for ([_]u32{ posix.SO.RCVTIMEO, posix.SO.SNDTIMEO }) |which| {
+        sys.setsockopt(fd, posix.SOL.SOCKET, which, std.mem.asBytes(&limit)) catch {};
+    }
+}
+
+fn serve(gpa: std.mem.Allocator, config: *const tls_server.Config, fd: sys.socket_t, live: *std.atomic.Value(u32)) void {
+    defer _ = live.fetchSub(1, .release);
     defer sys.close(fd);
+    setTimeouts(fd);
     var conn = tls_server.Conn.init(gpa, config);
     defer conn.deinit();
 
@@ -107,8 +132,8 @@ fn serve(gpa: std.mem.Allocator, config: *const tls_server.Config, fd: sys.socke
         const fed = conn.feed(buf[0..n]);
         if (!was_complete and conn.handshakeComplete()) {
             was_complete = true;
-            log.info("handshake: suite={t} group={t} sni={?s} alpn={?s} resumed={} client_cert={}", .{
-                conn.cipherSuite().?, conn.keyExchangeGroup().?, conn.serverName(), conn.alpn(), conn.isResumed(), conn.peerCertificate() != null,
+            log.info("handshake: suite={t} group={t} sni={f} alpn={?s} resumed={} client_cert={}", .{
+                conn.cipherSuite().?, conn.keyExchangeGroup().?, std.zig.fmtString(conn.serverName() orelse ""), conn.alpn(), conn.isResumed(), conn.peerCertificate() != null,
             });
         }
         fed catch |err| {
@@ -159,6 +184,7 @@ fn looksLikeHttp(seen: []const u8, data: []const u8) bool {
 fn flush(conn: *tls_server.Conn, fd: sys.socket_t) !void {
     while (conn.pendingOutput().len > 0) {
         const n = try sys.write(fd, conn.pendingOutput());
+        if (n == 0) return error.Timeout;
         conn.consumeOutput(n);
     }
 }
