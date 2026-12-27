@@ -3623,9 +3623,8 @@ pub const ClientConfig = struct {
     /// a loop never stops it, so one shutting down leaves the others running.
     ///
     /// The loop outlives the client, so the client's completions have to be
-    /// off it before `deinit()`: `stop()`, then `tick()` until
-    /// `conn.isClosed()`. Deinitialising every client before the loop and not
-    /// running it again does just as well.
+    /// off it before `deinit()`: call `stop()`, then keep running the loop
+    /// until `isStopped()`.
     loop: ?*xev.Loop = null,
 
     /// Send and receive on this socket, with the other clients it was given
