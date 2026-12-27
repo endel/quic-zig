@@ -247,6 +247,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   closes with `no_application_protocol` (0x178). A peer that named none was
   served as if it had picked our first. If only one of your ends sets `alpn`,
   set it on the other; empty on both still works.
+- A client offers a `SessionTicket` only to the server it came from, in its
+  lifetime, and where the way that server's certificate was checked would do; after
+  7 days it wants to see the certificate again. If you store tickets, store the
+  new fields too, or they aren't offered.
 
 ### Fixed
 

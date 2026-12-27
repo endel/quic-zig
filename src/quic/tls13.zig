@@ -1097,9 +1097,12 @@ test "exportKeyingMaterial: RFC 8446 section 7.5's two steps" {
 
 // ─── Session Ticket (0-RTT resumption) ───────────────────────────────
 
+/// What a client keeps of a connection to resume it in another, through
+/// `TlsConfig.session_ticket`. One that is stored has to come back with every
+/// field as it was: they say which connections it is good for.
 pub const SessionTicket = struct {
     psk: [32]u8, // Pre-shared key derived from resumption_master_secret
-    ticket: [512]u8 = @splat(0), // Opaque ticket data (encrypted by server)
+    ticket: [max_len]u8 = @splat(0), // Opaque ticket data (encrypted by server)
     ticket_len: u16 = 0,
     ticket_age_add: u32 = 0, // Age obfuscation value
     creation_time: i64 = 0, // Seconds since epoch
@@ -1107,6 +1110,10 @@ pub const SessionTicket = struct {
     max_early_data_size: u32 = 0, // From early_data extension
     alpn: [32]u8 = @splat(0), // Negotiated ALPN
     alpn_len: u8 = 0,
+    quic_version: u32 = protocol.QUIC_V1,
+    /// SHA-256 of the server's name in lower case.
+    server_name: [32]u8 = @splat(0),
+    proof: ServerProof = .{},
 
     // RFC 9000 §7.4.1: remembered transport parameters for 0-RTT
     initial_max_data: u64 = 0,
@@ -1117,6 +1124,8 @@ pub const SessionTicket = struct {
     initial_max_streams_uni: u64 = 0,
     active_connection_id_limit: u64 = 2,
 
+    const max_len = 512;
+
     pub fn getTicket(self: *const SessionTicket) []const u8 {
         return self.ticket[0..self.ticket_len];
     }
@@ -1125,10 +1134,39 @@ pub const SessionTicket = struct {
         return self.alpn[0..self.alpn_len];
     }
 
+    /// Past its lifetime, or its server due to show its certificate again.
     pub fn isExpired(self: *const SessionTicket) bool {
         const now_sec = sys.realtimeSeconds();
-        return (now_sec - self.creation_time) > @as(i64, self.lifetime);
+        return (now_sec - self.creation_time) > @as(i64, self.lifetime) or now_sec > self.proof.until;
     }
+
+    /// Whether a client set up as `config` may resume with it (RFC 8446
+    /// §4.6.1, RFC 9369 §5): it won't see a certificate then, so the one this
+    /// session began with has to pass in its place.
+    fn fits(self: *const SessionTicket, config: *const TlsConfig) bool {
+        if (self.isExpired() or self.quic_version != config.quic_version) return false;
+        if (!std.mem.eql(u8, &self.server_name, &hashServerName(config.server_name orelse ""))) return false;
+        if (config.cert_hashes) |pins| {
+            const proven = self.proof.cert_sha256 orelse return false;
+            for (pins) |pin| {
+                if (std.mem.eql(u8, &pin, &proven)) return true;
+            }
+            return false;
+        }
+        return config.skip_cert_verify or self.proof.chain_verified;
+    }
+};
+
+/// What a client knows of the server from the handshake it saw a certificate
+/// in. A session resumed from that one knows no more, nor for longer.
+pub const ServerProof = struct {
+    /// SHA-256 of the certificate the server showed to have the key of; null
+    /// when that wasn't checked (`skip_cert_verify`).
+    cert_sha256: ?[32]u8 = null,
+    /// It was the certificate of the name asked for, from a CA we trust.
+    chain_verified: bool = false,
+    /// Seconds since epoch: a week from then, or the certificate's end.
+    until: i64 = 0,
 };
 
 /// As long as RFC 8446 §4.6.1 allows.
@@ -1367,7 +1405,12 @@ pub const TlsConfig = struct {
     /// proves only that someone copied a public certificate.
     cert_hashes: ?[]const [32]u8 = null,
     ca_bundle: ?*const Certificate.Bundle = null, // Caller-owned CA bundle for trust anchor verification
-    session_ticket: ?*const SessionTicket = null, // Stored ticket from previous connection (client)
+    /// Client: the ticket of an earlier connection, to resume it. Offered only
+    /// to the server it is from, in its time, and when what was checked of
+    /// that server would pass here too; if not, the handshake is a full one.
+    /// Any two `ca_bundle`s count as equal in that. Has to outlive the
+    /// handshake.
+    session_ticket: ?*const SessionTicket = null,
     ticket_key: ?[16]u8 = null, // AES-128-GCM key for encrypting/decrypting tickets (server)
     keylog_file: ?@import("../sys.zig").File = null, // SSLKEYLOGFILE output (NSS Key Log format)
     cipher_suite_only: ?quic_crypto.CipherSuite = null, // If set, offer ONLY this cipher suite
@@ -1608,6 +1651,9 @@ pub const Tls13Handshake = struct {
     zero_rtt_accepted: bool = false,
     pending_install_early: bool = false,
     received_ticket: ?SessionTicket = null,
+    /// Client: for the tickets of this session. Counts once CertificateVerify
+    /// has been checked, before any comes.
+    server_proof: ServerProof = .{},
     ticket_nonce_counter: u32 = 0,
 
     /// A HelloRetryRequest went out (server) or came in (client).
@@ -1637,11 +1683,15 @@ pub const Tls13Handshake = struct {
         self.state = .client_start;
         self.is_server = false;
         self.transcript = TranscriptHash.init();
-        self.key_schedule = if (config.session_ticket) |ticket|
-            KeySchedule.initWithPsk(ticket.psk)
-        else
-            KeySchedule.init();
         self.config = config;
+        self.key_schedule = KeySchedule.init();
+        self.server_proof = .{};
+        if (config.session_ticket) |ticket| {
+            if (ticket.fits(&config)) {
+                self.key_schedule = KeySchedule.initWithPsk(ticket.psk);
+                self.server_proof = ticket.proof;
+            } else self.config.session_ticket = null;
+        }
         self.local_transport_params = local_tp;
         self.peer_transport_params = null;
         self.out_len = 0;
@@ -2248,6 +2298,10 @@ pub const Tls13Handshake = struct {
         var chain_buf: [max_client_chain][]const u8 = undefined;
         // RFC 8446 §4.4.2.4: with no leaf there is nothing to verify against.
         const chain = (try parseCertificateList(msg[4..], &chain_buf)) orelse return error.DecodeError;
+        const now_s = sys.realtimeSeconds();
+        self.server_proof = .{ .until = now_s + ticket_lifetime_s };
+        var digest: [32]u8 = undefined;
+        Sha256.hash(chain[0], &digest, .{});
 
         if (self.config.cert_hashes) |hashes| {
             // Pinned by leaf fingerprint: only the leaf is examined, and
@@ -2256,18 +2310,20 @@ pub const Tls13Handshake = struct {
             const cert: Certificate = .{ .buffer = chain[0], .index = 0 };
             try self.keepLeafKey(cert.parse() catch return error.BadCertificate);
 
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(chain[0], &digest, .{});
             for (hashes) |h| {
                 if (std.mem.eql(u8, &h, &digest)) break;
             } else return error.BadCertificate;
+            self.server_proof.cert_sha256 = digest;
         } else if (!self.config.skip_cert_verify) {
             // Without an anchor, a chain proves only that someone made a
             // certificate with this name.
             const bundle = self.config.ca_bundle orelse return error.BadCertificate;
-            const leaf = try verifyPeerChainFor(.server_auth, chain, bundle, sys.realtimeSeconds());
+            const leaf = try verifyPeerChainFor(.server_auth, chain, bundle, now_s);
             if (self.config.server_name) |name| verifyServerName(leaf, name) catch return error.BadCertificate;
             try self.keepLeafKey(leaf);
+            self.server_proof.cert_sha256 = digest;
+            self.server_proof.chain_verified = true;
+            self.server_proof.until = @min(self.server_proof.until, std.math.lossyCast(i64, leaf.validity.not_after));
         }
 
         self.transcript.update(msg);
@@ -3202,6 +3258,9 @@ pub const Tls13Handshake = struct {
             }
         }
 
+        if (lifetime == 0) return; // to be discarded at once (RFC 8446 §4.6.1)
+        if (ticket_len > SessionTicket.max_len) return; // of no use in part
+
         // Derive PSK from resumption_master_secret + nonce
         // First compute resumption_master_secret if not yet done
         if (!self.key_schedule.computed_app) return;
@@ -3211,14 +3270,16 @@ pub const Tls13Handshake = struct {
         const psk = quic_crypto.hkdfExpandLabel(self.key_schedule.resumption_master_secret, "resumption", nonce_data, 32);
 
         var ticket: SessionTicket = .{ .psk = psk };
-        ticket.lifetime = lifetime;
+        ticket.lifetime = @min(lifetime, ticket_lifetime_s);
         ticket.ticket_age_add = ticket_age_add;
         ticket.creation_time = sys.realtimeSeconds();
         ticket.max_early_data_size = max_early_data;
+        ticket.quic_version = self.config.quic_version;
+        ticket.server_name = hashServerName(self.config.server_name orelse "");
+        ticket.proof = self.server_proof;
 
-        const copy_len: u16 = @intCast(@min(ticket_data.len, ticket.ticket.len));
-        @memcpy(ticket.ticket[0..copy_len], ticket_data[0..copy_len]);
-        ticket.ticket_len = copy_len;
+        @memcpy(ticket.ticket[0..ticket_data.len], ticket_data);
+        ticket.ticket_len = ticket_len;
 
         const agreed = self.negotiatedAlpn();
         ticket.alpn_len = @intCast(@min(agreed.len, ticket.alpn.len));
@@ -4596,17 +4657,27 @@ test "loopback PSK resumption: two handshakes with session ticket" {
     );
 }
 
+/// A ticket that no server gave, good for any client of "localhost".
+fn madeUpTicket(len: u16) SessionTicket {
+    const now = sys.realtimeSeconds();
+    return .{
+        .psk = @splat(1),
+        .ticket = @splat(0xAA),
+        .ticket_len = len,
+        .creation_time = now,
+        .lifetime = 3600,
+        .server_name = hashServerName("localhost"),
+        .proof = .{ .chain_verified = true, .until = now + 3600 },
+    };
+}
+
 test "server: a PSK identity longer than any ticket we issue falls back to a full handshake" {
     const server_key_pair = EcdsaP256Sha256.KeyPair.generate(std.testing.io);
     const secret_key_bytes = server_key_pair.secret_key.toBytes();
     const fake_cert = server_key_pair.public_key.toUncompressedSec1();
     const tp = transport_params.TransportParams{};
 
-    var ticket = SessionTicket{ .psk = @splat(0x42), .lifetime = 3600 };
-    ticket.creation_time = sys.realtimeSeconds();
-    @memset(&ticket.ticket, 0xAA);
-    ticket.ticket_len = ticket.ticket.len;
-
+    const ticket = madeUpTicket(SessionTicket.max_len);
     var client = Tls13Handshake.initClient(.{
         .cert_chain_der = &.{},
         .private_key_bytes = &.{},
@@ -4622,7 +4693,9 @@ test "server: a PSK identity longer than any ticket we issue falls back to a ful
     }, tp);
 
     _ = try client.step();
-    server.provideData(client.out_buf[0..client.out_len]);
+    const hello = client.out_buf[0..client.out_len];
+    try std.testing.expect(helloExtension(hello, .pre_shared_key, false) != null);
+    server.provideData(hello);
     _ = try server.step();
     try std.testing.expect(!server.using_psk);
 }
@@ -4650,8 +4723,7 @@ test "server: an ALPN list that is not as long as its extension is a DecodeError
 }
 
 test "server: PSK identities longer than their extension fall back to a full handshake" {
-    var ticket = SessionTicket{ .psk = @splat(1), .lifetime = 3600, .ticket_len = 80 };
-    ticket.creation_time = sys.realtimeSeconds();
+    const ticket = madeUpTicket(80);
     var config = test_client_config;
     config.session_ticket = &ticket;
     var buf: [4096]u8 = undefined;
@@ -4713,8 +4785,7 @@ test "client: a pre_shared_key it never offered is refused, not taken as resumpt
     try std.testing.expectError(error.IllegalParameter, client.step());
 
     // One identity offered: selecting a second one is out of range.
-    var ticket = SessionTicket{ .psk = @splat(1), .lifetime = 3600, .ticket_len = 60 };
-    ticket.creation_time = sys.realtimeSeconds();
+    const ticket = madeUpTicket(60);
     var resuming = clientAwaitingServerHello(&ticket);
     resuming.provideData(testServerHello(&buf, &.{ 0x00, 0x29, 0x00, 0x02, 0x00, 0x01 }, null));
     try std.testing.expectError(error.IllegalParameter, resuming.step());
@@ -4735,15 +4806,13 @@ const test_ticket_params: transport_params.TransportParams = .{
 /// Runs a full handshake with a server under `test_ticket_params`, and
 /// returns the ticket the client took from it.
 fn issueTicket(server_config: TlsConfig) !SessionTicket {
+    return issueTicketTo(test_client_config, server_config);
+}
+
+fn issueTicketTo(client_config: TlsConfig, server_config: TlsConfig) !SessionTicket {
     const tp = test_ticket_params;
     var server = Tls13Handshake.initServer(server_config, tp);
-    var client = Tls13Handshake.initClient(.{
-        .cert_chain_der = &.{},
-        .private_key_bytes = &.{},
-        .alpn = &[_][]const u8{"h3"},
-        .server_name = "localhost",
-        .skip_cert_verify = true, // against a self-signed test server
-    }, tp);
+    var client = Tls13Handshake.initClient(client_config, tp);
     var client_done = false;
     var server_done = false;
     var i: usize = 0;
@@ -4792,11 +4861,18 @@ test "server: a ticket past its time, or of another name or QUIC version, gets a
         .{ .version = protocol.QUIC_V2, .resumed = false }, // RFC 9369 §5
     }) |t| {
         sys.test_date = issued + t.age;
+        // Offered by a client that doesn't ask whether it may.
+        var passed_off = ticket;
+        passed_off.lifetime = std.math.maxInt(u32);
+        passed_off.proof.until = std.math.maxInt(i64);
+        passed_off.server_name = hashServerName(t.name);
+        passed_off.quic_version = t.version;
         var client_config = test_client_config;
-        client_config.session_ticket = &ticket;
+        client_config.session_ticket = &passed_off;
         client_config.server_name = t.name;
         client_config.quic_version = t.version;
         var client = Tls13Handshake.initClient(client_config, .{});
+        try std.testing.expect(client.config.session_ticket != null);
         var on_version = server_config;
         on_version.quic_version = t.version;
         var server = Tls13Handshake.initServer(on_version, .{});
@@ -4868,6 +4944,147 @@ test "server: 0-RTT is taken only as it is sent, in the ticket's suite and proto
     }
 }
 
+/// A server for "localhost" whose certificate a CA vouches for until
+/// `not_after`, and what its clients can check it by. Dated 2030-01-01.
+const TestSite = struct {
+    server: TlsConfig,
+    /// Takes any certificate.
+    trusting: TlsConfig,
+    by_ca: TlsConfig,
+    by_pin: TlsConfig,
+
+    const day_one = 1893456000;
+
+    fn init(b: test_certs.CertBuilder, not_after: *const [13]u8) !TestSite {
+        const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+        const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .key = 2, .signer = 1, .extensions = &.{b.dnsName("localhost")}, .not_after = not_after });
+        const bundle = try b.arena.create(Certificate.Bundle);
+        bundle.* = try b.bundle(&.{root});
+        const pin = try b.arena.alloc([32]u8, 1);
+        Sha256.hash(leaf, &pin[0], .{});
+        var by_ca = test_client_config;
+        by_ca.skip_cert_verify = false;
+        by_ca.ca_bundle = bundle;
+        var by_pin = test_client_config;
+        by_pin.skip_cert_verify = false;
+        by_pin.cert_hashes = pin;
+        return .{
+            .server = .{
+                .cert_chain_der = try b.arena.dupe([]const u8, &.{leaf}),
+                .private_key_bytes = try b.arena.dupe(u8, &test_certs.CertBuilder.keyPair(2).secret_key.toBytes()),
+                .alpn = &.{"h3"},
+                .ticket_key = @splat(7),
+            },
+            .trusting = test_client_config,
+            .by_ca = by_ca,
+            .by_pin = by_pin,
+        };
+    }
+};
+
+test "client: a ticket goes only to the server it is from, while what was checked of it will do" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    sys.test_date = TestSite.day_one;
+    defer sys.test_date = null;
+    const site: TestSite = try .init(.{ .arena = arena.allocator() }, "300104000000Z");
+    var elsewhere = site.trusting;
+    elsewhere.server_name = "other.test";
+    var over_v2 = site.trusting;
+    over_v2.quic_version = protocol.QUIC_V2;
+    var other_pin = site.by_pin;
+    other_pin.cert_hashes = &.{@splat(1)};
+    const day = std.time.s_per_day;
+    const T = struct { from: *const TlsConfig, to: *const TlsConfig, age: i64 = 0, offered: bool };
+    for ([_]T{
+        .{ .from = &site.trusting, .to = &site.trusting, .offered = true },
+        .{ .from = &site.trusting, .to = &site.by_ca, .offered = false },
+        .{ .from = &site.trusting, .to = &site.by_pin, .offered = false }, // may be a copy of the certificate
+        .{ .from = &site.by_ca, .to = &site.trusting, .offered = true },
+        .{ .from = &site.by_ca, .to = &site.by_ca, .offered = true },
+        .{ .from = &site.by_ca, .to = &site.by_pin, .offered = true },
+        .{ .from = &site.by_pin, .to = &site.by_ca, .offered = false },
+        .{ .from = &site.by_pin, .to = &site.by_pin, .offered = true },
+        .{ .from = &site.by_pin, .to = &other_pin, .offered = false },
+        .{ .from = &site.trusting, .to = &elsewhere, .offered = false },
+        .{ .from = &site.trusting, .to = &over_v2, .offered = false },
+        .{ .from = &site.trusting, .to = &site.trusting, .age = 7 * day, .offered = true },
+        .{ .from = &site.trusting, .to = &site.trusting, .age = 7 * day + 1, .offered = false },
+        .{ .from = &site.by_ca, .to = &site.by_ca, .age = 3 * day, .offered = true },
+        .{ .from = &site.by_ca, .to = &site.by_ca, .age = 3 * day + 1, .offered = false }, // the certificate's end
+    }, 0..) |t, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        sys.test_date = TestSite.day_one;
+        const ticket = try issueTicketTo(t.from.*, site.server);
+        sys.test_date.? += t.age;
+        var config = t.to.*;
+        config.session_ticket = &ticket;
+        var buf: [4096]u8 = undefined;
+        const hello = try testClientHello(&buf, config);
+        try std.testing.expectEqual(t.offered, helloExtension(hello, .pre_shared_key, false) != null);
+        if (!t.offered) try std.testing.expect(helloExtension(hello, .early_data, false) == null);
+    }
+}
+
+/// A NewSessionTicket with `ticket_len` bytes of ticket.
+fn testNewSessionTicket(buf: []u8, lifetime: u32, ticket_len: u16) []const u8 {
+    const len = 4 + 4 + 4 + 1 + 2 + @as(usize, ticket_len) + 2;
+    @memset(buf[0..len], 0);
+    buf[0] = @backingInt(tls.HandshakeType.new_session_ticket);
+    std.mem.writeInt(u24, buf[1..4], @intCast(len - 4), .big);
+    std.mem.writeInt(u32, buf[4..8], lifetime, .big);
+    writeU16(buf[13..], ticket_len);
+    return buf[0..len];
+}
+
+test "client: a ticket to be discarded at once, or too long to keep whole, is not kept" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const week = std.time.s_per_week;
+    const T = struct { lifetime: u32 = 60, len: u16 = 100, kept_for: ?u32 };
+    for ([_]T{
+        .{ .lifetime = 60, .kept_for = 60 },
+        .{ .lifetime = 0, .kept_for = null },
+        .{ .lifetime = 30 * std.time.s_per_day, .kept_for = week }, // RFC 8446 §4.6.1
+        .{ .len = SessionTicket.max_len, .kept_for = 60 },
+        .{ .len = SessionTicket.max_len + 1, .kept_for = null },
+    }) |t| {
+        var client = Tls13Handshake.initClient(test_client_config, .{});
+        var server = Tls13Handshake.initServer(.{
+            .cert_chain_der = ec.cert_chain_der,
+            .private_key_bytes = ec.private_key_bytes,
+            .private_key_algorithm = ec.private_key_algorithm,
+            .alpn = &.{"h3"},
+        }, .{});
+        _ = try runLoopback(&client, &server);
+        var buf: [1024]u8 = undefined;
+        client.provideData(testNewSessionTicket(&buf, t.lifetime, t.len));
+        _ = try client.step();
+        try std.testing.expectEqual(t.kept_for, if (client.received_ticket) |*k| k.lifetime else null);
+        if (client.received_ticket) |*k| try std.testing.expectEqual(t.len, k.ticket_len);
+    }
+}
+
+test "client: however often it resumes, a server shows its certificate again after a week" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    sys.test_date = TestSite.day_one;
+    defer sys.test_date = null;
+    const site: TestSite = try .init(.{ .arena = arena.allocator() }, "491231235959Z");
+    var ticket = try issueTicketTo(site.by_ca, site.server);
+    for (1..17) |day| {
+        sys.test_date.? += std.time.s_per_day;
+        var config = site.by_ca;
+        config.session_ticket = &ticket;
+        var client = Tls13Handshake.initClient(config, .{});
+        var server = Tls13Handshake.initServer(site.server, .{});
+        _ = try runLoopback(&client, &server);
+        try std.testing.expectEqual(day % 8 != 0, client.using_psk);
+        ticket = client.received_ticket.?;
+    }
+}
+
 test "server: tickets from one key never share a keystream" {
     const server_key_pair = EcdsaP256Sha256.KeyPair.generate(std.testing.io);
     const secret_key_bytes = server_key_pair.secret_key.toBytes();
@@ -4905,6 +5122,7 @@ test "NewSessionTicket: build and parse roundtrip" {
     original.lifetime = 86400;
     original.ticket_age_add = 0x12345678;
     original.creation_time = sys.realtimeSeconds();
+    original.proof.until = original.creation_time + 86400;
     original.max_early_data_size = 0xffffffff;
     @memcpy(original.ticket[0..64], &ticket_data);
     original.ticket_len = 64;
@@ -6386,6 +6604,7 @@ test "loopback handshake: a client whose ticket is declined gets a full one, thr
             client_config.key_share_groups = shares;
             var server = Tls13Handshake.initServer(server_config, .{});
             var client = Tls13Handshake.initClient(client_config, .{});
+            try std.testing.expect(client.config.session_ticket != null); // it is offered
             const r = try runLoopback(&client, &server);
             try std.testing.expect(!client.using_psk and !server.using_psk);
             try std.testing.expect(!client.zero_rtt_accepted and !r.server_early);
