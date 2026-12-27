@@ -1512,10 +1512,10 @@ pub const Connection = struct {
         }
     }
 
-    /// Out of memory with a packet or a timer half handled. What was done
-    /// can't be told from what was not, and acknowledging it would lose the
-    /// rest without the peer knowing.
-    fn outOfMemory(self: *Connection) void {
+    /// Close for want of memory: something the peer sent, or must hear, is
+    /// lost. It takes what we acknowledged for handled, and would wait for the
+    /// rest. For the layers above too.
+    pub fn outOfMemory(self: *Connection) void {
         self.closeWithTransportError(@backingInt(TransportError.internal_error), 0, "out of memory");
     }
 

@@ -2839,7 +2839,7 @@ pub fn Server(comptime Handler: type) type {
                 const self = of(ptr);
                 self.session.sendResponseData(self.stream_id, data) catch return error.Closed;
                 if ((self.session.streamBufferedBytes(self.stream_id) orelse 0) >= writable_mark) {
-                    self.session.notifyWritable(0, self.stream_id, writable_mark) catch {};
+                    self.session.notifyWritable(0, self.stream_id, writable_mark) catch return error.Closed;
                     if (self.stalled_ms == null) self.stalled_ms = nowMs();
                 }
             }
@@ -3139,30 +3139,32 @@ pub fn Server(comptime Handler: type) type {
             // withholding flow-control credit — until the peer sends again.
             const ids = &self.quic_poll_ids;
             ids.clearRetainingCapacity();
-            ids.ensureTotalCapacity(self.allocator, conn.streams.streams.count() + conn.streams.recv_streams.count()) catch return;
+            const count = conn.streams.streams.count() + conn.streams.recv_streams.count();
+            ids.ensureTotalCapacity(self.allocator, count) catch return conn.outOfMemory();
             var key_it = conn.streams.streams.keyIterator();
             while (key_it.next()) |k| ids.appendAssumeCapacity(k.*);
             var recv_key_it = conn.streams.recv_streams.keyIterator();
             while (recv_key_it.next()) |k| ids.appendAssumeCapacity(k.*);
 
+            entry.finished_streams.ensureUnusedCapacity(self.allocator, count) catch return conn.outOfMemory();
             // Looked up again each time: the handler may have closed it.
             for (ids.items) |stream_id| {
                 if (entry.handing_over) break;
                 while (conn.streams.getRecvStream(stream_id)) |rs| {
                     const data = rs.read() orelse break;
                     const fin = rs.finished;
-                    if (fin) entry.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    if (fin) entry.finished_streams.putAssumeCapacity(stream_id, {});
                     self.dispatchStreamData(&session, stream_id, data, fin);
                     self.allocator.free(data);
                 }
                 const rs = conn.streams.getRecvStream(stream_id) orelse continue;
                 if (rs.finished and !entry.finished_streams.contains(stream_id)) {
-                    entry.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    entry.finished_streams.putAssumeCapacity(stream_id, {});
                     self.dispatchStreamData(&session, stream_id, &[_]u8{}, true);
                 }
                 // Raw QUIC has no session: 0 stands in, as for datagrams.
                 if (rs.reset_err) |code| if (!entry.finished_streams.contains(stream_id)) {
-                    entry.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    entry.finished_streams.putAssumeCapacity(stream_id, {});
                     if (@hasDecl(Handler, "onStreamReset")) {
                         self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
                     } else endUnheardStream(conn, rs, code);
@@ -5189,28 +5191,30 @@ pub fn Client(comptime Handler: type) type {
             // Snapshot ids: see `quic_poll_ids`.
             const ids = &self.quic_poll_ids;
             ids.clearRetainingCapacity();
-            ids.ensureTotalCapacity(self.allocator, conn.streams.streams.count() + conn.streams.recv_streams.count()) catch return;
+            const count = conn.streams.streams.count() + conn.streams.recv_streams.count();
+            ids.ensureTotalCapacity(self.allocator, count) catch return conn.outOfMemory();
             var key_it = conn.streams.streams.keyIterator();
             while (key_it.next()) |k| ids.appendAssumeCapacity(k.*);
             var recv_key_it = conn.streams.recv_streams.keyIterator();
             while (recv_key_it.next()) |k| ids.appendAssumeCapacity(k.*);
 
+            self.finished_streams.ensureUnusedCapacity(self.allocator, count) catch return conn.outOfMemory();
             for (ids.items) |stream_id| {
                 while (conn.streams.getRecvStream(stream_id)) |rs| {
                     const data = rs.read() orelse break;
                     const fin = rs.finished;
-                    if (fin) self.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    if (fin) self.finished_streams.putAssumeCapacity(stream_id, {});
                     self.dispatchStreamData(&session, stream_id, data, fin);
                     self.allocator.free(data);
                 }
                 const rs = conn.streams.getRecvStream(stream_id) orelse continue;
                 if (rs.finished and !self.finished_streams.contains(stream_id)) {
-                    self.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    self.finished_streams.putAssumeCapacity(stream_id, {});
                     self.dispatchStreamData(&session, stream_id, &[_]u8{}, true);
                 }
                 // Raw QUIC has no session: 0 stands in, as for datagrams.
                 if (rs.reset_err) |code| if (!self.finished_streams.contains(stream_id)) {
-                    self.finished_streams.put(self.allocator, stream_id, {}) catch {};
+                    self.finished_streams.putAssumeCapacity(stream_id, {});
                     if (@hasDecl(Handler, "onStreamReset")) {
                         self.handler.onStreamReset(&session, 0, stream_id, @truncate(code));
                     } else endUnheardStream(conn, rs, code);
@@ -9922,11 +9926,15 @@ const QuicCounter = struct {
 const QuicIdleClient = struct {
     pub const protocol: Protocol = .quic;
     connected: bool = false,
+    /// A stream has come to its end.
+    ended: bool = false,
 
     pub fn onConnected(self: *@This(), _: *ClientSession) void {
         self.connected = true;
     }
-    pub fn onStreamData(_: *@This(), _: *ClientSession, _: u64, _: []const u8, _: bool) void {}
+    pub fn onStreamData(self: *@This(), _: *ClientSession, _: u64, _: []const u8, fin: bool) void {
+        if (fin) self.ended = true;
+    }
 
     fn ready(self: *@This()) bool {
         return self.connected;
@@ -9982,19 +9990,64 @@ const QuicKeeper = struct {
     session: ?Session = null,
     data: usize = 0,
     datagrams: u32 = 0,
+    /// A stream has come to its end.
+    ended: bool = false,
 
     pub fn onDatagram(self: *@This(), session: *Session, _: u64, _: []const u8) void {
         self.session = session.*;
         self.datagrams += 1;
     }
-    pub fn onStreamData(self: *@This(), session: *Session, _: u64, data: []const u8, _: bool) void {
+    pub fn onStreamData(self: *@This(), session: *Session, _: u64, data: []const u8, fin: bool) void {
         self.session = session.*;
         self.data += data.len;
+        if (fin) self.ended = true;
     }
     pub fn onConnectionClosed(self: *@This(), _: *Session) void {
         self.session = null;
     }
 };
+
+test "e2e: raw-QUIC data there is no memory to pass on closes the connection, on either end" {
+    // Passed over, it lay unread until the peer sent more, as it may never.
+    for ([_]bool{ true, false }) |at_server| {
+        var failures: usize = 0;
+        while (true) : (failures += 1) {
+            var client_handler: QuicIdleClient = .{};
+            var h: QuicKeeper = .{};
+            var e2e: E2e(QuicKeeper, QuicIdleClient) = undefined;
+            try e2e.init(29738, &h, &client_handler);
+            defer e2e.deinit();
+            try runUntil(&e2e.loop, &client_handler, QuicIdleClient.ready, 10_000);
+            var cs = e2e.client.clientSession();
+            try cs.sendDatagram(0, "hello");
+            try runUntilCount(&e2e.loop, &h.datagrams, 1, 3000);
+            const id = if (at_server) try cs.openStream() else try h.session.?.openStream();
+
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = failures });
+            const memory = if (at_server) &e2e.server.allocator else &e2e.client.allocator;
+            memory.* = failing.allocator();
+            defer memory.* = testing.allocator;
+            if (at_server) {
+                try cs.writeStream(id, "req");
+                cs.closeQuicStream(id);
+            } else {
+                try h.session.?.writeStream(id, "push");
+                h.session.?.closeQuicStream(id);
+            }
+            const Over = struct {
+                conn: *connection.Connection,
+                heard: *const bool,
+                fn done(self: *const @This()) bool {
+                    return !self.conn.isEstablished() or self.heard.*;
+                }
+            };
+            try runUntil(&e2e.loop, &Over{ .conn = e2e.client.conn, .heard = if (at_server) &h.ended else &client_handler.ended }, Over.done, 3000);
+            try testing.expectEqual(failing.has_induced_failure, !e2e.client.conn.isEstablished());
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(failures > 0);
+    }
+}
 
 const QuicAbortSeen = struct {
     pub const protocol: Protocol = .quic;

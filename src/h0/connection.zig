@@ -171,19 +171,21 @@ pub const H0Connection = struct {
 
     /// Serve a file from the given root directory on the specified stream.
     /// It is read as the client takes it, on each `poll` from here on; if it
-    /// changes size meanwhile the stream is reset.
+    /// changes size meanwhile, or on an error here, the stream is reset.
     pub fn serveFile(self: *H0Connection, stream_id: u64, root_dir: []const u8, path: []const u8) !void {
+        errdefer if (self.quic_conn.streams.getStream(stream_id)) |s| s.send.reset(0);
+        try self.files.ensureUnusedCapacity(self.allocator, 1);
         var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const full_path = resolvePath(&full_path_buf, root_dir, path) orelse return self.answerNothing(stream_id);
         var file = PiecewiseFile.init(self.allocator, full_path) catch |err| {
+            if (err == error.OutOfMemory) return err;
             std.log.err("H0: failed to read file '{f}': {any}", .{ std.zig.fmtString(full_path), err });
             return self.answerNothing(stream_id);
         };
-        errdefer file.deinit(self.allocator);
 
         std.log.info("H0: serving {d} bytes on stream {d}", .{ file.size, stream_id });
         if (!self.sendFile(stream_id, &file)) return file.deinit(self.allocator);
-        try self.files.append(self.allocator, .{ .stream_id = stream_id, .file = file });
+        self.files.appendAssumeCapacity(.{ .stream_id = stream_id, .file = file });
     }
 
     /// Queue as much of `file` as may wait and its client has given credit
@@ -229,8 +231,8 @@ pub const H0Connection = struct {
     }
 
     /// Stop reading a stream whose request we will not serve.
-    fn refuse(self: *H0Connection, stream_id: u64) void {
-        self.finished_streams.put(stream_id, {}) catch {};
+    fn refuse(self: *H0Connection, stream_id: u64) !void {
+        try self.finished_streams.put(stream_id, {});
         self.dropRequestBuf(stream_id);
         self.answerNothing(stream_id);
     }
@@ -251,8 +253,15 @@ pub const H0Connection = struct {
         }
     }
 
-    /// Poll for HTTP/0.9 events.
+    /// Poll for HTTP/0.9 events. An error has closed the connection.
     pub fn poll(self: *H0Connection) !?H0Event {
+        return self.nextEvent() catch |err| {
+            self.quic_conn.outOfMemory(); // it fails for nothing else
+            return err;
+        };
+    }
+
+    fn nextEvent(self: *H0Connection) error{OutOfMemory}!?H0Event {
         const streams_map = &self.quic_conn.streams;
 
         // HTTP/0.9 has no uni streams: the peer's are refused.
@@ -277,7 +286,7 @@ pub const H0Connection = struct {
             }
             if (stream.recv.read()) |data| return .{ .data = .{ .stream_id = stream_id, .data = data } };
             if (stream.recv.finished) {
-                self.finished_streams.put(stream_id, {}) catch {};
+                try self.finished_streams.put(stream_id, {});
                 return .{ .finished = stream_id };
             }
         }
@@ -287,7 +296,7 @@ pub const H0Connection = struct {
     }
 
     /// Server: reads a stream up to the end of its request line.
-    fn readRequest(self: *H0Connection, stream: *stream_mod.Stream) !?H0Event {
+    fn readRequest(self: *H0Connection, stream: *stream_mod.Stream) error{OutOfMemory}!?H0Event {
         const stream_id = stream.stream_id;
         while (stream.recv.read()) |data| {
             defer self.allocator.free(data);
@@ -298,26 +307,26 @@ pub const H0Connection = struct {
             const buf_data = buf_entry.value_ptr.items;
             const idx = mem.indexOf(u8, buf_data, "\r\n") orelse {
                 if (buf_data.len <= MAX_REQUEST_LINE) continue;
-                self.refuse(stream_id);
+                try self.refuse(stream_id);
                 return null;
             };
             // "GET /path"
             const line = buf_data[0..idx];
             if (!mem.startsWith(u8, line, "GET ") or line.len - 4 > self.path_buf.len) {
-                self.refuse(stream_id);
+                try self.refuse(stream_id);
                 return null;
             }
             const path = line[4..];
             @memcpy(self.path_buf[0..path.len], path);
             self.path_len = path.len;
             // The rest of the stream says nothing.
-            self.finished_streams.put(stream_id, {}) catch {};
+            try self.finished_streams.put(stream_id, {});
             self.dropRequestBuf(stream_id);
             return .{ .request = .{ .stream_id = stream_id, .path = self.path_buf[0..self.path_len] } };
         }
         // Over before its request line was: nobody was told of it, and only
         // we would end our half.
-        if (stream.recv.finished or stream.recv.reset_err != null) self.refuse(stream_id);
+        if (stream.recv.finished or stream.recv.reset_err != null) try self.refuse(stream_id);
         return null;
     }
 };
@@ -537,4 +546,66 @@ test "serveFile holds a piece of the file at a time, and sends all of it" {
     const s = try conn.streams.getOrCreateStream(12);
     try h0.serveFile(s.stream_id, root, "/empty");
     try testing.expect(s.send.fin_queued and s.send.write_offset == 0);
+}
+
+test "out of memory a request is heard once, or its connection is closed" {
+    for ([_]bool{ true, false }) |is_server| {
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("allocation {d} failed, server: {}\n", .{ k, is_server });
+            const conn = try testing.allocator.create(quic_connection.Connection);
+            defer testing.allocator.destroy(conn);
+            const s = try testStream(conn, "GET /a\r\n");
+            defer conn.deinit();
+            try s.recv.handleStreamFrame(8, "", true);
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+            var h0 = H0Connection.init(failing.allocator(), conn, is_server);
+            defer h0.deinit();
+
+            var requests: usize = 0;
+            var ends: usize = 0;
+            for (0..20) |_| {
+                const ev = h0.poll() catch {
+                    failing.fail_index = std.math.maxInt(usize);
+                    continue;
+                } orelse continue;
+                switch (ev) {
+                    .request => requests += 1,
+                    .finished => ends += 1,
+                    .data => |d| testing.allocator.free(d.data),
+                }
+            }
+            const closed = conn.local_err != null;
+            try testing.expect(closed or requests == @intFromBool(is_server));
+            try testing.expect(closed or ends == @intFromBool(!is_server));
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(k > 0);
+    }
+}
+
+test "a file there is no memory to serve resets its stream" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = "what it holds" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        errdefer std.debug.print("allocation {d} failed\n", .{k});
+        const conn = try testing.allocator.create(quic_connection.Connection);
+        defer testing.allocator.destroy(conn);
+        const s = try testStream(conn, "GET /f\r\n");
+        defer conn.deinit();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        var h0 = H0Connection.init(failing.allocator(), conn, true);
+        defer h0.deinit();
+        const served = h0.serveFile(s.stream_id, root, "/f");
+        // An empty answer would pass for an empty file.
+        try testing.expectEqual(failing.has_induced_failure, std.meta.isError(served));
+        try testing.expectEqual(failing.has_induced_failure, s.send.resetRequested());
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(k > 0);
 }
