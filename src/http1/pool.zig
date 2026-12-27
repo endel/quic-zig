@@ -174,8 +174,9 @@ pub const Pool = struct {
             w.timer = try .init();
             errdefer w.timer.deinit();
             w.server = try .init(alloc, cfg, lo);
-            made += 1;
+            errdefer w.server.deinit();
             if (shared) try w.server.takeArrivals();
+            made += 1;
         }
         if (!shared and !kernel and n > 1) {
             const peers = try alloc.alloc(*Server, n - 1);

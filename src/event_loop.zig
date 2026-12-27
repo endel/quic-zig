@@ -1472,9 +1472,11 @@ pub fn Server(comptime Handler: type) type {
             conn_mgr.reset_unknown = !(config.reuse_port and shared_reset_key and config.foreign_datagram == null);
 
             // Init libxev
-            const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
+            var loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
+            errdefer if (config.loop == null) loop.deinit();
             const file_handle = xev.File.initFd(sockfd);
-            const timer_handle = try xev.Timer.init();
+            var timer_handle = try xev.Timer.init();
+            errdefer timer_handle.deinit();
             var shutdown: Shutdown = if (config.loop == null) try Shutdown.init() else undefined;
             errdefer if (config.loop == null) shutdown.deinit();
 
@@ -1488,6 +1490,9 @@ pub fn Server(comptime Handler: type) type {
             else
                 null;
             errdefer if (conn_sockets) |*cs| cs.deinit();
+
+            var mailbox = if (comptime takes_heads) try Mailbox.init() else {};
+            errdefer if (comptime takes_heads) mailbox.deinit();
 
             const http1_server: ?http1.Server = if (config.http1) |h1cfg|
                 try http1.Server.init(alloc, h1cfg, .{
@@ -1544,7 +1549,7 @@ pub fn Server(comptime Handler: type) type {
                 .owned_tls = owned_tls,
                 .preferred = preferred,
                 .http1_server = http1_server,
-                .mailbox = if (comptime takes_heads) try Mailbox.init() else {},
+                .mailbox = mailbox,
                 .min_body_rate = config.min_body_rate,
                 .stall_timeout_ms = config.stall_timeout_ms,
                 .foreign_hook = config.foreign_datagram,
@@ -4477,7 +4482,12 @@ pub fn Client(comptime Handler: type) type {
         pub fn init(alloc: std.mem.Allocator, handler: *Handler, config: ClientConfig) !Self {
             // Build TLS config
             var owned_alpn: ?[][]const u8 = null;
+            errdefer if (owned_alpn) |a| alloc.free(a);
             var owned_ca: ?*Certificate.Bundle = null;
+            errdefer if (owned_ca) |b| {
+                b.deinit(alloc);
+                alloc.destroy(b);
+            };
             const tls_config: tls13.TlsConfig = if (config.tls_config) |tc| tc else blk: {
                 const alpn = try alloc.alloc([]const u8, @max(config.alpns.len, 1));
                 owned_alpn = alpn;
@@ -4527,12 +4537,6 @@ pub fn Client(comptime Handler: type) type {
 
             // Heap-allocate for pointer stability, then build in place: the
             // by-value connect() would stage all ~137 KB on the stack first.
-            errdefer if (owned_alpn) |a| alloc.free(a);
-            errdefer if (owned_ca) |b| {
-                b.deinit(alloc);
-                alloc.destroy(b);
-            };
-
             const conn_ptr = try alloc.create(connection.Connection);
             errdefer alloc.destroy(conn_ptr);
             try connection.connectInto(
@@ -4578,9 +4582,11 @@ pub fn Client(comptime Handler: type) type {
             if (own) batch.* = .init(sockfd);
 
             // Init libxev
-            const loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
+            var loop = if (config.loop == null) try xev.Loop.init(.{}) else undefined;
+            errdefer if (config.loop == null) loop.deinit();
             const file_handle = xev.File.initFd(sockfd);
-            const timer_handle = try xev.Timer.init();
+            var timer_handle = try xev.Timer.init();
+            errdefer timer_handle.deinit();
             const shutdown: Shutdown = if (config.loop == null) try Shutdown.init() else undefined;
 
             return .{
@@ -5698,6 +5704,86 @@ test "Client QUIC: start, tick, stop lifecycle" {
 
     client.stop();
     try testing.expect(client.stopping);
+}
+
+test "init: one that fails, wherever it does, leaves no memory and no file open" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // counts file descriptors
+    const Try = struct {
+        fn server(alloc: std.mem.Allocator) !void {
+            var handler: HeadServer(.h3) = .{};
+            var s = try Server(HeadServer(.h3)).init(alloc, &handler, .{
+                .port = 0,
+                .preferred_port = 29831,
+                .connected_sockets = true,
+                .cert_path = "interop/certs/server.crt",
+                .key_path = "interop/certs/server.key",
+                .http1 = .{ .tls = false, .port = 29830 },
+            });
+            s.deinit();
+        }
+        fn client(alloc: std.mem.Allocator) !void {
+            var handler: CheckingClient = .{};
+            var c = try Client(CheckingClient).init(alloc, &handler, .{ .port = 29830, .ca = .{ .file = "interop/certs/ca.crt" } });
+            c.deinit();
+        }
+        fn pool(alloc: std.mem.Allocator) !void {
+            const p = try Pool(PoolHello).create(alloc, .{
+                .port = 0,
+                .cert_path = "interop/certs/server.crt",
+                .key_path = "interop/certs/server.key",
+                .http1 = .{ .tls = false, .port = 29830 },
+            }, .{ .workers = 2, .balance = .deal });
+            p.destroy();
+        }
+        fn tcpPool(alloc: std.mem.Allocator, balance: http1.Pool.Balance) !void {
+            const p: *http1.Pool = try .create(alloc, .{ .tls = false, .port = 29830 }, .{ .quic_port = 0 }, .{ .workers = 2, .loops = 2, .balance = balance });
+            p.destroy();
+        }
+        fn dealtPool(alloc: std.mem.Allocator) !void {
+            return tcpPool(alloc, .deal);
+        }
+        fn sharedPool(alloc: std.mem.Allocator) !void {
+            return tcpPool(alloc, .shared);
+        }
+
+        fn openFiles() usize {
+            var n: usize = 0;
+            for (0..1024) |fd| n += @intFromBool(std.c.fcntl(@intCast(fd), posix.F.GETFD, @as(c_int, 0)) != -1);
+            return n;
+        }
+    };
+    for ([_]*const fn (std.mem.Allocator) anyerror!void{ Try.server, Try.client, Try.pool, Try.dealtPool, Try.sharedPool }, 0..) |init, which| {
+        const files = Try.openFiles();
+        // With an allocation that fails.
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("{d}: allocation {d} failed\n", .{ which, k });
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k, .resize_fail_index = 0 });
+            const result = init(failing.allocator());
+            try testing.expectEqual(files, Try.openFiles());
+            if (!failing.has_induced_failure) break try result;
+            try testing.expectError(error.OutOfMemory, result);
+        }
+        try testing.expect(k > 2);
+
+        // With a file more than it may open. libxev panics there on Linux: it
+        // takes an eventfd that failed for one that didn't.
+        if (builtin.os.tag == .linux) continue;
+        const next = std.c.dup(0);
+        sys.close(next);
+        const limit = try posix.getrlimit(.NOFILE);
+        defer posix.setrlimit(.NOFILE, limit) catch {};
+        k = 0;
+        while (true) : (k += 1) {
+            errdefer std.debug.print("{d}: {d} files could be opened\n", .{ which, k });
+            try posix.setrlimit(.NOFILE, .{ .cur = @as(u32, @intCast(next)) + k, .max = limit.max });
+            const result = init(testing.allocator);
+            try testing.expectEqual(files, Try.openFiles());
+            result catch continue;
+            break;
+        }
+        try testing.expect(k > 1);
+    }
 }
 
 test "start: a second one, or run after it, adds nothing to the loop" {

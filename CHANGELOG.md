@@ -619,6 +619,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A WebTransport session no longer stalls for good when one end has spent the
   connection's credit on data the other won't read until it can write, as when a
   client sends an echo server 30 MB before it reads anything.
+- A server, client or pool that fails to start leaves nothing open. A program
+  that tried again until its TCP port was free ran out of file descriptors.
 
 ## 0.6.0
 

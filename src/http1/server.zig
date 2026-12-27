@@ -514,7 +514,8 @@ pub const Server = struct {
     /// pass it (`give`).
     pub fn takeArrivals(self: *Server) !void {
         std.debug.assert(!self.started and self.arrivals == null);
-        self.arrivals = .{ .wake = try xev.Async.init() };
+        const wake = try xev.Async.init(); // not in place: failing there leaves `arrivals` set
+        self.arrivals = .{ .wake = wake };
     }
 
     /// Any thread: `c`, parked and off its queue, is this server's from
