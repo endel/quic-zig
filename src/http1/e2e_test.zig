@@ -2350,6 +2350,31 @@ test "http1: 100 Continue is for a client that waits, not in an answer already b
     }
 }
 
+test "http1: an answer in a status without a body has none, nor a length" {
+    inline for (.{ Reply.Request, Reply.Whole, Reply.Head }, .{ 29753, 29754, 29755 }) |H, port| {
+        var h: HarnessFor(H) = undefined;
+        try h.init(port, .{ .tls = false });
+        defer h.deinit();
+        for ([_]u16{ 204, 304, 100, 103, 199, 0, 1000 }) |status| {
+            h.handler.say = .{ .status = status, .lines = "X-A: 1\r\n", .headers = &.{.{ .name = "X-A", .value = "1" }} };
+            var c: TestClient = .{};
+            defer c.deinit();
+            const got = try answersTo(&h, &c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+            errdefer std.debug.print("{s} {d}:\n{s}\n", .{ @typeName(H), status, got });
+            try testing.expect(std.mem.indexOf(u8, got, "body") == null);
+            if (status != 204 and status != 304) {
+                // Its client would wait for the answer after an interim one.
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500 "));
+                continue;
+            }
+            const end = std.mem.indexOf(u8, got, "\r\n\r\n").? + 4;
+            try testing.expect(std.mem.indexOf(u8, got[0..end], "\r\nX-A: 1\r\n") != null);
+            try testing.expect(std.mem.indexOf(u8, got[0..end], "Content-Length") == null);
+            try testing.expect(std.mem.startsWith(u8, got[end..], "HTTP/1.1 200 OK\r\n"));
+        }
+    }
+}
+
 /// What `c` would send, sealed but not sent, for a server to be given as one
 /// read. Valid until `c` sends.
 fn sealed(c: *TestClient, plaintext: []const u8) ![]u8 {

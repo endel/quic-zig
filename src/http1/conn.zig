@@ -307,25 +307,12 @@ pub const HttpRequest = struct {
     /// `respond`, with `headers` too: whole header lines, each ending in
     /// `\r\n` (`"Access-Control-Allow-Origin: *\r\n"`, say). Anything else is a
     /// 500, but a line break in what a client gave you makes a line of its
-    /// own: check that with `parser.isFieldValue` before it goes in one.
+    /// own: check that with `parser.isFieldValue` before it goes in one. A
+    /// 204 or 304 goes without `body`, and an interim status is a 500.
     pub fn respondWith(self: *HttpRequest, status: u16, content_type: []const u8, headers: []const u8, body: []const u8) void {
         if (self.answered) return;
         self.answered = true;
-        const c = self.conn;
-        if (!parser.isFieldValue(content_type) or !parser.areHeaderLines(headers))
-            return c.respond(500, "Internal server error", .close, null);
-        var buf: [1024]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        const head = blk: {
-            w.print("HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}", .{
-                status, parser.reason(status), content_type, body.len, headers,
-            }) catch break :blk null;
-            c.writeCommonHeaders(&w, !c.keep_alive) catch break :blk null;
-            w.writeAll("\r\n") catch break :blk null;
-            break :blk w.buffered();
-        } orelse return c.respond(500, "Internal server error", .close, null);
-        c.outputBoth(head, if (c.head_only) "" else body);
-        c.responseDone();
+        self.conn.answer(status, content_type, headers, body);
     }
 };
 
@@ -391,7 +378,7 @@ pub const HttpExchange = struct {
         const c = self.conn();
         if (!self.offering) c.consumeInput(self.len);
         // Then what the peer pipelined behind it (`responseDone`).
-        c.answer(status, extra_headers, response_body);
+        c.answer(status, null, extra_headers, response_body);
     }
 
     /// Serves the request as if it had never been offered.
@@ -1122,20 +1109,29 @@ pub const Conn = struct {
         self.compactInput();
     }
 
-    /// An exchange's response, head and body in one send.
-    fn answer(self: *Conn, status: u16, extra_headers: []const u8, body: []const u8) void {
-        if (!parser.areHeaderLines(extra_headers)) return self.respond(500, "Internal server error", .close, null);
+    /// A handler's whole answer, head and body in one send; a 500 for one that
+    /// can't go out as it is.
+    fn answer(self: *Conn, status: u16, content_type: ?[]const u8, lines: []const u8, body: []const u8) void {
         var buf: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
-        const head = blk: {
-            w.print("HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\n", .{ status, parser.reason(status), body.len }) catch break :blk null;
-            w.writeAll(extra_headers) catch break :blk null;
-            self.writeCommonHeaders(&w, !self.keep_alive) catch break :blk null;
-            w.writeAll("\r\n") catch break :blk null;
-            break :blk w.buffered();
-        } orelse return self.respond(500, "Response headers too long", .close, null);
-        self.outputBoth(head, if (self.head_only) "" else body);
+        const no_body = status == 204 or status == 304;
+        self.writeAnswerHead(&w, status, content_type, if (no_body) null else body.len, lines) catch
+            return self.respond(500, "Internal server error", .close, null);
+        self.outputBoth(w.buffered(), if (self.head_only or no_body) "" else body);
         self.responseDone();
+    }
+
+    fn writeAnswerHead(self: *Conn, w: *std.Io.Writer, status: u16, content_type: ?[]const u8, length: ?usize, lines: []const u8) !void {
+        if (!http.isFinalStatus(status) or !parser.areHeaderLines(lines)) return error.InvalidHead;
+        try w.print("HTTP/1.1 {d} {s}\r\n", .{ status, parser.reason(status) });
+        if (content_type) |t| {
+            if (!parser.isFieldValue(t)) return error.InvalidHead;
+            try w.print("Content-Type: {s}\r\n", .{t});
+        }
+        if (length) |n| try w.print("Content-Length: {d}\r\n", .{n});
+        try w.writeAll(lines);
+        try self.writeCommonHeaders(w, !self.keep_alive);
+        try w.writeAll("\r\n");
     }
 
     /// Offers the request to `onHttpHead`; its slices are valid only there.

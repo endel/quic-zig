@@ -109,6 +109,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   each `respond` answers 500 instead. A line break in a value, in a redirect to
   where the client asked, say, became headers of its choosing over HTTP/1.1.
   Over HTTP/3 this holds for names that aren't lowercase too.
+- `HttpRequest.respond` and `HttpExchange.respond` leave the body and its length
+  out of a 204 or 304, which can't have one: the client read it as the next
+  answer. An interim status (100 to 199) becomes a 500.
 - An `Exchange`'s answer that ends up longer or shorter than the length given to
   `sendHead` is aborted, so its client can tell: over HTTP/1.1 it read the next
   answer as part of it.

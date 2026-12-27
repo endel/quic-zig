@@ -121,7 +121,7 @@ pub const Exchange = struct {
     /// would read the next one as part of it, or part of it as the next.
     pub fn sendHead(self: *Exchange, status: u16, headers: []const Header, content_length: ?u64) HeadError!void {
         if (self.answer != .none) return error.Closed;
-        if (status < 200 or status > 999) return error.InvalidStatus;
+        if (!isFinalStatus(status)) return error.InvalidStatus;
         for (headers) |h| if (!parser.isToken(h.name) or !parser.isFieldValue(h.value)) return error.InvalidHeader;
         const no_body = status == 204 or status == 304;
         const framing: Framing = if (no_body) .none else if (content_length) |n| .{ .length = n } else .unknown;
@@ -188,6 +188,11 @@ pub const Exchange = struct {
         self.answer = .done;
     }
 };
+
+/// After an interim one, a 103 say, a client goes on waiting for the answer.
+pub fn isFinalStatus(status: u16) bool {
+    return status >= 200 and status <= 999;
+}
 
 /// Headers a transport writes itself, or that HTTP/3 forbids.
 pub fn transportsOwn(name: []const u8) bool {
