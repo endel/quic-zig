@@ -93,6 +93,7 @@ retransmission, ACK validation), (b) flow-control enforcement, (c) resource boun
    updating keys before our update is acked is tolerated silently
    (`crypto.zig:750-761`, `connection.zig:1277`) instead of closing (quic-go
    `updatable_aead.go:230-300`). Fix: counters in `KeyUpdateManager` + the two §6 checks. Effort M.
+   **Fixed:** both; see RFC 9001 §6 in `SPEC/STATUS.md`.
 
 10. **Invalid/stale address tokens deadlock the handshake.** Any token failing both
     `validateRetryToken` and `validateNewToken` causes the Initial to be *dropped*
@@ -101,6 +102,7 @@ retransmission, ACK validation), (b) flow-control enforcement, (c) resource boun
     an invalid retry token with INVALID_TOKEN (`server.go:720-753`). Both our token types share
     one 60 s lifetime (`packet.zig:787`; quic-go: ~10 s retry vs 24 h NEW_TOKEN) and don't carry
     RTT for seeding (`token_generator.go:73-83`). Effort M.
+    **Fixed:** a token that doesn't hold counts as none. The shared lifetime and the RTT are left.
 
 11. **Server ingress validation gaps (amplification/spoofing).**
     (a) Initials are accepted without checking datagram ≥ 1200 B or client DCID ≥ 8 B
@@ -129,6 +131,8 @@ retransmission, ACK validation), (b) flow-control enforcement, (c) resource boun
     CID, probes sent to the probed address, switch only when
     `validated && rcvdNonProbing && pn == largestRcvdAppData` (`path_manager.go:66-148`).
     Effort M/L.
+    **Fixed:** a new path is asked and answered on itself, in 1200 bytes and under a CID of its
+    own, and only the highest-numbered non-probing packet moves us, once its address has answered.
 
 14. **DATAGRAM size contract violated.** We advertise `max_datagram_frame_size = 65536`
     (`event_loop.zig:36,1135`) but the queue's fixed slots cap payloads at 1200: larger incoming

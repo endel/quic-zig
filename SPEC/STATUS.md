@@ -64,9 +64,9 @@
 | 9.4 | Loss Detection and Congestion Control | ✅ Done | CC/RTT/MTU/ECN reset on IP change, the preferred address's included, not for another port; the peer's max_ack_delay is kept. Probes of another path aren't recorded, and their ACKs find nothing lost |
 | 9.5 | Privacy Implications of Connection Migration | ✅ Done | Each path asked has a CID of its own, while the peer has given us one to spare; those of paths left behind are retired |
 | 9.6 | Server's Preferred Address | ✅ Done | PreferredAddress struct, encode/decode, client migration |
-| 9.6.1 | Communicating a Preferred Address | ✅ Done | Server sends via transport params (ConnectionConfig.preferred_address) |
+| 9.6.1 | Communicating a Preferred Address | ✅ Done | Sent in the transport parameters (`ConnectionConfig.preferred_address`), with a connection ID and a stateless reset token of each connection's own |
 | 9.6.2 | Migration to a Preferred Address | ✅ Done | The client asks it once the handshake is confirmed, from the same socket, in the family in use if it has one there, and goes once it has answered. Not from a server that sent `disable_active_migration`, which §18.2 would allow, nor from a shared `ClientSocket` |
-| 9.6.3 | Interaction of Client Migration and Preferred Address | ✅ Done | Reuses existing migration infrastructure |
+| 9.6.3 | Interaction of Client Migration and Preferred Address | ✅ Done | A client that comes to the preferred address from elsewhere is followed as in 9.3. Our client asks for the preferred address alone: moving itself meanwhile, it doesn't also ask for the original one from its new address |
 | 9.7 | Use of IPv6 Flow Label and Migration | ❌ N/A | Not applicable (IPv6 flow label is OS-level) |
 | **10** | **Connection Termination** | | |
 | 10.1 | Idle Timeout | ✅ Done | Negotiated min(local, peer), 30s default, or 3×PTO where that is longer, which stops at 3 minutes (RFC 9002 §6.2.1). Restarted by a packet received, or by the first ack-eliciting packet sent after one, never by later sends. A handshake not done 10 s after its first packet closes the connection the same way (`handshake_timeout`) |
