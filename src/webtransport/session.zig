@@ -1952,6 +1952,7 @@ pub const WebTransportConnection = struct {
                         // Check status code
                         for (hdr.headers) |h_item| {
                             if (std.mem.eql(u8, h_item.name, ":status")) {
+                                if (h_item.value[0] == '1') break; // the answer is still to come
                                 // Any 2xx opens the session (draft-ietf-webtrans-http3 §3.2).
                                 if (h_item.value.len == 3 and h_item.value[0] == '2') {
                                     session.state = .active;
@@ -4397,6 +4398,25 @@ test "WT: a resumed stream gives what arrived in its pause, the reset after it t
         try testing.expectEqual(@as(u32, 7), (try setup.wt.poll()).?.stream_reset.error_code);
         try testing.expectEqual(@as(?WtEvent, null), try setup.wt.poll());
     }
+}
+
+test "WT client: an interim response isn't the answer to its CONNECT" {
+    var quic_conn = createTestQuicConn(false);
+    defer quic_conn.deinit();
+    var h3 = h3_conn.H3Connection.init(testing.allocator, &quic_conn, false);
+    defer h3.deinit();
+    h3.local_settings.enable_connect_protocol = true;
+    try h3.initConnection();
+    try injectPeerControlStream(&quic_conn, &h3, false);
+    var wt = WebTransportConnection.init(testing.allocator, &h3, &quic_conn, false);
+    defer wt.deinit();
+    const session_id = try wt.connect("example.com", "/wt");
+
+    var buf: [128]u8 = undefined;
+    const interim = buildStatusResponse(&buf, "103");
+    const len = interim + buildStatusResponse(buf[interim..], "200");
+    try quic_conn.streams.getStream(session_id).?.recv.handleStreamFrame(0, buf[0..len], false);
+    try testing.expectEqual(session_id, (try wt.poll()).?.session_ready.session_id);
 }
 
 test "WT client: what the server's bidi streams may be" {
