@@ -140,7 +140,8 @@ pub const Error = error{
     CertificateExpired,
     /// `ClientAuth.mode` is `.required` and the client sent no certificate.
     CertificateRequired,
-    /// The peer sent a fatal alert; see `peerAlert()`.
+    /// The peer sent a fatal alert, or gave up before the handshake was done;
+    /// see `peerAlert()`.
     PeerAlert,
     /// An earlier `feed` already failed; the connection is dead.
     ConnectionFailed,
@@ -334,7 +335,7 @@ pub const Conn = struct {
         return self.peer_closed;
     }
 
-    /// The fatal alert behind an `error.PeerAlert`.
+    /// The alert behind an `error.PeerAlert`.
     pub fn peerAlert(self: *const Conn) ?tls.Alert.Description {
         return self.peer_alert;
     }
@@ -482,14 +483,14 @@ pub const Conn = struct {
     fn handleAlert(self: *Conn, payload: []const u8) Error!void {
         if (payload.len != 2) return error.DecodeError;
         const desc: tls.Alert.Description = @fromBackingInt(@intCast(payload[1]));
-        switch (desc) {
-            .close_notify => self.peer_closed = true,
-            .user_canceled => try self.idle_records.count(false),
-            else => {
-                self.peer_alert = desc;
-                return error.PeerAlert;
-            },
+        if (desc == .user_canceled) return self.idle_records.count(false);
+        // Before the handshake is done there is no data for it to be the end of.
+        if (desc == .close_notify and self.state == .connected) {
+            self.peer_closed = true;
+            return;
         }
+        self.peer_alert = desc;
+        return error.PeerAlert;
     }
 
     fn openRecord(self: *Conn, record: []const u8) Error![]u8 {
@@ -2256,6 +2257,29 @@ test "repeated KeyUpdate requests are answered once, before our next record" {
     try conn.write("reply");
     try client.pump(&conn);
     try testing.expectEqualStrings("reply", client.app_data.items);
+}
+
+test "a close_notify before the handshake is done is an error, not the end of the data" {
+    var certs: TestCerts = undefined;
+    try certs.load();
+    const config: Config = .{ .certs = &certs.entries };
+    for ([_]bool{ false, true }) |sealed| {
+        errdefer std.debug.print("sealed: {}\n", .{sealed});
+        var conn = Conn.init(testing.allocator, &config);
+        defer conn.deinit();
+        var client: MiniClient = .{ .gpa = testing.allocator };
+        defer client.deinit();
+        const alert = [_]u8{ 1, @backingInt(tls.Alert.Description.close_notify) };
+        if (sealed) {
+            client.generateKeys();
+            try client.clientHello(&client.ch1, null);
+            try client.sendPlain(&conn, ct_handshake, client.ch1.items);
+            client.write_keys = conn.read_keys;
+            try testing.expectError(error.PeerAlert, client.sendProtected(&conn, .alert, &alert));
+        } else try testing.expectError(error.PeerAlert, client.sendPlain(&conn, ct_alert, &alert));
+        try testing.expectEqual(tls.Alert.Description.close_notify, conn.peerAlert().?);
+        try testing.expect(!conn.peerClosed());
+    }
 }
 
 test "too many records that bring nothing, with no data between, end the connection" {

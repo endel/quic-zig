@@ -116,7 +116,8 @@ pub const Error = error{
     CertificateHostMismatch,
     /// No `Config.ca_bundle`, and the platform's CA store couldn't be loaded.
     NoTrustAnchors,
-    /// The peer sent a fatal alert; see `peerAlert()`.
+    /// The peer sent a fatal alert, or gave up before the handshake was done;
+    /// see `peerAlert()`.
     PeerAlert,
     /// An earlier `feed` already failed; the connection is dead.
     ConnectionFailed,
@@ -314,7 +315,7 @@ pub const Conn = struct {
         return self.peer_closed;
     }
 
-    /// The fatal alert behind an `error.PeerAlert`.
+    /// The alert behind an `error.PeerAlert`.
     pub fn peerAlert(self: *const Conn) ?tls.Alert.Description {
         return self.peer_alert;
     }
@@ -411,14 +412,14 @@ pub const Conn = struct {
     fn handleAlert(self: *Conn, payload: []const u8) Error!void {
         if (payload.len != 2) return error.DecodeError;
         const desc: tls.Alert.Description = @fromBackingInt(@intCast(payload[1]));
-        switch (desc) {
-            .close_notify => self.peer_closed = true,
-            .user_canceled => try self.idle_records.count(false),
-            else => {
-                self.peer_alert = desc;
-                return error.PeerAlert;
-            },
+        if (desc == .user_canceled) return self.idle_records.count(false);
+        // Before the handshake is done there is no data for it to be the end of.
+        if (desc == .close_notify and self.state == .connected) {
+            self.peer_closed = true;
+            return;
         }
+        self.peer_alert = desc;
+        return error.PeerAlert;
     }
 
     fn sealRecord(self: *Conn, inner: tls.ContentType, content: []const u8) Error!void {
@@ -1185,6 +1186,18 @@ fn expectRejected(client_config: *const Config, want: Error, alert: tls.Alert.De
     try testing.expectError(error.PeerAlert, p.server.feed(p.client.pendingOutput()));
     try testing.expectEqual(alert, p.server.peerAlert().?);
     try testing.expectError(error.ConnectionFailed, p.client.feed("x"));
+}
+
+test "a close_notify before the handshake is done is an error, not the end of the data" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const server_config: tls_server.Config = .{ .certs = &certs.entries };
+    var p = try Pair.init(&.{ .server_name = "localhost", .skip_cert_verify = true }, &server_config);
+    defer p.deinit();
+    p.server.close();
+    try testing.expectError(error.PeerAlert, p.client.feed(p.server.pendingOutput()));
+    try testing.expectEqual(tls.Alert.Description.close_notify, p.client.peerAlert().?);
+    try testing.expect(!p.client.peerClosed());
 }
 
 test "too many records from the server that bring nothing end the connection" {

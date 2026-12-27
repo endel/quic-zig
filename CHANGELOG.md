@@ -546,6 +546,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   closes its own, as moq-lite requires. Each one left half open counted
   against the 100 a peer allows, so after 100 subscriptions on a connection
   there could be no more.
+- `tls_client` and `tls_server`: when the peer closes before the handshake is
+  done, `feed` fails with `error.PeerAlert`. `peerClosed()` turned true, as if a
+  peer you had verified was done sending.
 
 ## 0.6.0
 
