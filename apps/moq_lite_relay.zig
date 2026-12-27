@@ -54,11 +54,14 @@ fn print(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 
-/// A broadcast someone has announced, and who to ask for it.
+/// A broadcast someone has announced, and who to ask for it: one entry for
+/// each origin that carries it.
 const Broadcast = struct {
     path: [MAX_PATH]u8 = undefined,
     path_len: usize = 0,
     origin: usize = NONE,
+    /// Subscriptions go to the last of its origins to announce it.
+    seq: u64 = 0,
     active: bool = false,
 
     fn name(self: *const Broadcast) []const u8 {
@@ -173,6 +176,7 @@ const Relay = struct {
     subs: [MAX_SUBSCRIPTIONS]Subscription = @splat(.{}),
     flows: [MAX_FLOWS]Flow = @splat(.{}),
     watches: [MAX_SUBSCRIPTIONS]AnnounceWatch = @splat(.{}),
+    announce_seq: u64 = 0,
     hop_id: u64 = 1,
 
     // --- client table --------------------------------------------------
@@ -340,12 +344,12 @@ const Relay = struct {
 
         var active: u64 = 0;
         for (&self.broadcasts) |*b| {
-            if (b.active and lite.wire.hasPathPrefix(b.name(), req.prefix)) active += 1;
+            if (self.isNewest(b) and lite.wire.hasPathPrefix(b.name(), req.prefix)) active += 1;
         }
 
         c.sess.sendAnnounceOk(stream_id, .{ .hop_id = self.hop_id, .active_count = active }) catch return self.endWatch(w);
         for (&self.broadcasts) |*b| {
-            if (!b.active) continue;
+            if (!self.isNewest(b)) continue;
             const suffix = lite.wire.stripPathPrefix(b.name(), req.prefix) orelse continue;
             c.sess.sendAnnounceBroadcast(stream_id, .{ .status = .active, .suffix = suffix }) catch return self.endWatch(w);
         }
@@ -361,32 +365,52 @@ const Relay = struct {
 
     fn originAnnounced(self: *Self, ci: usize, b: lite_msg.AnnounceBroadcast) void {
         // The suffix is relative to the prefix we asked for, which is "".
+        const own = for (&self.broadcasts) |*e| {
+            if (e.active and e.origin == ci and std.mem.eql(u8, e.name(), b.suffix)) break e;
+        } else null;
         if (b.status == .ended) {
-            // Only its origin can end a broadcast.
-            if (self.originOf(b.suffix) != ci) return;
-            self.dropBroadcast(b.suffix);
-            self.notifyWatchers(b.suffix, .ended);
+            self.endBroadcast(own orelse return);
             print("client {d}: unannounced \"{s}\"\n", .{ ci, b.suffix });
             return;
         }
 
-        if (b.suffix.len > MAX_PATH) return;
-        for (&self.broadcasts) |*e| {
-            if (e.active and std.mem.eql(u8, e.name(), b.suffix)) {
-                e.origin = ci; // a newer origin takes over
-                return;
-            }
+        self.announce_seq += 1;
+        if (own) |e| {
+            e.seq = self.announce_seq;
+            return;
         }
+        if (b.suffix.len > MAX_PATH) return;
+        const is_new = self.newest(b.suffix) == null;
         const e = claim(&self.broadcasts, "origin", ci) orelse {
             print("client {d}: no room for \"{s}\"; dropped\n", .{ ci, b.suffix });
             return;
         };
+        e.* = .{ .active = true, .origin = ci, .seq = self.announce_seq, .path_len = b.suffix.len };
         @memcpy(e.path[0..b.suffix.len], b.suffix);
-        e.path_len = b.suffix.len;
-        e.origin = ci;
-        e.active = true;
         print("client {d}: announced \"{s}\"\n", .{ ci, b.suffix });
-        self.notifyWatchers(b.suffix, .active);
+        if (is_new) self.notifyWatchers(b.suffix, .active);
+    }
+
+    /// One of its origins no longer carries it, which its watchers needn't
+    /// know while another does.
+    fn endBroadcast(self: *Self, b: *Broadcast) void {
+        b.active = false;
+        if (self.newest(b.name()) == null) self.notifyWatchers(b.name(), .ended);
+    }
+
+    fn newest(self: *Self, path: []const u8) ?*Broadcast {
+        var found: ?*Broadcast = null;
+        for (&self.broadcasts) |*b| {
+            if (!b.active or !std.mem.eql(u8, b.name(), path)) continue;
+            if (found == null or b.seq > found.?.seq) found = b;
+        }
+        return found;
+    }
+
+    /// Whether `b` stands for its broadcast, which is announced once however
+    /// many carry it.
+    fn isNewest(self: *Self, b: *Broadcast) bool {
+        return b.active and self.newest(b.name()) == b;
     }
 
     fn notifyWatchers(self: *Self, path: []const u8, status: lite_msg.AnnounceStatus) void {
@@ -400,19 +424,8 @@ const Relay = struct {
         }
     }
 
-    fn dropBroadcast(self: *Self, path: []const u8) void {
-        for (&self.broadcasts) |*b| {
-            if (b.active and std.mem.eql(u8, b.name(), path)) b.active = false;
-        }
-    }
-
     fn originOf(self: *Self, path: []const u8) ?usize {
-        for (&self.broadcasts) |*b| {
-            if (b.active and std.mem.eql(u8, b.name(), path)) {
-                if (b.origin != NONE and self.clients[b.origin].active) return b.origin;
-            }
-        }
-        return null;
+        return (self.newest(path) orelse return null).origin;
     }
 
     fn serveSubscribe(self: *Self, ci: usize, stream_id: u64, sub: lite_msg.Subscribe) void {
@@ -568,10 +581,7 @@ const Relay = struct {
         print("client {d} gone\n", .{ci});
 
         for (&self.broadcasts) |*b| {
-            if (b.active and b.origin == ci) {
-                self.notifyWatchers(b.name(), .ended);
-                b.active = false;
-            }
+            if (b.active and b.origin == ci) self.endBroadcast(b);
         }
         for (&self.subs) |*s| {
             if (!s.active) continue;
@@ -843,6 +853,22 @@ fn TestRelay(comptime n: usize) type {
             return ss;
         }
 
+        /// What client `i` was told on its announce stream `sid`: each
+        /// suffix, after `+` where it is active and `-` where it has ended.
+        fn told(self: *Self, i: usize, sid: u64, buf: []u8) ![]const u8 {
+            var out = io_compat.fixedBufferStream(buf);
+            var hops: [lite_msg.MAX_HOPS]u64 = undefined;
+            var data: []const u8 = self.conns[i].streams.getStream(sid).?.send.write_buffer.items;
+            const ok = (try lite_msg.frame(data)).?; // ANNOUNCE_OK
+            data = data[ok.consumed..];
+            while (try lite_msg.frame(data)) |f| : (data = data[f.consumed..]) {
+                const b = try lite_msg.decodeAnnounceBroadcast(f.body, &hops);
+                try out.writeAll(if (b.status == .active) "+" else "-");
+                try out.writeAll(b.suffix);
+            }
+            return buf[0..out.seek];
+        }
+
         /// The relay reset its half of client `i`'s control stream `sid`.
         fn refused(self: *Self, i: usize, sid: u64) bool {
             return self.conns[i].streams.getStream(sid).?.send.reset_err != null;
@@ -956,4 +982,30 @@ test "one client can't fill a table the others need room in" {
     try std.testing.expect(t.refused(1, 4));
     try t.subscribe(1, 8, "alice", "video");
     try std.testing.expect(t.refused(1, 8));
+}
+
+test "a broadcast that two origins carry ends when the last of them ends it" {
+    // The second to announce it took it over, and could then end it for all.
+    for ([_]bool{ true, false }) |leaves| {
+        var t: TestRelay(3) = undefined;
+        try t.init();
+        defer t.deinit();
+        var buf: [64]u8 = undefined;
+        try t.watch(2, 4);
+        try t.announce(0, .active, "alice");
+        try t.announce(1, .active, "alice");
+        try std.testing.expectEqual(@as(?usize, 1), t.r.originOf("alice")); // the newer
+        // It is one broadcast, to those who come later too.
+        try t.watch(2, 8);
+        try std.testing.expectEqualStrings("+alice", try t.told(2, 8, &buf));
+
+        for ([_]usize{ 1, 0 }) |i| {
+            try std.testing.expectEqualStrings("+alice", try t.told(2, 4, &buf));
+            try std.testing.expectEqual(@as(?usize, i), t.r.originOf("alice"));
+            var origin = t.session(i);
+            if (leaves) t.r.onSessionClosed(&origin, 0, 0, "") else try t.announce(i, .ended, "alice");
+        }
+        try std.testing.expectEqualStrings("+alice-alice", try t.told(2, 4, &buf));
+        try std.testing.expectEqual(@as(?usize, null), t.r.originOf("alice"));
+    }
 }

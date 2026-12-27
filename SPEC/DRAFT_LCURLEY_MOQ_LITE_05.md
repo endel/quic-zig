@@ -220,6 +220,9 @@ so these also cross a version boundary inside the relay.
   can't be written has its stream reset: a subscription, or an announce
   stream, whose end says that its broadcasts have ended (§5.1.1).
 - A second ANNOUNCE_REQUEST on an announce stream resets it.
+- Several origins may announce one broadcast through the relay. Watchers hear
+  of it once, subscriptions go to the last origin to announce it, and it ends
+  when the last of them ends it or leaves.
 - The subscriber never opens a Track stream, so it does not know the
   track's timescale and prints frame timestamps raw. moq-clock's are
   absolute values in its own timescale, which is why they look large.

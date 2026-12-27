@@ -402,6 +402,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   which some, quic-go's for one, may never do.
 - `TlsConfig.cert_hashes` still asks the server to prove it has the certificate's
   key when `skip_cert_verify` is set too. A copy of the certificate was enough.
+- `moq-lite-relay` ended a broadcast for everyone when one of two clients that
+  announced it stopped. It ends with the last of them, and new subscribers go
+  to the one that remains.
 
 ## 0.6.0
 
