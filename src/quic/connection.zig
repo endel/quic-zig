@@ -1455,9 +1455,10 @@ pub const Connection = struct {
 
     /// Buffer a packet whose encryption-level keys aren't installed yet,
     /// instead of dropping it (RFC 9001 §4.1.4). No-op while replaying so a
-    /// still-undecryptable packet is dropped rather than re-queued.
+    /// still-undecryptable packet is dropped rather than re-queued, and once
+    /// connected: the keys missing then are the ones already dropped.
     fn bufferUndecryptable(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo, what: []const u8) void {
-        if (self.replaying_undecryptable) return;
+        if (self.replaying_undecryptable or self.state == .connected) return;
         const bytes = currentPacketBytes(header, fbs) orelse return;
         self.undecryptable.push(self.allocator, bytes, info);
         std.log.debug("recv: buffered undecryptable {s} packet ({d} bytes; {d} queued)", .{ what, bytes.len, self.undecryptable.count });
@@ -7085,6 +7086,20 @@ test "a replayed 1-RTT packet does not keep the connection alive" {
     copy = buf;
     conn.handleDatagram(copy[0..n], .{ .to = from, .from = from, .datagram_size = n });
     try std.testing.expectEqual(first, conn.last_packet_received_time);
+}
+
+test "a packet that comes after its keys were dropped is not held" {
+    // Nothing would replay it, and its 32 KB buffer stayed as long as the
+    // connection did.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.state = .connected;
+    const from = conn.paths[0].peer_addr;
+    const seal = (try quic_crypto.deriveInitialKeyMaterial("dropped", conn.version, true))[1];
+    var buf: [1500]u8 = undefined;
+    const n = try testServerInitial(&conn, &buf, conn.version, &seal);
+    conn.handleDatagram(buf[0..n], .{ .to = from, .from = from, .datagram_size = n });
+    try std.testing.expect(conn.undecryptable.buf == null);
 }
 
 test "a peer's close reason outlives the packet it came in" {
