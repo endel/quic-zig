@@ -225,6 +225,10 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   refused, name constraints among them. So is a server's certificate, by our
   clients, if its `keyUsage` leaves out digitalSignature or its
   `extendedKeyUsage` serverAuth: some private CAs issue those.
+- A QUIC connection needs an application protocol that both ends name, or it
+  closes with `no_application_protocol` (0x178). A peer that named none was
+  served as if it had picked our first. If only one of your ends sets `alpn`,
+  set it on the other; empty on both still works.
 
 ### Fixed
 

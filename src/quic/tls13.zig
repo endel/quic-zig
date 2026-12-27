@@ -1261,6 +1261,10 @@ pub const TlsConfig = struct {
     /// `private_key_bytes` / `private_key_algorithm`, with `certs[0]` as the
     /// default for a client that sends no SNI or an unknown name.
     certs: []const CertEntry = &.{},
+    /// What a client offers, most preferred first, and what a server takes
+    /// the client's first match from. With none agreed on there is no
+    /// connection (RFC 9001 §8.1). Empty leaves ALPN out; the peer has to
+    /// do the same.
     alpn: []const []const u8,
     /// Server only: ask for a client certificate. With `certs`, the
     /// selected entry's `client_auth` applies instead.
@@ -1506,9 +1510,8 @@ pub const Tls13Handshake = struct {
     /// 4.2.10 only lets EncryptedExtensions answer an extension the client
     /// offered, so accepting a PSK is not on its own a licence to send it.
     early_data_offered: bool = false,
-    /// Server side: which of `config.alpn` the client also offered. A
-    /// server advertising several has to echo the one that matched, not
-    /// its own first choice.
+    /// The one of `config.alpn` both sides named: the server's pick, which
+    /// it echoes and the client reads back.
     selected_alpn: [32]u8 = @splat(0),
     selected_alpn_len: usize = 0,
 
@@ -1533,11 +1536,9 @@ pub const Tls13Handshake = struct {
     hrr_cookie: [512]u8 = undefined,
     hrr_cookie_len: u16 = 0,
 
-    /// The protocol in force: what the server matched, or — on a client,
-    /// or before a match — the first one we offered.
+    /// The protocol agreed on; "" until then, and when neither side has any.
     pub fn negotiatedAlpn(self: *const @This()) []const u8 {
-        if (self.selected_alpn_len > 0) return self.selected_alpn[0..self.selected_alpn_len];
-        return if (self.config.alpn.len > 0) self.config.alpn[0] else "";
+        return self.selected_alpn[0..self.selected_alpn_len];
     }
 
     /// Builds the client handshake in place. Tls13Handshake is ~52 KB, and
@@ -2127,6 +2128,8 @@ pub const Tls13Handshake = struct {
         if (self.peer_transport_params == null) {
             return error.MissingExtension;
         }
+        // RFC 9001 §8.1: a server that names no protocol may be there for another.
+        if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
         self.transcript.update(msg);
         self.state = .client_wait_certificate;
@@ -2458,7 +2461,6 @@ pub const Tls13Handshake = struct {
                         }
                     }
                 }
-                if (!matched and self.config.alpn.len > 0) return error.NoApplicationProtocol;
             } else if (etype == @backingInt(tls.ExtensionType.pre_shared_key)) {
                 // PSK extension must be the last one (RFC 8446 §4.2.11)
                 psk_ext_offset = ext_pos;
@@ -2473,6 +2475,9 @@ pub const Tls13Handshake = struct {
             }
             ext_pos += elen;
         }
+
+        // RFC 9001 §8.1, also for a client that names none.
+        if (self.config.alpn.len > 0 and self.selected_alpn_len == 0) return error.NoApplicationProtocol;
 
         self.client_auth = self.config.client_auth;
         if (self.config.certs.len > 0) {
@@ -3138,13 +3143,9 @@ pub const Tls13Handshake = struct {
         @memcpy(ticket.ticket[0..copy_len], ticket_data[0..copy_len]);
         ticket.ticket_len = copy_len;
 
-        // Store ALPN from config
-        if (self.config.alpn.len > 0) {
-            const alpn_src = self.config.alpn[0];
-            const alpn_copy: u8 = @intCast(@min(alpn_src.len, 16));
-            @memcpy(ticket.alpn[0..alpn_copy], alpn_src[0..alpn_copy]);
-            ticket.alpn_len = alpn_copy;
-        }
+        const agreed = self.negotiatedAlpn();
+        ticket.alpn_len = @intCast(@min(agreed.len, ticket.alpn.len));
+        @memcpy(ticket.alpn[0..ticket.alpn_len], agreed[0..ticket.alpn_len]);
 
         // RFC 9000 §7.4.1: remember server's transport params for 0-RTT resumption
         if (self.peer_transport_params) |peer_tp| {
@@ -5928,6 +5929,41 @@ fn runLoopback(client: *Tls13Handshake, server: *Tls13Handshake) !struct { clien
 
     try std.testing.expectEqualSlices(u8, &client.key_schedule.exporter_master_secret, &server.key_schedule.exporter_master_secret);
     return .{ .client_early = client_early, .server_early = server_early };
+}
+
+test "loopback handshake: a protocol is agreed on, or there is no connection" {
+    // RFC 9001 §8.1. Going on, each side would take its own first for agreed.
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    const ec = certs.entries[0].cert;
+    const T = struct { client: []const []const u8, server: []const []const u8, agreed: ?[]const u8 };
+    for ([_]T{
+        .{ .client = &.{}, .server = &.{"h3"}, .agreed = null },
+        .{ .client = &.{"h3"}, .server = &.{}, .agreed = null },
+        .{ .client = &.{"h3"}, .server = &.{"moqt-18"}, .agreed = null },
+        .{ .client = &.{ "h3", "moqt-18" }, .server = &.{ "moqt-17", "moqt-18" }, .agreed = "moqt-18" },
+        .{ .client = &.{}, .server = &.{}, .agreed = "" }, // nobody asks for one
+    }) |t| {
+        var client_config = test_client_config;
+        client_config.alpn = t.client;
+        const tp: transport_params.TransportParams = .{ .initial_max_data = 1 << 20 };
+        var client = Tls13Handshake.initClient(client_config, tp);
+        var server = Tls13Handshake.initServer(.{
+            .cert_chain_der = ec.cert_chain_der,
+            .private_key_bytes = ec.private_key_bytes,
+            .private_key_algorithm = ec.private_key_algorithm,
+            .alpn = t.server,
+            .ticket_key = @splat(7),
+        }, tp);
+        const agreed = t.agreed orelse {
+            try std.testing.expectError(error.NoApplicationProtocol, runLoopback(&client, &server));
+            continue;
+        };
+        _ = try runLoopback(&client, &server);
+        try std.testing.expectEqualStrings(agreed, server.negotiatedAlpn());
+        try std.testing.expectEqualStrings(agreed, client.negotiatedAlpn());
+        try std.testing.expectEqualStrings(agreed, client.received_ticket.?.getAlpn());
+    }
 }
 
 test "loopback handshake through a HelloRetryRequest, fresh and resumed" {

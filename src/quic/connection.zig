@@ -4575,8 +4575,9 @@ pub const Connection = struct {
     }
 
     /// The ALPN this connection settled on, or "" before the handshake
-    /// has got that far. A server that advertises several — two MoQ drafts,
-    /// say — needs this to know which one it is speaking.
+    /// has got that far, and for good when neither side names any. A server
+    /// that advertises several — two MoQ drafts, say — needs this to know
+    /// which one it is speaking.
     pub fn negotiatedAlpn(self: *const Connection) []const u8 {
         const hs = self.tls13_hs orelse return self.alpn_buf[0..self.alpn_len];
         return hs.negotiatedAlpn();

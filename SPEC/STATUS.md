@@ -222,6 +222,7 @@
 | 6.7 | Key Update Error Code | ✅ Done | KEY_UPDATE_ERROR |
 | 7 | Security of Initial Messages | ✅ Done | Known keys, anti-amplification |
 | 8 | Handshake Done | ✅ Done | Server sends HANDSHAKE_DONE |
+| 8.1 | Protocol Negotiation | ✅ Done | Both ends close with `no_application_protocol` (0x178) when ALPN agrees on nothing, also when the peer leaves it out. An empty `alpn` on both leaves it out |
 | 9 | Key Derivation Changes | ✅ Done | Follows RFC 8446 key schedule |
 | A | Sample Initial Packet | ✅ Done | Test vectors pass |
 | B | Change Log | ✅ N/A | |
@@ -230,7 +231,7 @@
 
 | Status | Count |
 |--------|-------|
-| ✅ Done | 33 |
+| ✅ Done | 34 |
 | ⚠️ Partial | 0 |
 | ❌ Missing | 0 |
 
@@ -657,7 +658,7 @@ lives in [`src/sys/windows.zig`](../src/sys/windows.zig).
 | RFC | Done | Partial | Missing | Completion |
 |-----|------|---------|---------|------------|
 | RFC 9000 (QUIC) | 128 | 0 | 0 | 100% |
-| RFC 9001 (TLS) | 33 | 0 | 0 | 100% |
+| RFC 9001 (TLS) | 34 | 0 | 0 | 100% |
 | RFC 9002 (Loss/CC) | 24 | 0 | 0 | 100% |
 | RFC 9114 (HTTP/3) | 22 | 0 | 0 | 100% |
 | RFC 9204 (QPACK) | 11 | 0 | 0 | 100% |

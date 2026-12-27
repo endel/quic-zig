@@ -353,6 +353,13 @@ const Pair = struct {
     }
 
     fn initTls(self: *Pair, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
+        try self.meet(server_tls, server_config, client_config, client_tls);
+        try testing.expect(self.client.handshake_confirmed);
+        try testing.expectEqual(@as(usize, 1), self.mgr.entries.items.len);
+    }
+
+    /// `initTls` whose handshake need not work out.
+    fn meet(self: *Pair, server_tls: tls13.TlsConfig, server_config: connection.ConnectionConfig, client_config: connection.ConnectionConfig, client_tls: tls13.TlsConfig) !void {
         const alloc = testing.allocator;
         self.* = .{
             .mgr = connection_manager.ConnectionManager.init(alloc, server_tls, server_config, @splat(1), @splat(2)),
@@ -368,8 +375,6 @@ const Pair = struct {
 
         var i: usize = 0;
         while (i < 50 and self.exchange()) : (i += 1) {}
-        try testing.expect(self.client.handshake_confirmed);
-        try testing.expectEqual(@as(usize, 1), self.mgr.entries.items.len);
     }
 
     fn deinit(self: *Pair) void {
@@ -1508,6 +1513,25 @@ test "handshake: the server holds 1-RTT packets until the client's Finished" {
     mgr.recv_time = sys.test_clock.? - std.time.ns_per_ms;
     _ = mgr.recvDatagram(buf[0..n], c_addr, s_addr, 0, &resp);
     try testing.expectEqual(mgr.recv_time.?, sconn.last_packet_received_time);
+}
+
+test "handshake: with no protocol agreed on, it ends in no_application_protocol" {
+    // RFC 9001 §8.1, which has a client say so too.
+    sys.test_clock = 1_000 * std.time.ns_per_s;
+    defer sys.test_clock = null;
+    for ([_]bool{ true, false }) |client_offers| {
+        var server_tls = serverTls();
+        var client_tls = clientTls();
+        if (client_offers) server_tls.alpn = &.{} else client_tls.alpn = &.{};
+        var p: Pair = undefined;
+        try p.meet(server_tls, .{}, .{}, client_tls);
+        defer p.deinit();
+        for ([_]*connection.Connection{ p.client, p.mgr.entries.items[0].conn }) |conn| {
+            const err = conn.local_err orelse return error.TestUnexpectedResult;
+            try testing.expect(!err.is_app);
+            try testing.expectEqual(0x178, err.code);
+        }
+    }
 }
 
 test "handshake: a server's stream data leaves with its first flight, its control frames after the Finished" {
