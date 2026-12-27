@@ -1529,22 +1529,13 @@ pub const StreamsMap = struct {
     /// Targeted disposal queue: stream IDs ready for removal. Populated by
     /// queueDisposal() at the point where a stream is known to be fully done,
     /// drained by drainDisposalQueue() once per event loop cycle. O(k) not O(n).
-    disposal_queue: [64]u64 = undefined,
-    disposal_count: usize = 0,
+    /// Opening a stream makes room for it, so none is ever turned away.
+    disposal_queue: std.ArrayListUnmanaged(u64) = .empty,
 
-    /// Set when the queue was full and a settled stream could not be enqueued.
-    /// The next drain re-arms the scan to pick it up; without that the scan
-    /// would either stop and strand it, or never stop and cost O(n) per send.
-    disposal_overflow: bool = false,
-
-    /// Same, for receive streams. They need their own flag because nothing
-    /// re-offers them: `collectClosedStreams` scans only bidi streams, and a
-    /// released receive stream is released exactly once.
-    recv_disposal_overflow: bool = false,
-
-    /// Same, for our uni streams: nothing offers one again once its last ACK
-    /// or its RESET_STREAM has gone by.
-    send_disposal_overflow: bool = false,
+    /// The peer's bidi streams that are over but can't be freed yet: our FIN
+    /// awaits its ACK, or our RESET_STREAM room in the queue. What bounds them
+    /// is `flushMaxStreams`.
+    lingering_bidi_streams: u64 = 0,
 
     /// Every peer-initiated bidi ID below this has been opened. RFC 9000 §3.2:
     /// using a stream ID implicitly opens every lower one of the same type, so
@@ -1616,6 +1607,7 @@ pub const StreamsMap = struct {
             self.allocator.destroy(s.*);
         }
         self.recv_streams.deinit();
+        self.disposal_queue.deinit(self.allocator);
 
         if (self.send_ledger) |l| {
             l.freeSpares(self.allocator);
@@ -1660,6 +1652,7 @@ pub const StreamsMap = struct {
         }
 
         const ledger = try self.sendLedger();
+        try self.reserveDisposal();
         const id = self.next_bidi_stream_id;
         self.next_bidi_stream_id += 4;
         self.open_bidi_streams += 1;
@@ -1685,6 +1678,7 @@ pub const StreamsMap = struct {
         }
 
         const ledger = try self.sendLedger();
+        try self.reserveDisposal();
         const id = self.next_uni_stream_id;
         self.next_uni_stream_id += 4;
         self.open_uni_streams += 1;
@@ -1731,6 +1725,7 @@ pub const StreamsMap = struct {
     /// Build one peer-initiated bidi stream and add it to the map.
     fn openPeerBidiStream(self: *StreamsMap, stream_id: u64) !*Stream {
         const ledger = try self.sendLedger();
+        try self.reserveDisposal();
         const s = try self.allocator.create(Stream);
         s.* = Stream.init(self.allocator, stream_id);
         s.send.ledger = ledger;
@@ -1776,6 +1771,7 @@ pub const StreamsMap = struct {
     /// Build one peer-initiated receive stream and add it to the map.
     fn openPeerUniStream(self: *StreamsMap, stream_id: u64) !*ReceiveStream {
         const ledger = try self.sendLedger();
+        try self.reserveDisposal();
         const s = try self.allocator.create(ReceiveStream);
         s.* = ReceiveStream.initWithWindow(self.allocator, stream_id, self.local_max_stream_data_uni);
         s.ledger = ledger;
@@ -1839,6 +1835,12 @@ pub const StreamsMap = struct {
         l.* = .{};
         self.send_ledger = l;
         return l;
+    }
+
+    /// Room on the disposal queue for every stream held, and one more.
+    fn reserveDisposal(self: *StreamsMap) !void {
+        const held = @as(usize, self.streams.count()) + self.send_streams.count() + self.recv_streams.count();
+        try self.disposal_queue.ensureTotalCapacity(self.allocator, held + 1);
     }
 
     /// Maximum number of streams returned by getScheduledStreams().
@@ -2025,8 +2027,8 @@ pub const StreamsMap = struct {
     /// Scan bidi streams for ones that are fully closed (both FIN sent and FIN received)
     /// and call closeStream for each. This ensures consumed_*_streams advances even when
     /// the close was never triggered by a received STREAM/RESET_STREAM frame.
-    /// Backstop for closeIfDone and the ACK-time disposal, which drop what
-    /// the disposal queue cannot hold. Runs only when armed: a scan per
+    /// Backstop for closeIfDone: a stream our own reset has ended since the
+    /// last send pass is credited in this one. Runs only when armed: a scan per
     /// packet was 2% of CPU on a server with responses always in flight.
     pub fn collectClosedStreams(self: *StreamsMap) void {
         if (!self.needs_gc_scan) return;
@@ -2059,7 +2061,10 @@ pub const StreamsMap = struct {
         const peer_initiated = !isLocal(stream_id, self.is_server);
         if (isBidi(stream_id)) {
             if (self.open_bidi_streams > 0) self.open_bidi_streams -= 1;
-            if (peer_initiated) self.consumed_bidi_streams += 1;
+            if (peer_initiated) {
+                self.consumed_bidi_streams += 1;
+                self.lingering_bidi_streams += 1;
+            }
         } else {
             if (self.open_uni_streams > 0) self.open_uni_streams -= 1;
             if (peer_initiated) self.consumed_uni_streams += 1;
@@ -2070,15 +2075,17 @@ pub const StreamsMap = struct {
     /// O(1) and idempotent, so the ACK path can call it per acked STREAM frame.
     pub fn disposeIfSettled(self: *StreamsMap, s: *Stream) void {
         if (s.disposal_queued or !s.isDisposable()) return;
-        s.disposal_queued = self.queueDisposal(s.stream_id);
+        s.disposal_queued = true;
+        self.queueDisposal(s.stream_id);
+        if (!isLocal(s.stream_id, self.is_server)) self.lingering_bidi_streams -|= 1;
     }
 
     /// The same for one of our uni streams. O(1) and idempotent.
     pub fn disposeUniIfSettled(self: *StreamsMap, ss: *SendStream) void {
         std.debug.assert(!isBidi(ss.stream_id));
         if (ss.disposal_queued or !ss.isDisposable()) return;
-        ss.disposal_queued = self.queueDisposal(ss.stream_id);
-        if (!ss.disposal_queued) self.send_disposal_overflow = true;
+        ss.disposal_queued = true;
+        self.queueDisposal(ss.stream_id);
     }
 
     /// The same for one of the peer's uni streams, called wherever either end
@@ -2086,8 +2093,9 @@ pub const StreamsMap = struct {
     /// the streams held within the window we advertised.
     pub fn disposeRecvIfSettled(self: *StreamsMap, rs: *ReceiveStream) void {
         if (rs.disposal_queued or !rs.isDisposable()) return;
-        rs.disposal_queued = self.queueDisposal(rs.stream_id);
-        if (rs.disposal_queued) self.closeStream(rs.stream_id) else self.recv_disposal_overflow = true;
+        rs.disposal_queued = true;
+        self.queueDisposal(rs.stream_id);
+        self.closeStream(rs.stream_id);
     }
 
     /// Connection credit (RFC 9000 4.1) earned across all receive streams
@@ -2102,24 +2110,17 @@ pub const StreamsMap = struct {
         return n;
     }
 
-    /// Queue a stream for removal. O(1) — called when a stream is known to be
-    /// fully closed (closed_for_gc set, no pending retransmissions).
-    /// Returns false when the queue is full; the caller must try again later.
-    pub fn queueDisposal(self: *StreamsMap, stream_id: u64) bool {
-        if (self.disposal_count >= self.disposal_queue.len) {
-            self.disposal_overflow = true;
-            return false;
-        }
-        self.disposal_queue[self.disposal_count] = stream_id;
-        self.disposal_count += 1;
-        return true;
+    /// Queue a stream for removal, once. O(1) — called when a stream is known
+    /// to be fully closed (closed_for_gc set, no pending retransmissions).
+    pub fn queueDisposal(self: *StreamsMap, stream_id: u64) void {
+        self.disposal_queue.appendAssumeCapacity(stream_id);
     }
 
     /// Drain the disposal queue: remove queued streams from the maps. O(k)
     /// where k = number of streams queued since last drain (typically 0-2).
     pub fn drainDisposalQueue(self: *StreamsMap) void {
-        if (self.disposal_count == 0) return;
-        for (self.disposal_queue[0..self.disposal_count]) |id| {
+        if (self.disposal_queue.items.len == 0) return;
+        for (self.disposal_queue.items) |id| {
             if (self.streams.fetchRemove(id)) |kv| {
                 var s = kv.value;
                 self.freed_conn_credit += s.recv.connCreditLeft();
@@ -2142,27 +2143,17 @@ pub const StreamsMap = struct {
         if (self.freed_conn_credit > 0) if (self.send_ledger) |l| {
             l.credit_due = true;
         };
-        self.removed_since_rehash += self.disposal_count;
+        self.removed_since_rehash += self.disposal_queue.items.len;
         if (self.removed_since_rehash > self.streams.unmanaged.capacity() / 4) {
             self.removed_since_rehash = 0;
             clearTombstones(&self.streams);
             clearTombstones(&self.recv_streams);
             clearTombstones(&self.send_streams);
         }
-        self.disposal_count = 0;
+        self.disposal_queue.clearRetainingCapacity();
         // Spares are for streams to come while others run; an idle
         // connection keeps none.
         if (self.streams.count() == 0) if (self.send_ledger) |l| l.freeSpares(self.allocator);
-        if (self.disposal_overflow) {
-            self.disposal_overflow = false;
-            self.needs_gc_scan = true; // there was more than the queue could hold
-        }
-        if (self.recv_disposal_overflow) {
-            self.recv_disposal_overflow = false;
-            var it = self.recv_streams.valueIterator();
-            while (it.next()) |rs| self.disposeRecvIfSettled(rs.*);
-        }
-        if (self.send_disposal_overflow) self.send_disposal_overflow = self.requeueSettled(&self.send_streams);
     }
 
     /// Clear a map's tombstones, which std's HashMap never does by itself. A
@@ -2176,19 +2167,6 @@ pub const StreamsMap = struct {
         if (map.unmanaged.capacity() > 0) map.rehash();
     }
 
-    /// Offer the queue the settled streams of `map` that it turned away while
-    /// full. Returns whether some still do not fit.
-    fn requeueSettled(self: *StreamsMap, map: anytype) bool {
-        var it = map.valueIterator();
-        while (it.next()) |p| {
-            const s = p.*;
-            if (s.disposal_queued or !s.isDisposable()) continue;
-            s.disposal_queued = self.queueDisposal(s.stream_id);
-            if (!s.disposal_queued) return true;
-        }
-        return false;
-    }
-
     /// Check if MAX_STREAMS updates should be sent (sliding window pattern).
     /// Returns new limits when consumed streams reach half the current max.
     pub const MaxStreamsUpdate = struct {
@@ -2196,15 +2174,26 @@ pub const StreamsMap = struct {
         uni: ?u64 = null,
     };
 
+    /// Finished streams that may await the peer's ACK beyond two windows of
+    /// them. One asked for fewer ACKs (`request_ack_frequency`) owes us one for
+    /// every 11 packets, and each may end a dozen streams.
+    const LINGERING_SLACK: u64 = 128;
+
     /// Hand the peer the credit that closed streams have earned, ignoring the
     /// batching threshold. Returns the new limit, or null when there is none
     /// to give. This is what answers STREAMS_BLOCKED.
+    ///
+    /// A bidi stream earns it as both sides finish, a round trip before the
+    /// ACK that lets us free it. Once more of them linger than a peer that
+    /// acknowledges ever leaves, the credit waits for that ACK as well: one
+    /// that acknowledges nothing could have us hold any number.
     pub fn flushMaxStreams(self: *StreamsMap, comptime bidi: bool) ?u64 {
         const max_incoming = if (bidi) &self.max_incoming_bidi_streams else &self.max_incoming_uni_streams;
         const consumed = if (bidi) &self.consumed_bidi_streams else &self.consumed_uni_streams;
         const last_sent = if (bidi) &self.last_sent_max_bidi else &self.last_sent_max_uni;
 
         if (max_incoming.* == 0 or consumed.* == 0) return null;
+        if (bidi and self.lingering_bidi_streams > 2 *| self.initial_max_incoming_bidi +| LINGERING_SLACK) return null;
         const new_max = last_sent.* + consumed.*;
         if (new_max <= last_sent.*) return null;
         last_sent.* = new_max;
@@ -3590,7 +3579,7 @@ test "disposeIfSettled: queues each stream once" {
     sm.disposeIfSettled(s);
     sm.disposeIfSettled(s);
     sm.disposeIfSettled(s);
-    try testing.expectEqual(@as(usize, 1), sm.disposal_count);
+    try testing.expectEqual(@as(usize, 1), sm.disposal_queue.items.len);
 }
 
 test "SendStream.isDisposable: every byte and the FIN acked, or RESET_STREAM queued" {
@@ -3627,52 +3616,33 @@ test "SendStream.isDisposable: every byte and the FIN acked, or RESET_STREAM que
     try testing.expect(!reset.isDisposable());
 }
 
-test "drainDisposalQueue: uni streams the full queue turned away are picked up" {
+test "drainDisposalQueue: one drain frees every stream that is done, however many" {
     var sm = StreamsMap.init(testing.allocator, true);
     defer sm.deinit();
     sm.setMaxStreams(1000, 1000);
 
-    const total = sm.disposal_queue.len + 4;
-    for (0..total) |_| {
-        const ss = try sm.openUniStream();
-        ss.reset(1);
-        ss.reset_stream_sent = true;
-        sm.disposeUniIfSettled(ss);
-    }
-    try testing.expect(sm.send_disposal_overflow);
+    for (0..200) |i| {
+        const ours = try sm.openUniStream();
+        ours.reset(1);
+        ours.reset_stream_sent = true;
+        sm.disposeUniIfSettled(ours);
 
-    sm.drainDisposalQueue(); // frees what fit, re-queues the rest
+        const theirs = try sm.getOrCreateRecvStream(2 + i * 4);
+        try theirs.handleStreamFrame(0, "", true);
+        sm.releaseRecvStream(theirs.stream_id);
+
+        const bidi = try sm.getOrCreateStream(i * 4);
+        try bidi.recv.handleStreamFrame(0, "", true);
+        bidi.send.reset(1);
+        bidi.send.reset_stream_sent = true;
+        sm.closeIfDone(bidi);
+    }
+
     sm.drainDisposalQueue();
     try testing.expectEqual(@as(u32, 0), sm.send_streams.count());
+    try testing.expectEqual(@as(u32, 0), sm.recv_streams.count());
+    try testing.expectEqual(@as(u32, 0), sm.streams.count());
     try testing.expectEqual(@as(u64, 0), sm.open_uni_streams);
-}
-
-test "collectClosedStreams: picks up streams the disposal queue could not hold" {
-    var sm = StreamsMap.init(testing.allocator, false);
-    defer sm.deinit();
-    sm.setMaxStreams(1000, 1000);
-
-    // One more settled stream than the queue has room for.
-    const overflow = sm.disposal_queue.len + 1;
-    for (0..overflow) |_| {
-        const s = try sm.openBidiStream();
-        s.send.fin_sent = true;
-        try s.recv.handleStreamFrame(0, "", true);
-    }
-
-    sm.needs_gc_scan = true;
-    sm.collectClosedStreams();
-    try testing.expectEqual(sm.disposal_queue.len, sm.disposal_count);
-
-    sm.drainDisposalQueue();
-    try testing.expectEqual(@as(usize, 1), sm.streams.count());
-    try testing.expect(sm.needs_gc_scan); // still work to do
-
-    // The straggler is reclaimed on the next scan rather than leaking.
-    sm.collectClosedStreams();
-    sm.drainDisposalQueue();
-    try testing.expectEqual(@as(usize, 0), sm.streams.count());
-    try testing.expect(!sm.needs_gc_scan); // and the scan stands down again
 }
 
 test "StreamsMap: a caller that never drains does not keep the GC scan armed" {
@@ -3680,19 +3650,19 @@ test "StreamsMap: a caller that never drains does not keep the GC scan armed" {
     defer sm.deinit();
     sm.setMaxStreams(1000, 1000);
 
-    for (0..sm.disposal_queue.len + 1) |_| {
+    for (0..200) |_| {
         const s = try sm.openBidiStream();
         s.send.fin_sent = true;
         try s.recv.handleStreamFrame(0, "", true);
     }
 
-    // Two scans with no drain in between: everything settled, the queue is
-    // full, and nothing further can be achieved until someone drains.
+    // Two scans with no drain in between: everything settled, and nothing
+    // further can be achieved until someone drains.
     sm.needs_gc_scan = true;
     sm.collectClosedStreams();
     sm.collectClosedStreams();
     try testing.expect(!sm.needs_gc_scan);
-    try testing.expect(sm.disposal_overflow);
+    try testing.expectEqual(@as(usize, 200), sm.disposal_queue.items.len);
 }
 
 test "getOrCreateStream: a reclaimed stream is not resurrected by a retransmit" {
@@ -3788,6 +3758,43 @@ test "StreamsMap: MAX_STREAMS grants a remainder below the batch threshold" {
     try testing.expect(sm.getMaxStreamsUpdates().bidi == null);
 }
 
+test "MAX_STREAMS: finished streams the peer leaves unacknowledged hold its credit back, ours do not" {
+    var sm = StreamsMap.init(testing.allocator, true);
+    defer sm.deinit();
+    sm.setMaxStreams(1000, 1000);
+    sm.setMaxIncomingStreams(10, 10);
+    const answer = struct {
+        fn answer(map: *StreamsMap, s: *Stream) !void {
+            try s.recv.handleStreamFrame(0, "", true);
+            s.send.close();
+            _ = s.send.popStreamFrame(100);
+            map.closeIfDone(s);
+        }
+    }.answer;
+    for (0..500) |_| try answer(&sm, try sm.openBidiStream());
+
+    // It opens all it may, each time it may.
+    var opened: u64 = 0;
+    for (0..100) |_| {
+        while (opened < sm.max_incoming_bidi_streams) : (opened += 1) {
+            try answer(&sm, try sm.getOrCreateStream(opened * 4));
+        }
+        _ = sm.getMaxStreamsUpdates();
+    }
+    // One asked for fewer ACKs may owe us one for 11 packets of 12 streams.
+    try testing.expect(opened > 11 * 12);
+    try testing.expect(opened < 200);
+    try testing.expectEqual(@as(?u64, null), sm.flushMaxStreams(true)); // nor by asking
+
+    // Its ACKs bring all of it back.
+    for (0..opened) |i| {
+        const s = sm.getStream(i * 4).?;
+        try s.send.onAck(0, 0, true);
+        sm.disposeIfSettled(s);
+    }
+    try testing.expectEqual(@as(?u64, opened + 10), sm.getMaxStreamsUpdates().bidi);
+}
+
 // ── Receive-stream disposal ────────────────────────────────────────────
 
 test "releaseRecvStream: reclaims a uni stream once the consumer took the FIN" {
@@ -3853,28 +3860,6 @@ test "getOrCreateRecvStream: opens the uni IDs skipped over" {
     try testing.expectEqual(@as(u64, 3), sm.open_uni_streams);
     try testing.expectEqual(@as(?u64, 10), sm.highest_peer_uni_stream_id);
     try testing.expectEqual(@as(u64, 14), sm.next_peer_uni_to_open);
-}
-
-test "drainDisposalQueue: an overflowed release is picked up on the next drain" {
-    var sm = StreamsMap.init(testing.allocator, true);
-    defer sm.deinit();
-
-    const total = sm.disposal_queue.len + 4;
-    var i: usize = 0;
-    while (i < total) : (i += 1) {
-        const id: u64 = 2 + @as(u64, i) * 4;
-        const rs = try sm.getOrCreateRecvStream(id);
-        try rs.handleStreamFrame(0, "x", true);
-        const d = rs.read().?;
-        testing.allocator.free(d);
-        _ = rs.read();
-        sm.releaseRecvStream(id);
-    }
-    try testing.expect(sm.recv_disposal_overflow);
-
-    sm.drainDisposalQueue(); // clears the queue, re-queues the overflow
-    sm.drainDisposalQueue();
-    try testing.expectEqual(@as(usize, 0), sm.recv_streams.count());
 }
 
 test "StreamsMap: the uni window also grants its remainder at the limit" {

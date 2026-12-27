@@ -6741,6 +6741,34 @@ test "STREAMS_BLOCKED below our limit resends it, and grants nothing twice" {
     try std.testing.expect(conn.pending_frames.pop() == null);
 }
 
+test "streams a peer opens, abandons and asks more of between two sends do not pile up" {
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.streams.setMaxIncomingStreams(10, 10);
+
+    var x = "x".*;
+    var opened: u64 = 0;
+    for (0..100) |_| {
+        while (opened < conn.streams.max_incoming_bidi_streams) : (opened += 1) {
+            const id = opened * 4;
+            try conn.processFrame(&.{ .stream = .{ .stream_id = id, .offset = 0, .length = 1, .data = &x, .fin = false } }, .application, 0);
+            try conn.processFrame(&.{ .stop_sending = .{ .stream_id = id, .error_code = 0 } }, .application, 0);
+            try conn.processFrame(&.{ .reset_stream = .{ .stream_id = id, .error_code = 0, .final_size = 1 } }, .application, 0);
+        }
+        try conn.processFrame(&.{ .streams_blocked_bidi = opened }, .application, 0);
+    }
+    try std.testing.expect(conn.streams.streams.count() < 200);
+
+    // Our RESET_STREAMs settle them, and it may go on.
+    for (0..2) |_| {
+        conn.queueFlowControlUpdates();
+        while (conn.pending_frames.pop()) |_| {}
+        conn.streams.drainDisposalQueue();
+    }
+    try std.testing.expectEqual(@as(u32, 0), conn.streams.streams.count());
+    try std.testing.expectEqual(opened + 10, conn.streams.max_incoming_bidi_streams);
+}
+
 test "STREAMS_BLOCKED on uni streams grants uni credit" {
     var conn = testConnection(std.testing.allocator);
     defer conn.deinit();

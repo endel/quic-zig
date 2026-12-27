@@ -770,7 +770,7 @@ pub const H3Connection = struct {
     /// Called before `StreamsMap.drainDisposalQueue`, while the IDs are still
     /// on the queue. O(k) in the number of streams reclaimed this cycle.
     pub fn drainDisposalQueue(self: *H3Connection) void {
-        const disposed = self.quic_conn.streams.disposal_queue[0..self.quic_conn.streams.disposal_count];
+        const disposed = self.quic_conn.streams.disposal_queue.items;
         for (disposed) |id| {
             _ = self.finished_streams.remove(id);
             _ = self.excluded_streams.remove(id);

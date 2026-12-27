@@ -1115,7 +1115,7 @@ pub const WebTransportConnection = struct {
     /// O(k) where k = number of streams just disposed (typically 0-2 per cycle).
     pub fn drainDisposalQueue(self: *WebTransportConnection) void {
         self.h3.drainDisposalQueue();
-        const disposed = self.quic.streams.disposal_queue[0..self.quic.streams.disposal_count];
+        const disposed = self.quic.streams.disposal_queue.items;
         for (disposed) |id| {
             _ = self.wt_bidi_streams.remove(id);
             _ = self.wt_uni_streams.remove(id);

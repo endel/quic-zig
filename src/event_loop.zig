@@ -2466,7 +2466,7 @@ pub fn Server(comptime Handler: type) type {
                 } else if (entry.h3_conn) |h3c| {
                     h3c.drainDisposalQueue();
                 }
-                for (conn.streams.disposal_queue[0..conn.streams.disposal_count]) |id| {
+                for (conn.streams.disposal_queue.items) |id| {
                     _ = entry.finished_streams.swapRemove(id);
                 }
                 conn.streams.drainDisposalQueue();
@@ -4768,7 +4768,7 @@ pub fn Client(comptime Handler: type) type {
             } else if (self.h3_conn) |h3c| {
                 h3c.drainDisposalQueue();
             }
-            for (conn.streams.disposal_queue[0..conn.streams.disposal_count]) |id| {
+            for (conn.streams.disposal_queue.items) |id| {
                 _ = self.finished_streams.swapRemove(id);
             }
             conn.streams.drainDisposalQueue();

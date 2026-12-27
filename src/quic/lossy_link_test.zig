@@ -515,6 +515,59 @@ test "uni streams: one a message gets through a lossy link, no more held than th
     }
 }
 
+/// Answers each request that is all in, and reads the answers.
+fn serveRequests(client: *connection.Connection, server: *connection.Connection) !usize {
+    var answered: usize = 0;
+    var requests = server.streams.streams.valueIterator();
+    while (requests.next()) |s| {
+        while (s.*.recv.read()) |d| testing.allocator.free(d);
+        if (!s.*.recv.finished or s.*.send.fin_queued) continue;
+        try s.*.send.writeData("answer");
+        s.*.send.close();
+    }
+    var answers = client.streams.streams.valueIterator();
+    while (answers.next()) |s| {
+        const before = s.*.recv.finished;
+        while (s.*.recv.read()) |d| testing.allocator.free(d);
+        if (s.*.recv.finished and !before) answered += 1;
+    }
+    for ([_]*connection.Connection{ client, server }) |c| c.streams.drainDisposalQueue();
+    return answered;
+}
+
+test "requests: a client at its stream limit gets a window of them answered each round trip" {
+    const window = 10;
+    const total = 300;
+    for ([_]Link.Loss{ .none, .{ .periodic = .{ .period = 20, .burst = 2 } } }) |loss| {
+        sys.test_clock = 1_000 * std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var w: Wire = undefined;
+        try w.init(.{ .initial_max_streams_bidi = window }, 10 * ms, loss);
+        defer w.deinit();
+        const client = w.pair.client;
+        const start = sys.test_clock.?;
+
+        var opened: usize = 0;
+        var answered: usize = 0;
+        var limit: u64 = 0;
+        while (answered < total) {
+            try testing.expect(sys.test_clock.? - start < 60 * std.time.ns_per_s);
+            while (opened < total) : (opened += 1) {
+                const s = client.openStream() catch break;
+                try s.send.writeData("request");
+                s.send.close();
+            }
+            answered += try serveRequests(client, w.server());
+            try testing.expect(w.server().streams.streams.count() <= 4 * window);
+            try testing.expect(client.streams.max_bidi_streams >= limit);
+            limit = client.streams.max_bidi_streams;
+            try w.step();
+        }
+        // Crediting a stream only once our FIN is acknowledged takes twice this.
+        if (loss == .none) try testing.expect(sys.test_clock.? - start < (total / window + 5) * 20 * ms);
+    }
+}
+
 test "datagrams: one as large as the path's packets arrives, each way" {
     sys.test_clock = 1_000 * std.time.ns_per_s;
     defer sys.test_clock = null;
