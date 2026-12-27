@@ -14,7 +14,7 @@ const H3Handler = struct {
         var method: []const u8 = "?";
         var path: []const u8 = "?";
         for (headers) |h_item| {
-            std.log.info("  {s}: {s}", .{ h_item.name, h_item.value });
+            std.log.info("  {f}: {f}", .{ std.zig.fmtString(h_item.name), std.zig.fmtString(h_item.value) });
             if (std.mem.eql(u8, h_item.name, ":method")) method = h_item.value;
             if (std.mem.eql(u8, h_item.name, ":path")) path = h_item.value;
         }

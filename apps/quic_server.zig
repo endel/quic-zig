@@ -22,7 +22,7 @@ const QuicEchoHandler = struct {
 
     pub fn onStreamData(_: *QuicEchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
         if (data.len > 0) {
-            std.log.info("stream {d} received: {s}", .{ stream_id, data });
+            std.log.info("stream {d} received: {f}", .{ stream_id, std.zig.fmtString(data) });
             // Echo back
             session.writeStream(stream_id, data) catch |err| {
                 std.log.err("writeStream error: {any}", .{err});

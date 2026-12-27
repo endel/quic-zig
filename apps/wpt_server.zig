@@ -286,8 +286,8 @@ const WptHandler = struct {
         headers: []const qpack.Header,
     ) void {
         const handler = parseHandler(path);
-        std.log.info("[wpt] CONNECT session={d} handler={s} path={s}", .{
-            session_id, @tagName(handler), path,
+        std.log.info("[wpt] CONNECT session={d} handler={s} path={f}", .{
+            session_id, @tagName(handler), std.zig.fmtString(path),
         });
         // Which draft the peer speaks, in its own words. A browser that opens
         // no stream is usually answered here: draft-13 §5.1 puts session flow
@@ -689,8 +689,8 @@ const WptHandler = struct {
                 send_fin_sent = stream.send.fin_sent;
             }
         }
-        std.log.info("[wpt] session {d} closed (handler={s}, code={d}, reason={s}, abrupt={}, recv_fin={}, send_fin={})", .{
-            session_id, @tagName(info.handler), error_code, reason, abrupt, recv_finished, send_fin_sent,
+        std.log.info("[wpt] session {d} closed (handler={s}, code={d}, reason={f}, abrupt={}, recv_fin={}, send_fin={})", .{
+            session_id, @tagName(info.handler), error_code, std.zig.fmtString(reason), abrupt, recv_finished, send_fin_sent,
         });
 
         // client-close: stash what arrived for query.py to hand back, as
@@ -698,9 +698,9 @@ const WptHandler = struct {
         if (info.handler == .client_close) {
             const token = info.getToken();
             if (token.len > 0) {
-                var buf: [1200]u8 = undefined; // a reason is 1024 bytes at most
-                const json = std.fmt.bufPrint(&buf, "{{\"close_code\":{d},\"close_reason\":\"{s}\",\"abruptly\":{}}}", .{
-                    error_code, reason, abrupt,
+                var buf: [6 * 1024 + 100]u8 = undefined; // 1024 bytes at most, each up to 6 in JSON
+                const json = std.fmt.bufPrint(&buf, "{{\"close_code\":{d},\"close_reason\":{f},\"abruptly\":{}}}", .{
+                    error_code, std.json.fmt(reason, .{}), abrupt,
                 }) catch return;
 
                 const key = self.allocator.dupe(u8, token) catch return;

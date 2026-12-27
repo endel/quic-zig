@@ -9,7 +9,7 @@ const EchoHandler = struct {
     echo: Echo,
 
     pub fn onConnectRequest(_: *EchoHandler, session: *event_loop.Session, session_id: u64, path: []const u8) void {
-        std.debug.print("WT session request (session_id={d}, path={s})\n", .{ session_id, path });
+        std.debug.print("WT session request (session_id={d}, path={f})\n", .{ session_id, std.zig.fmtString(path) });
         session.acceptSession(session_id) catch |err| {
             std.log.err("WT accept error: {any}", .{err});
             return;
@@ -22,7 +22,7 @@ const EchoHandler = struct {
     }
 
     pub fn onStreamData(self: *EchoHandler, session: *event_loop.Session, stream_id: u64, data: []const u8, fin: bool) void {
-        if (data.len > 0) std.debug.print("WT: stream {d} data: {s}\n", .{ stream_id, data });
+        if (data.len > 0) std.debug.print("WT: stream {d} data: {f}\n", .{ stream_id, std.zig.fmtString(data) });
         self.echo.send(session, stream_id, stream_id, "Echo: ", data, fin);
     }
 
@@ -36,16 +36,14 @@ const EchoHandler = struct {
     }
 
     pub fn onDatagram(_: *EchoHandler, session: *event_loop.Session, session_id: u64, data: []const u8) void {
-        std.debug.print("WT: datagram from session {d}: {s}\n", .{ session_id, data });
+        std.debug.print("WT: datagram from session {d}: {f}\n", .{ session_id, std.zig.fmtString(data) });
         var echo_buf: [1024]u8 = undefined;
         const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{data}) catch return;
-        session.sendDatagram(session_id, echo_msg) catch |err| {
-            std.log.err("WT sendDatagram error: {any}", .{err});
-        };
+        session.sendDatagram(session_id, echo_msg) catch {}; // lost, as a datagram may be
     }
 
     pub fn onSessionClosed(_: *EchoHandler, _: *event_loop.Session, session_id: u64, error_code: u32, reason: []const u8) void {
-        std.debug.print("WT: session {d} closed (code={d}, reason={s})\n", .{ session_id, error_code, reason });
+        std.debug.print("WT: session {d} closed (code={d}, reason={f})\n", .{ session_id, error_code, std.zig.fmtString(reason) });
     }
 };
 

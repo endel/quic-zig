@@ -102,7 +102,7 @@ const EchoHandler = struct {
         path: []const u8,
         headers: []const qpack.Header,
     ) void {
-        std.log.info("WT session request (id={d}, path={s})", .{ session_id, path });
+        std.log.info("WT session request (id={d}, path={f})", .{ session_id, std.zig.fmtString(path) });
 
         if (race.isPath(path)) {
             if (!race.originAllowed(wt_protocol.findHeader(headers, "origin"))) return reject(session, session_id, 403);
@@ -182,16 +182,14 @@ const EchoHandler = struct {
             return;
         }
 
-        std.log.info("WT datagram session {d}: {s}", .{ session_id, data });
+        std.log.info("WT datagram session {d}: {f}", .{ session_id, std.zig.fmtString(data) });
         var echo_buf: [1024]u8 = undefined;
         const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{data}) catch return;
-        session.sendDatagram(session_id, echo_msg) catch |err| {
-            std.log.err("sendDatagram error: {any}", .{err});
-        };
+        session.sendDatagram(session_id, echo_msg) catch {}; // lost, as a datagram may be
     }
 
     pub fn onSessionClosed(self: *EchoHandler, session: *event_loop.Session, session_id: u64, error_code: u32, reason: []const u8) void {
-        std.log.info("WT session {d} closed (code={d}, reason={s})", .{ session_id, error_code, reason });
+        std.log.info("WT session {d} closed (code={d}, reason={f})", .{ session_id, error_code, std.zig.fmtString(reason) });
         for (&self.racers) |*slot| {
             const r = if (slot.*) |*r| r else continue;
             if (r.session.entry == session.entry and r.session_id == session_id) slot.* = null;

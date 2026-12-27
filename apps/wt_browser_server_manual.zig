@@ -193,12 +193,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 while (wtc.pollDatagrams()) |dg_event| {
                     switch (dg_event) {
                         .datagram => |dg| {
-                            std.debug.print("WT datagram from session {d}: {s}\n", .{ dg.session_id, dg.data });
+                            std.debug.print("WT datagram from session {d}: {f}\n", .{ dg.session_id, std.zig.fmtString(dg.data) });
                             var echo_buf: [1024]u8 = undefined;
                             const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{dg.data}) catch continue;
-                            wtc.sendDatagram(dg.session_id, echo_msg) catch |err| {
-                                std.log.err("sendDatagram error: {any}", .{err});
-                            };
+                            wtc.sendDatagram(dg.session_id, echo_msg) catch {}; // lost, as a datagram may be
                         },
                         else => {},
                     }
@@ -211,7 +209,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
                     switch (event.?) {
                         .connect_request => |req| {
-                            std.debug.print("WT CONNECT request: session_id={d} path={s}\n", .{ req.session_id, req.path });
+                            std.debug.print("WT CONNECT request: session_id={d} path={f}\n", .{ req.session_id, std.zig.fmtString(req.path) });
                             wtc.acceptSession(req.session_id) catch |err| {
                                 std.log.err("acceptSession error: {any}", .{err});
                                 continue;
@@ -223,20 +221,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         },
                         .stream_data => |sd| {
                             defer if (sd.data.len > 0) alloc.free(sd.data);
-                            if (sd.data.len > 0) std.debug.print("WT stream {d} data: {s}\n", .{ sd.stream_id, sd.data });
+                            if (sd.data.len > 0) std.debug.print("WT stream {d} data: {f}\n", .{ sd.stream_id, std.zig.fmtString(sd.data) });
                             var session: Session = .{ .entry = entry };
                             echo.send(&session, sd.stream_id, sd.stream_id, "Echo: ", sd.data, sd.fin);
                         },
                         .datagram => |dg| {
-                            std.debug.print("WT datagram (poll) from session {d}: {s}\n", .{ dg.session_id, dg.data });
+                            std.debug.print("WT datagram (poll) from session {d}: {f}\n", .{ dg.session_id, std.zig.fmtString(dg.data) });
                             var echo_buf: [1024]u8 = undefined;
                             const echo_msg = std.fmt.bufPrint(&echo_buf, "Echo: {s}", .{dg.data}) catch continue;
-                            wtc.sendDatagram(dg.session_id, echo_msg) catch |err| {
-                                std.log.err("sendDatagram error: {any}", .{err});
-                            };
+                            wtc.sendDatagram(dg.session_id, echo_msg) catch {}; // lost, as a datagram may be
                         },
                         .session_closed => |cls| {
-                            std.debug.print("WT session {d} closed (code={d}, reason={s})\n", .{ cls.session_id, cls.error_code, cls.reason });
+                            std.debug.print("WT session {d} closed (code={d}, reason={f})\n", .{ cls.session_id, cls.error_code, std.zig.fmtString(cls.reason) });
                         },
                         .session_draining => |drain| {
                             std.debug.print("WT session {d} draining\n", .{drain.session_id});
