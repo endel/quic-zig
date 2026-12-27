@@ -23,6 +23,8 @@ pub const Header = @import("../h3/qpack.zig").Header;
 pub const Exchange = struct {
     /// The request head, during `onHttpHead` only.
     method: []const u8 = "",
+    /// A path from `/` with its query, `*` in an OPTIONS, or over HTTP/1.1 the
+    /// host and port of a CONNECT.
     target: []const u8 = "",
     headers: []const Header = &.{},
     /// Null when the body's length is not known up front (chunked, or an

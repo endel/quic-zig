@@ -9,6 +9,9 @@
 //! transfer codings other than a final `chunked`, obs-fold, and whitespace
 //! before the colon are all rejected.
 //!
+//! So is a request that names its host twice over: a target is given as a path,
+//! and the host an absolute one named takes the place of Host's.
+//!
 //! Ported from routez's `http1/parser.zig` (request half).
 
 const std = @import("std");
@@ -44,12 +47,16 @@ pub const Error = error{
 
 pub const RequestHead = struct {
     method: []const u8,
+    /// A path from `/` with its query, `*` in an OPTIONS, or the host and port
+    /// of a CONNECT.
     target: []const u8,
     version: Version,
     headers: []Header,
     content_length: ?u64 = null,
     chunked: bool = false,
     keep_alive: bool,
+    /// The host the request is for, `headers`' Host with it: an absolute target's
+    /// (RFC 9112 §3.2.2) or CONNECT's, else as the client gave it.
     host: ?[]const u8 = null,
     expect_continue: bool = false,
     /// The `Upgrade` value, when `Connection` also lists `upgrade`.
@@ -117,22 +124,36 @@ pub fn isTarget(s: []const u8) bool {
     return true;
 }
 
-/// The host a request is for, as Host and HTTP/3's `:authority` name it: a name
-/// or an address, an IPv6 one in brackets, then a port or none (RFC 9110 §7.2),
-/// without the user name a URI may have before it (§4.2.4).
+/// Whether `s` names a host as Host and HTTP/3's `:authority` do: a name or an
+/// address, an IPv6 one in brackets, then a port or none (RFC 9110 §7.2), and
+/// not the user name a URI may have before them (§4.2.4).
 pub fn isHost(s: []const u8) bool {
+    _ = portOf(s) catch return false;
+    return true;
+}
+
+/// Whether `s` is what CONNECT names: a host, and always its port (RFC 9110
+/// §9.3.6).
+pub fn isHostAndPort(s: []const u8) bool {
+    return (portOf(s) catch null) != null;
+}
+
+/// The port in `host[:port]`, null without one.
+fn portOf(s: []const u8) error{NotAHost}!?u16 {
     var host = s[0 .. std.mem.indexOfScalar(u8, s, ':') orelse s.len];
     if (s.len > 0 and s[0] == '[') {
-        const end = std.mem.indexOfScalar(u8, s, ']') orelse return false;
-        if (end == 1) return false;
-        for (s[1..end]) |c| if (c != ':' and !isHostChar(c)) return false;
+        const end = std.mem.indexOfScalar(u8, s, ']') orelse return error.NotAHost;
+        if (end == 1) return error.NotAHost;
+        for (s[1..end]) |c| if (c != ':' and !isHostChar(c)) return error.NotAHost;
         host = s[0 .. end + 1];
-    } else for (host) |c| if (!isHostChar(c)) return false;
-    if (host.len == 0) return false;
-    if (host.len == s.len) return true;
-    if (s[host.len] != ':') return false;
-    for (s[host.len + 1 ..]) |c| if (!std.ascii.isDigit(c)) return false;
-    return true;
+    } else for (host) |c| if (!isHostChar(c)) return error.NotAHost;
+    if (host.len == 0) return error.NotAHost;
+    if (host.len == s.len) return null;
+    const port = s[host.len + 1 ..];
+    if (s[host.len] != ':') return error.NotAHost;
+    for (port) |c| if (!std.ascii.isDigit(c)) return error.NotAHost;
+    if (port.len == 0) return null;
+    return std.fmt.parseInt(u16, port, 10) catch error.NotAHost;
 }
 
 /// RFC 3986 §3.2.2: unreserved, sub-delims, and the % of an encoded byte.
@@ -302,8 +323,34 @@ pub fn parseRequest(buf: []const u8, headers_out: []Header, limits: Limits) Erro
     }
     if (host_count > 1) return error.BadRequest;
     if (version == .http11 and host_count == 0) return error.BadRequest;
+    if (head.host) |h| if (h.len > 0 and !isHost(h)) return error.BadRequest;
+    try resolveTarget(&head);
 
     return .{ .head = head, .len = skip + end };
+}
+
+/// RFC 9112 §3.2: leaves `target` a path, and `host` the one it is a path of. A
+/// check of either would be passed by a target like `http://other/admin`.
+fn resolveTarget(head: *RequestHead) Error!void {
+    const target = head.target;
+    const for_server = std.mem.eql(u8, head.method, "OPTIONS");
+    const named = if (std.mem.eql(u8, head.method, "CONNECT")) named: {
+        if (!isHostAndPort(target)) return error.BadRequest;
+        break :named target;
+    } else named: {
+        if (target[0] == '/' or (for_server and std.mem.eql(u8, target, "*"))) return;
+        const rest = for ([_][]const u8{ "http://", "https://" }) |scheme| {
+            if (std.ascii.startsWithIgnoreCase(target, scheme)) break target[scheme.len..];
+        } else return error.BadRequest;
+        const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (!isHost(rest[0..end])) return error.BadRequest;
+        head.target = if (end < rest.len) rest[end..] else if (for_server) "*" else "/";
+        break :named rest[0..end];
+    };
+    head.host = named;
+    for (head.headers) |*h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "host")) h.value = named;
+    }
 }
 
 /// The reason phrase for the statuses this server sends.
@@ -536,12 +583,67 @@ test "smuggling defenses" {
     try testing.expectError(error.VersionNotSupported, parseRequest("GET / HTTP/2.0\r\nHost: a\r\n\r\n", &hb, .{}));
 }
 
+test "a target is a path, and Host names one host" {
+    const Case = struct { []const u8, []const u8, []const u8 }; // request line, target, host
+    var hb: [16]Header = undefined;
+    var buf: [256]u8 = undefined;
+    for ([_]Case{
+        .{ "GET /a?b HTTP/1.1", "/a?b", "good.example" },
+        .{ "GET //evil.example/x HTTP/1.1", "//evil.example/x", "good.example" },
+        .{ "OPTIONS * HTTP/1.1", "*", "good.example" },
+        // The target's host counts, whatever Host says (RFC 9112 §3.2.2).
+        .{ "GET http://other.example:80/x?y=http://z/ HTTP/1.1", "/x?y=http://z/", "other.example:80" },
+        .{ "GET HTTPS://[::1] HTTP/1.1", "/", "[::1]" },
+        .{ "OPTIONS http://other.example HTTP/1.1", "*", "other.example" },
+        .{ "CONNECT other.example:443 HTTP/1.1", "other.example:443", "other.example:443" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const raw = try std.fmt.bufPrint(&buf, "{s}\r\nAccept: */*\r\nHost: good.example\r\n\r\n", .{c[0]});
+        const p = (try parseRequest(raw, &hb, .{})).?;
+        try testing.expectEqualStrings(c[1], p.head.target);
+        try testing.expectEqualStrings(c[2], p.head.host.?);
+        try testing.expectEqualStrings(c[2], p.head.get("host").?);
+    }
+    for ([_][]const u8{
+        "GET evil HTTP/1.1",
+        "GET * HTTP/1.1",
+        "GET ?x HTTP/1.1",
+        "GET other.example:443 HTTP/1.1",
+        "GET http:/x HTTP/1.1",
+        "GET http:///x HTTP/1.1",
+        "GET http://user@other.example/ HTTP/1.1",
+        "GET http://other.example?x HTTP/1.1",
+        "GET ftp://other.example/ HTTP/1.1",
+        "CONNECT / HTTP/1.1",
+        "CONNECT other.example HTTP/1.1",
+        "CONNECT other.example: HTTP/1.1",
+        "CONNECT http://other.example:443/ HTTP/1.1",
+    }) |line| {
+        errdefer std.debug.print("accepted: {s}\n", .{line});
+        const raw = try std.fmt.bufPrint(&buf, "{s}\r\nHost: good.example\r\n\r\n", .{line});
+        try testing.expectError(error.BadRequest, parseRequest(raw, &hb, .{}));
+    }
+    for ([_][]const u8{ "good.example/@evil.example", "user@good.example", "a b", ":80", "a:99999" }) |host| {
+        errdefer std.debug.print("accepted: Host: {s}\n", .{host});
+        for ([_][]const u8{ "/", "http://other.example/" }) |target| {
+            const raw = try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\n\r\n", .{ target, host });
+            try testing.expectError(error.BadRequest, parseRequest(raw, &hb, .{}));
+        }
+    }
+    // One for a URI without an authority is empty.
+    try testing.expectEqualStrings("", (try parseRequest("GET / HTTP/1.1\r\nHost:\r\n\r\n", &hb, .{})).?.head.host.?);
+    // HTTP/1.0 may have none.
+    const old = (try parseRequest("GET http://other.example/x HTTP/1.0\r\n\r\n", &hb, .{})).?;
+    try testing.expectEqualStrings("other.example", old.head.host.?);
+    try testing.expectEqualStrings("/x", old.head.target);
+}
+
 test "isHost: a name or an address, and a port" {
     for ([_][]const u8{ "a", "example.com", "a_b.example:80", "example.com:", "127.0.0.1:8080", "[::1]", "[2001:db8::1]:443", "[v1.fe:x]", "xn--bcher-kva.example", "a%20b" }) |h| {
         errdefer std.debug.print("refused: {s}\n", .{h});
         try testing.expect(isHost(h));
     }
-    for ([_][]const u8{ "", ":80", "a b", "user@a", "a/b", "a?b", "a#b", "a\\b", "a,b:x", "a:80:80", "a:-1", "[::1", "::1", "[]", "[::1]x", "[::1]:x", "[a]b]", "caf\xc3\xa9", "a\x00" }) |h| {
+    for ([_][]const u8{ "", ":80", "a b", "user@a", "a/b", "a?b", "a#b", "a\\b", "a,b:x", "a:80:80", "a:-1", "a:+80", "a:8_0", "[::1", "::1", "[]", "[::1]x", "[::1]:x", "[a]b]", "caf\xc3\xa9", "a\x00" }) |h| {
         errdefer std.debug.print("accepted: {s}\n", .{h});
         try testing.expect(!isHost(h));
     }

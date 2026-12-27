@@ -1300,7 +1300,7 @@ pub const H3Connection = struct {
         // Plain CONNECT: :authority alone (RFC 9114 §4.4)
         // Extended CONNECT (with :protocol): all pseudo-headers required
         if (is_connect and protocol_count == 0)
-            return authority_count == 1 and scheme_count == 0 and path_count == 0 and http1.isHost(authority);
+            return authority_count == 1 and scheme_count == 0 and path_count == 0 and http1.isHostAndPort(authority);
 
         if (scheme_count != 1 or !schemeValid(scheme_value)) return false;
         if (path_count != 1) return false;
@@ -2036,7 +2036,7 @@ test "validateRequestHeaders: method, scheme, path and authority hold only what 
         }));
     }
     // What CONNECT names, and a Host that stands in for :authority.
-    for ([_][]const u8{ "", "example.com:443 x" }) |target| try testing.expect(!H3Connection.validateRequestHeaders(&.{
+    for ([_][]const u8{ "", "example.com", "example.com:443 x" }) |target| try testing.expect(!H3Connection.validateRequestHeaders(&.{
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":authority", .value = target },
     }));

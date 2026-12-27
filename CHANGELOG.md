@@ -103,6 +103,11 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `Connection.peerAddress()`, `localAddress()` and `getEcnMark()` after every
   `send`, no longer once ahead of them all: a datagram may go to an address
   the connection isn't at yet.
+- An HTTP/1.1 request gets a 400 when its `Host` names no host, or its target
+  is neither a path, a whole URL, nor what CONNECT and OPTIONS allow. One for
+  `http://host/path` reaches a handler as `/path`, with that host as its
+  `Host`: a check of either was passed by it before. Static files are served
+  for it too.
 - An HTTP/3 request is malformed when its `:method`, `:scheme`, `:path` or
   `:authority` holds what an HTTP/1.1 request line couldn't: a space or a
   control character, a `:path` that doesn't start with `/`, a user name before
