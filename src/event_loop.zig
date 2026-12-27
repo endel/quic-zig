@@ -7084,11 +7084,11 @@ const OnOneSocket = struct {
 
     fn deinit(self: *OnOneSocket) void {
         for (self.clients[3 - self.live ..]) |*c| c.stop();
-        self.runUntil(clientsStopped, 5000) catch {};
+        self.runUntil(clientsStopped, 5000) catch @panic("did not stop");
         for (self.clients[3 - self.live ..]) |*c| c.deinit();
         self.server.stop();
         self.socket.close();
-        self.runUntil(serverStopped, 5000) catch {};
+        self.runUntil(serverStopped, 5000) catch @panic("did not stop");
         self.server.deinit();
         self.socket.destroy();
         self.loop.deinit();
@@ -7125,7 +7125,7 @@ const OnOneSocket = struct {
         return true;
     }
     fn serverStopped(self: *OnOneSocket) bool {
-        return self.server.isStopped() and self.socket.isClosed();
+        return self.server.own_loop.stopped() and self.socket.isClosed();
     }
     fn allReset(self: *OnOneSocket) bool {
         for (self.clients[3 - self.live ..]) |*c| if (!c.conn.received_stateless_reset) return false;
