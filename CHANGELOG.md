@@ -562,6 +562,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - The MoQ relay told those subscribed to namespaces that one only a PUBLISH had
   brought was gone, though never that it was there, and for that a client has to
   close its session. It says both now.
+- A namespace at the MoQ relay stays for as long as its publisher has a track
+  in it. It went with the first of its tracks to end by a reset, while others
+  were still live.
 - A FETCH at the MoQ relay lost an object with more than 1 KiB of properties,
   and between drafts what came after it couldn't be read.
 - A FETCH that the publisher has no objects for ends at once at the MoQ relay,

@@ -1564,10 +1564,8 @@ const RelayHandler = struct {
         var ended = false;
         for (&self.namespaces) |*n| {
             if (!n.active or n.via_publish or n.client_idx != ci or n.stream_id != stream_id) continue;
-            n.active = false;
             ended = true;
-            std.debug.print("[relay] namespace \"{f}\" withdrawn by client {d}\n", .{ fmtString(n.key()), ci });
-            if (!self.namespaceHeld(n.key())) self.announceNamespace(n.key(), true);
+            self.withdrawNamespace(n);
         }
         for (&self.ns_subs) |*n| {
             if (!n.active or n.client_idx != ci or n.stream_id != stream_id) continue;
@@ -2637,7 +2635,14 @@ const RelayHandler = struct {
         var held_by_other = false;
         for (&self.namespaces) |*n| {
             if (!n.active or !std.mem.eql(u8, n.key(), key)) continue;
-            if (n.client_idx == ci) return .already_held;
+            if (n.client_idx == ci) {
+                // Announced outright, it no longer ends with its PUBLISH.
+                if (n.via_publish and !via_publish) {
+                    n.stream_id = stream_id;
+                    n.via_publish = false;
+                }
+                return .already_held;
+            }
             held_by_other = true;
         }
         const slot = claim(&self.namespaces, "client_idx", ci) orelse return .full;
@@ -2650,6 +2655,22 @@ const RelayHandler = struct {
         slot.seq = self.ns_seq;
         slot.active = true;
         return if (held_by_other) .already_held else .added;
+    }
+
+    /// The stream `n` came with is over. It stays with another live PUBLISH
+    /// its client has in it.
+    fn withdrawNamespace(self: *RelayHandler, n: *AnnouncedNamespace) void {
+        for (self.tracks[0..self.track_count]) |*t| {
+            if (!t.active or t.done != null or t.publisher_idx != n.client_idx or t.upstream_idx != null) continue;
+            const publish = t.pub_stream_id orelse continue;
+            if (publish == n.stream_id or !std.mem.eql(u8, t.namespace_buf[0..t.namespace_len], n.key())) continue;
+            n.stream_id = publish;
+            n.via_publish = true;
+            return;
+        }
+        n.active = false;
+        std.debug.print("[relay] namespace \"{f}\" withdrawn by client {d}\n", .{ fmtString(n.key()), n.client_idx });
+        if (!self.namespaceHeld(n.key())) self.announceNamespace(n.key(), true);
     }
 
     /// Someone still announces exactly `key`. NAMESPACE names one namespace,
@@ -2885,10 +2906,7 @@ const RelayHandler = struct {
 
     fn requestWithdrawn(self: *RelayHandler, ci: usize, stream_id: u64) void {
         for (&self.namespaces) |*n| {
-            if (!n.active or n.client_idx != ci or n.stream_id != stream_id) continue;
-            n.active = false;
-            std.debug.print("[relay] namespace \"{f}\" withdrawn by client {d}\n", .{ fmtString(n.key()), ci });
-            if (!self.namespaceHeld(n.key())) self.announceNamespace(n.key(), true);
+            if (n.active and n.client_idx == ci and n.stream_id == stream_id) self.withdrawNamespace(n);
         }
         if (self.findSub(ci, stream_id)) |f| {
             f.track.removeSub(f.sub - &f.track.subs[0]);
@@ -5945,6 +5963,76 @@ test "a watcher hears of a namespace a PUBLISH brings before it hears that it is
     }
 }
 
+test "a namespace stays while its client has a track in it, or announces it outright" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    const ns: []const []const u8 = &.{ "a", "b" };
+    for ([_][]const u8{ "one", "two" }, [_]u64{ 8, 12 }) |name, sid| {
+        try sendRequest(&tr, 0, sid, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = ns, .track_name = name, .track_alias = sid });
+    }
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = &.{"a"}, .options = .namespace });
+    var types: [6]u64 = undefined;
+    const told = [_]u64{ moq_codes.MSG_REQUEST_OK, moq_codes.MSG_NAMESPACE };
+    try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+
+    var publisher = tr.session(0);
+    tr.r.onStreamReset(&publisher, 0, 8, 0);
+    try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+    try std.testing.expectEqual(@as(?usize, 0), tr.r.namespaceOwner("a/b/"));
+
+    try sendRequest(&tr, 0, 16, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+    tr.r.onStreamReset(&publisher, 0, 12, 0);
+    try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+
+    tr.r.onStreamReset(&publisher, 0, 16, 0);
+    try std.testing.expectEqualSlices(u64, &(told ++ .{moq_codes.MSG_NAMESPACE_DONE}), sentTypes(tr.conns[1], 8, &types));
+    try std.testing.expectEqual(@as(?usize, null), tr.r.namespaceOwner("a/b/"));
+}
+
+test "a namespace doesn't stay for a track of another client's, one the relay asked for, or one that is over" {
+    const ns: []const []const u8 = &.{ "a", "b" };
+    for ([_]enum { others, asked_for, over }{ .others, .asked_for, .over }) |left| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+        const track: moq_msg.Publish = .{ .track_namespace = ns, .track_name = "one", .track_alias = 1 };
+        switch (left) {
+            .others => try sendRequest(&tr, 1, 12, moq_msg.writePublish, track),
+            .asked_for => {
+                try sendRequest(&tr, 1, 12, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = ns, .track_name = "one" });
+                const asked = for (tr.r.tracks[0..tr.r.track_count]) |*t| {
+                    if (t.active and t.upstream_idx != null) break t;
+                } else return error.NotAskedFor;
+                var buf: [64]u8 = undefined;
+                var fbs = io_compat.fixedBufferStream(&buf);
+                try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 1 });
+                var publisher = tr.session(0);
+                tr.r.onStreamData(&publisher, asked.pub_stream_id.?, buf[0..fbs.seek], false);
+                try std.testing.expectEqual(@as(?usize, 0), asked.publisher_idx);
+            },
+            .over => {
+                try sendRequest(&tr, 0, 12, moq_msg.writePublish, track);
+                var buf: [64]u8 = undefined;
+                var fbs = io_compat.fixedBufferStream(&buf);
+                try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "" });
+                var publisher = tr.session(0);
+                tr.r.onStreamData(&publisher, 12, buf[0..fbs.seek], true);
+            },
+        }
+        try std.testing.expect(for (tr.r.tracks[0..tr.r.track_count]) |*t| {
+            if (t.active and std.mem.eql(u8, t.namespace_buf[0..t.namespace_len], "a/b/")) break true;
+        } else false);
+
+        var publisher = tr.session(0);
+        tr.r.onStreamReset(&publisher, 0, 8, 0);
+        for (tr.r.namespaces) |n| try std.testing.expect(!n.active or n.client_idx != 0);
+    }
+}
+
 test "two groups in flight at once don't share a cache entry" {
     // The track had one live cache. A second group's stream opening reset
     // it, the first group's later bytes were appended to the second's, and
@@ -7688,15 +7776,14 @@ test "what the relay prints of a client's names can't write to the terminal" {
             try sendRequest(tr, 0, 12, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = ns, .track_name = "\x1bu", .track_alias = 6 }); // offered
             var publisher = tr.session(0);
             tr.r.onStreamData(&publisher, 8, "", true);
-            try sendRequest(tr, 0, 16, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
-            tr.r.onStreamReset(&publisher, 0, 16, 0);
+            tr.r.onStreamReset(&publisher, 0, 12, 0); // the last of its tracks there
         }
     }.run;
     var tr: TestRelay = undefined;
     try tr.init();
     defer tr.deinit();
     setDraft(&tr, .draft_18);
-    try relay_test.expectEscaped(14, run, .{&tr});
+    try relay_test.expectEscaped(12, run, .{&tr});
 }
 
 test "a connection has one session at a time" {
