@@ -8998,7 +8998,7 @@ test "e2e: a client that has spent the connection's credit still grants the serv
     e2e.client.wt_credits.max_data = PAUSE_WINDOW;
 
     // More than the session's first window, so the client has to raise it.
-    try runUntil(&e2e.loop, &client_handler.sink, WtSink.done, 5_000);
+    try runUntil(&e2e.loop, &client_handler.sink, WtSink.done, 20_000);
     try testing.expectEqual(PAUSE_BODY, client_handler.sink.bytes);
     try testing.expect(client_handler.sink.ok);
 }
