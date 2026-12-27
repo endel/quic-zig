@@ -565,9 +565,12 @@ pub const ChainError = error{
 /// place in it and dates, and CA:TRUE / keyCertSign / pathLenConstraint on
 /// the issuers, up to the first one that a trusted CA signed; then the
 /// signatures, from that one down to the leaf. Certificates the peer sent
-/// beyond it (a cross-signed root, say) are not needed. Returns the parsed
-/// leaf, whose slices point into `chain[0]`. Its names are not checked, nor
-/// what it is for: `verifyPeerChainFor` does the latter.
+/// beyond it (a cross-signed root, say) are not needed. SHA-1 signatures and
+/// RSA keys under 2048 bits are refused, though a trust anchor's signature on
+/// itself isn't looked at.
+///
+/// Returns the parsed leaf, whose slices point into `chain[0]`. Its names are
+/// not checked, nor what it is for: `verifyPeerChainFor` does the latter.
 pub fn verifyPeerChain(chain: []const []const u8, bundle: *const Certificate.Bundle, now_s: i64) ChainError!Certificate.Parsed {
     return walkChain(null, chain, bundle, now_s);
 }
@@ -595,7 +598,10 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
         if (i > 0) {
             if (!std.mem.eql(u8, certs[i - 1].issuer(), cert.subject())) return error.BadCertificate;
             if (exts.is_ca != true or !exts.mayIssueAt(i)) return error.BadCertificate;
-        } else if (purpose != null and !exts.hasDigitalSignature()) return error.BadCertificate;
+        } else {
+            if (!keyLongEnough(cert.*)) return error.BadCertificate;
+            if (purpose != null and !exts.hasDigitalSignature()) return error.BadCertificate;
+        }
         verifyAnchored(purpose, bundle, cert.*, i, now_s) catch |err| {
             if (err == error.UnknownCa) continue;
             refused += 1;
@@ -604,9 +610,7 @@ fn walkChain(purpose: ?Purpose, chain: []const []const u8, bundle: *const Certif
         };
         // Downwards, so no key is used before something vouched for it.
         var below = i;
-        while (below > 0) : (below -= 1) {
-            certs[below - 1].verify(certs[below], now_s) catch |err| return chainError(err);
-        }
+        while (below > 0) : (below -= 1) try verifyLink(certs[below - 1], certs[below], now_s);
         return certs[0];
     }
     return if (refused > 0) error.BadCertificate else error.UnknownCa;
@@ -635,7 +639,25 @@ fn verifyAnchored(purpose: ?Purpose, bundle: *const Certificate.Bundle, cert: Ce
     const is_ca = exts.is_ca orelse (anchor.version != .v3);
     if (exts.unusable or !is_ca or !exts.mayIssueAt(depth + 1)) return error.UnknownCa;
     if (purpose) |p| if (!exts.allows(p)) return error.UnknownCa;
-    cert.verify(anchor, now_s) catch return error.BadCertificate;
+    verifyLink(cert, anchor, now_s) catch return error.BadCertificate;
+}
+
+/// Checks `issuer`'s signature on `cert`. Every signature a chain rests on
+/// comes by here, because std accepts two kinds that prove nothing: over
+/// SHA-1, where one signature can be made to fit two certificates, and with
+/// an RSA key short enough to be factored.
+fn verifyLink(cert: Certificate.Parsed, issuer: Certificate.Parsed, now_s: i64) ChainError!void {
+    if (cert.signature_algorithm == .sha1WithRSAEncryption) return error.BadCertificate;
+    if (!keyLongEnough(issuer)) return error.BadCertificate;
+    cert.verify(issuer, now_s) catch |err| return chainError(err);
+}
+
+/// RSA keys need 2048 bits, the least public CAs have certified since 2014.
+fn keyLongEnough(cert: Certificate.Parsed) bool {
+    if (cert.pub_key_algo != .rsaEncryption) return true;
+    const key = Certificate.rsa.PublicKey.parseDer(cert.pubKey()) catch return false;
+    if (key.modulus.len == 0) return false;
+    return key.modulus.len * 8 - @clz(key.modulus[0]) >= rsa.min_bits;
 }
 
 pub fn chainError(err: anyerror) ChainError {
@@ -5594,6 +5616,36 @@ test "verifyPeerChainFor: a CA for one purpose issues for no other" {
         // Whoever asks for no purpose isn't told of one.
         try judge(&.{ leaf, ca }, &bundle);
     };
+}
+
+test "verifyPeerChain: SHA-1 signatures and RSA keys under 2048 bits prove nothing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const b: test_certs.CertBuilder = .{ .arena = arena.allocator() };
+    const T = struct { ca: []const u8, leaf: []const u8, ok: bool };
+    const root = b.certificate(.{ .subject = "root", .issuer = "root", .key = 1, .signer = 1, .extensions = &.{b.isCa()} });
+    for ([_]T{
+        .{ .ca = test_certs.test_rsa_pem, .leaf = test_certs.rsa_leaf_pem, .ok = true },
+        // A CA you trust needs no signature of its own.
+        .{ .ca = test_certs.sha1_root_pem, .leaf = test_certs.rsa_leaf_pem, .ok = true },
+        .{ .ca = test_certs.test_rsa_pem, .leaf = test_certs.sha1_leaf_pem, .ok = false },
+        .{ .ca = test_certs.rsa1024_ca_pem, .leaf = test_certs.rsa1024_leaf_pem, .ok = false },
+    }) |t| {
+        // `ca` trusted, then sent along under a root that is.
+        const ca_der = try b.fromPem(t.ca);
+        const leaf = try b.fromPem(t.leaf);
+        const ca = try (Certificate{ .buffer = ca_der, .index = 0 }).parse();
+        const crossed = b.certificate(.{ .subject = ca.commonName(), .issuer = "root", .signer = 1, .rsa_key = ca.pubKey(), .extensions = &.{b.isCa()} });
+        for ([_]ChainError!void{
+            judge(&.{leaf}, &try b.bundle(&.{ca_der})),
+            judge(&.{ leaf, crossed }, &try b.bundle(&.{root})),
+        }) |verdict| if (t.ok) try verdict else try std.testing.expectError(error.BadCertificate, verdict);
+    }
+    for ([_]u16{ 2048, 2047, 1024 }) |bits| {
+        const leaf = b.certificate(.{ .subject = "leaf", .issuer = "root", .signer = 1, .rsa_key = b.rsaKey(bits) });
+        const verdict = judge(&.{leaf}, &try b.bundle(&.{root}));
+        if (bits == 2048) try verdict else try std.testing.expectError(error.BadCertificate, verdict);
+    }
 }
 
 test "client: a server's certificate has to be good for a server" {

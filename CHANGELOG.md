@@ -228,6 +228,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `extendedKeyUsage` serverAuth: some private CAs issue those. An
   `extendedKeyUsage` on a CA limits what it issues in the same way, for
   servers and for clients.
+- A chain with a SHA-1 signature or an RSA key under 2048 bits is refused, so
+  a private CA that signs with either stops working until it's replaced. A CA
+  you trust may still have a SHA-1 signature on itself.
 - A QUIC connection needs an application protocol that both ends name, or it
   closes with `no_application_protocol` (0x178). A peer that named none was
   served as if it had picked our first. If only one of your ends sets `alpn`,

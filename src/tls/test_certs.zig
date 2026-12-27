@@ -382,6 +382,90 @@ pub const ClientCerts = struct {
     }
 };
 
+// What no public CA signs with any more, made by `openssl x509 -new`, valid to
+// 2056. `rsa_leaf_pem` (SHA-256) and `sha1_leaf_pem` are signed with
+// `test_rsa_pem`'s key; `sha1_root_pem` is that CA again, its self-signature
+// SHA-1. `rsa1024_ca_pem` has a 1024-bit key and signed `rsa1024_leaf_pem`.
+pub const rsa_leaf_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIICFTCB/qADAgECAgEBMA0GCSqGSIb3DQEBCwUAMBMxETAPBgNVBAMMCHJzYS50
+    \\ZXN0MCAXDTIwMDEwMTAwMDAwMFoYDzIwNTYwMTAxMDAwMDAwWjAPMQ0wCwYDVQQD
+    \\DARsZWFmMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpgx27yndiWKCBXl2r9nm
+    \\oO0TMObhcvTOrUyNOyXdZPfWlwwvNYj4IjNGFQxZfn6+HNXUEi6891cONgBV/7Gz
+    \\LaNCMEAwHQYDVR0OBBYEFN54SGNIcER7iDiRpBiXkQQlLEAMMB8GA1UdIwQYMBaA
+    \\FJOWliE/QNFcJ9c5vT0kAx8php9GMA0GCSqGSIb3DQEBCwUAA4IBAQBEDdT02rY+
+    \\nbanI/JPGWdE9a0zfVcIx6qsISbbkfZy7SIn929Oh/MRJuM/K7m+pm/aBsKBuBh3
+    \\ZkVdNCbF6veVNZ0gjoMfC9c2vVvrW+Olk9AhrJK3A37MBcgPT0w3wlsahzrAHIfD
+    \\8PJJHcUu2kCKb3Qh0uLBisWybC8VontRsam3fr6qqTFqCNSSd90TSD4UDDjqY2D0
+    \\etqknaow4Nq+3JzoH5JZu8lBAbORRbGdI6hq0MYGK3ja/VOGzVq7XS85cBE4i4W9
+    \\16Xus0E/ngCy7Fi37XKF6sroO0qeG+ONsX7sEaku0YbElfuXXou0oLiE61t5WzM1
+    \\A4HNlJU4A7K9
+    \\-----END CERTIFICATE-----
+;
+pub const sha1_leaf_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIICFTCB/qADAgECAgEBMA0GCSqGSIb3DQEBBQUAMBMxETAPBgNVBAMMCHJzYS50
+    \\ZXN0MCAXDTIwMDEwMTAwMDAwMFoYDzIwNTYwMTAxMDAwMDAwWjAPMQ0wCwYDVQQD
+    \\DARsZWFmMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpgx27yndiWKCBXl2r9nm
+    \\oO0TMObhcvTOrUyNOyXdZPfWlwwvNYj4IjNGFQxZfn6+HNXUEi6891cONgBV/7Gz
+    \\LaNCMEAwHQYDVR0OBBYEFN54SGNIcER7iDiRpBiXkQQlLEAMMB8GA1UdIwQYMBaA
+    \\FJOWliE/QNFcJ9c5vT0kAx8php9GMA0GCSqGSIb3DQEBBQUAA4IBAQA6tkm/xP9D
+    \\MKoFhznkLGCDL0J0lj0SeSNuVVOa/nvdp8nsgnebVtf3viqFEXzUg7B9S2y/FKah
+    \\mxh48GEyVWbKkOQc9YpF+xWlXHS7jw0vbi3Z3cKKeVXfi80tAAIiTE06mExUEQkX
+    \\rLUb5FLh1ZiAqH9FCQO9lAgK0IDOyI28lO0oFG0BTKbcqGz8IDseA6iO/CENyvKp
+    \\53fzw99QHRQ+425Cs4lugq4Ai5Sk0HE8J1ewkuOiVvCkIsAweI6393fEOQ4BmFke
+    \\Cqnu3wPBG/qI0rgNgJgak0B+WnnJ1R3QGng5Cu++GsBcFxZTW8po5yiWgx/D7CTg
+    \\xOT33y9coKTG
+    \\-----END CERTIFICATE-----
+;
+pub const sha1_root_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIC1TCCAb2gAwIBAgIBATANBgkqhkiG9w0BAQUFADATMREwDwYDVQQDDAhyc2Eu
+    \\dGVzdDAgFw0yMDAxMDEwMDAwMDBaGA8yMDU2MDEwMTAwMDAwMFowEzERMA8GA1UE
+    \\AwwIcnNhLnRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCLluUT
+    \\pduczsUWqxEOHAufcwrxDexevRw3afmCGxJVQrbW039Jye7RjlX4Ex3SXQlv6Irt
+    \\psd5bzdoA6zCFMotV2fLf38tkP/CDo+7uQzPCeVsi60a+MoDJDnhtIbw+WdL1gJ3
+    \\Bu1ASK9NBYn2mtc2FX2GJPOpWwgzGdindm867UOfa8g1MTPwC1IRpjcqdydfbO+R
+    \\zRMJYoCsQvw01MjwdoCUdB7sJGZ/mEfeONSc/yzzei1c1rXCoUKj05rtEHNfiV43
+    \\KIZJoVz21fZQk8D3n/3/UOlMPHmp5e3lFnSwfsKaIKuYE6pBa031Y1k3N/UHAKJ7
+    \\Fj3p9+4o4RKGWdl/AgMBAAGjMjAwMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYE
+    \\FJOWliE/QNFcJ9c5vT0kAx8php9GMA0GCSqGSIb3DQEBBQUAA4IBAQBGNgW/w+Gk
+    \\9+vpLGa2oRotpZA8g2LNY1E/v9+zUGMYrZMqSeBNi3ERxZCfEeOgzyNSBIj4wuKq
+    \\wfHrdPGEZ8dg01QMIkvqLBOEZNIPNx1OEI/t9CtbL2MV/paGJ4uJR5OyPBxgHiia
+    \\+7TbTZ7rylazk4b1Qz6EqdVdR5mQXSAAGPR/j2ba6mnH1aC0vKgKyyVJojGF5ahp
+    \\XxmOnZcZCVkyO6kxclqSMG5HZF8R6/yiUQtrW0J2zF1yo9WmKlPfX+AxiAmNyu9D
+    \\Lqt7/HaBm2UOVOuCXzOBBPdD4HyBmgDAccEFo06mOjVFnpCu4+RmN7WtJdmrSzKU
+    \\EXEFrZV4YxN5
+    \\-----END CERTIFICATE-----
+;
+pub const rsa1024_ca_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIB2DCCAUGgAwIBAgIBATANBgkqhkiG9w0BAQsFADAXMRUwEwYDVQQDDAxyc2Ex
+    \\MDI0LnRlc3QwIBcNMjAwMTAxMDAwMDAwWhgPMjA1NjAxMDEwMDAwMDBaMBcxFTAT
+    \\BgNVBAMMDHJzYTEwMjQudGVzdDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEA
+    \\thf/tvOne/1EOtakErm4gDS8nh+1IaJExofeprO5Op9RIyRsB5badLoUqV5a5jTx
+    \\VxOkuzOVX9AwDgsRZRmoxB2crj23kgt88dCb3izfOkmZePjvWf8H7dmNmHf0ketm
+    \\2FEcye87+eYj9vFpcKfhfnt8n/umTp0Kk7lUIS5KydcCAwEAAaMyMDAwDwYDVR0T
+    \\AQH/BAUwAwEB/zAdBgNVHQ4EFgQUTO2gKpWLanhtQ/1hVbBO6a/1nDgwDQYJKoZI
+    \\hvcNAQELBQADgYEAAxiUMqGD4xeGysWBMf+Ze30lt5z/IU0TIheG3GW7VZydi8eM
+    \\zMMgS0088+VXNkpgiagbJMat0NIJqPY0yehCWZjkXM4ywCVwfcyt4wRfJaYCUSk7
+    \\/MRhcGOHpAhI8YMSz9lzxdFy0kjc0WrQw43j3uCnPfn8tnYgZwbYkihUHd0=
+    \\-----END CERTIFICATE-----
+;
+pub const rsa1024_leaf_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmTCCAQKgAwIBAgIBATANBgkqhkiG9w0BAQsFADAXMRUwEwYDVQQDDAxyc2Ex
+    \\MDI0LnRlc3QwIBcNMjAwMTAxMDAwMDAwWhgPMjA1NjAxMDEwMDAwMDBaMA8xDTAL
+    \\BgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASmDHbvKd2JYoIF
+    \\eXav2eag7RMw5uFy9M6tTI07Jd1k99aXDC81iPgiM0YVDFl+fr4c1dQSLrz3Vw42
+    \\AFX/sbMto0IwQDAdBgNVHQ4EFgQU3nhIY0hwRHuIOJGkGJeRBCUsQAwwHwYDVR0j
+    \\BBgwFoAUTO2gKpWLanhtQ/1hVbBO6a/1nDgwDQYJKoZIhvcNAQELBQADgYEAnvUI
+    \\97yc+kobaMpTEroZ4eHKur6NNTv85698A07llvPVRM5iT0B2FqGbVDQ1hAnNrQJ/
+    \\/gS73Bt5mnb6MvpSGsk+xGHJ2bv7CBAolkdrQmM6y0zrr5AbNydfX9q3BadrCVDL
+    \\pBNXQBuezj7x4zIfYCmZzUbEYLqOaY8FWFkHPUM=
+    \\-----END CERTIFICATE-----
+;
+
 /// Certificates no CA would issue, built where a test needs them. ECDSA P-256
 /// with SHA-256, valid from 2020 to 2049 unless the Spec says otherwise.
 pub const CertBuilder = struct {
@@ -393,8 +477,10 @@ pub const CertBuilder = struct {
         subject: []const u8,
         issuer: []const u8,
         /// Numbers for `keyPair`: whose key is certified, and whose signs.
-        key: u8,
+        key: u8 = 0,
         signer: u8,
+        /// A DER RSAPublicKey to certify in place of `key`'s; see `rsaKey`.
+        rsa_key: ?[]const u8 = null,
         /// Made with `extension` and the helpers after it. Null: X.509 v1.
         extensions: ?[]const []const u8 = &.{},
         not_before: *const [13]u8 = "200101000000Z",
@@ -411,6 +497,7 @@ pub const CertBuilder = struct {
             &.{ 0x06, 7, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 },
             &.{ 0x06, 8, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 },
         });
+        const rsa_encryption = b.tlv(0x30, &.{ &.{ 0x06, 9, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 }, &.{ 0x05, 0 } });
         const tbs = b.tlv(0x30, &.{
             if (spec.extensions == null) "" else &.{ 0xa0, 3, 0x02, 1, 2 }, // v3
             &.{ 0x02, 1, 1 }, // serialNumber
@@ -418,12 +505,29 @@ pub const CertBuilder = struct {
             b.name(spec.issuer),
             b.tlv(0x30, &.{ b.tlv(0x17, &.{spec.not_before}), b.tlv(0x17, &.{spec.not_after}) }),
             b.name(spec.subject),
-            b.tlv(0x30, &.{ p256, b.tlv(0x03, &.{ &.{0}, &keyPair(spec.key).public_key.toUncompressedSec1() }) }),
+            if (spec.rsa_key) |key|
+                b.tlv(0x30, &.{ rsa_encryption, b.tlv(0x03, &.{ &.{0}, key }) })
+            else
+                b.tlv(0x30, &.{ p256, b.tlv(0x03, &.{ &.{0}, &keyPair(spec.key).public_key.toUncompressedSec1() }) }),
             if (spec.extensions) |list| (if (list.len == 0) "" else b.tlv(0xa3, &.{b.tlv(0x30, list)})) else "",
         });
         var buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
         const signature = (keyPair(spec.signer).sign(tbs, null) catch unreachable).toDer(&buf);
         return b.tlv(0x30, &.{ tbs, ecdsa_with_sha256, b.tlv(0x03, &.{ &.{0}, signature }) });
+    }
+
+    /// The DER of an embedded one.
+    pub fn fromPem(b: CertBuilder, pem: []const u8) ![]const u8 {
+        return tls13.parsePemCert(pem, try b.arena.alloc(u8, pem.len));
+    }
+
+    /// A DER RSAPublicKey of `bits` bits that nobody can sign with.
+    pub fn rsaKey(b: CertBuilder, bits: u16) []const u8 {
+        const n = b.arena.alloc(u8, (bits + 7) / 8) catch @panic("OOM");
+        @memset(n, 0);
+        n[0] = @as(u8, 1) << @intCast((bits - 1) % 8);
+        n[n.len - 1] |= 1;
+        return b.tlv(0x30, &.{ b.tlv(0x02, &.{ if (n[0] & 0x80 != 0) &.{0} else "", n }), &.{ 0x02, 3, 1, 0, 1 } });
     }
 
     /// `value` is the DER inside the OCTET STRING.

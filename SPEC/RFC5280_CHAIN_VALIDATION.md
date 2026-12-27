@@ -12,6 +12,9 @@
 - **Signature verification**: Each certificate's signature is verified against
   its issuer's public key, from the anchor down, so a chain that no anchor
   vouches for costs no more than those three
+- **Weak algorithms**: SHA-1 signatures and RSA keys under 2048 bits are
+  refused, the trust anchor's key included. Its signature on itself proves
+  nothing either way and is not looked at
 - **Issuer/subject name matching**: before any signature
 - **Length**: ten certificates at most
 - **Time validity**: Not-before/not-after checked against `sys.realtimeSeconds()`.
