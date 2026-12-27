@@ -1906,7 +1906,8 @@ test "c_api: a session at a path the host's buffer can't hold is refused, and ne
     try testing.expectEqual(@as(u16, 414), lo.ch.refused);
     try testing.expectEqual(@as(usize, 0), lo.ws.handler.requests.count());
     try testing.expectEqual(null, getEntry(lo.ws, 1).?.wt_conn.?.getSession(0));
-    try lo.quiet();
+    // The client gives up, and that is all the host hears.
+    try testing.expectEqual(EventType.client_disconnected, (try lo.next(null)).kind);
 }
 
 test "c_api: a session's headers go once it is answered or over" {
