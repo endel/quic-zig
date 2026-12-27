@@ -83,6 +83,9 @@ HTTP-client concern rather than an H3 protocol concern and is deferred.
 - `cancelRequest(stream_id, error_code)`: emits `RESET_STREAM` +
   `STOP_SENDING` with the given H3 error code.
 - `rejectRequest(stream_id)`: shortcut that uses `H3_REQUEST_REJECTED`.
+- `stopRequestBody(stream_id)`: STOP_SENDING with `H3_NO_ERROR` for a request
+  answered before all of it is in (§4.1). An `onHttpHead` handler's answers do
+  it by themselves.
 - Peer-initiated cancellation is surfaced as a `request_cancelled` event
   (stream_id + peer error code) after any complete buffered frames are
   delivered (a partial one is dropped) —
@@ -175,7 +178,9 @@ Rules enforced:
 A well-formed request for a scheme other than http or https never reaches
 an `onHttpHead` handler: the event loop answers 421 (Misdirected Request),
 since it serves no other scheme (RFC 9110 §7.4, §15.5.20). `onRequest`
-handlers get the headers as they came.
+handlers get the headers as they came. No handler gets one for a name whose
+clients owe a certificate the connection wasn't asked for: a 421 too
+([RFC5280_CHAIN_VALIDATION.md](RFC5280_CHAIN_VALIDATION.md)).
 
 ## §4.4 The CONNECT Method — ✅ Done
 

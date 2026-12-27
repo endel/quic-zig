@@ -2767,7 +2767,8 @@ pub fn Server(comptime Handler: type) type {
         /// RFC 9110 §15.5.20: not here.
         fn misdirected(session: *Session, stream_id: u64) void {
             session.sendResponse(stream_id, &.{.{ .name = ":status", .value = "421" }}, "") catch
-                session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
+                return session.resetRequest(stream_id, @backingInt(h3.H3Error.internal_error));
+            if (session.entry.h3_conn) |h3c| h3c.stopRequestBody(stream_id);
         }
 
         fn dispatchRequestEnd(self: *Self, session: *Session, stream_id: u64) void {
@@ -2890,6 +2891,7 @@ pub fn Server(comptime Handler: type) type {
             fn end(ptr: *anyopaque) void {
                 const self = of(ptr);
                 self.session.finishResponse(self.stream_id, null) catch {};
+                if (self.body_window != null) if (self.session.entry.h3_conn) |h3c| h3c.stopRequestBody(self.stream_id);
                 timeAnswer(self.session.entry, self.stream_id);
                 self.release();
             }
@@ -6788,6 +6790,36 @@ test "e2e: over HTTP/3, an answer from onHttpHead and a pass are 413 and 404" {
         try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
         try testing.expectEqualStrings(status, &client_handler.status);
         try testing.expectEqual(@as(u32, 1), server_handler.heads);
+    }
+}
+
+test "e2e: over HTTP/3, a request answered before its body is in stops being sent" {
+    const body = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    const Upload = struct {
+        conn: *connection.Connection,
+        id: *?u64,
+        fn over(self: *const @This()) bool {
+            const s = self.conn.streams.getStream(self.id.*.?) orelse return true;
+            return s.send.fin_sent or s.send.reset_err != null;
+        }
+    };
+    // By the handler, for it, and for a scheme it doesn't serve.
+    var foreign = requestTo("POST", "/");
+    foreign[1].value = "moqt";
+    for ([_][]const qpack.Header{ &requestTo("POST", "/early"), &requestTo("POST", "/pass"), &foreign }, [_][]const u8{ "413", "404", "421" }, 29812..) |request, status, port| {
+        errdefer std.debug.print("for a {s}\n", .{status});
+        var client_handler = CheckingClient{ .request = request, .request_body = body };
+        var server_handler = HeadServer(.h3){};
+        var e2e: E2e(HeadServer(.h3), CheckingClient) = undefined;
+        try e2e.init(@intCast(port), &server_handler, &client_handler);
+        defer e2e.deinit();
+
+        try runUntil(&e2e.loop, &client_handler, CheckingClient.done, 10_000);
+        try testing.expectEqualStrings(status, &client_handler.status);
+        try runUntil(&e2e.loop, &Upload{ .conn = e2e.client.conn, .id = &client_handler.stream_id }, Upload.over, 10_000);
+        try testing.expect(e2e.server.conn_mgr.entries.items[0].conn.getStats().bytes_received < body.len / 4);
     }
 }
 

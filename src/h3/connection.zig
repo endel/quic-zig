@@ -748,6 +748,13 @@ pub const H3Connection = struct {
         }
     }
 
+    /// Server: tell the client of an answered request to stop sending what is
+    /// left of it, if anything is (RFC 9114 §4.1).
+    pub fn stopRequestBody(self: *H3Connection, stream_id: u64) void {
+        const stream = self.quic_conn.streams.getStream(stream_id) orelse return;
+        if (!stream.recv.allReceived()) stream.recv.stopSending(@backingInt(H3Error.no_error));
+    }
+
     /// Reject a request with H3_REQUEST_REJECTED (RFC 9114 §4.1.1).
     /// Used during graceful shutdown for streams above the GOAWAY ID.
     pub fn rejectRequest(self: *H3Connection, stream_id: u64) void {
@@ -4381,6 +4388,19 @@ test "H3: a request past SETTINGS_MAX_FIELD_SECTION_SIZE gets 431 and the connec
     try injectBidiStreamData(&quic_conn, 4, req_buf[0..req_len], false);
     const ev = (try h3.poll()).?;
     try testing.expectEqual(@as(u64, 4), ev.headers.stream_id);
+}
+
+test "H3: stopRequestBody asks for no end to a request that has one" {
+    for ([_]bool{ false, true }) |fin| {
+        var quic_conn = createTestQuicConn(true);
+        defer quic_conn.deinit();
+        var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+        defer h3.deinit();
+        try setupRequestStream(&quic_conn, &h3, fin);
+        h3.stopRequestBody(0);
+        const code: ?u64 = if (fin) null else @backingInt(H3Error.no_error);
+        try testing.expectEqual(code, quic_conn.streams.getStream(0).?.recv.stop_sending_err);
+    }
 }
 
 test "H3: more field lines than MAX_HEADERS get 431" {
