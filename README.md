@@ -82,6 +82,7 @@ const exe = b.addExecutable(.{
 ### High-level API (event loop server)
 
 ```zig
+const std = @import("std");
 const quic = @import("quic");
 const event_loop = quic.event_loop;
 
@@ -333,6 +334,7 @@ control, so the server buffers at most one stream window.
 The client mirrors the server pattern — define a handler struct, and `Client(Handler)` manages the QUIC handshake, H3/WebTransport setup, and Extended CONNECT automatically:
 
 ```zig
+const std = @import("std");
 const quic = @import("quic");
 const event_loop = quic.event_loop;
 
@@ -353,15 +355,13 @@ const MyHandler = struct {
         session.closeConnection();
     }
 
-    pub fn onDatagram(_: *MyHandler, session: *event_loop.ClientSession, session_id: u64, data: []const u8) void {
+    pub fn onDatagram(_: *MyHandler, _: *event_loop.ClientSession, _: u64, data: []const u8) void {
         std.debug.print("Datagram: {s}\n", .{data});
-        _ = session_id;
     }
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const alloc = gpa.allocator();
+    const alloc = std.heap.smp_allocator;
 
     var handler = MyHandler{};
     var client = try event_loop.Client(MyHandler).init(alloc, &handler, .{
