@@ -1,10 +1,8 @@
 // Fuzz tests for quic-zig.
 //
-// Uses Zig 0.15's built-in std.testing.fuzz which integrates with libFuzzer.
-//
 // Run:
-//   zig build fuzz                          # Build + run all fuzz targets
-//   zig test src/fuzz.zig -ffuzz [--port N] # Direct invocation with fuzzer
+//   zig build fuzz               # Every target on its seeds, and the randomized sweeps
+//   zig build fuzz --fuzz=100K   # Let the fuzzer search, that many inputs a target
 //
 // Each target feeds arbitrary bytes into a parser and asserts:
 //   1. No crashes, panics, or undefined behavior
@@ -28,6 +26,7 @@ const stream = @import("quic/stream.zig");
 const connection = @import("quic/connection.zig");
 const tls13 = @import("quic/tls13.zig");
 const aes_gcm = @import("quic/aes_gcm.zig");
+const test_certs = @import("tls/test_certs.zig");
 const tls_client = @import("tls/client.zig");
 const http1_parser = @import("http1/parser.zig");
 const websocket = @import("http1/websocket.zig");
@@ -40,6 +39,25 @@ const lite_wire = @import("moq/lite/wire.zig");
 const lite_msg = @import("moq/lite/message.zig");
 const lite_session = @import("moq/lite/session.zig");
 
+/// The input a target works on. `smith.in` is null once the fuzzer makes it.
+fn draw(smith: *testing.Smith, buf: []u8) []u8 {
+    return buf[0..smith.slice(buf)];
+}
+
+const max_input = 4096;
+
+/// A corpus entry that `draw` gives back as `bytes`.
+fn corpusEntry(comptime bytes: []const u8) []const u8 {
+    const len: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, bytes.len));
+    return &(len ++ bytes[0..bytes.len].*);
+}
+
+test "a target draws the whole of its seed" {
+    var smith: testing.Smith = .{ .in = comptime corpusEntry("abc") };
+    var buf: [max_input]u8 = undefined;
+    try testing.expectEqualStrings("abc", draw(&smith, &buf));
+}
+
 // ════════════════════════════════════════════════════════
 // Target 1: QUIC Variable-Length Integer (RFC 9000 §16)
 //
@@ -50,7 +68,8 @@ const lite_session = @import("moq/lite/session.zig");
 test "fuzz: varint round-trip" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             var fbs = io_compat.fixedBufferStream(input);
             const reader = &fbs;
             const val = packet.readVarInt(reader) catch return;
@@ -78,13 +97,10 @@ test "fuzz: varint round-trip" {
 test "fuzz: packet header parse" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
-            if (input.len == 0) return;
-            // Header.parse takes a mutable fbs; we need a mutable copy
             var buf: [1536]u8 = undefined;
-            const len = @min(input.len, buf.len);
-            @memcpy(buf[0..len], input[0..len]);
-            var fbs = io_compat.fixedBufferStream(buf[0..len]);
+            const input = draw(smith, &buf);
+            if (input.len == 0) return;
+            var fbs = io_compat.fixedBufferStream(input);
 
             // Try parsing with various short DCID lengths (0, 8, 20)
             for ([_]u8{ 0, 8, 20 }) |dcid_len| {
@@ -105,13 +121,10 @@ test "fuzz: packet header parse" {
 test "fuzz: frame parse" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var buf: [max_input]u8 = undefined;
+            const input = draw(smith, &buf);
             if (input.len == 0) return;
-            // Frame.parse takes []u8 (mutable)
-            var buf: [4096]u8 = undefined;
-            const len = @min(input.len, buf.len);
-            @memcpy(buf[0..len], input[0..len]);
-            _ = frame.Frame.parse(buf[0..len]) catch return;
+            _ = frame.Frame.parse(input) catch return;
         }
     }.f, .{});
 }
@@ -126,7 +139,8 @@ test "fuzz: frame parse" {
 test "fuzz: transport params decode" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             const params = transport_params.TransportParams.decode(input) catch return;
 
             // Round-trip: encode and decode again
@@ -157,7 +171,8 @@ test "fuzz: transport params decode" {
 test "fuzz: h3 frame parse" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len == 0) return;
             _ = h3_frame.parse(input) catch return;
         }
@@ -174,7 +189,8 @@ test "fuzz: h3 frame parse" {
 test "fuzz: qpack decode" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len < 2) return;
             var headers: [64]qpack.Header = undefined;
             var scratch: [qpack.SCRATCH_SIZE]u8 = undefined;
@@ -193,7 +209,8 @@ test "fuzz: qpack decode" {
 test "fuzz: huffman decode" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             var out: [8192]u8 = undefined;
             const decoded_len = huffman.decode(input, &out) catch return;
 
@@ -221,14 +238,12 @@ test "fuzz: huffman decode" {
 test "fuzz: connection recv raw datagram" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var buf: [1536]u8 = undefined;
+            const input = draw(smith, &buf);
             if (input.len < 2) return;
 
             // Build a minimal header from the fuzzed input so we can call accept()
-            var hdr_buf: [1536]u8 = undefined;
-            const hdr_len = @min(input.len, hdr_buf.len);
-            @memcpy(hdr_buf[0..hdr_len], input[0..hdr_len]);
-            var hdr_fbs = io_compat.fixedBufferStream(hdr_buf[0..hdr_len]);
+            var hdr_fbs = io_compat.fixedBufferStream(input);
             const hdr = packet.Header.parse(&hdr_fbs, 8) catch return;
 
             const local_storage = std.mem.zeroes(std.posix.sockaddr.storage);
@@ -249,15 +264,11 @@ test "fuzz: connection recv raw datagram" {
             defer conn.deinit();
 
             // Feed the full fuzzed input as a raw UDP datagram
-            var buf: [1536]u8 = undefined;
-            const len = @min(input.len, buf.len);
-            @memcpy(buf[0..len], input[0..len]);
-
-            conn.handleDatagram(buf[0..len], .{
+            conn.handleDatagram(input, .{
                 .to = local_storage,
                 .from = remote_storage,
                 .ecn = 0,
-                .datagram_size = len,
+                .datagram_size = input.len,
             });
         }
     }.f, .{});
@@ -273,7 +284,8 @@ test "fuzz: connection recv raw datagram" {
 test "fuzz: rangeset operations" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len < 2) return;
             var rs = ranges.RangeSet.init(testing.allocator);
             defer rs.deinit();
@@ -324,7 +336,8 @@ test "fuzz: rangeset operations" {
 test "fuzz: tls pem parse" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             var cert_buf: [8192]u8 = undefined;
             _ = tls13.parsePemCert(input, &cert_buf) catch {};
 
@@ -337,7 +350,8 @@ test "fuzz: tls pem parse" {
 test "fuzz: tls client fed a server flight" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             var client = try tls_client.Conn.init(testing.allocator, &.{ .server_name = "localhost", .skip_cert_verify = true, .alpn = &.{"http/1.1"} });
             defer client.deinit();
             client.feed(input) catch {};
@@ -348,13 +362,14 @@ test "fuzz: tls client fed a server flight" {
 test "fuzz: client certificate messages" {
     // A CertificateRequest body and a Certificate body carrying a real leaf.
     const seeds = comptime [_][]const u8{
-        &.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 },
-        &.{ 0, 0, 0, 0 },
-        &.{ 0, 0, 0, 6, 0, 0, 1, 0x30, 0, 0 },
+        corpusEntry(&.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 }),
+        corpusEntry(&.{ 0, 0, 0, 0 }),
+        corpusEntry(&.{ 0, 0, 0, 6, 0, 0, 1, 0x30, 0, 0 }),
     };
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             _ = tls13.parseCertificateRequest(input) catch {};
             var chain: [tls13.max_client_chain][]const u8 = undefined;
             const list = (tls13.parseCertificateList(input, &chain) catch return) orelse return;
@@ -377,14 +392,15 @@ test "fuzz: client certificate messages" {
 
 test "fuzz: http/1.1 request head" {
     const seeds = comptime [_][]const u8{
-        "GET /ws?x=1 HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
-        "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+        corpusEntry("GET /ws?x=1 HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"),
+        corpusEntry("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        corpusEntry("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"),
     };
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             var hb: [100]http1_parser.Header = undefined;
             const p = (http1_parser.parseRequest(input, &hb, .{}) catch return) orelse return;
             try testing.expect(p.len <= input.len);
@@ -399,16 +415,14 @@ test "fuzz: http/1.1 request head" {
 test "fuzz: websocket frame decoder" {
     // Masked frames: a fragmented text message, a ping, a close.
     const seeds = comptime [_][]const u8{
-        &.{ 0x01, 0x81, 1, 2, 3, 4, 'H' ^ 1, 0x80, 0x81, 1, 2, 3, 4, 'i' ^ 1 },
-        &.{ 0x89, 0x80, 0, 0, 0, 0 },
-        &.{ 0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8 },
+        corpusEntry(&.{ 0x01, 0x81, 1, 2, 3, 4, 'H' ^ 1, 0x80, 0x81, 1, 2, 3, 4, 'i' ^ 1 }),
+        corpusEntry(&.{ 0x89, 0x80, 0, 0, 0, 0 }),
+        corpusEntry(&.{ 0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8 }),
     };
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
-            // The decoder unmasks in place.
-            const buf = try testing.allocator.dupe(u8, input);
-            defer testing.allocator.free(buf);
+            var input_buf: [max_input]u8 = undefined;
+            const buf = draw(smith, &input_buf);
             var d = websocket.Decoder.init(4096);
             defer d.deinit(testing.allocator);
             var pos: usize = 0;
@@ -507,7 +521,7 @@ fn wsDecodeAll(buf: []u8, rand: ?std.Random) !WsOutcome {
     return out;
 }
 
-// Like the MoQ sweep below: testing.fuzz only ever sees its seeds here.
+// Like the MoQ sweep below: without --fuzz a target only sees its seeds.
 test "websocket decoder and request heads survive a randomized sweep" {
     var prng = std.Random.DefaultPrng.init(0x77730d0a);
     const rand = prng.random();
@@ -568,7 +582,8 @@ test "websocket decoder and request heads survive a randomized sweep" {
 test "fuzz: capsule parse" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             // Try parsing a single capsule
             if (capsule.parse(input)) |result| {
                 // Verify consumed <= input length
@@ -598,7 +613,8 @@ test "fuzz: capsule parse" {
 test "fuzz: capsule round-trip" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len < 2) return;
 
             // Use first bytes as capsule type (varint), rest as value
@@ -630,7 +646,8 @@ test "fuzz: capsule round-trip" {
 test "fuzz: priority parse round-trip" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             // Parse priority from arbitrary bytes
             const p1 = priority.parse(input);
 
@@ -660,7 +677,8 @@ test "fuzz: priority parse round-trip" {
 test "fuzz: qpack encoder instructions" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len == 0) return;
             var decoder = qpack.QpackDecoder{};
             decoder.setCapacity(4096);
@@ -680,7 +698,8 @@ test "fuzz: qpack encoder instructions" {
 test "fuzz: qpack decoder instructions" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len == 0) return;
             var encoder = qpack.QpackEncoder{};
             encoder.processDecoderInstruction(input) catch return;
@@ -699,7 +718,8 @@ test "fuzz: qpack decoder instructions" {
 test "fuzz: qpack encode-decode round-trip" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len < 4) return;
 
             // Interpret input as name/value pairs: [name_len, name..., value_len, value...]
@@ -755,16 +775,18 @@ test "fuzz: qpack encode-decode round-trip" {
 // ════════════════════════════════════════════════════════
 
 test "fuzz: der key extraction" {
-    const test_certs = @import("tls/test_certs.zig");
-    var pkcs1_buf: [2048]u8 = undefined;
-    var pkcs8_buf: [2048]u8 = undefined;
-    const seeds = [_][]const u8{
-        try tls13.parsePemPrivateKey(test_certs.test_rsa_key_pkcs1_pem, &pkcs1_buf),
-        try tls13.parsePemPrivateKey(test_certs.test_rsa_key_pem, &pkcs8_buf),
-    };
+    const pems = [_][]const u8{ test_certs.test_rsa_key_pkcs1_pem, test_certs.test_rsa_key_pem };
+    var bufs: [pems.len][2048]u8 = undefined;
+    var seeds: [pems.len][]const u8 = undefined;
+    for (pems, &bufs, &seeds) |pem, *buf, *entry| { // as `corpusEntry` does
+        const der = try tls13.parsePemPrivateKey(pem, buf[4..]);
+        std.mem.writeInt(u32, buf[0..4], @intCast(der.len), .little);
+        entry.* = buf[0 .. 4 + der.len];
+    }
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             // Try EC private key extraction
             if (tls13.extractEcPrivateKey(input)) |key| {
                 // Key must be exactly 32 bytes
@@ -797,7 +819,8 @@ test "fuzz: der key extraction" {
 test "fuzz: frame sorter" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len < 3) return;
 
             var sorter = stream.FrameSorter.init(testing.allocator);
@@ -924,14 +947,12 @@ test "SendStream survives randomized writes, acks and losses" {
 test "fuzz: frame round-trip" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var buf1: [max_input]u8 = undefined;
+            const input = draw(smith, &buf1);
             if (input.len == 0) return;
 
             // Parse
-            var buf1: [4096]u8 = undefined;
-            const len1 = @min(input.len, buf1.len);
-            @memcpy(buf1[0..len1], input[0..len1]);
-            const f1 = frame.Frame.parse(buf1[0..len1]) catch return;
+            const f1 = frame.Frame.parse(input) catch return;
 
             // Write
             var buf2: [4096]u8 = undefined;
@@ -965,18 +986,15 @@ test "fuzz: frame round-trip" {
 test "fuzz: coalesced packet headers" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
-            if (input.len < 2) return;
-
             var buf: [1536]u8 = undefined;
-            const len = @min(input.len, buf.len);
-            @memcpy(buf[0..len], input[0..len]);
+            const input = draw(smith, &buf);
+            if (input.len < 2) return;
 
             // Parse consecutive headers from the same datagram
             var offset: usize = 0;
             var count: usize = 0;
-            while (offset < len and count < 10) : (count += 1) {
-                var fbs = io_compat.fixedBufferStream(buf[offset..len]);
+            while (offset < input.len and count < 10) : (count += 1) {
+                var fbs = io_compat.fixedBufferStream(input[offset..]);
                 const hdr = packet.Header.parse(&fbs, 8) catch break;
 
                 // Advance past this packet
@@ -1549,7 +1567,8 @@ fn seedCapsules(buf: []u8, rand: std.Random) ?usize {
 test "fuzz: moq varint round-trip" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             var fbs = io_compat.fixedBufferStream(input);
             const val = moq_wire.readVarInt(&fbs) catch return;
 
@@ -1566,7 +1585,8 @@ test "fuzz: moq varint round-trip" {
 test "fuzz: moq kv list and tuple decode" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
 
             var it = moq_wire.KvIterator.init(input);
             while (it.next() catch null) |_| {}
@@ -1581,7 +1601,8 @@ test "fuzz: moq kv list and tuple decode" {
 test "fuzz: moq control message decode" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             const parsed = moq_msg.parseEnvelope(input) catch return;
             const body = parsed.env.payload;
             const draft = moq_version.Draft.draft_17;
@@ -1614,7 +1635,8 @@ test "fuzz: moq control message decode" {
 test "fuzz: moq data stream headers" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             const draft = moq_version.Draft.draft_17;
 
             var f1 = io_compat.fixedBufferStream(input);
@@ -1628,11 +1650,9 @@ test "fuzz: moq data stream headers" {
     }.f, .{});
 }
 
-// `zig build fuzz` runs without -ffuzz (that mode does not compile on
-// Zig 0.16.0 — the errors are in lib/compiler/test_runner.zig), so
-// testing.fuzz above only ever sees its seed input. This sweep gives the
-// MoQ parsers real coverage under plain `zig build test`: fixed seed, so a
-// failure reproduces.
+// Without --fuzz, testing.fuzz above only ever sees its seed input. This
+// sweep gives the MoQ parsers real coverage under plain `zig build fuzz`:
+// fixed seed, so a failure reproduces.
 test "moq decoders survive a randomized sweep" {
     var prng = std.Random.DefaultPrng.init(0x4d6f5100);
     const rand = prng.random();
@@ -1899,7 +1919,8 @@ test "moq-lite FrameReader survives a randomized byte stream" {
 test "fuzz: AES-128-GCM agrees with std" {
     try testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) anyerror!void {
-            const input = smith.in orelse return;
+            var input_buf: [max_input]u8 = undefined;
+            const input: []const u8 = draw(smith, &input_buf);
             if (input.len < 16 + 12 + 3) return;
             const key = input[0..16].*;
             const npub = input[16..28].*;
@@ -1929,9 +1950,9 @@ test "fuzz: AES-128-GCM agrees with std" {
     }.f, .{
         .corpus = &.{
             // key, nonce, flip, AD length (LE u16), then AD and message
-            "0123456789abcdef" ++ "nonce-000001" ++ "\x05" ++ "\x00\x00" ++ "m",
-            "0123456789abcdef" ++ "nonce-000002" ++ "\x2a" ++ "\x10\x00" ++ &@as([16]u8, @splat('a')) ++ &@as([200]u8, @splat('m')),
-            "0123456789abcdef" ++ "nonce-000003" ++ "\x7f" ++ "\x2c\x01" ++ &@as([300]u8, @splat('a')) ++ &@as([1400]u8, @splat('m')),
+            corpusEntry("0123456789abcdef" ++ "nonce-000001" ++ "\x05" ++ "\x00\x00" ++ "m"),
+            corpusEntry("0123456789abcdef" ++ "nonce-000002" ++ "\x2a" ++ "\x10\x00" ++ &@as([16]u8, @splat('a')) ++ &@as([200]u8, @splat('m'))),
+            corpusEntry("0123456789abcdef" ++ "nonce-000003" ++ "\x7f" ++ "\x2c\x01" ++ &@as([300]u8, @splat('a')) ++ &@as([1400]u8, @splat('m'))),
         },
     });
 }
