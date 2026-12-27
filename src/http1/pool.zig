@@ -94,6 +94,8 @@ pub const Pool = struct {
         /// Checks a drain until it's done.
         timer: xev.Timer,
         timer_c: xev.Completion = .{},
+        /// `timer` runs from then on: a second drain mustn't start it again.
+        drain_begun: bool = false,
         thread: ?std.Thread = null,
 
         fn run(w: *Worker) void {
@@ -103,8 +105,11 @@ pub const Pool = struct {
         fn onWake(w_opt: ?*Worker, loop: *xev.Loop, _: *xev.Completion, r: xev.Async.WaitError!void) xev.CallbackAction {
             const w = w_opt orelse return .disarm;
             _ = r catch {};
-            w.server.drain();
-            w.check(loop);
+            if (!w.drain_begun) {
+                w.drain_begun = true;
+                w.server.drain();
+                w.check(loop);
+            }
             return .rearm; // a stopped loop ends armed or not
         }
 

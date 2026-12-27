@@ -2744,8 +2744,8 @@ test "pool: drain closes idle connections and the port, on every server" {
     try testing.expectError(error.ConnectionRefused, late.connect(port, false));
 }
 
-/// Drains `pool` from two threads at once while `c` has a request half sent,
-/// which holds the drain up until its grace is over.
+/// Drains `pool` from a thread, and from another while the first waits: `c`
+/// has a request half sent, which holds a drain up until its grace is over.
 fn drainTwice(pool: anytype, c: *TestClient) !void {
     try c.connect(pool.port(), false);
     try c.send("GET / HTTP/1.1\r\n");
@@ -2759,12 +2759,13 @@ fn drainTwice(pool: anytype, c: *TestClient) !void {
     };
     var took: [2]i64 = undefined;
     const other = try std.Thread.spawn(.{}, Drain.run, .{ pool, &took[0] });
+    sys.sleepNs(10 * std.time.ns_per_ms); // the first has reached the loops
     Drain.run(pool, &took[1]);
     other.join();
     for (took) |t| try testing.expect(t >= 190 * std.time.ns_per_ms);
 }
 
-test "pool: drain from two threads at once returns to both when all have stopped" {
+test "pool: a drain during another returns, as that does, when all have stopped" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     {
         var h: PoolHarness = undefined;
@@ -2795,6 +2796,31 @@ test "pool: drain from two threads at once returns to both when all have stopped
     var c: TestClient = .{};
     defer c.deinit();
     try drainTwice(pool, &c);
+}
+
+test "pool: a drain during another leaves the servers their deadlines" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const pool: *http1.Pool = try .create(testing.allocator, .{
+        .tls = false,
+        .alt_svc = false,
+        .handshake_timeout_ms = 300,
+    }, .{ .quic_port = 0 }, .{ .workers = 1, .balance = .deal });
+    defer pool.destroy();
+    var handler: PoolHandler = .{ .index = 0 };
+    try pool.start(&.{http1.handlersFor(PoolHandler, &handler)});
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(pool.port(), false);
+    try c.send("GET / HTTP/1.1\r\n");
+    sys.sleepNs(50 * std.time.ns_per_ms);
+
+    const began = sys.nanoTimestamp();
+    const other = try std.Thread.spawn(.{}, http1.Pool.drain, .{ pool, 8_000 });
+    sys.sleepNs(10 * std.time.ns_per_ms);
+    pool.drain(8_000);
+    other.join();
+    // Done once the half-sent request is timed out, long before the grace is.
+    try testing.expect(sys.nanoTimestamp() - began < 5 * std.time.ns_per_s);
 }
 
 /// Two clients for two servers in turn, one of whose loops, with `flags`,
