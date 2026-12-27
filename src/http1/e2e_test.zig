@@ -2378,8 +2378,7 @@ test "pool: drain closes idle connections and the port, on every server" {
     }
     h.pool.drain(5_000);
     for (&clients) |*c| {
-        c.poll();
-        try testing.expect(c.eof);
+        try awaitEof(c, 2_000);
     }
     var late: TestClient = .{};
     defer late.deinit();
@@ -2900,8 +2899,7 @@ test "shared: drain closes the port and idle connections, and waits for a reques
 
     h.pool.drain(5_000);
     for (&clients) |*c| {
-        c.poll();
-        try testing.expect(c.eof);
+        try awaitEof(c, 2_000);
     }
     const a = try nextAnswer(&busy);
     try testing.expectEqualStrings("late", a.body);
