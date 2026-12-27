@@ -4278,6 +4278,7 @@ pub fn extractPrivateKey(der: []const u8) error{ UnsupportedKey, InvalidKey }!Pr
 /// match. Catches a key and certificate paired by mistake, which would
 /// otherwise fail every handshake.
 pub fn keyMatchesCertificate(key: PrivateKey, cert_der: []const u8) error{BadCertificate}!bool {
+    if (!certificateWellFormed(cert_der)) return error.BadCertificate; // std's parser doesn't check
     const parsed = (Certificate{ .buffer = cert_der, .index = 0 }).parse() catch return error.BadCertificate;
     const pub_key = parsed.pubKey();
     switch (key.algorithm) {
@@ -6497,6 +6498,22 @@ fn serverAnswer(cert: ServerCertificate, schemes: ?[6]tls.SignatureScheme) !void
         switch (try server.step()) {
             .send_data => return,
             else => {},
+        }
+    }
+}
+
+test "keyMatchesCertificate: a certificate that ends early is a BadCertificate" {
+    var certs: test_certs.TestCerts = undefined;
+    try certs.load();
+    for (&certs.entries) |*e| {
+        const key: PrivateKey = .{ .bytes = e.cert.private_key_bytes, .algorithm = e.cert.private_key_algorithm };
+        const der = e.cert.cert_chain_der[0];
+        try std.testing.expect(try keyMatchesCertificate(key, der));
+        for (0..der.len) |len| {
+            // In memory of its own, where reading on is a crash.
+            const copy = try std.testing.allocator.dupe(u8, der[0..len]);
+            defer std.testing.allocator.free(copy);
+            try std.testing.expectError(error.BadCertificate, keyMatchesCertificate(key, copy));
         }
     }
 }
