@@ -17,6 +17,7 @@
 const std = @import("std");
 const posix = std.posix;
 const Mailbox = @import("../mailbox.zig").Mailbox;
+const parser = @import("../http1/parser.zig");
 
 pub const Header = @import("../h3/qpack.zig").Header;
 
@@ -48,7 +49,7 @@ pub const Exchange = struct {
 
     pub const Answer = enum {
         none,
-        /// Its head is out, and it has no body: HEAD, 1xx, 204, 304.
+        /// Its head is out, and it has no body: HEAD, 204, 304.
         bodiless,
         body,
         /// Finished, aborted or gone.
@@ -58,6 +59,15 @@ pub const Exchange = struct {
     pub const WriteError = error{
         /// Finished, aborted or gone.
         Closed,
+    };
+
+    /// Past `Closed`, nothing of the head is out, and another can be sent.
+    pub const HeadError = WriteError || error{
+        /// A name that isn't a token, or a value with a line break or another
+        /// control character: in HTTP/1.1 it would start a header of its own.
+        InvalidHeader,
+        /// Not a final status, 200 to 999.
+        InvalidStatus,
     };
 
     pub const Framing = union(enum) {
@@ -90,11 +100,15 @@ pub const Exchange = struct {
     }
 
     /// The whole answer, in one send where the transport can: head,
-    /// `body` (left out for HEAD), finish.
+    /// `body` (left out for HEAD), finish. One whose head `sendHead` would
+    /// refuse is a 500.
     pub fn respond(self: *Exchange, status: u16, headers: []const Header, body: []const u8) void {
         if (self.answer != .none) return;
         self.vtable.cork(self.impl, true);
-        self.sendHead(status, headers, body.len) catch return;
+        self.sendHead(status, headers, body.len) catch |err| return switch (err) {
+            error.Closed => {},
+            error.InvalidHeader, error.InvalidStatus => self.respond(500, &.{}, ""),
+        };
         self.write(body) catch return;
         self.vtable.cork(self.impl, false);
         self.finish();
@@ -105,9 +119,11 @@ pub const Exchange = struct {
     /// Connection and framing headers are the transport's own. An answer that
     /// ends up longer or shorter than that is aborted: over HTTP/1.1 its client
     /// would read the next one as part of it, or part of it as the next.
-    pub fn sendHead(self: *Exchange, status: u16, headers: []const Header, content_length: ?u64) WriteError!void {
+    pub fn sendHead(self: *Exchange, status: u16, headers: []const Header, content_length: ?u64) HeadError!void {
         if (self.answer != .none) return error.Closed;
-        const no_body = status < 200 or status == 204 or status == 304;
+        if (status < 200 or status > 999) return error.InvalidStatus;
+        for (headers) |h| if (!parser.isToken(h.name) or !parser.isFieldValue(h.value)) return error.InvalidHeader;
+        const no_body = status == 204 or status == 304;
         const framing: Framing = if (no_body) .none else if (content_length) |n| .{ .length = n } else .unknown;
         self.answer = if (no_body or self.head_only) .bodiless else .body;
         self.left = if (self.answer == .body) content_length else null;
@@ -329,4 +345,37 @@ test "an answer is as long as it said, or the client is told it isn't" {
     try head.write("abc");
     head.finish();
     try t.expect("200;abc;end;200;length 5;end;");
+}
+
+test "a head that can't be sent as it is goes nowhere" {
+    const good: Header = .{ .name = "X-Good", .value = "caf\xc3\xa9 \tau lait" };
+    for ([_]Header{
+        .{ .name = "location", .value = "/a\r\nset-cookie: b=c" },
+        .{ .name = "location", .value = "/a\nb" },
+        .{ .name = "location", .value = "/a\x00" },
+        .{ .name = "x: y\r\nz", .value = "" },
+        .{ .name = "x y", .value = "" },
+        .{ .name = "", .value = "x" },
+    }) |bad| {
+        var t: Noted = .{};
+        var ex = t.exchange();
+        try std.testing.expectError(error.InvalidHeader, ex.sendHead(200, &.{ good, bad }, null));
+        try t.expect("");
+        // Nothing of it is out, so another can be.
+        try ex.sendHead(502, &.{good}, 0);
+        ex.finish();
+        try t.expect("502;X-Good=caf\xc3\xa9 \tau lait;length 0;end;");
+
+        var whole = t.exchange();
+        whole.respond(200, &.{ good, bad }, "hello");
+        try t.expect("500;length 0;end;");
+    }
+    // Nor is there an answer in an interim status, or in none.
+    for ([_]u16{ 0, 99, 100, 101, 103, 199, 1000 }) |status| {
+        var t: Noted = .{};
+        var ex = t.exchange();
+        try std.testing.expectError(error.InvalidStatus, ex.sendHead(status, &.{}, null));
+        ex.respond(status, &.{}, "hello");
+        try t.expect("500;length 0;end;");
+    }
 }

@@ -102,7 +102,8 @@ and trailer section, using RFC 9113 §8.2.1's ranges. A name must be visible
 lowercase ASCII (no 0x00–0x20, `A`–`Z` or 0x7f–0xff). A value must not
 contain NUL, CR or LF, and that includes pseudo-header values. A violation
 makes the message malformed (§4.3 below), and so do the connection-specific
-fields of §4.2.
+fields of §4.2. What we send is held to the same: `writeHeadersFrame` fails with
+`error.InvalidHeader`, as a peer that doesn't check could pass it on.
 
 Caveat: leading or trailing whitespace in values is accepted.
 

@@ -117,6 +117,19 @@ pub fn isFieldValue(s: []const u8) bool {
     return true;
 }
 
+/// Whether `lines` are whole header lines and nothing else, each ending in
+/// `\r\n`: they neither end the head nor run on into what is written next.
+pub fn areHeaderLines(lines: []const u8) bool {
+    var rest = lines;
+    while (rest.len > 0) {
+        const end = std.mem.indexOf(u8, rest, "\r\n") orelse return false;
+        const colon = std.mem.indexOfScalar(u8, rest[0..end], ':') orelse return false;
+        if (!isToken(rest[0..colon]) or !isFieldValue(rest[colon + 1 .. end])) return false;
+        rest = rest[end + 2 ..];
+    }
+    return true;
+}
+
 /// What a request's target may hold: nothing that ends it, or that no URI has.
 pub fn isTarget(s: []const u8) bool {
     if (s.len == 0) return false;

@@ -103,6 +103,12 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   `Connection.peerAddress()`, `localAddress()` and `getEcnMark()` after every
   `send`, no longer once ahead of them all: a datagram may go to an address
   the connection isn't at yet.
+- A header that can't be sent as given isn't: `Exchange.sendHead` fails with
+  `error.InvalidHeader` (`error.InvalidStatus` for an interim status), HTTP/3's
+  `sendResponse`, `sendRequest` and their kin with `error.InvalidHeader`, and
+  each `respond` answers 500 instead. A line break in a value, in a redirect to
+  where the client asked, say, became headers of its choosing over HTTP/1.1.
+  Over HTTP/3 this holds for names that aren't lowercase too.
 - An `Exchange`'s answer that ends up longer or shorter than the length given to
   `sendHead` is aborted, so its client can tell: over HTTP/1.1 it read the next
   answer as part of it.

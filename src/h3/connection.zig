@@ -552,8 +552,11 @@ pub const H3Connection = struct {
         return &stream.send;
     }
 
-    /// QPACK-encode `headers` into a HEADERS frame on `send`.
+    /// QPACK-encode `headers` into a HEADERS frame on `send`. Fails with
+    /// `error.InvalidHeader`, nothing written, for one its peer would have to
+    /// take for malformed (`fieldsValid`), and might pass on instead.
     pub fn writeHeadersFrame(self: *H3Connection, send: *stream_mod.SendStream, headers: []const qpack.Header) !void {
+        if (!fieldsValid(headers)) return error.InvalidHeader;
         if (!self.is_server) for (headers) |h| if (std.mem.eql(u8, h.name, ":method")) {
             const bare = std.mem.eql(u8, h.value, "HEAD") or std.mem.eql(u8, h.value, "CONNECT");
             if (bare) try self.no_content.put(self.allocator, send.stream_id, {});
@@ -3693,6 +3696,30 @@ test "H3 streaming: response frames out of order are refused" {
         &.{ .headers, .headers, .data, .headers },
         types[0..n],
     );
+}
+
+test "H3 streaming: headers a peer would have to refuse aren't sent" {
+    var quic_conn = createTestQuicConn(true);
+    defer quic_conn.deinit();
+    var h3 = H3Connection.init(testing.allocator, &quic_conn, true);
+    defer h3.deinit();
+    try setupRequestStream(&quic_conn, &h3, true);
+
+    const status: qpack.Header = .{ .name = ":status", .value = "200" };
+    for ([_]qpack.Header{
+        .{ .name = "location", .value = "/a\r\nset-cookie: b=c" },
+        .{ .name = "Location", .value = "/a" },
+        .{ .name = "location ", .value = "/a" },
+        .{ .name = "connection", .value = "close" },
+    }) |bad| try testing.expectError(error.InvalidHeader, h3.sendResponse(0, &.{ status, bad }, "hello"));
+
+    // Another answer can still be given, its trailers held to the same.
+    try h3.sendResponseHeaders(0, &.{status});
+    try testing.expectError(error.InvalidHeader, h3.finishResponse(0, &.{.{ .name = "x", .value = "a\nb" }}));
+    try h3.finishResponse(0, null);
+    var types: [8]std.meta.Tag(h3_frame.H3Frame) = undefined;
+    const n = try writtenFrameTypes(&quic_conn.streams.getStream(0).?.send, &types);
+    try testing.expectEqualSlices(std.meta.Tag(h3_frame.H3Frame), &.{.headers}, types[0..n]);
 }
 
 test "H3 streaming: writes to a stopped stream fail instead of vanishing" {

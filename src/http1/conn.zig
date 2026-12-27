@@ -305,11 +305,15 @@ pub const HttpRequest = struct {
     }
 
     /// `respond`, with `headers` too: whole header lines, each ending in
-    /// `\r\n` (`"Access-Control-Allow-Origin: *\r\n"`, say).
+    /// `\r\n` (`"Access-Control-Allow-Origin: *\r\n"`, say). Anything else is a
+    /// 500, but a line break in what a client gave you makes a line of its
+    /// own: check that with `parser.isFieldValue` before it goes in one.
     pub fn respondWith(self: *HttpRequest, status: u16, content_type: []const u8, headers: []const u8, body: []const u8) void {
         if (self.answered) return;
         self.answered = true;
         const c = self.conn;
+        if (!parser.isFieldValue(content_type) or !parser.areHeaderLines(headers))
+            return c.respond(500, "Internal server error", .close, null);
         var buf: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         const head = blk: {
@@ -379,8 +383,8 @@ pub const HttpExchange = struct {
     }
 
     /// Answers with `body` (left out for HEAD) after `extra_headers`: whole
-    /// header lines, each ending in `\r\n`. Content-Length is added, and
-    /// Connection as the request asked.
+    /// header lines, as `HttpRequest.respondWith` takes. Content-Length is
+    /// added, and Connection as the request asked.
     pub fn respond(self: *HttpExchange, status: u16, extra_headers: []const u8, response_body: []const u8) void {
         if (!self.pending) return;
         self.pending = false;
@@ -1120,6 +1124,7 @@ pub const Conn = struct {
 
     /// An exchange's response, head and body in one send.
     fn answer(self: *Conn, status: u16, extra_headers: []const u8, body: []const u8) void {
+        if (!parser.areHeaderLines(extra_headers)) return self.respond(500, "Internal server error", .close, null);
         var buf: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         const head = blk: {

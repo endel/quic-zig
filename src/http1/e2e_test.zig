@@ -2273,6 +2273,45 @@ test "http1: an answer that isn't as long as it said is the connection's last" {
     }
 }
 
+test "http1: an answer's headers are headers, whatever a handler puts in them" {
+    inline for (.{ Reply.Request, Reply.Whole, Reply.Head }, .{ 29747, 29748, 29749 }) |H, port| {
+        var h: HarnessFor(H) = undefined;
+        try h.init(port, .{ .tls = false });
+        defer h.deinit();
+        const said = [_]Reply{
+            // Two headers for one, the second in another's name.
+            .{ .content_type = "a\r\nSet-Cookie: b=c", .headers = &.{.{ .name = "X", .value = "a\r\nSet-Cookie: b=c" }} },
+            .{ .content_type = "a\nSet-Cookie: b=c", .headers = &.{.{ .name = "X: a\r\nSet-Cookie", .value = "b=c" }} },
+            .{ .content_type = "a\x00Set-Cookie", .headers = &.{.{ .name = "Set-Cookie b", .value = "c" }} },
+            // Lines that end the head, or run on into the next.
+            .{ .lines = "X: a\r\n\r\nSet-Cookie: b=c\r\n" },
+            .{ .lines = "X: a\nSet-Cookie: b=c\r\n" },
+            .{ .lines = "X: a\r\nSet-Cookie: b=c" },
+            .{ .lines = "X: a\r\nSet-Cookie\r\n" },
+            .{ .lines = "\r\nSet-Cookie: b=c\r\n" },
+        };
+        for (said, 0..) |say, i| {
+            if (if (H == Reply.Head) say.headers.len == 0 else H == Reply.Whole and say.lines.len == 0) continue;
+            h.handler.say = say;
+            var c: TestClient = .{};
+            defer c.deinit();
+            const got = try answersTo(&h, &c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+            errdefer std.debug.print("{s} {d}:\n{s}\n", .{ @typeName(H), i, got });
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500 "));
+            try testing.expect(std.mem.indexOf(u8, got, "Set-Cookie") == null);
+        }
+        // What isn't wrong with them goes out as given.
+        h.handler.say = .{ .lines = "X-A: 1\r\nX-B:\r\nX-C: caf\xc3\xa9\ta, b\r\n", .headers = &.{ .{ .name = "X-A", .value = "1" }, .{ .name = "X-B", .value = "" }, .{ .name = "X-C", .value = "caf\xc3\xa9\ta, b" } } };
+        var c: TestClient = .{};
+        defer c.deinit();
+        const got = try answersTo(&h, &c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 "));
+        try testing.expect(std.mem.indexOf(u8, got, "\r\nX-A: 1\r\nX-B:") != null);
+        try testing.expect(std.mem.indexOf(u8, got, "\r\nX-C: caf\xc3\xa9\ta, b\r\n") != null);
+        try testing.expect(std.mem.endsWith(u8, got, "next"));
+    }
+}
+
 /// What `c` would send, sealed but not sent, for a server to be given as one
 /// read. Valid until `c` sends.
 fn sealed(c: *TestClient, plaintext: []const u8) ![]u8 {
