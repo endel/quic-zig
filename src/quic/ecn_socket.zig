@@ -527,10 +527,12 @@ pub const SendBatch = struct {
     /// One `sendmsg` per packet: correct everywhere, and the fallback for the
     /// paths below.
     fn sendEach(self: *SendBatch, from: usize, to: usize) void {
-        for (from..to) |i| {
-            const data = self.data_buf[self.offsets[i]..][0..self.lengths[i]];
-            sendDatagram(self.fds[i], data, &self.addrs[i], self.addr_lens[i]);
-        }
+        for (from..to) |i| _ = self.sendOne(i);
+    }
+
+    fn sendOne(self: *SendBatch, i: usize) bool {
+        const data = self.data_buf[self.offsets[i]..][0..self.lengths[i]];
+        return sendDatagram(self.fds[i], data, &self.addrs[i], self.addr_lens[i]);
     }
 
     /// A connected socket's packets carry no address.
@@ -598,17 +600,20 @@ pub const SendBatch = struct {
             if (err == .SUCCESS) continue;
             // A kernel or socket without UDP_SEGMENT will keep saying so, so
             // stop asking. Either way, what is left goes out a packet at a time.
+            const first = starts[sent];
+            const left = self.sendOne(first);
             switch (err) {
                 .NOPROTOOPT, .OPNOTSUPP => self.gso = false,
-                // Kernels without 6.14's fix also say EINVAL for a segment
-                // over the interface MTU, as a PMTU probe leading a stretch
-                // is: only a refused segment every path carries rules GSO out.
-                .INVAL => if (self.lengths[starts[sent]] <= BASE_PLPMTU) {
+                // Also what an address nobody can send to gets, and before
+                // 6.14 a segment over the interface MTU, as a PMTU probe
+                // leading a stretch is. Only one that every path carries, and
+                // that leaves by itself, rules GSO out.
+                .INVAL => if (left and self.lengths[first] <= BASE_PLPMTU) {
                     self.gso = false;
                 },
                 else => {},
             }
-            return self.sendMany(starts[sent], to);
+            return self.sendMany(first + 1, to);
         }
     }
 
@@ -624,11 +629,10 @@ pub const SendBatch = struct {
                 const last = end - 1;
                 const bytes = self.data_buf[self.offsets[i] .. self.offsets[last] + self.lengths[last]];
                 sys.sendSegments(self.fds[i], bytes, self.lengths[i], self.nameOf(i), self.addr_lens[i]) catch |err| {
-                    // A Windows without it will keep saying so. One segment
-                    // over the path's MTU, as a PMTU probe leading a stretch
-                    // is, says nothing of the rest.
-                    if (err == error.Refused and self.lengths[i] <= BASE_PLPMTU) self.gso = false;
-                    self.sendEach(i, end);
+                    // A Windows without it will keep saying so. See `sendRun`.
+                    const left = self.sendOne(i);
+                    if (err == error.Refused and left and self.lengths[i] <= BASE_PLPMTU) self.gso = false;
+                    self.sendEach(i + 1, end);
                 };
             }
             i = end;
@@ -698,15 +702,16 @@ fn cmsgSpace(len: usize) usize {
     return std.mem.alignForward(usize, cmsgLen(len), @alignOf(usize));
 }
 
-/// One datagram out, best effort. POSIX uses sendmsg (matches quic-go), which
-/// delivered more reliably than sendto on macOS loopback. Winsock has no
-/// sendmsg, and without control data sendto is all WSASendMsg would add up to.
-fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.sockaddr.storage, addr_len: posix.socklen_t) void {
+/// One datagram out, best effort; false when the system refused it. POSIX
+/// uses sendmsg (matches quic-go), which delivered more reliably than sendto
+/// on macOS loopback. Winsock has no sendmsg, and without control data sendto
+/// is all WSASendMsg would add up to.
+fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.sockaddr.storage, addr_len: posix.socklen_t) bool {
     // None on a connected socket. Winsock refuses one of no length.
     const name: ?*const posix.sockaddr = if (addr_len == 0) null else @ptrCast(addr);
     if (comptime is_windows) {
-        _ = sys.sendto(sockfd, data, 0, name, addr_len) catch {};
-        return;
+        _ = sys.sendto(sockfd, data, 0, name, addr_len) catch return false;
+        return true;
     }
     var iov = [1]posix.iovec_const{.{
         .base = data.ptr,
@@ -721,7 +726,7 @@ fn sendDatagram(sockfd: posix.socket_t, data: []const u8, addr: *const posix.soc
         .controllen = 0,
         .flags = 0,
     };
-    _ = std.c.sendmsg(sockfd, &msg, 0);
+    return std.c.sendmsg(sockfd, &msg, 0) >= 0;
 }
 
 // On Windows the ECN calls are no-ops and receive falls back to recvfrom, so
@@ -983,6 +988,34 @@ test "SendBatch: a refused segment larger than every path carries leaves GSO on"
             try std.testing.expectEqual(tag, buf[0]);
             tag += 1;
         }
+    }
+}
+
+test "SendBatch: an address nobody can send to leaves GSO on" {
+    const rx = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(rx);
+    const any = try net.Address.parseIp4("127.0.0.1", 0);
+    try sys.bind(rx, &any.any, any.getOsSockLen());
+    var to: net.Address = undefined;
+    var to_len: posix.socklen_t = @sizeOf(net.Address);
+    try sys.getsockname(rx, &to.any, &to_len);
+
+    const tx = try sys.udpSocket(posix.AF.INET, .{});
+    defer sys.close(tx);
+    var batch = SendBatch.init(tx);
+    const gso = batch.gso;
+    // `any` has port 0, as a client that wants to do harm can have too.
+    for ([_]*const net.Address{ &any, &any, &to, &to, &to }, 0..) |addr, i| {
+        const slot = batch.reserve();
+        @memset(slot[0..1000], @intCast(i));
+        batch.commit(1000, &addr.any, addr.getOsSockLen(), 0);
+    }
+    batch.flush();
+    try std.testing.expectEqual(gso, batch.gso);
+    var buf: [1500]u8 = undefined;
+    for (2..5) |i| {
+        try std.testing.expectEqual(@as(usize, 1000), (try recvWhenReadable(rx, &buf)).bytes_read);
+        try std.testing.expectEqual(@as(u8, @intCast(i)), buf[0]);
     }
 }
 
