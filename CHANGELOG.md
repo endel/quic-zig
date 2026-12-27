@@ -247,6 +247,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   closes with `no_application_protocol` (0x178). A peer that named none was
   served as if it had picked our first. If only one of your ends sets `alpn`,
   set it on the other; empty on both still works.
+- A server doesn't start with two certificates for one name that differ in
+  `client_auth` (`error.ClientAuthDiffers`). Which of them a client got was up to
+  the client, so it could get out of showing its own.
 - A client's `TlsConfig` that verifies a chain needs a `server_name`: without one,
   any certificate from a CA you trust would do. `connection.connect` and the event
   loop's clients always have it.

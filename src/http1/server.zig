@@ -407,9 +407,15 @@ pub const Server = struct {
     /// `listen_fd` is open and watched; `drain` closes it.
     listening: bool = true,
 
+    fn checkCerts(config: Config, opts: ListenOptions) !void {
+        if (!config.tls) return;
+        const certs = opts.certs orelse return error.Http1TlsNeedsCertificate;
+        try tls13.checkClientAuth(certs.entries);
+    }
+
     /// Opens and binds the listening socket; nothing runs until `start`.
     pub fn init(alloc: std.mem.Allocator, config: Config, opts: ListenOptions) !Server {
-        if (config.tls and opts.certs == null) return error.Http1TlsNeedsCertificate;
+        try checkCerts(config, opts);
         const unix_addr: ?posix.sockaddr.un = if (config.unix_path) |path| try unixAddress(path) else null;
         const fd = if (!opts.listen)
             closed_fd
@@ -443,7 +449,7 @@ pub const Server = struct {
     /// while it has one: the handler it calls, the work it defers, the
     /// settings. Then `startWorker`, on any thread.
     pub fn initWorker(alloc: std.mem.Allocator, config: Config, opts: ListenOptions, shared: *Shared) !Server {
-        if (config.tls and opts.certs == null) return error.Http1TlsNeedsCertificate;
+        try checkCerts(config, opts);
         var self: Server = .{
             .alloc = alloc,
             .config = config,

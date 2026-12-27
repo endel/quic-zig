@@ -1377,6 +1377,7 @@ pub fn Server(comptime Handler: type) type {
                 break :blk loaded;
             };
             errdefer if (owned_tls) |*o| o.deinit(alloc);
+            try tls13.checkClientAuth(tls_config.certs);
 
             var retry_token_key: [16]u8 = if (config.retry_token_key) |k| k else undefined;
             if (config.retry_token_key == null) sys.randomBytes(&retry_token_key);
@@ -6876,6 +6877,60 @@ test "Server: without a certificate there is no server" {
     try testing.expectError(error.NoCertificate, S.init(testing.allocator, &handler, .{ .port = 0 }));
     try testing.expectError(error.NoCertificate, S.init(testing.allocator, &handler, .{ .port = 0, .cert_path = "interop/certs/server.crt" }));
     try testing.expectError(error.NoCertificate, S.init(testing.allocator, &handler, .{ .port = 0, .key_path = "interop/certs/server.key" }));
+}
+
+test "Server: entries for one name have to agree on client_auth" {
+    // Which of them a client gets follows the signature algorithms it offers.
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    var other: std.crypto.Certificate.Bundle = .empty;
+    defer other.deinit(testing.allocator);
+    try other.bytes.append(testing.allocator, 0);
+    const auth: tls13.ClientAuth = .{ .ca_bundle = &bundle };
+    const same: tls13.ClientAuth = .{ .ca_bundle = &bundle, .authorities = "a hint" };
+    const optional: tls13.ClientAuth = .{ .ca_bundle = &bundle, .mode = .optional };
+    const others: tls13.ClientAuth = .{ .ca_bundle = &other };
+
+    const Init = struct {
+        fn quic(certs: []const tls13.CertEntry) !void {
+            var handler = TestH3Handler{};
+            var server = try Server(TestH3Handler).init(testing.allocator, &handler, .{
+                .port = 0,
+                .tls_config = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .certs = certs, .alpn = &.{"h3"} },
+            });
+            server.deinit();
+        }
+        fn tcp(certs: []const tls13.CertEntry) !void {
+            var server = try http1.Server.init(testing.allocator, .{}, .{ .quic_port = 0, .certs = .{ .entries = certs } });
+            server.deinit();
+        }
+        fn worker(certs: []const tls13.CertEntry) !void {
+            _ = try http1.Server.initWorker(testing.allocator, .{ .ticket_key = @splat(1) }, .{ .quic_port = 0, .certs = .{ .entries = certs } }, undefined);
+        }
+    };
+    const base = makeTestTlsConfig();
+    const cert: tls13.ServerCertificate = .{ .cert_chain_der = base.cert_chain_der, .private_key_bytes = base.private_key_bytes };
+    const T = struct { names: [2][]const []const u8, auth: [2]?*const tls13.ClientAuth, agree: bool };
+    for ([_]T{
+        .{ .names = .{ &.{ "b.test", "a.test" }, &.{ "c.test", "A.test" } }, .auth = .{ &auth, null }, .agree = false },
+        .{ .names = .{ &.{"a.test"}, &.{"a.test"} }, .auth = .{ null, &auth }, .agree = false },
+        .{ .names = .{ &.{"a.test"}, &.{"a.test"} }, .auth = .{ &auth, &optional }, .agree = false },
+        .{ .names = .{ &.{"a.test"}, &.{"a.test"} }, .auth = .{ &auth, &others }, .agree = false },
+        .{ .names = .{ &.{"*.a.test"}, &.{"*.a.test"} }, .auth = .{ &auth, null }, .agree = false },
+        .{ .names = .{ &.{"a.test"}, &.{"a.test"} }, .auth = .{ &auth, &same }, .agree = true },
+        .{ .names = .{ &.{"a.test"}, &.{"a.test"} }, .auth = .{ null, null }, .agree = true },
+        .{ .names = .{ &.{"a.test"}, &.{"b.test"} }, .auth = .{ &auth, null }, .agree = true },
+        .{ .names = .{ &.{"*.test"}, &.{"a.test"} }, .auth = .{ &auth, null }, .agree = true },
+        .{ .names = .{ &.{}, &.{"a.test"} }, .auth = .{ &auth, null }, .agree = true },
+    }) |t| {
+        const certs = [_]tls13.CertEntry{
+            .{ .server_names = t.names[0], .cert = cert, .client_auth = t.auth[0] },
+            .{ .server_names = t.names[1], .cert = cert, .client_auth = t.auth[1] },
+        };
+        const want: anyerror!void = if (t.agree) {} else error.ClientAuthDiffers;
+        try testing.expectEqual(want, Init.quic(&certs));
+        try testing.expectEqual(want, Init.tcp(&certs));
+        try testing.expectEqual(want, Init.worker(&certs));
+    }
 }
 
 test "Server: serves on a socket it is given" {

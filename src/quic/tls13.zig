@@ -429,6 +429,13 @@ pub const ClientAuth = struct {
         /// No certificate: the handshake completes without a client identity.
         optional,
     };
+
+    /// Whether both let the same clients in.
+    fn agree(a: ?*const ClientAuth, b: ?*const ClientAuth) bool {
+        const x = a orelse return b == null;
+        const y = b orelse return false;
+        return x == y or (x.mode == y.mode and std.mem.eql(u8, x.ca_bundle.bytes.items, y.ca_bundle.bytes.items));
+    }
 };
 
 /// Signature schemes a client may sign its CertificateVerify with, as the
@@ -1285,9 +1292,30 @@ pub const CertEntry = struct {
     /// `a.b.example.com`). Matching is ASCII case-insensitive.
     server_names: []const []const u8,
     cert: ServerCertificate,
-    /// Ask clients that reach this certificate for one of their own.
+    /// Ask clients that reach this certificate for one of their own. Entries
+    /// for the same name have to agree (`checkClientAuth`).
     client_auth: ?*const ClientAuth = null,
+
+    fn sharesName(a: *const CertEntry, b: *const CertEntry) bool {
+        for (a.server_names) |x| {
+            for (b.server_names) |y| if (std.ascii.eqlIgnoreCase(x, y)) return true;
+        }
+        return false;
+    }
 };
+
+/// Fails if two entries for one name differ in `client_auth`. Which of them a
+/// client gets follows the signature algorithms it offers, so it could choose
+/// not to be asked. `event_loop.Server` and the TCP server check it at init;
+/// whoever drives a `Connection` or `tls_server.Conn` directly has to.
+pub fn checkClientAuth(entries: []const CertEntry) error{ClientAuthDiffers}!void {
+    for (entries) |*a| {
+        if (a.client_auth == null) continue; // most servers have none
+        for (entries) |*b| {
+            if (!ClientAuth.agree(a.client_auth, b.client_auth) and a.sharesName(b)) return error.ClientAuthDiffers;
+        }
+    }
+}
 
 pub const CertSelection = struct {
     entry: *const CertEntry,
@@ -1306,8 +1334,9 @@ pub fn selectCertificate(entries: []const CertEntry, sni: ?[]const u8) ?CertSele
 /// `selectCertificate`, preferring within each step (exact, wildcard,
 /// default) the first entry whose key can sign with one of `sig_algs`, the
 /// client's signature_algorithms list body. The default step considers every
-/// entry, so a client that cannot verify `entries[0]` gets another
-/// certificate rather than a failed handshake.
+/// entry that agrees with `entries[0]` on `client_auth`, so a client that
+/// cannot verify `entries[0]` gets another certificate rather than a failed
+/// handshake.
 pub fn selectCertificateFor(entries: []const CertEntry, sni: ?[]const u8, sig_algs: ?[]const u8) ?CertSelection {
     if (entries.len == 0) return null;
     const Pick = struct {
@@ -1359,7 +1388,9 @@ pub fn selectCertificateFor(entries: []const CertEntry, sni: ?[]const u8, sig_al
         }
     }
     var default: Pick = .{ .sig_algs = sig_algs };
-    for (entries) |*e| default.add(e);
+    for (entries) |*e| {
+        if (ClientAuth.agree(e.client_auth, entries[0].client_auth)) default.add(e);
+    }
     return .{ .entry = default.best().?, .matched = false };
 }
 
@@ -5963,6 +5994,25 @@ test "selectCertificateFor: a key the client can verify wins within each step" {
     try std.testing.expectEqual(.{ 0, false }, T.pick(&entries, "other.test", &.{ 0x08, 0x07 }));
     try std.testing.expectEqual(tls.SignatureScheme.rsa_pss_rsae_sha384, signatureSchemeFor(.rsa, &.{ 0x08, 0x06, 0x08, 0x05 }).?);
     try std.testing.expect(signatureSchemeFor(.rsa, &.{ 0x08, 0x09, 0x04, 0x01 }) == null);
+}
+
+test "selectCertificateFor: the default's client_auth isn't lost with its key type" {
+    var bundle: Certificate.Bundle = .empty;
+    const auth: ClientAuth = .{ .ca_bundle = &bundle };
+    const same: ClientAuth = .{ .ca_bundle = &bundle };
+    const ec: ServerCertificate = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{} };
+    const rsa_key: ServerCertificate = .{ .cert_chain_der = &.{}, .private_key_bytes = &.{}, .private_key_algorithm = .rsa };
+    const entries = [_]CertEntry{
+        .{ .server_names = &.{}, .cert = ec, .client_auth = &auth },
+        .{ .server_names = &.{"open.test"}, .cert = rsa_key },
+        .{ .server_names = &.{"closed.test"}, .cert = rsa_key, .client_auth = &same },
+    };
+    const pss = [_]u8{ 0x08, 0x04 };
+    for ([_]?[]const u8{ null, "other.test" }) |sni| {
+        try std.testing.expectEqual(&entries[2], selectCertificateFor(&entries, sni, &pss).?.entry);
+        try std.testing.expectEqual(&entries[0], selectCertificateFor(entries[0..2], sni, &pss).?.entry);
+    }
+    try std.testing.expectEqual(&entries[1], selectCertificateFor(&entries, "open.test", &pss).?.entry);
 }
 
 /// A QUIC handshake between a server under `server_config` (given an

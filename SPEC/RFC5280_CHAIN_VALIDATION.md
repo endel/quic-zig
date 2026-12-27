@@ -90,6 +90,11 @@ const tls_config = TlsConfig{
   `signature_algorithms`, and `certificate_authorities` when
   `ClientAuth.authorities` is set (`tls13.certificateAuthorities` builds it
   from the bundle, or nothing past 8 KiB). Same for QUIC and `tls_server`.
+- Whether it asks depends on the name alone. Of several certificates for one
+  name, a client gets one its `signature_algorithms` can verify, so if they
+  differed in `client_auth` it could choose not to be asked: a server refuses
+  to start with such entries (`tls13.checkClientAuth`). Without SNI, or with a
+  name no entry has, only entries that agree with `certs[0]` stand in for it
 - The client's chain is judged as a server's is (`tls13.verifyPeerChainFor`),
   anchored in `ClientAuth.ca_bundle`. No name is checked; the application
   reads the leaf from `peerCertificate()` and decides what it proves.
