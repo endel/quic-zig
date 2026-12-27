@@ -1406,9 +1406,6 @@ pub const Connection = struct {
 
         const now: i64 = @intCast(sys.nanoTimestamp());
         self.total_packets_received += 1;
-        if (info.datagram_size > 0) {
-            self.paths[self.active_path_idx].bytes_received += info.datagram_size;
-        }
         // RFC 9000 §12.3: a replay is dropped, and restarts no timer.
         if (self.pkt_handler.recv[2].isDuplicate(header.packet_number)) return;
         self.last_packet_received_time = now;
@@ -1502,6 +1499,15 @@ pub const Connection = struct {
         }
     }
 
+    /// Count a datagram for the address it came from, if we have a path there:
+    /// RFC 9000 §8.1 counts every one meant for this connection, whatever is
+    /// in it, before it proves anything.
+    fn creditPath(self: *Connection, info: RecvInfo) void {
+        for (&self.paths) |*p| {
+            if (sockaddrEql(&info.from, &p.peer_addr)) p.bytes_received += info.datagram_size;
+        }
+    }
+
     /// Process a received packet.
     pub fn recv(self: *Connection, header: *packet.Header, fbs: anytype, info: RecvInfo) !void {
         // Guard: don't process packets in terminal states (RFC 9000 §10)
@@ -1510,9 +1516,8 @@ pub const Connection = struct {
             self.last_packet_received_time = @intCast(sys.nanoTimestamp());
             return;
         }
+        self.creditPath(info);
         if (self.state == .closing) {
-            // Still received from the peer: it earns the close's resends budget.
-            if (info.datagram_size > 0) self.paths[self.active_path_idx].bytes_received += info.datagram_size;
             self.close_trigger_count += 1;
             if (std.math.isPowerOfTwo(self.close_trigger_count)) self.needs_close_retransmit = true;
             self.last_packet_received_time = @intCast(sys.nanoTimestamp());
@@ -1679,11 +1684,7 @@ pub const Connection = struct {
             }
         }
 
-        // Update network path stats (only once per datagram, not per coalesced packet)
         self.total_packets_received += 1;
-        if (info.datagram_size > 0) {
-            self.paths[self.active_path_idx].bytes_received += info.datagram_size;
-        }
 
         // Check for duplicate
         if (self.pkt_handler.recv[@backingInt(enc_level)].isDuplicate(header.packet_number)) {
@@ -1798,6 +1799,7 @@ pub const Connection = struct {
         if (!self.path_initialized) {
             self.paths[self.active_path_idx] = NetworkPath.init(info.to, info.from, true);
             self.path_initialized = true;
+            self.creditPath(info);
         }
 
         // Detect connection migration (RFC 9000 Section 9)
@@ -1811,10 +1813,7 @@ pub const Connection = struct {
             if (!sockaddrEql(&info.from, &active_path.peer_addr)) {
                 std.log.info("connection migration detected from new peer address", .{});
                 self.handleMigration(info.from, info.to, now);
-                // Credit this packet's bytes to the new path (already counted on old path above)
-                if (info.datagram_size > 0) {
-                    self.paths[self.active_path_idx].bytes_received += info.datagram_size;
-                }
+                self.creditPath(info);
             } else if (!sockaddrEql(&info.to, &active_path.local_addr)) {
                 // Local address changed (e.g., client migrated to our preferred_address port).
                 // Treat as a path change: update local_addr and send PATH_CHALLENGE.
@@ -7443,6 +7442,46 @@ test "migration: a reordered older packet from another address moves nothing" {
     conn.handleDatagram(b[0..lens[1]], .{ .to = conn.paths[0].local_addr, .from = client, .datagram_size = lens[1] });
     conn.handleDatagram(a[0..lens[0]], .{ .to = conn.paths[0].local_addr, .from = makeIpv4Addr(198, 51, 100, 3, 7000), .datagram_size = lens[0] });
     try std.testing.expect(sockaddrEql(&client, &conn.paths[conn.active_path_idx].peer_addr));
+}
+
+test "a datagram counts for the address it came from, and only there" {
+    // RFC 9000 §8.1: what a server may send an unproven address is three
+    // times what that address sent. Someone else's datagrams earn it nothing.
+    const here = makeIpv4Addr(0, 0, 0, 0, 443);
+    const client = makeIpv4Addr(192, 0, 2, 7, 5000);
+    const other = makeIpv4Addr(203, 0, 113, 5, 6000);
+    var buf: [1500]u8 = undefined;
+    for ([_]enum { handshaking, closing, no_keys }{ .handshaking, .closing, .no_keys }) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var conn = testConnection(std.testing.allocator);
+        defer conn.deinit();
+        conn.paths[0] = NetworkPath.init(here, client, true);
+        conn.path_initialized = true;
+        const n = try testPingToward(&conn, &buf);
+        conn.handshake_confirmed = false;
+        switch (case) {
+            .handshaking => {},
+            .closing => conn.close(0, ""),
+            .no_keys => conn.pkt_num_spaces[2] = .{},
+        }
+        var copy = buf;
+        conn.handleDatagram(copy[0..n], .{ .to = here, .from = other, .datagram_size = n });
+        try std.testing.expectEqual(@as(u64, 0), conn.paths[0].bytes_received);
+        copy = buf;
+        conn.handleDatagram(copy[0..n], .{ .to = here, .from = client, .datagram_size = n });
+        try std.testing.expectEqual(n, conn.paths[0].bytes_received);
+    }
+
+    // The one that moves the connection counts for where it moved.
+    var conn = testConnection(std.testing.allocator);
+    defer conn.deinit();
+    conn.paths[0] = NetworkPath.init(here, client, true);
+    conn.path_initialized = true;
+    const n = try testPingToward(&conn, &buf);
+    conn.handleDatagram(buf[0..n], .{ .to = here, .from = other, .datagram_size = n });
+    try std.testing.expect(sockaddrEql(&other, &conn.paths[conn.active_path_idx].peer_addr));
+    try std.testing.expectEqual(n, conn.paths[conn.active_path_idx].bytes_received);
+    try std.testing.expectEqual(@as(u64, 0), conn.paths[1 - conn.active_path_idx].bytes_received);
 }
 
 test "PMTUD probes wait for the path to be validated" {
