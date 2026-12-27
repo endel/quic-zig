@@ -310,6 +310,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A client that resets its HTTP/1.1 connection before a handler has answered is
+  told of at once (`onHttpGone`, `onHttpExchangeGone`, `onRawClose`). Its
+  connection counted against `max_connections` until the handler answered.
 - An `Exchange`'s headers have a `host` over HTTP/3 too, where a browser names it
   in `:authority` only. A handler checking it against `Origin`, or against the
   names it serves, found none.

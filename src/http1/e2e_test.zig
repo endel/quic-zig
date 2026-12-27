@@ -441,6 +441,13 @@ const TestClient = struct {
         self.fd = sys.invalid_socket;
     }
 
+    /// Drops it with a reset, so the kernel keeps nothing of it either.
+    fn reset(self: *TestClient) void {
+        const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
+        sys.setsockopt(self.fd, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&linger)) catch unreachable;
+        self.abort();
+    }
+
     fn writeAll(self: *TestClient, bytes: []const u8) void {
         var rest = bytes;
         while (rest.len > 0) {
@@ -1574,8 +1581,9 @@ test "http1: a raw connection's close sends what was queued first; a peer's end 
     var d: TestClient = .{};
     defer d.deinit();
     try d.connect(h.port, false);
-    try d.send("PUT /y HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi");
-    try h.spinUntil(&h, rawOpened);
+    const put = "PUT /y HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi";
+    try d.send(put);
+    _ = try h.bytes(&d, put.len); // left unread, closing would be a reset
     d.abort();
     try h.handlerCloses(2);
     try testing.expect(h.handler.raw == null);
@@ -1952,6 +1960,76 @@ test "http1: a chunked request isn't offered; a half-closed peer still gets its 
     h.server.stop();
     try h.spinUntil(&h, W.isGone);
     try testing.expect(h.handler.pending == null);
+}
+
+test "http1: a client's reset is told to the handler that has yet to answer" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }, [_]u16{ 29800, 29801 }) |use_tls, port| {
+        var h: ExchangeHarness = undefined;
+        try h.init(port, .{ .tls = use_tls });
+        defer h.deinit();
+        var c: TestClient = .{};
+        defer c.deinit();
+        try c.connect(h.port, use_tls);
+        if (use_tls) try h.handshake(&c);
+        try c.send("GET /wait HTTP/1.1\r\nHost: x\r\n\r\n");
+        try h.spinUntil(&h, exchangePending);
+        c.reset();
+        const W = struct {
+            fn gone(hh: *ExchangeHarness) bool {
+                return hh.handler.gone > 0 and hh.server.http1_server.?.conns == null;
+            }
+        };
+        try h.spinUntil(&h, W.gone);
+        try testing.expect(h.handler.pending == null);
+    }
+    // A raw connection's: it is over, not at its end.
+    {
+        var h: RawHarness = undefined;
+        try h.init(29803, .{ .tls = false });
+        defer h.deinit();
+        defer h.handler.received.deinit(testing.allocator);
+        var c: TestClient = .{};
+        defer c.deinit();
+        try c.connect(h.port, false);
+        try c.send("PUT /y HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi");
+        try h.spinUntil(&h, rawOpened);
+        c.reset();
+        try h.handlerCloses(1);
+        try testing.expectEqual(@as(u32, 0), h.handler.ends);
+    }
+    // One that took the request at its head, its body in.
+    var h: HeadHarness = undefined;
+    try h.init(29802, .{ .tls = false });
+    defer h.deinit();
+    defer h.handler.body.deinit(testing.allocator);
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.port, false);
+    try c.send("GET /later HTTP/1.1\r\nHost: x\r\n\r\n");
+    try h.spinUntil(&h, headEnded);
+    c.reset();
+    const W = struct {
+        fn gone(hh: *HeadHarness) bool {
+            return hh.handler.gone > 0 and hh.server.http1_server.?.conns == null;
+        }
+    };
+    try h.spinUntil(&h, W.gone);
+    try testing.expect(h.handler.pending == null);
+}
+
+test "shared: a client's reset is told to the handler that has yet to answer" {
+    if (comptime !http1.Shared.supported) return error.SkipZigTest;
+    var h: QueueHarness(QueueHandler) = undefined;
+    try h.init(plain_queue, .{ .quic_port = 0 }, 2, 0);
+    defer h.pool.destroy();
+    var c: TestClient = .{};
+    defer c.deinit();
+    try c.connect(h.pool.port(), false);
+    try c.send("GET /slow HTTP/1.1\r\nHost: a\r\n\r\n");
+    while (h.heads() == 0) sys.sleepNs(200 * std.time.ns_per_us);
+    c.reset();
+    try awaitCount(&h.stats.gone, 1);
 }
 
 test "http1: an exchange over TLS, answered after its callback" {

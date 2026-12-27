@@ -106,8 +106,8 @@ pub fn Socket(comptime Owner: type) type {
         writing: bool = false,
         /// Leaving this loop: nothing more is armed on it while open.
         parked: bool = false,
-        /// A write failed: the peer takes no more, whatever it still sends.
-        write_failed: bool = false,
+        /// A read or a write failed: the peer is gone, not only at its end.
+        broken: bool = false,
         /// Writes only queue until `uncork`, which sends them in one go.
         corked: bool = false,
         /// `batch`: the owner's own hold, apart from its user's `cork`.
@@ -187,7 +187,7 @@ pub fn Socket(comptime Owner: type) type {
 
         fn onRead(ud: ?*Self, _: *xev.Loop, _: *xev.Completion, _: xev.TCP, _: xev.ReadBuffer, r: xev.ReadError!usize) xev.CallbackAction {
             const self = ud.?;
-            const n = r catch return self.readEnded();
+            const n = r catch |err| return if (err == error.EOF) self.readEnded() else self.readFailed();
             return self.afterRead(self.readBuf()[0..n]);
         }
 
@@ -196,13 +196,13 @@ pub fn Socket(comptime Owner: type) type {
         /// already be another socket's.
         fn onReadable(ud: ?*Self, _: *xev.Loop, _: *xev.Completion, _: xev.TCP, r: xev.PollError!xev.PollEvent) xev.CallbackAction {
             const self = ud.?;
-            _ = r catch return self.readEnded();
+            _ = r catch return self.readFailed();
             if (self.state == .closing or self.state == .closed or self.readHeld()) return self.afterRead(&.{});
             const buf = threadReadBuf() orelse return self.readEnded();
             const n = sys.recvfrom(self.tcp.fd, buf, 0, null, null) catch |err| switch (err) {
                 // Readiness that a read before this took.
                 error.WouldBlock => return self.afterRead(&.{}),
-                else => return self.readEnded(),
+                else => return self.readFailed(),
             };
             if (n == 0) return self.readEnded();
             return self.afterRead(buf[0..n]);
@@ -212,20 +212,20 @@ pub fn Socket(comptime Owner: type) type {
         /// worker's, as an epoll thread's is.
         pub fn onReadReady(self: *Self, buf: []u8) void {
             if (self.state == .closing or self.state == .closed or self.readHeld()) return;
-            const n = sys.recvfrom(self.tcp.fd, buf, 0, null, null) catch |err| switch (err) {
-                error.WouldBlock => return,
-                else => 0,
-            };
-            if (n == 0) {
-                _ = self.readEnded();
+            const n = sys.recvfrom(self.tcp.fd, buf, 0, null, null) catch |err| {
+                if (err != error.WouldBlock) _ = self.readFailed();
                 return;
-            }
-            _ = self.afterRead(buf[0..n]);
+            };
+            _ = if (n == 0) self.readEnded() else self.afterRead(buf[0..n]);
             // A full buffer may have left more, which no event will tell of.
             if (n == buf.len) self.startReading();
         }
 
-        /// EOF, or the read failed.
+        fn readFailed(self: *Self) xev.CallbackAction {
+            self.broken = true;
+            return self.readEnded();
+        }
+
         fn readEnded(self: *Self) xev.CallbackAction {
             self.reading = false;
             switch (self.state) {
@@ -438,7 +438,7 @@ pub fn Socket(comptime Owner: type) type {
                 return;
             }
             const n = r catch {
-                self.write_failed = true;
+                self.broken = true;
                 self.dropOutput();
                 if (self.state == .open) Owner.onSocketEof(self.owner) else self.abort();
                 self.maybeFinishClose();

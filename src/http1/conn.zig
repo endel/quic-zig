@@ -680,23 +680,21 @@ pub const Conn = struct {
     }
 
     pub fn onSocketEof(self: *Conn) void {
-        switch (self.phase) {
-            // A write failed: what the handler still answers has no one to go
-            // to, and it is told so.
-            .raw, .exchange, .stream => if (self.sock.write_failed) return self.finish(websocket.CloseCode.abnormal, .abort),
-            else => {},
-        }
+        // Gone, by a reset or a failed write: what is still answered has no one
+        // to go to, and the handler is told so.
+        if (self.sock.broken and self.phase != .closing and self.phase != .moving)
+            return self.finish(websocket.CloseCode.abnormal, .abort);
         switch (self.phase) {
             // Let what is queued go out; the socket ends itself.
             .closing => {},
             // A client that half-closed after its request still gets the answer.
             .head => self.enterClosing(.graceful),
             // A WebSocket that ends without a Close frame is abnormal (1006).
-            .static_body, .ws_open, .ws_closing => self.finish(websocket.CloseCode.abnormal, .abort),
+            .ws_open, .ws_closing => self.finish(websocket.CloseCode.abnormal, .abort),
             .raw => self.rawEnd(),
             // Half-closed after its request: it still gets the answer, then
             // the connection ends.
-            .exchange => self.keep_alive = false,
+            .static_body, .exchange => self.keep_alive = false,
             .stream => if (self.stream.body.done) {
                 self.keep_alive = false;
             } else self.finish(websocket.CloseCode.abnormal, .abort),

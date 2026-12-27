@@ -90,7 +90,8 @@ pub fn onRawEnd(self: *H, raw: *event_loop.RawConn) void   // optional
   handler's answer: HTTP/1.1 lets a client half-close after its request.
   A handler without `onRawEnd` has the connection closed then, once what
   it queued has gone. TCP can't tell a half-close from a peer that left;
-  a write to one that left fails, and `onRawClose` follows.
+  a write to one that left fails, and `onRawClose` follows. After a reset it
+  comes at once, with no `onRawEnd` before it.
 - A write that leaves 64 KiB or more queued owes an `onRawDrain`, which
   comes once the queue falls below it, also when an `uncork` sent it all at
   once (from a deferred callback, then).
