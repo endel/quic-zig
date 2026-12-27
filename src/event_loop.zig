@@ -9,6 +9,7 @@ const io_compat = @import("io_compat.zig");
 const xev_backend = @import("xev_backend.zig");
 const xev = xev_backend.xev;
 const forgetPollResult = xev_backend.forgetPollResult;
+const forgetsReset = xev_backend.forgetsReset;
 const cancelCompletion = xev_backend.cancelCompletion;
 
 /// The libxev backend this build selected. A caller sharing one loop across
@@ -3399,6 +3400,7 @@ pub fn Server(comptime Handler: type) type {
                 self.armWake();
                 return;
             }
+            if (self.timer_armed and forgetsReset(&self.timer_cancel_completion)) return self.armWake();
             if (self.timer_armed) {
                 self.timer.reset(
                     self.eventLoop(),
@@ -5402,6 +5404,7 @@ pub fn Client(comptime Handler: type) type {
                 self.armWake();
                 return;
             }
+            if (self.timer_armed and forgetsReset(&self.timer_cancel_completion)) return self.armWake();
 
             const loop = self.eventLoop();
             if (self.timer_armed) {
@@ -6306,6 +6309,15 @@ test "e2e: a client moves to the server's preferred address in the middle of a d
         try testing.expectEqual(preferred, connection.sockaddrPort(client.peerAddress()));
         try testing.expectEqual(preferred, connection.sockaddrPort(server.localAddress()));
         try testing.expectEqual(@as(u64, 1), client.dcid_seq);
+
+        // Its close goes there too: the server doesn't wait out the idle time.
+        const Left = struct {
+            fn all(x: *Server(StreamingServer)) bool {
+                return x.conn_mgr.connectionCount() == 0;
+            }
+        };
+        e2e.client.stop();
+        try runUntil(&e2e.loop, &e2e.server, Left.all, 5_000);
     }
 }
 
@@ -11370,6 +11382,48 @@ test "e2e: a write from another connection's callback arms the timer it starts" 
     var as = e2e.client.clientSession();
     try as.sendDatagram(0, "go");
     try runUntil(&e2e.loop, entry, ptoFired, 5_000);
+}
+
+test "e2e: the pass right after another one brings the timer forward" {
+    // libxev carries a timer's reset out as the next turn begins, and is not
+    // through with it while that turn's wake-ups run.
+    for ([_]bool{ true, false }) |by_server| {
+        errdefer std.debug.print("by_server={}\n", .{by_server});
+        var sh = IdleServer{};
+        var ch = SilentClient{};
+        var e2e: E2e(IdleServer, SilentClient) = undefined;
+        try e2e.init(29832, &sh, &ch);
+        defer e2e.deinit();
+        const Over = struct {
+            fn settled(s: *Server(IdleServer)) bool {
+                const items = s.conn_mgr.entries.items;
+                return items.len == 1 and items[0].conn.handshake_confirmed and quietEntry(items[0]);
+            }
+            fn server(s: *Server(IdleServer)) bool {
+                return s.conn_mgr.connectionCount() == 0;
+            }
+            fn client(c: *Client(SilentClient)) bool {
+                return c.isStopped();
+            }
+        };
+        try runUntil(&e2e.loop, &e2e.server, Over.settled, 5_000);
+        try runFor(&e2e.loop, 100);
+
+        // Nothing due before the idle timeout, then the end of a closing period.
+        if (by_server) {
+            e2e.server.armWake();
+            try e2e.loop.run(.no_wait);
+            var session = Session{ .entry = e2e.server.conn_mgr.entries.items[0] };
+            session.closeConnection();
+            try runUntil(&e2e.loop, &e2e.server, Over.server, 3_000);
+        } else {
+            e2e.client.armWake();
+            try e2e.loop.run(.no_wait);
+            var session = e2e.client.clientSession();
+            session.closeConnection();
+            try runUntil(&e2e.loop, &e2e.client, Over.client, 3_000);
+        }
+    }
 }
 
 test "e2e: a server's passes go through what is active, not every connection" {
