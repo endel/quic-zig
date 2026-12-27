@@ -2017,16 +2017,19 @@ pub fn Server(comptime Handler: type) type {
             while (mgr.handovers.pop()) |h| {
                 const entry = h.entry;
                 entry.handing_over = false;
-                const conn = entry.conn;
-                // Closing, or we are: it ends here, with the rest.
-                if (self.stopping or self.draining or conn.isClosed() or
-                    conn.state == .closing or conn.state == .draining) continue;
+                if (self.endsHere(entry.conn)) continue;
                 // Its requests' streams stay on this server: they end here.
                 self.dropStreams(entry.id);
+                if (self.endsHere(entry.conn)) continue; // by an `onHttpGone`
                 self.dropSocket(entry); // on this loop: its next server opens its own
                 mgr.detach(entry, h.to);
                 if (comptime @hasDecl(Handler, "onHandover")) self.handler.onHandover(.{ .entry = entry, .moved = mgr.moved.? });
             }
+        }
+
+        /// Closing, or we are: no handover takes it from the rest.
+        fn endsHere(self: *const Self, conn: *const connection.Connection) bool {
+            return self.stopping or self.draining or conn.isClosed() or conn.state == .closing or conn.state == .draining;
         }
 
         /// Take in a connection a sibling server let go of (`Session.handOver`),
@@ -2912,11 +2915,12 @@ pub fn Server(comptime Handler: type) type {
             if (now_ns < self.next_sweep_ns or self.h3_streams.count() == 0) return;
             self.next_sweep_ns = now_ns + sweep_every_ns;
             const now_ms = @divTrunc(now_ns, std.time.ns_per_ms);
-            var doomed: [32]struct { st: *H3Stream, code: h3.H3Error } = undefined;
+            // Keys: one's `onHttpGone` may end the others.
+            var doomed: [32]struct { key: StreamKey, code: h3.H3Error } = undefined;
             var n: usize = 0;
-            var it = self.h3_streams.valueIterator();
-            while (it.next()) |p| {
-                const st = p.*;
+            var it = self.h3_streams.iterator();
+            while (it.next()) |e| {
+                const st = e.value_ptr.*;
                 const code: h3.H3Error = if (st.body_window) |*w| code: {
                     if (now_ms < w.ends_ms) continue;
                     if (w.keptUp(now_ms, self.min_body_rate, self.stall_timeout_ms)) continue;
@@ -2926,7 +2930,7 @@ pub fn Server(comptime Handler: type) type {
                     if (now_ms - since < self.stall_timeout_ms) continue;
                     break :code .request_cancelled;
                 };
-                doomed[n] = .{ .st = st, .code = code };
+                doomed[n] = .{ .key = e.key_ptr.*, .code = code };
                 n += 1;
                 if (n == doomed.len) {
                     self.next_sweep_ns = now_ns; // the rest on the next pass
@@ -2934,8 +2938,9 @@ pub fn Server(comptime Handler: type) type {
                 }
             }
             for (doomed[0..n]) |d| {
-                d.st.session.resetRequest(d.st.stream_id, @backingInt(d.code));
-                d.st.hearGone();
+                const st = self.h3_streams.get(d.key) orelse continue;
+                st.session.resetRequest(st.stream_id, @backingInt(d.code));
+                st.hearGone();
             }
         }
 
@@ -6320,16 +6325,19 @@ test "e2e: an HTTP/3 answer without a length streams whole, paced by onHttpWrita
     try testing.expect(server_handler.writable > 0);
 }
 
-/// Sends a POST's head and none of its body, its stream left open.
+/// Sends POSTs' heads and none of their bodies, the streams left open.
 const HoldingClient = struct {
     pub const protocol: Protocol = .h3;
+    posts: u32 = 1,
 
     const request = requestTo("POST", "/upload");
 
-    pub fn onConnected(_: *@This(), session: *ClientSession) void {
+    pub fn onConnected(self: *@This(), session: *ClientSession) void {
         const h3c = session.h3_conn orelse return;
-        const stream = h3c.quic_conn.openStream() catch return;
-        h3c.writeHeadersFrame(&stream.send, &request) catch return;
+        for (0..self.posts) |_| {
+            const stream = h3c.quic_conn.openStream() catch return;
+            h3c.writeHeadersFrame(&stream.send, &request) catch return;
+        }
         session.wake();
     }
 };
@@ -6349,6 +6357,45 @@ test "e2e: over HTTP/3, a body that doesn't come is reset after its first window
     try runUntil(&e2e.loop, &server_handler, headServerGone, 5_000);
     try testing.expect(sys.nanoTimestamp() - start >= 300 * std.time.ns_per_ms);
     try testing.expectEqual(@as(u32, 1), server_handler.heads);
+}
+
+/// Three requests in one: when one is gone, it aborts the others.
+const TiedServer = struct {
+    pub const protocol: Protocol = .h3;
+    open: [3]?*Exchange = @splat(null),
+    heads: usize = 0,
+    gone: u32 = 0,
+
+    pub fn onHttpHead(self: *@This(), ex: *Exchange) void {
+        self.open[self.heads] = ex;
+        self.heads += 1;
+    }
+    pub fn onHttpBody(_: *@This(), _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *@This(), _: *Exchange) void {}
+    pub fn onHttpGone(self: *@This(), ex: *Exchange) void {
+        self.gone += 1;
+        for (&self.open) |*slot| {
+            const other = slot.* orelse continue;
+            slot.* = null;
+            if (other != ex) other.abort();
+        }
+    }
+    fn anyGone(self: *@This()) bool {
+        return self.gone > 0;
+    }
+};
+
+test "e2e: over HTTP/3, onHttpGone may abort the other requests that are timing out with it" {
+    var client_handler = HoldingClient{ .posts = 3 };
+    var server_handler = TiedServer{};
+    var e2e: E2e(TiedServer, HoldingClient) = undefined;
+    try e2e.initServer(29582, &server_handler, &client_handler, .{ .stall_timeout_ms = 300 }, null);
+    defer e2e.deinit();
+
+    try runUntil(&e2e.loop, &server_handler, TiedServer.anyGone, 5_000);
+    try testing.expectEqual(@as(usize, 3), server_handler.heads);
+    try testing.expectEqual(@as(u32, 1), server_handler.gone);
+    try testing.expectEqual(@as(u32, 0), e2e.server.h3_streams.count());
 }
 
 test "e2e: over HTTP/3, a streamed answer its client stops reading is reset after stall_timeout_ms" {

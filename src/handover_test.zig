@@ -20,6 +20,7 @@ const Server = event_loop.Server;
 const Client = event_loop.Client;
 const Session = event_loop.Session;
 const ClientSession = event_loop.ClientSession;
+const Exchange = event_loop.Exchange;
 const Handover = event_loop.Handover;
 const ForeignDatagram = event_loop.ForeignDatagram;
 const MovedCids = event_loop.MovedCids;
@@ -799,17 +800,16 @@ fn ReadyClient(comptime proto: event_loop.Protocol) type {
 }
 
 /// Two servers and a client of the first, on this thread.
-fn PairFixture(comptime proto: event_loop.Protocol) type {
+fn PairFixture(comptime Handler: type, comptime ClientHandler: type) type {
     return struct {
         const Self = @This();
-        const Handler = CountingServer(proto);
 
         loop: xev.Loop,
         moved: MovedCids,
         handlers: [2]Handler = .{ .{}, .{} },
         servers: [2]Server(Handler),
-        client_handler: ReadyClient(proto) = .{},
-        client: Client(ReadyClient(proto)),
+        client_handler: ClientHandler = .{},
+        client: Client(ClientHandler),
         /// The second server's packets that came to the first's socket.
         steered: std.ArrayList(ForeignDatagram) = .empty,
 
@@ -830,7 +830,7 @@ fn PairFixture(comptime proto: event_loop.Protocol) type {
                 });
                 s.start();
             }
-            self.client = try Client(ReadyClient(proto)).init(gpa, &self.client_handler, .{ .port = port, .skip_cert_verify = true, .loop = &self.loop });
+            self.client = try Client(ClientHandler).init(gpa, &self.client_handler, .{ .port = port, .skip_cert_verify = true, .loop = &self.loop });
             self.client.start();
         }
 
@@ -871,6 +871,15 @@ fn PairFixture(comptime proto: event_loop.Protocol) type {
         fn streamEnded(self: *Self) bool {
             return self.handlers[1].fins == 1;
         }
+        fn asked(self: *Self) bool {
+            return self.handlers[0].heads == 1;
+        }
+        fn gone(self: *Self) bool {
+            return self.handlers[0].gone == 1;
+        }
+        fn closed(self: *Self) bool {
+            return self.handlers[0].closed == 1;
+        }
 
         fn onForeign(ctx: ?*anyopaque, dg: *const ForeignDatagram) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
@@ -896,7 +905,7 @@ fn PairFixture(comptime proto: event_loop.Protocol) type {
 }
 
 fn datagramsGoAlong(comptime proto: event_loop.Protocol, port: u16) !void {
-    const F = PairFixture(proto);
+    const F = PairFixture(CountingServer(proto), ReadyClient(proto));
     var f: F = undefined;
     try f.init(port);
     defer f.deinit();
@@ -929,7 +938,7 @@ test "handover: a WebTransport session's datagrams go along with it, then to the
 }
 
 test "handover: what came with the move on a stream our half of was over is the new server's to deliver" {
-    const F = PairFixture(.quic);
+    const F = PairFixture(CountingServer(.quic), ReadyClient(.quic));
     var f: F = undefined;
     try f.init(29714);
     defer f.deinit();
@@ -947,4 +956,60 @@ test "handover: what came with the move on a stream our half of was over is the 
     _ = try f.servers[1].adopt(f.handlers[0].handover.?);
     try f.runUntil(F.streamEnded, 3000);
     try testing.expectEqual(@as(usize, 4), f.handlers[1].bytes);
+}
+
+/// Takes requests at their head, and leaves them unanswered.
+const SilentServer = struct {
+    pub const protocol: event_loop.Protocol = .h3;
+    heads: u32 = 0,
+    gone: u32 = 0,
+    closed: u32 = 0,
+    /// Closed in `onHttpGone`.
+    closes: ?Session = null,
+    handover: ?Handover = null,
+
+    pub fn onHttpHead(self: *SilentServer, _: *Exchange) void {
+        self.heads += 1;
+    }
+    pub fn onHttpBody(_: *SilentServer, _: *Exchange, _: []const u8) void {}
+    pub fn onHttpEnd(_: *SilentServer, _: *Exchange) void {}
+    pub fn onHttpGone(self: *SilentServer, _: *Exchange) void {
+        self.gone += 1;
+        if (self.closes) |*s| s.closeConnection();
+    }
+    pub fn onConnectionClosed(self: *SilentServer, _: *Session) void {
+        self.closed += 1;
+    }
+    pub fn onHandover(self: *SilentServer, h: Handover) void {
+        self.handover = h;
+    }
+};
+
+const AskingClient = struct {
+    pub const protocol: event_loop.Protocol = .h3;
+
+    pub fn onConnected(_: *AskingClient, session: *ClientSession) void {
+        _ = session.sendRequest(&.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "https" },
+            .{ .name = ":authority", .value = "localhost" },
+            .{ .name = ":path", .value = "/" },
+        }, null) catch unreachable;
+    }
+};
+
+test "handover: a connection closed on hearing its requests are gone stays and closes where it is" {
+    const F = PairFixture(SilentServer, AskingClient);
+    var f: F = undefined;
+    try f.init(29583);
+    defer f.deinit();
+    try f.runUntil(F.asked, 10_000);
+
+    var s: Session = .{ .entry = f.servers[0].conn_mgr.entries.items[0] };
+    f.handlers[0].closes = s;
+    try s.handOver(&.{2});
+    try f.runUntil(F.gone, 3000);
+    try testing.expect(f.handlers[0].handover == null);
+    try testing.expectEqual(@as(usize, 0), f.moved.count());
+    try f.runUntil(F.closed, 5000);
 }
