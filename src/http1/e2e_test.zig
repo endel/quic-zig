@@ -287,9 +287,11 @@ fn HarnessFor(comptime H: type) type {
             try testing.expectEqualStrings("hello", hello.payload);
         }
 
+        /// Until both ends are done: the client is first, and its last flight
+        /// may not have been read yet. `c` is the newest connection.
         fn handshake(self: *Self, c: *TestClient) !void {
             const deadline = sys.nanoTimestamp() + 10 * std.time.ns_per_s;
-            while (!c.tls.?.handshakeComplete()) {
+            while (!c.tls.?.handshakeComplete() or !self.server.http1_server.?.conns.?.tls.?.handshakeComplete()) {
                 c.poll();
                 if (c.eof) return error.EndOfStream;
                 if (sys.nanoTimestamp() > deadline) return error.Timeout;
