@@ -145,7 +145,10 @@ fn doRequests(
             if (got_event) break; // got progress, send more
         }
 
-        if (cs.conn.state == .draining or cs.conn.state == .closing) break;
+        switch (cs.conn.state) {
+            .closing, .draining, .terminated => break,
+            else => {},
+        }
     }
 }
 
