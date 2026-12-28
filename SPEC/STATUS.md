@@ -646,8 +646,10 @@ lives in [`src/sys/windows.zig`](../src/sys/windows.zig).
   `error.UnixSocketsUnsupported`, and `reuse_port` with an error from `setReusePort`.
 - **An HTTP/1.1 connection can't move between loops.** A socket stays on its
   first completion port, so `Socket.rebind` onto another loop isn't supported.
-- **A nonblocking `send` can take all of a large write.** Backpressure shows on
-  the next one, so `high_water` is only reached a write later than on POSIX.
+- **TCP output goes to Winsock 64 KiB at a time** (`sys.max_send`). It would take
+  a nonblocking `send` whole, whatever room is left: what a client doesn't read
+  would then sit in kernel memory, and one that reads slowly would look like one
+  that doesn't.
 - The interop servers find their preferred address with `getifaddrs`, which is
   POSIX; on Windows they advertise none.
 

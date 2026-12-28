@@ -247,6 +247,11 @@ pub fn setNonBlocking(sock: socket_t) void {
     _ = c.fcntl(sock, c.F.SETFL, flags | @as(c_int, @bitCast(nonblock)));
 }
 
+/// The most a write to a TCP socket gives the kernel at a time. Winsock
+/// takes each whole, however little room is left: what the peer doesn't read
+/// would fill the system's memory, and nobody could tell whether it reads.
+pub const max_send = if (is_windows) windows.max_send else std.math.maxInt(usize);
+
 /// `send`, for a nonblocking TCP socket. Negative on failure, would-block
 /// included, as callers fall back to a queued write either way.
 pub fn send(sock: socket_t, bytes: []const u8, flags: c_int) isize {
@@ -1211,6 +1216,45 @@ test "an answer to port 0 is an error, not the end of the process" {
     defer close(tx);
     const to: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     try std.testing.expectError(error.Unexpected, sendto(tx, "x", 0, @ptrCast(&to), @sizeOf(posix.sockaddr.in)));
+}
+
+test "a TCP send takes what there is room for, however much it is given" {
+    const net = @import("sockaddr.zig");
+    const small = std.mem.toBytes(@as(c_int, 16 * 1024));
+    const listener = try socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    defer close(listener);
+    try setsockopt(listener, posix.SOL.SOCKET, posix.SO.RCVBUF, &small);
+    var at = try net.Address.parseIp4("127.0.0.1", 0);
+    try bind(listener, &at.any, at.getOsSockLen());
+    try listen(listener, 2);
+    var len: socklen_t = @sizeOf(net.Address);
+    try getsockname(listener, &at.any, &len);
+
+    const alloc = std.testing.allocator;
+    const much = try alloc.alloc(u8, 8 << 20);
+    defer alloc.free(much);
+    for (much, 0..) |*b, i| b.* = @truncate(i % 251);
+    for ([_][]const []const u8{ &.{much}, &.{ much[0..3], much[3..70_000], much[70_000..] } }) |parts| {
+        const tx = try socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        defer close(tx);
+        try setsockopt(tx, posix.SOL.SOCKET, posix.SO.SNDBUF, &small);
+        try std.testing.expect(connect(tx, &at.any, at.getOsSockLen()));
+        setNonBlocking(tx);
+        const rx = try accept(listener);
+        defer close(rx);
+
+        const rc = if (parts.len == 1) send(tx, much, 0) else sendVec(tx, parts, 0);
+        try std.testing.expect(rc > 0 and rc < 1 << 20);
+        const got = try alloc.alloc(u8, @intCast(rc));
+        defer alloc.free(got);
+        var n: usize = 0;
+        while (n < got.len) {
+            const more = try recvfrom(rx, got[n..], 0, null, null);
+            try std.testing.expect(more > 0);
+            n += more;
+        }
+        try std.testing.expectEqualSlices(u8, much[0..n], got);
+    }
 }
 
 test "outOfDescriptors tells a lack of them from nobody to accept" {

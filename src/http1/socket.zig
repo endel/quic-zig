@@ -422,7 +422,8 @@ pub fn Socket(comptime Owner: type) type {
                 _ = cell.pending.fetchOr(queue.want.write, .seq_cst);
                 return;
             }
-            self.tcp.write(self.loop, &self.write_c, .{ .slice = self.active.items[self.active_off..] }, Self, self, onWrite);
+            const rest = self.active.items[self.active_off..];
+            self.tcp.write(self.loop, &self.write_c, .{ .slice = rest[0..@min(rest.len, sys.max_send)] }, Self, self, onWrite);
         }
 
         fn activeGone(self: *Self) void {

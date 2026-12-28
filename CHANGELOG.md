@@ -410,6 +410,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   that takes nothing for `stall_timeout_ms` is. `drain()` waits for these
   answers too, and a WebSocket that only listens stays open while it reads a
   backlog.
+- On Windows, what an HTTP/1.1 or WebSocket client leaves unread waits in the
+  server's own queue, where `bufferedAmount` counts it and the limits apply.
+  Windows took whole answers, whatever their size, into kernel memory.
 - A WebTransport stream paused with `pauseStream` keeps all that had arrived,
   its end included, when the application's own half was already finished: it
   was dropped, and the end never reported. A client's `H3Connection.pauseBody`

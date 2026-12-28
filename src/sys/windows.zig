@@ -286,17 +286,36 @@ pub fn connectState(s: socket_t) sys.ConnectState {
     return if (failed.fd_count != 0) .failed else .connected;
 }
 
+/// See `sys.max_send`. As much as a socket holds by default.
+pub const max_send = 64 * 1024;
+
 pub fn send(s: socket_t, bytes: []const u8) isize {
-    return ws2.send(s, bytes.ptr, len32(bytes.len), 0);
+    return sendVec(s, &.{bytes});
 }
 
 pub fn sendVec(s: socket_t, parts: []const []const u8) isize {
-    var bufs: [4]WSABUF = undefined;
-    std.debug.assert(parts.len <= bufs.len);
-    for (parts, 0..) |part, i| bufs[i] = .{ .len = @intCast(part.len), .buf = part.ptr };
-    var sent: u32 = 0;
-    if (ws2.WSASend(s, &bufs, @intCast(parts.len), &sent, 0, null, null) != 0) return -1;
-    return sent;
+    var done: usize = 0;
+    while (true) {
+        var bufs: [4]WSABUF = undefined;
+        std.debug.assert(parts.len <= bufs.len);
+        var count: u32 = 0;
+        var room: usize = max_send;
+        var skip = done;
+        for (parts) |part| {
+            const from = @min(skip, part.len);
+            skip -= from;
+            const piece = part[from..][0..@min(part.len - from, room)];
+            if (piece.len == 0) continue;
+            bufs[count] = .{ .len = @intCast(piece.len), .buf = piece.ptr };
+            count += 1;
+            room -= piece.len;
+        }
+        if (count == 0) return @intCast(done);
+        var sent: u32 = 0;
+        if (ws2.WSASend(s, &bufs, count, &sent, 0, null, null) != 0 or sent == 0)
+            return if (done > 0) @intCast(done) else -1;
+        done += sent;
+    }
 }
 
 /// Unlike POSIX, shutdown leaves an overlapped read pending: it would hold
