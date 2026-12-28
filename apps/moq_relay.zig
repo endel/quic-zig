@@ -3174,7 +3174,11 @@ const RelayHandler = struct {
                     var e = moq_msg.decodeRequestError(parsed.env.payload) catch moq_msg.RequestError{ .error_code = moq_codes.ERR_INTERNAL_ERROR, .reason = "" };
                     e.reason = passable(e.reason);
                     std.debug.print("[relay] REQUEST_ERROR ← publisher client {d} code={d}\n", .{ ci, e.error_code });
-                    self.failWaitingSubs(tr, e);
+                    if (tr.upstream_pending) {
+                        self.failWaitingSubs(tr, e);
+                    } else {
+                        self.endPublication(tr, moq_codes.DONE_INTERNAL_ERROR, e.reason);
+                    }
                     return self.endUpstream(ci, stream_id);
                 },
                 moq_codes.MSG_PUBLISH_DONE => {
@@ -4611,6 +4615,31 @@ test "a track published by another client outlives the one the relay had asked f
     const t = &r.tracks[r.findTrack("ns/", "x") orelse return error.TrackGone];
     try std.testing.expectEqual(@as(?usize, 1), t.publisher_idx);
     try std.testing.expectEqual(@as(usize, 1), t.sub_count);
+}
+
+test "a publisher that fails what it had accepted ends it for its subscribers" {
+    // It was forgotten, and they were left to wait.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+        const asked = tr.r.tracks[tr.r.findTrack("ns/", "live").?].pub_stream_id.?;
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = 7 });
+        try moq_msg.writeRequestError(&fbs, .{ .error_code = moq_codes.ERR_INTERNAL_ERROR, .reason = "disk full" });
+        var publisher = tr.session(0);
+        tr.r.onStreamData(&publisher, asked, buf[0..fbs.seek], true);
+
+        const done = (try sentPublishDone(&tr, 8)) orelse return error.NotTold;
+        try std.testing.expectEqual(moq_codes.DONE_INTERNAL_ERROR, done.status_code);
+        try std.testing.expectEqualStrings("disk full", done.reason);
+        try std.testing.expectEqual(@as(?usize, null), tr.r.findTrack("ns/", "live"));
+        try std.testing.expect(tr.r.clients[0].slotOf(asked) == null);
+    }
 }
 
 /// The alias everyone gives `ns/live`.
