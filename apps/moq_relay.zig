@@ -1542,17 +1542,14 @@ const RelayHandler = struct {
         if (fin) {
             const c = &self.clients[ci];
             switch (c.getRole(stream_id)) {
-                .upstream => {
-                    self.upstreamFinished(ci, stream_id);
-                    c.clearSlot(stream_id);
-                },
+                .upstream => self.upstreamFinished(ci, stream_id),
                 // Held, it keeps its bytes: what establishes its alias may be
                 // right behind it (§11.4.2).
                 .data => if (c.slotOf(stream_id).?.fwd.held_since_ns == 0) c.clearSlot(stream_id),
                 .unknown, .answered => c.clearSlot(stream_id),
                 .status => {
                     if (self.findStatusFwd(ci, stream_id)) |f| self.statusFailed(f);
-                    c.clearSlot(stream_id);
+                    self.endUpstream(ci, stream_id);
                 },
                 .fetch_up => {
                     if (self.findFetchFwd(ci, stream_id)) |f| if (!f.answered) self.fetchFailed(f);
@@ -2366,6 +2363,7 @@ const RelayHandler = struct {
     /// has only its data stream (§3.4.1).
     fn fetchFailed(self: *RelayHandler, f: *FetchFwd) void {
         f.active = false;
+        self.endUpstream(f.up_ci, f.up_sid);
         if (f.out) |out| if (self.link(f.down_ci)) |l_| {
             var l = l_;
             l.reset(out, moq_codes.STREAM_RESET_INTERNAL_ERROR);
@@ -3257,13 +3255,16 @@ const RelayHandler = struct {
     }
 
     /// The publisher finished the stream our SUBSCRIBE went out on; if it
-    /// never answered, it won't.
+    /// never answered, it won't. If it did, its objects still come, and our
+    /// half stays, to cancel it with.
     fn upstreamFinished(self: *RelayHandler, ci: usize, stream_id: u64) void {
         for (self.tracks[0..self.track_count]) |*t| {
             if (t.active and t.upstream_pending and t.upstream_idx == ci and t.pub_stream_id == stream_id) {
                 self.failWaitingSubs(t, requestError(moq_codes.ERR_INTERNAL_ERROR, "publisher gave no answer"));
+                return self.endUpstream(ci, stream_id);
             }
         }
+        self.clients[ci].clearSlot(stream_id);
     }
 
     fn sendSubscribeOk(self: *RelayHandler, sub: *const Sub) void {
@@ -5271,6 +5272,38 @@ test "a peer's reset takes back no answer, and resets no stream twice" {
         var s = tr.session(0);
         tr.r.onStreamReset(&s, 0, 8, 0);
         try std.testing.expectEqual(if (stopped) @as(?u64, 7) else null, st.send.reset_err);
+    }
+}
+
+test "a request of the relay's own ends in its direction too once the publisher closes it unanswered" {
+    for ([_]enum { subscribe, track_status, fetch }{ .subscribe, .track_status, .fetch }) |asked| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        if (asked == .fetch) {
+            namedTrack(&tr).upstream_largest = .{ .group = 9, .object = 4 };
+        } else try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+        switch (asked) {
+            .subscribe => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" }),
+            .track_status => try sendRequest(&tr, 1, 8, moq_msg.writeTrackStatus, moq_msg.TrackStatus{ .track_namespace = test_ns, .track_name = "live" }),
+            .fetch => try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{
+                .track_namespace = test_ns,
+                .track_name = "t",
+                .range = .{ .type = moq_msg.LocationFilter.ABSOLUTE_START, .start_group = 2 },
+            } } }),
+        }
+        const ours = switch (asked) {
+            .subscribe => tr.r.tracks[tr.r.findTrack("ns/", "live").?].pub_stream_id.?,
+            .track_status => tr.r.status_fwds[0].up_sid,
+            .fetch => tr.r.fetch_fwds[0].up_sid,
+        };
+        var publisher = tr.session(0);
+        tr.r.onStreamData(&publisher, ours, "", true);
+
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_INTERNAL_ERROR), try sentError(&tr, 1, 8));
+        try std.testing.expect(tr.conns[0].streams.getStream(ours).?.send.fin_queued);
+        try std.testing.expect(tr.r.clients[0].slotOf(ours) == null);
     }
 }
 
