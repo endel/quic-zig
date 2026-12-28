@@ -1175,6 +1175,7 @@ fn nsEql(a: []const []const u8, b: []const []const u8) bool {
 
 const Target = struct {
     locator: moq_url.Locator,
+    connect_path: []const u8 = "/",
     addr: Numeric = .{},
     tls_disable_verify: bool = false,
     verbose: bool = false,
@@ -1238,7 +1239,7 @@ fn Runner(comptime proto: event_loop.Protocol) type {
                 .address = target.addr.text(),
                 .port = target.locator.port,
                 .server_name = moq_url.bareHost(target.locator.host),
-                .path = target.locator.path,
+                .path = target.connect_path,
                 .ipv6 = target.addr.ipv6,
                 .alpns = if (proto == .quic) alpns else &.{},
                 .skip_cert_verify = target.tls_disable_verify,
@@ -1865,6 +1866,12 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         .tls_disable_verify = tls_disable_verify,
         .verbose = verbose,
         .drafts = drafts,
+    };
+    var path_buf: [4096]u8 = undefined;
+    target.connect_path = target.locator.connectPath(&path_buf) catch |e| {
+        out("TAP version 14\n", .{});
+        out("Bail out! bad RELAY_URL {s}: {t}\n", .{ relay_url, e });
+        return 1;
     };
     if (std.fmt.bufPrint(&target.authority, "{s}:{d}", .{ target.locator.host, target.locator.port })) |a| {
         target.authority_len = a.len;

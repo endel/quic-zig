@@ -388,6 +388,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- `moq-lite --url https://relay.example?jwt=TOKEN`, with no slash before the
+  query, asks for a path servers accept (`moq.url.Locator.connectPath`).
 - A server on port 0 with an HTTP/1.1 listener no longer fails to start now and
   then: it takes a port that is free on TCP as well as on UDP.
 - An HTTP/3 answer streamed through an `Exchange` to a client that keeps its

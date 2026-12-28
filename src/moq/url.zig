@@ -33,8 +33,9 @@ pub const Locator = struct {
     scheme: Scheme,
     host: []const u8,
     port: u16,
-    /// Always begins with '/', and carries the query string when present —
-    /// it is the `:path` of the CONNECT, and the relay's origin prefix.
+    /// With the query string when there is one, which it begins with where
+    /// the URL has no path: what native QUIC's PATH option carries. A CONNECT
+    /// takes `connectPath`.
     path: []const u8,
 
     /// What an https:// locator means, and what a moqt:// locator defaults
@@ -51,6 +52,13 @@ pub const Locator = struct {
     pub fn allowsWebTransport(self: Locator) bool {
         _ = self;
         return true;
+    }
+
+    /// The `:path` of the WebTransport CONNECT, which begins with '/' though
+    /// the URL has only a query (RFC 9114 §4.3.1).
+    pub fn connectPath(self: Locator, buf: []u8) error{NoSpaceLeft}![]const u8 {
+        if (self.path[0] == '/') return self.path;
+        return std.fmt.bufPrint(buf, "/{s}", .{self.path});
     }
 
     /// Renders the https form used for the WebTransport CONNECT. For an
@@ -162,6 +170,17 @@ test "query string stays with the path" {
 
     const bare = try parse("https://relay.example?jwt=x");
     try testing.expectEqualStrings("?jwt=x", bare.path);
+}
+
+test "a CONNECT asks for a path, though the locator has only a query" {
+    var buf: [8]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "https://relay.example?jwt=x", "/?jwt=x" },
+        .{ "https://relay.example/?jwt=x", "/?jwt=x" },
+        .{ "https://relay.example/demo?jwt=x", "/demo?jwt=x" },
+        .{ "https://relay.example", "/" },
+    }) |case| try testing.expectEqualStrings(case[1], try (try parse(case[0])).connectPath(&buf));
+    try testing.expectError(error.NoSpaceLeft, (try parse("https://relay.example?jwt=long")).connectPath(&buf));
 }
 
 test "fragment is not part of the locator" {

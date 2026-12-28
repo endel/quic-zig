@@ -659,12 +659,13 @@ fn Run(comptime proto: event_loop.Protocol) type {
             };
 
             handler.prepare(loc.path);
+            var path_buf: [4096]u8 = undefined;
 
             var client = try event_loop.Client(Peer(proto)).init(alloc, handler, .{
                 .address = addr.text(),
                 .port = loc.port,
                 .server_name = moq_url.bareHost(loc.host),
-                .path = loc.path,
+                .path = try loc.connectPath(&path_buf),
                 .ipv6 = addr.ipv6,
                 // Native QUIC picks the version with the ALPN; WebTransport
                 // keeps "h3" and negotiates it on the CONNECT instead.
