@@ -3682,7 +3682,7 @@ const RelayHandler = struct {
     /// draft-22 §7.2: with a subscriber that isn't paused, a paused
     /// publication is resumed with REQUEST_UPDATE on its PUBLISH stream.
     fn resumeIfWanted(self: *RelayHandler, t: *Track) void {
-        if (!t.pub_paused) return;
+        if (!t.pub_paused or t.done != null) return;
         const wanted = for (t.subs[0..t.sub_count]) |sub| {
             if (sub.forward and sub.answered) break true;
         } else false;
@@ -7500,6 +7500,27 @@ test "a paused draft-22 publication is resumed for a subscriber that wants objec
         try std.testing.expectEqual(@as(?bool, true), u.forward);
         try std.testing.expectEqual(@as(u64, 1), u.request_id & 1); // a server's request id
     }
+}
+
+test "a paused publication that is over isn't resumed" {
+    // Our half of its stream is closed: the message would go nowhere.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    const ns: []const []const u8 = &.{ "moq-test", "paused" };
+    try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = ns, .track_name = "t", .track_alias = 3, .forward = false });
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 3, .reason = "" });
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, 8, buf[0..fbs.seek], false);
+
+    const next = tr.r.clients[0].next_request_id;
+    try sendRequest(&tr, 1, 12, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = ns, .track_name = "t" });
+    const t = &tr.r.tracks[tr.r.findTrack("moq-test/paused/", "t").?];
+    try std.testing.expect(t.done != null and t.sub_count == 1 and t.subs[0].answered);
+    try std.testing.expectEqual(next, tr.r.clients[0].next_request_id);
 }
 
 /// Publisher (client 0) sends group `group` of track alias 5 on its uni
