@@ -733,7 +733,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             print(
                 \\moq-lite <publish|subscribe|announce> [options]
-                \\  --url URL                 https:// for WebTransport, moqt:// for QUIC
+                \\  --url URL                 https:// for WebTransport, moqt:// for QUIC;
+                \\                            ?jwt=TOKEN for a relay that asks for one
                 \\  --broadcast PATH          broadcast path (default "clock")
                 \\  --track NAME              track name (default "clock")
                 \\  --prefix PATH             announce: prefix to watch (default "")
@@ -757,7 +758,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (m == .serve) return serveMain(alloc, port, cert_path, key_path, broadcast, track);
 
     const loc = moq_url.parse(url) catch |e| {
-        print("bad --url {s}: {t}\n", .{ url, e });
+        print("bad --url: {t}\n", .{e});
         return 2;
     };
 
@@ -767,7 +768,9 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     };
 
     print("=== moq-lite ({s}) ===\n", .{lite_version.DEFAULT.alpn()});
-    print("{s} {s} via {s}\n\n", .{ @tagName(m), url, @tagName(loc.defaultTransport()) });
+    // Without the query: a relay's token goes there.
+    const path = loc.path[0 .. std.mem.indexOfScalar(u8, loc.path, '?') orelse loc.path.len];
+    print("{s} {s}:{d}{s} via {s}\n\n", .{ @tagName(m), loc.host, loc.port, path, @tagName(loc.defaultTransport()) });
 
     switch (loc.defaultTransport()) {
         .quic => {

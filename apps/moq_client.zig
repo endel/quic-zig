@@ -7,7 +7,8 @@
 // Usage:
 //   zig-out/bin/moq-client --addr 127.0.0.1:4443 --ns moq-clock --track seconds
 //
-// --addr takes a name too, and connects to the first address it has.
+// --addr takes a name too, and connects to the first address it has. --token
+// is for a relay that asks for one, to publish say.
 
 const std = @import("std");
 const fmtString = std.zig.fmtString;
@@ -22,6 +23,7 @@ const moq_codes = quic.moq.message_codes;
 const moq_obj = quic.moq.object;
 const moq_version = quic.moq.version;
 const moq_url = quic.moq.url;
+const moq_auth = quic.moq.auth;
 const resolve = @import("resolve.zig").resolve;
 const relay_test = @import("relay_test.zig");
 
@@ -32,6 +34,7 @@ const StreamRole = enum { control, request, data, unknown };
 const Mode = enum { subscribe, publish };
 
 const MAX_TRACKS_PER_SESSION: usize = 8;
+const MAX_TOKEN: usize = 4096;
 
 const TrackSub = struct {
     ns_parts: []const []const u8,
@@ -54,6 +57,7 @@ const MoqClientHandler = struct {
     /// §10.3.1: publish objects as datagrams instead of on subgroup
     /// streams. Unreliable, unordered, and one object per datagram.
     use_datagrams: bool = false,
+    token: ?[]const u8 = null,
     // Legacy single-track fields (kept for publish mode + backward compat).
     ns_parts: []const []const u8,
     track_name: []const u8,
@@ -91,14 +95,20 @@ const MoqClientHandler = struct {
         self.control_out = ctrl;
         self.setRole(ctrl, .control);
 
-        var buf: [256]u8 = undefined;
+        var buf: [MAX_TOKEN + 64]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
-        moq_msg.writeSetup(&fbs, .{
-            .implementation = "quic-zig/moq",
-        }) catch return;
+        self.writeSetup(&fbs) catch |e| return std.debug.print("[MoQ] Failed to write SETUP: {t}\n", .{e});
         session.writeStream(ctrl, buf[0..fbs.seek]) catch return;
         self.setup_sent = true;
         std.debug.print("[MoQ] Sent SETUP on stream {d}\n", .{ctrl});
+    }
+
+    fn writeSetup(self: *const MoqClientHandler, writer: anytype) !void {
+        var buf: [MAX_TOKEN + 16]u8 = undefined;
+        try moq_msg.writeSetup(writer, .{
+            .implementation = "quic-zig/moq",
+            .auth_tokens = if (self.token) |t| .one(try moq_auth.encode(&buf, .{ .use_value = .{ .value = t } })) else .{},
+        });
     }
 
     pub fn onDatagram(self: *MoqClientHandler, _: *event_loop.ClientSession, _: u64, data: []const u8) void {
@@ -341,6 +351,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var track_name: []const u8 = "seconds";
     var mode: Mode = .subscribe;
     var use_datagrams = false;
+    var token: ?[]const u8 = null;
     var draft: moq_version.Draft = moq_version.DEFAULT;
 
     // For multi-track subscribe: repeated --track flags accumulate here.
@@ -377,6 +388,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     else => moq_version.DEFAULT,
                 };
             }
+        } else if (std.mem.eql(u8, arg, "--token")) {
+            token = args.next();
         } else if (std.mem.eql(u8, arg, "--datagrams")) {
             use_datagrams = true;
         } else if (std.mem.eql(u8, arg, "--mode")) {
@@ -417,6 +430,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .mode = mode,
         .draft = draft,
         .use_datagrams = use_datagrams,
+        .token = token,
         .ns_parts = ns_list.items,
         .track_name = track_name,
     };
@@ -468,6 +482,20 @@ test "an object longer than what came of it is left alone" {
         h.tracks[0].objects_received = 0;
         h.handleDataStream(3, buf[0..fbs.seek]);
         try std.testing.expectEqual(@as(u64, 1), h.tracks[0].objects_received);
+    }
+}
+
+test "the client's SETUP has the token it was given" {
+    var h: MoqClientHandler = .{ .ns_parts = &.{"ns"}, .track_name = "t" };
+    for ([_]?[]const u8{ null, "secret" }) |token| {
+        h.token = token;
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try h.writeSetup(&fbs);
+        const setup = try moq_msg.decodeSetupPayload((try moq_msg.parseEnvelope(buf[0..fbs.seek])).env.payload);
+        const sent = setup.auth_tokens.slice();
+        try std.testing.expectEqual(@as(usize, if (token == null) 0 else 1), sent.len);
+        if (token) |t| try std.testing.expectEqualStrings(t, (try moq_auth.fromSetup(sent[0])).value);
     }
 }
 
