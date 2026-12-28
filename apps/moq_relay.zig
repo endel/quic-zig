@@ -4137,7 +4137,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .port = port,
         .cert_path = cert_path,
         .key_path = key_path,
-        .conn_config = .{ .max_datagram_frame_size = 65536 },
+        // A subscriber waiting for objects has nothing to send: without a PING
+        // it times out just when a publisher that died does.
+        .conn_config = .{ .max_datagram_frame_size = 65536, .keep_alive_period = 5000 },
         .alpn = &ALPNS,
         .http1 = .{ .static_dir = browser_files.static_dir },
     });

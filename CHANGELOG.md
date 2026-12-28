@@ -570,6 +570,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A client of the MoQ relay can publish and end any number of tracks in one
   session. After a hundred it could open no more, and the same after a hundred
   requests it had reset without a STOP_SENDING, as imquic does.
+- `moq-relay` and `moq-lite-relay` keep the connection of a client that only
+  waits for objects. It timed out after 30 seconds of silence.
 - When a publisher fails a track it had already accepted, the MoQ relay ends it
   for those subscribed, who were left waiting.
 - When a second client publishes a track that is live on the MoQ relay, the

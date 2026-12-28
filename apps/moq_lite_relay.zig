@@ -743,6 +743,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .port = port,
         .cert_path = cert_path,
         .key_path = key_path,
+        // A subscriber waiting for frames has nothing to send.
+        .conn_config = .{ .max_datagram_frame_size = 65536, .keep_alive_period = 5000 },
     });
     defer server.deinit();
 
