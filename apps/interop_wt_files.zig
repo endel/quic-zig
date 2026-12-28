@@ -71,7 +71,7 @@ test "a name that leaves the root, or that no path can hold, is refused" {
     try save(outside, "", "priv.key", "secret");
     try save(outside, "www", "page", "");
 
-    const long: [5000]u8 = @splat('a');
+    const long: [std.fs.max_path_bytes]u8 = @splat('a');
     for ([_][2][]const u8{
         .{ "", "../priv.key" },
         .{ "..", "priv.key" },

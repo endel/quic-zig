@@ -1215,7 +1215,9 @@ test "an answer to port 0 is an error, not the end of the process" {
     const tx = try udpSocket(posix.AF.INET, .{});
     defer close(tx);
     const to: posix.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-    try std.testing.expectError(error.Unexpected, sendto(tx, "x", 0, @ptrCast(&to), @sizeOf(posix.sockaddr.in)));
+    const sent = sendto(tx, "x", 0, @ptrCast(&to), @sizeOf(posix.sockaddr.in));
+    if (is_windows) return; // which may take it, and drop it unsaid
+    try std.testing.expectError(error.Unexpected, sent);
 }
 
 test "a TCP send takes what there is room for, however much it is given" {

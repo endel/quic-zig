@@ -6286,6 +6286,7 @@ test "e2e: a client moves to the server's preferred address in the middle of a d
     const port: u16 = 29740;
     const preferred: u16 = 29741;
     for ([_]bool{ false, true }) |connected_sockets| {
+        if (connected_sockets and builtin.target.os.tag == .windows) continue; // no SO_REUSEPORT
         errdefer std.debug.print("connected_sockets={}\n", .{connected_sockets});
         var client_handler = CheckingClient{ .patterned = true };
         var server_handler = StreamingServer{ .loop = undefined };
@@ -6324,6 +6325,7 @@ test "e2e: the server answers for its preferred address from there" {
     const port: u16 = 29742;
     const preferred: u16 = 29743;
     for ([_]bool{ false, true }) |connected_sockets| {
+        if (connected_sockets and builtin.target.os.tag == .windows) continue; // no SO_REUSEPORT
         errdefer std.debug.print("connected_sockets={}\n", .{connected_sockets});
         var handler = EarlySink{};
         var loop = try xev.Loop.init(.{});
@@ -7557,7 +7559,8 @@ test "a server's port is its own: no other socket can bind it and take what come
     var server = try Server(@TypeOf(handler)).init(testing.allocator, &handler, .{ .port = 0, .tls_config = makeTestTlsConfig() });
     defer server.deinit();
 
-    const other = try sys.udpSocket(posix.AF.INET, .{});
+    // On Windows a `udpSocket` claims its port, and can't then ask for this.
+    const other = try sys.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
     defer sys.close(other);
     try sys.setsockopt(other, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
     const at = try net.Address.parseIp4("127.0.0.1", server.port());

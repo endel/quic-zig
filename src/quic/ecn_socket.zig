@@ -994,21 +994,23 @@ test "SendBatch: a refused segment larger than every path carries leaves GSO on"
 test "SendBatch: an address nobody can send to leaves GSO on" {
     const rx = try sys.udpSocket(posix.AF.INET, .{});
     defer sys.close(rx);
-    const any = try net.Address.parseIp4("127.0.0.1", 0);
-    try sys.bind(rx, &any.any, any.getOsSockLen());
-    var to: net.Address = undefined;
-    var to_len: posix.socklen_t = @sizeOf(net.Address);
-    try sys.getsockname(rx, &to.any, &to_len);
+    var any: posix.sockaddr.storage = undefined;
+    const in: *posix.sockaddr.in = @ptrCast(&any);
+    in.* = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try sys.bind(rx, @ptrCast(&any), len);
+    var to: posix.sockaddr.storage = undefined;
+    try sys.getsockname(rx, @ptrCast(&to), &len);
 
     const tx = try sys.udpSocket(posix.AF.INET, .{});
     defer sys.close(tx);
     var batch = SendBatch.init(tx);
     const gso = batch.gso;
     // `any` has port 0, as a client that wants to do harm can have too.
-    for ([_]*const net.Address{ &any, &any, &to, &to, &to }, 0..) |addr, i| {
+    for ([_]*const posix.sockaddr.storage{ &any, &any, &to, &to, &to }, 0..) |addr, i| {
         const slot = batch.reserve();
         @memset(slot[0..1000], @intCast(i));
-        batch.commit(1000, &addr.any, addr.getOsSockLen(), 0);
+        batch.commit(1000, @ptrCast(addr), len, 0);
     }
     batch.flush();
     try std.testing.expectEqual(gso, batch.gso);

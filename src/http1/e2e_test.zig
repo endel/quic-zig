@@ -474,15 +474,9 @@ const TestClient = struct {
     fn writeAll(self: *TestClient, bytes: []const u8) void {
         var rest = bytes;
         while (rest.len > 0) {
-            const rc = std.c.send(self.fd, rest.ptr, rest.len, 0);
-            if (rc < 0) {
-                if (sys.wouldBlock()) {
-                    sys.sleepNs(100 * std.time.ns_per_us);
-                    continue;
-                }
-                return;
-            }
-            rest = rest[@intCast(rc)..];
+            const n = sys.write(self.fd, rest) catch return;
+            if (n == 0) sys.sleepNs(100 * std.time.ns_per_us);
+            rest = rest[n..];
         }
     }
 
@@ -1027,8 +1021,9 @@ test "ws: a client that only listens is kept while it reads a backlog, and dropp
     }
     try testing.expectEqual(@as(u32, 1), h.handler.closes);
     try testing.expectEqual(@as(u16, 1006), h.handler.close_code);
-    for (&clients) |*c| c.poll();
-    try testing.expect(!clients[0].eof and clients[1].eof);
+    clients[0].poll();
+    try testing.expect(!clients[0].eof);
+    try h.eof(&clients[1]);
 }
 
 /// The room `conn` holds for input and output, used or not.
@@ -1100,7 +1095,7 @@ test "http1: a client that sends but never reads cannot grow the send queue with
     for (0..512) |i| @memcpy(reqs[i * req.len ..][0..req.len], req);
     var off: usize = 0;
     for (0..3000) |_| {
-        const rc = std.c.send(c.fd, reqs[off..].ptr, reqs.len - off, 0);
+        const rc = sys.send(c.fd, reqs[off..], 0);
         if (rc > 0) off = (off + @as(usize, @intCast(rc))) % req.len;
         try h.step();
     }
@@ -1193,7 +1188,7 @@ test "ws: frames behind one whose answer passes high water are answered too" {
     n += maskedFrame(frames[n..], .binary, "small").len;
     var off: usize = 0;
     while (off < n) {
-        const rc = std.c.send(c.fd, frames[off..n].ptr, n - off, 0);
+        const rc = sys.send(c.fd, frames[off..n], 0);
         if (rc > 0) off += @intCast(rc);
         try h.step();
     }
@@ -2611,7 +2606,7 @@ const Flood = struct {
             if (t.pendingOutput().len == 0) try t.write(self.bytes);
             break :blk t.pendingOutput();
         } else self.bytes[self.off..];
-        const rc = std.c.send(self.c.fd, rest.ptr, rest.len, 0);
+        const rc = sys.send(self.c.fd, rest, 0);
         if (rc <= 0) return;
         const n: usize = @intCast(rc);
         if (self.c.tls) |*t| t.consumeOutput(n) else self.off = (self.off + n) % self.bytes.len;
@@ -2671,7 +2666,7 @@ test "http1: an exchange passed with input held back behind it reaches the raw h
     const deadline = sys.nanoTimestamp() + 30 * std.time.ns_per_s;
     while (h.handler.raw_received.items.len < sent.len) {
         if (sys.nanoTimestamp() > deadline) return error.Timeout;
-        const rc = std.c.send(c.fd, sent[off..].ptr, sent.len - off, 0);
+        const rc = sys.send(c.fd, sent[off..], 0);
         if (rc > 0) off += @intCast(rc);
         try h.loop.run(.no_wait);
         const ex = h.handler.pending orelse continue;
