@@ -3622,7 +3622,7 @@ const RelayHandler = struct {
             return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
         if (first) |sid| {
             // draft-22 §3.1 allows several; the relay keeps one (§7.3).
-            if (!first_over) self.cancelRequest(ci, sid);
+            if (first_over) self.finishAnswered(ci, sid) else self.cancelRequest(ci, sid);
             // It goes on under this one, and isn't withdrawn with the first.
             for (&self.namespaces) |*n| {
                 if (n.active and n.client_idx == ci and n.stream_id == sid) n.stream_id = stream_id;
@@ -4411,7 +4411,7 @@ test "a client that publishes its own live track again is told which PUBLISH sta
 
 test "a track published again as its first PUBLISH ends goes on, and so does its namespace" {
     // The second can be read before the end of the first. The namespace went
-    // with the first one's stream.
+    // with the first one's stream, and our half of that stayed open.
     for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for ([_]enum { finished, reset }{ .finished, .reset }) |end| {
         var tr: TestRelay = undefined;
         try tr.init();
@@ -4433,6 +4433,7 @@ test "a track published again as its first PUBLISH ends goes on, and so does its
         try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 0, 8));
         try std.testing.expectEqual(@as(u64, 8), tr.r.tracks[tr.r.findTrack("ns/", "live").?].pub_alias);
         try std.testing.expect(tr.r.namespaceHeld("ns/"));
+        try std.testing.expect(first.send.fin_queued and tr.r.clients[0].slotOf(4) == null);
     };
 }
 
