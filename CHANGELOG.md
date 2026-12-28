@@ -427,6 +427,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   flight.
 - Closing a connection from the application before its handshake finished
   sent a frame the peer had to reject; the peer now sees a clean close.
+- On Linux, `init` with no file descriptors left returns the error. It
+  panicked.
 - HTTP/1.1: out of file descriptors, a server with a loop per thread no
   longer spends every core retrying `accept`: it looks again in 50 ms.
 - HTTP/1.1: a streamed response whose client has gone now ends, with

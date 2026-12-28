@@ -9,7 +9,6 @@ const io_compat = @import("io_compat.zig");
 const xev_backend = @import("xev_backend.zig");
 const xev = xev_backend.xev;
 const forgetPollResult = xev_backend.forgetPollResult;
-const forgetsReset = xev_backend.forgetsReset;
 const cancelCompletion = xev_backend.cancelCompletion;
 
 /// The libxev backend this build selected. A caller sharing one loop across
@@ -3403,7 +3402,6 @@ pub fn Server(comptime Handler: type) type {
                 self.armWake();
                 return;
             }
-            if (self.timer_armed and forgetsReset(&self.timer_cancel_completion)) return self.armWake();
             if (self.timer_armed) {
                 self.timer.reset(
                     self.eventLoop(),
@@ -5407,7 +5405,6 @@ pub fn Client(comptime Handler: type) type {
                 self.armWake();
                 return;
             }
-            if (self.timer_armed and forgetsReset(&self.timer_cancel_completion)) return self.armWake();
 
             const loop = self.eventLoop();
             if (self.timer_armed) {
@@ -5772,9 +5769,7 @@ test "init: one that fails, wherever it does, leaves no memory and no file open"
         }
         try testing.expect(k > 2);
 
-        // With a file more than it may open. libxev panics there on Linux: it
-        // takes an eventfd that failed for one that didn't.
-        if (builtin.os.tag == .linux) continue;
+        // With a file more than it may open.
         const next = std.c.dup(0);
         sys.close(next);
         const limit = try posix.getrlimit(.NOFILE);

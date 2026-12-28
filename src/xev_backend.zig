@@ -19,15 +19,6 @@ pub fn forgetPollResult(c: *xev.Completion) void {
     if (comptime @hasField(xev.Completion, "result")) c.result = null;
 }
 
-/// Whether `reset` on a timer whose last one used `cancel` would be forgotten.
-/// kqueue and IOCP carry a reset out as a turn begins, but report it only
-/// after the timers due by then: one of those resetting the timer again is
-/// taken to mean the reset already done.
-pub fn forgetsReset(cancel: *const xev.Completion) bool {
-    if (comptime !@hasField(xev.Completion, "result")) return false;
-    return cancel.state() == .active and cancel.result != null;
-}
-
 /// Queue the removal of `target` from `loop`, unless it is already off it.
 /// Once both it and `c` read dead, no callback of either is to come.
 pub fn cancelCompletion(loop: *xev.Loop, target: *xev.Completion, c: *xev.Completion) void {
