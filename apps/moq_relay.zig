@@ -1735,7 +1735,7 @@ const RelayHandler = struct {
             moq_codes.MSG_SUBSCRIBE => self.handleSubscribe(ci, stream_id, env.payload),
             moq_codes.MSG_PUBLISH => self.handlePublish(ci, stream_id, env.payload),
             moq_codes.MSG_PUBLISH_NAMESPACE => self.handlePublishNamespace(ci, stream_id, env.payload),
-            moq_codes.MSG_PUBLISH_DONE => self.handlePublishDone(ci, stream_id, env.payload),
+            moq_codes.MSG_PUBLISH_DONE => if (self.handlePublishDone(ci, stream_id, env.payload)) self.finishAnswered(ci, stream_id),
             moq_codes.MSG_SUBSCRIBE_NAMESPACE,
             moq_codes.MSG_SUBSCRIBE_NAMESPACE_18,
             => self.handleSubscribeNamespace(ci, stream_id, env.type, env.payload),
@@ -3185,7 +3185,7 @@ const RelayHandler = struct {
                     if (tr.upstream_pending) {
                         self.failWaitingSubs(tr, requestError(moq_codes.ERR_INTERNAL_ERROR, "publisher gave no answer"));
                     } else {
-                        self.handlePublishDone(ci, stream_id, parsed.env.payload);
+                        _ = self.handlePublishDone(ci, stream_id, parsed.env.payload);
                     }
                     return self.endUpstream(ci, stream_id);
                 },
@@ -3704,17 +3704,17 @@ const RelayHandler = struct {
     /// the number of data streams *we* opened for it — not the count upstream
     /// sent us. Without this a subscriber waits for objects that will never
     /// come; it is the relay, not the original publisher, that has to say so.
-    fn handlePublishDone(self: *RelayHandler, ci: usize, stream_id: u64, payload: []const u8) void {
+    /// False if client `ci` has no publication on that stream.
+    fn handlePublishDone(self: *RelayHandler, ci: usize, stream_id: u64, payload: []const u8) bool {
         const done = moq_msg.decodePublishDone(payload) catch |e| {
             std.debug.print("[relay] undecodable PUBLISH_DONE client={d}: {t}\n", .{ ci, e });
-            return;
+            return false;
         };
-        for (self.tracks[0..self.track_count]) |*t| {
-            if (!t.active or t.publisher_idx != ci) continue;
-            if (t.pub_stream_id != stream_id) continue;
+        return for (self.tracks[0..self.track_count]) |*t| {
+            if (!t.active or t.publisher_idx != ci or t.pub_stream_id != stream_id) continue;
             self.publicationDone(t, done);
-        }
-        _ = self.standbyEnded(ci, stream_id);
+            break true;
+        } else self.standbyEnded(ci, stream_id);
     }
 
     /// §9.9: the publication ends once the data streams PUBLISH_DONE counts
@@ -5184,6 +5184,30 @@ test "a publication's streams are counted while another has its track" {
     tr.r.onStreamData(&publisher, 8, buf[0..fbs.seek], true);
     const done = (try sentPublishDone(&tr, 8)) orelse return error.StillWaiting;
     try std.testing.expectEqual(@as(u64, 6), done.stream_count);
+}
+
+test "the relay closes its half of a PUBLISH that is over" {
+    // Left open, it still counted as one of the 100 a client may have, so that
+    // a session could publish 100 times in all.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for ([_]u64{ 0, 3 }) |streams| for ([_]bool{ false, true }) |standby| for ([_]bool{ true, false }) |fin| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        try publishLive(&tr, 0, 8);
+        if (standby) {
+            tr.connect(2, d);
+            try publishLive(&tr, 2, 8);
+        }
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = streams, .reason = "" });
+        var publisher = tr.session(0);
+        tr.r.onStreamData(&publisher, 8, buf[0..fbs.seek], fin);
+        try std.testing.expect(tr.conns[0].streams.getStream(8).?.send.fin_queued);
+        if (!fin) tr.r.onStreamData(&publisher, 8, "", true);
+        try std.testing.expect(tr.r.clients[0].slotOf(8) == null);
+    };
 }
 
 test "a stream that outlives its publication isn't counted for the client's next one" {
