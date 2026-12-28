@@ -654,6 +654,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   changes keys faster than it may is closed with `KEY_UPDATE_ERROR`.
 - `keep_alive_period` longer than 15 s works with a `max_idle_timeout` longer
   than 30 s: it was held to 15 s whatever that was.
+- A server given its own `conn_config` accepts the NEW_TOKENs it issues. Without
+  a `token_key` there, a returning client had to prove its address again whenever
+  a Retry was asked for.
 
 ### Security
 

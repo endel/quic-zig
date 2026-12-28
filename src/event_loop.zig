@@ -1402,7 +1402,6 @@ pub fn Server(comptime Handler: type) type {
             // Connection config
             var conn_config: connection.ConnectionConfig = if (config.conn_config) |cc| cc else blk: {
                 var cc: connection.ConnectionConfig = .{
-                    .token_key = retry_token_key,
                     .max_ack_delay = config.max_ack_delay,
                     .ack_bytes_threshold = config.ack_bytes_threshold,
                     .request_ack_frequency = config.request_ack_frequency,

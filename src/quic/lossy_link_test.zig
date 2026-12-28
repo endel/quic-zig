@@ -513,6 +513,17 @@ const Wire = struct {
     }
 };
 
+test "a server takes the NEW_TOKENs it issues, whatever its connection config says" {
+    // A config without a token_key had them made with a key of zeros.
+    for ([_]?[16]u8{ null, @splat(9) }) |key| {
+        var p: Pair = undefined;
+        try p.initWith(.{ .token_key = key }, .{});
+        defer p.deinit();
+        const token = p.client.getNewToken() orelse return error.NoToken;
+        try testing.expect(packet.validateNewToken(token, p.c_addr, p.mgr.retry_token_key));
+    }
+}
+
 test "uni streams: one a message gets through a lossy link, no more held than the window" {
     sys.test_clock = 1_000 * std.time.ns_per_s;
     defer sys.test_clock = null;

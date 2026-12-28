@@ -603,9 +603,10 @@ pub const ConnectionManager = struct {
     ) ConnectionManager {
         var lookup_key: [16]u8 = undefined;
         sys.randomBytes(&lookup_key);
-        // Connections must advertise tokens under the key our resets use.
+        // Connections must advertise tokens under the keys we read them with.
         var cc = conn_config;
         cc.static_reset_key = static_reset_key;
+        cc.token_key = retry_token_key;
         return .{
             .allocator = allocator,
             .cid_map = std.HashMap(CidKey, *ConnEntry, CidKeyContext, 80).initContext(allocator, .{ .seed = randomSeed() }),

@@ -635,7 +635,7 @@ pub const ConnectionConfig = struct {
     /// done (RFC 9000 §9.6). Only the addresses and ports count; the
     /// connection ID and reset token are each connection's own.
     preferred_address: ?transport_params.PreferredAddress = null,
-    // Key for NEW_TOKEN generation (server) — should match the Retry token key
+    // Key for NEW_TOKEN generation (server); a ConnectionManager sets its Retry token key
     token_key: ?[16]u8 = null,
     // Enable Compatible Version Negotiation to QUIC v2 (RFC 9368/9369)
     enable_v2: bool = false,
