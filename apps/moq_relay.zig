@@ -2693,23 +2693,25 @@ const RelayHandler = struct {
     const Registered = enum { added, already_held, full };
 
     /// Answers both questions the caller has: is there room for it, and is
-    /// this namespace new here? It is new only if nobody else holds it, which
+    /// this namespace new here? It is new only if nobody holds it yet, which
     /// is what keeps NAMESPACE to one per namespace rather than one per
-    /// announcer.
+    /// announcement.
     fn registerNamespace(self: *RelayHandler, ci: usize, stream_id: u64, key: []const u8, via_publish: bool) Registered {
         if (key.len > 256) return .full;
-        var held_by_other = false;
+        var held = false;
         for (&self.namespaces) |*n| {
             if (!n.active or !std.mem.eql(u8, n.key(), key)) continue;
             if (n.client_idx == ci) {
+                if (via_publish) return .already_held;
                 // Announced outright, it no longer ends with its PUBLISH.
-                if (n.via_publish and !via_publish) {
+                if (n.via_publish) {
                     n.stream_id = stream_id;
                     n.via_publish = false;
+                    return .already_held;
                 }
-                return .already_held;
+                // Announced once more, it lasts as long as either request.
             }
-            held_by_other = true;
+            held = true;
         }
         const slot = claim(&self.namespaces, "client_idx", ci) orelse return .full;
         @memcpy(slot.buf[0..key.len], key);
@@ -2720,7 +2722,7 @@ const RelayHandler = struct {
         self.ns_seq += 1;
         slot.seq = self.ns_seq;
         slot.active = true;
-        return if (held_by_other) .already_held else .added;
+        return if (held) .already_held else .added;
     }
 
     /// The stream `n` came with is over. It stays with another live PUBLISH
@@ -6853,31 +6855,60 @@ test "a watcher hears of a namespace a PUBLISH brings before it hears that it is
 }
 
 test "a namespace stays while its client has a track in it, or announces it outright" {
-    var tr: TestRelay = undefined;
-    try tr.init();
-    defer tr.deinit();
-    setDraft(&tr, .draft_18);
-    const ns: []const []const u8 = &.{ "a", "b" };
-    for ([_][]const u8{ "one", "two" }, [_]u64{ 8, 12 }) |name, sid| {
-        try sendRequest(&tr, 0, sid, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = ns, .track_name = name, .track_alias = sid });
+    for ([_]enum { reset, finished }{ .reset, .finished }) |end| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        const ns: []const []const u8 = &.{ "a", "b" };
+        for ([_][]const u8{ "one", "two" }, [_]u64{ 8, 12 }) |name, sid| {
+            try sendRequest(&tr, 0, sid, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = ns, .track_name = name, .track_alias = sid });
+        }
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = &.{"a"}, .options = .namespace });
+        var types: [6]u64 = undefined;
+        const told = [_]u64{ moq_codes.MSG_REQUEST_OK, moq_codes.MSG_NAMESPACE };
+        try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+
+        var publisher = tr.session(0);
+        tr.r.onStreamReset(&publisher, 0, 8, 0);
+        try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+        try std.testing.expectEqual(@as(?usize, 0), tr.r.namespaceOwner("a/b/"));
+
+        try sendRequest(&tr, 0, 16, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+        tr.r.onStreamReset(&publisher, 0, 12, 0);
+        try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+
+        switch (end) {
+            .reset => tr.r.onStreamReset(&publisher, 0, 16, 0),
+            .finished => tr.r.onStreamData(&publisher, 16, "", true),
+        }
+        try std.testing.expectEqualSlices(u64, &(told ++ .{moq_codes.MSG_NAMESPACE_DONE}), sentTypes(tr.conns[1], 8, &types));
+        try std.testing.expectEqual(@as(?usize, null), tr.r.namespaceOwner("a/b/"));
     }
-    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = &.{"a"}, .options = .namespace });
-    var types: [6]u64 = undefined;
-    const told = [_]u64{ moq_codes.MSG_REQUEST_OK, moq_codes.MSG_NAMESPACE };
-    try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
+}
 
-    var publisher = tr.session(0);
-    tr.r.onStreamReset(&publisher, 0, 8, 0);
-    try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
-    try std.testing.expectEqual(@as(?usize, 0), tr.r.namespaceOwner("a/b/"));
+test "a namespace its client announced twice stays until both announcements are over" {
+    // One announced anew, as with a fresh token, went with the first request.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for ([_][2]u64{ .{ 8, 12 }, .{ 12, 8 } }) |order| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = &.{"a"}, .options = .namespace });
+        for ([_]u64{ 8, 12 }) |sid| {
+            try sendRequest(&tr, 0, sid, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = &.{ "a", "b" } });
+        }
+        var types: [6]u64 = undefined;
+        const told = [_]u64{ moq_codes.MSG_REQUEST_OK, moq_codes.MSG_NAMESPACE };
+        var publisher = tr.session(0);
+        tr.r.onStreamReset(&publisher, 0, order[0], 0);
+        try std.testing.expectEqual(@as(?usize, 0), tr.r.namespaceOwner("a/b/"));
+        try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
 
-    try sendRequest(&tr, 0, 16, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
-    tr.r.onStreamReset(&publisher, 0, 12, 0);
-    try std.testing.expectEqualSlices(u64, &told, sentTypes(tr.conns[1], 8, &types));
-
-    tr.r.onStreamReset(&publisher, 0, 16, 0);
-    try std.testing.expectEqualSlices(u64, &(told ++ .{moq_codes.MSG_NAMESPACE_DONE}), sentTypes(tr.conns[1], 8, &types));
-    try std.testing.expectEqual(@as(?usize, null), tr.r.namespaceOwner("a/b/"));
+        tr.r.onStreamReset(&publisher, 0, order[1], 0);
+        try std.testing.expectEqual(@as(?usize, null), tr.r.namespaceOwner("a/b/"));
+        try std.testing.expectEqualSlices(u64, &(told ++ .{moq_codes.MSG_NAMESPACE_DONE}), sentTypes(tr.conns[1], 8, &types));
+    };
 }
 
 test "a namespace doesn't stay for a track of another client's, one the relay asked for, or one that is over" {
