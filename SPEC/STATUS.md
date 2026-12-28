@@ -696,6 +696,7 @@ details, and [moq-interop.md](moq-interop.md) for the interop runner.
 | Interop test client (18 cases incl. namespace discovery, `data-subgroup-basic` and eight more MoQT Test tuples, TAP 14, containerised) | ✅ Done |
 | Datagram objects, relayed with alias remapping | ✅ Done |
 | FETCH (standalone, joining, draft-22 fills) and TRACK_STATUS, from the relay's cache or its publisher | ✅ Done — aiomoqt `fetch` and `join` pass at drafts 18 and 22 |
+| AUTHORIZATION TOKEN in SETUP, PUBLISH and PUBLISH_NAMESPACE; the relay's `--auth` asks for one to publish | ✅ Done — with aiomoqt and moq-dev's CLI at drafts 18 and 22; no token cache, and none for watching |
 | draft-18, alongside draft-17 | ✅ Done — chosen by ALPN, per peer |
 | draft-22 (LOCATION_FILTER, new parameters, FIN semantics, resuming paused publications, FETCH's new shape, fills) | ✅ Done — PUBLISH_STATE_NOTIFY not yet |
 | Interop: our relay, both transports, both drafts | ✅ 7/7 each |
@@ -716,7 +717,7 @@ table — and the one the deployed ecosystem speaks.
 | Session: stream dispatch, setup, announce/subscribe/track/probe/goaway | ✅ Done |
 | Group framing and FrameReader | ✅ Done |
 | `moq-lite` client: publish, subscribe, announce, serve | ✅ Done |
-| Relay (`moq-lite-relay`) | ✅ Done |
+| Relay (`moq-lite-relay`) | ✅ Done — with `--auth`, `?jwt=` in the URL says what a session may publish |
 | Datagram delivery | ⚠ Codec only |
 | Fetch | ⚠ Codec only |
 | lite-03 / lite-04 | ❌ Not implemented; the ALPN offer says so |

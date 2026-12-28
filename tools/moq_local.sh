@@ -64,7 +64,7 @@ interop() { # name, url, draft
 }
 
 echo "=== IETF MoQ Transport ==="
-start "$TMP/ietf-relay.log" zig-out/bin/moq-relay --port "$IETF_PORT"
+start "$TMP/ietf-relay.log" zig-out/bin/moq-relay --open --port "$IETF_PORT"
 
 for draft in 17 18 22; do
   interop "interop client" "moqt://127.0.0.1:$IETF_PORT/" "$draft"
@@ -94,7 +94,7 @@ done
 echo
 echo "=== MoQ over WebTransport ==="
 WT_PORT=4467
-start "$TMP/wt-relay.log" zig-out/bin/moq-relay --port "$WT_PORT"
+start "$TMP/wt-relay.log" zig-out/bin/moq-relay --open --port "$WT_PORT"
 for draft in 17 18 22; do
   interop "WebTransport relay" "https://127.0.0.1:$WT_PORT/moq" "$draft"
 done
@@ -104,7 +104,7 @@ echo "=== moq-lite ==="
 start "$TMP/lite-origin.log" zig-out/bin/moq-lite serve \
     --port "$LITE_ORIGIN_PORT" --broadcast clock --track seconds \
     --cert "$CERT" --key "$KEY"
-start "$TMP/lite-relay.log" zig-out/bin/moq-lite-relay \
+start "$TMP/lite-relay.log" zig-out/bin/moq-lite-relay --open \
     --port "$LITE_RELAY_PORT" --cert "$CERT" --key "$KEY"
 
 zig-out/bin/moq-lite subscribe --url "https://127.0.0.1:$LITE_ORIGIN_PORT/" \
@@ -134,6 +134,62 @@ zig-out/bin/moq-lite subscribe --url "https://127.0.0.1:$LITE_RELAY_PORT/" \
 n=$(grep -cE '^  ts=' "$TMP/lite-missing.log")
 [ "$n" = 0 ] && report "unknown broadcast is refused" 1 \
              || report "unknown broadcast is refused" 0 "$n frames arrived"
+
+echo
+echo "=== Who may publish ==="
+AUTH_PORT=4464
+LITE_AUTH_PORT=4465
+echo 'a-token live/alice' > "$TMP/tokens"
+
+for bin in moq-relay moq-lite-relay; do
+  start "$TMP/unsaid.log" "zig-out/bin/$bin" --port "$AUTH_PORT"
+  kill -0 "${PIDS[${#PIDS[@]}-1]}" 2>/dev/null && ok=0 || ok=1
+  report "$bin doesn't start until told" "$ok"
+done
+
+start "$TMP/auth-relay.log" zig-out/bin/moq-relay --auth "$TMP/tokens" --port "$AUTH_PORT"
+start "$TMP/lite-auth-relay.log" zig-out/bin/moq-lite-relay --auth "$TMP/tokens" \
+    --port "$LITE_AUTH_PORT" --cert "$CERT" --key "$KEY"
+
+# All at once: the publishers, each with its token if any, then a viewer for
+# each, who has none.
+CASES="own:alice:a-token none:alice: other:bob:a-token unknown:alice:x"
+for mode in publish subscribe; do
+  for c in $CASES; do
+    IFS=: read -r name who token <<< "$c"
+    [ "$mode" = publish ] || token=
+    for draft in 17 18 22; do
+      zig-out/bin/moq-client --addr "127.0.0.1:$AUTH_PORT" --ns "live,$who" --track "$name-$draft" --draft "$draft" \
+          --mode "$mode" ${token:+--token "$token"} > "$TMP/auth-$mode-$name-$draft.log" 2>&1 &
+      PIDS+=($!)
+    done
+    zig-out/bin/moq-lite "$mode" --url "https://127.0.0.1:$LITE_AUTH_PORT${token:+?jwt=$token}" \
+        --broadcast "live/$who/$name" --track seconds --tls-disable-verify --seconds 5 \
+        > "$TMP/auth-$mode-$name-lite.log" 2>&1 &
+    PIDS+=($!)
+  done
+  sleep 2.5
+done
+for c in $CASES; do
+  name=${c%%:*}
+  for draft in 17 18 22 lite; do
+    n=$(grep -cE 'Object track|^  ts=' "$TMP/auth-subscribe-$name-$draft.log")
+    if [ "$name" = own ]; then
+      [ "$n" -ge 1 ] && ok=1 || ok=0
+    else # moq-lite has no answer to an announcement
+      [ "$n" = 0 ] && { [ "$draft" = lite ] || grep -q 'REQUEST_ERROR code=1 ' "$TMP/auth-publish-$name-$draft.log"; } && ok=1 || ok=0
+    fi
+    case $name in
+      own) what="publishes with its token" ;;
+      none) what="refused without a token" ;;
+      other) what="refused another's namespace" ;;
+      unknown) what="refused with a token nobody has" ;;
+    esac
+    report "$what, $([ "$draft" = lite ] && echo moq-lite || echo "draft-$draft") ($n received)" "$ok"
+  done
+done
+grep -q 'a-token' "$TMP"/*auth*.log && ok=0 || ok=1
+report "no log has the token" "$ok" "$(grep -l 'a-token' "$TMP"/*auth*.log | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
 
 echo
 echo "  $PASS passed, $FAIL failed"

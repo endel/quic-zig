@@ -17,7 +17,7 @@ Reference: `draft-ietf-moq-transport-17` (expires 2026-09). Cross-checked agains
 | --- | --- |
 | `moq-server` | Raw-QUIC MoQ publisher (synthetic clock track) |
 | `moq-client` | Raw-QUIC MoQ subscriber + `--mode publish` |
-| `moq-relay` | MoQ relay over WebTransport (`h3`) and native QUIC (`moqt-18`/`moqt-17`) on one port, chosen per connection by ALPN; also serves the browser demos over HTTP/1.1 |
+| `moq-relay` | MoQ relay over WebTransport (`h3`) and native QUIC (`moqt-18`/`moqt-17`) on one port, chosen per connection by ALPN; also serves the browser demos over HTTP/1.1. `--auth FILE` or `--open` says who may publish |
 | `moq-test-client` | moq-interop-runner test client; TAP 14 output. See [moq-interop.md](moq-interop.md) |
 
 Browser pages (served by `moq-relay`):
@@ -187,7 +187,7 @@ Invalid datagram types: `0x22, 0x23, 0x26, 0x27, 0x2A, 0x2B, 0x2E, 0x2F` (STATUS
 | Object framing (`src/moq/object.zig`) | subgroup headers (all id-modes and priority variants), subgroup object records (ID delta, properties, status), datagram objects, fetch streams (headers, objects in draft-17's absolute and later drafts' delta encoding, End of Range) |
 | Session (`src/moq/session.zig`) | SETUP + request-stream state machine, generic over the transport; reassembles split messages and drains coalesced ones. Tracks 32 streams: a peer stream past that is cancelled with EXCESSIVE_LOAD (§15.5), not the session; a request that can't be written leaves neither its stream nor its slot behind; `refuseRequest` answers a peer's request with REQUEST_ERROR and frees its slot |
 | Publisher / Subscriber | `moq-client` subscribes or `--mode publish`; `moq-server` publishes |
-| Relay (`moq-relay`) | both transports on one port; pub/sub fanout with alias remapping, SUBSCRIBE routed to the namespace's publisher and answered once it answers, namespace discovery (SUBSCRIBE_NAMESPACE) and track discovery (SUBSCRIBE_TRACKS, answered with PUBLISH), PREFIX_OVERLAP, rendezvous timeouts, datagrams, FORWARD and REQUEST_UPDATE, a publisher's PUBLISH_DONE passed on once the data streams its Stream Count names have closed (§9.9: it can overtake them, and the event loop reads request streams first) or 2 s on, PUBLISH_DONE on publisher loss, a per-track group cache, FETCH (standalone, joining, draft-22 fills) from that cache or the publisher, TRACK_STATUS, LARGEST_OBJECT in SUBSCRIBE_OK, REQUEST_ERROR NOT_SUPPORTED for anything else, a data stream or datagram that beats its alias held for 2 s, withdrawal by reset, STOP_SENDING, or (drafts 17, 18) FIN, a cancelled subscription's open streams reset with it and an ended one's left to finish (§3.1.2) |
+| Relay (`moq-relay`) | both transports on one port; pub/sub fanout with alias remapping, publishing only with a token under `--auth`, SUBSCRIBE routed to the namespace's publisher and answered once it answers, namespace discovery (SUBSCRIBE_NAMESPACE) and track discovery (SUBSCRIBE_TRACKS, answered with PUBLISH), PREFIX_OVERLAP, rendezvous timeouts, datagrams, FORWARD and REQUEST_UPDATE, a publisher's PUBLISH_DONE passed on once the data streams its Stream Count names have closed (§9.9: it can overtake them, and the event loop reads request streams first) or 2 s on, PUBLISH_DONE on publisher loss, a per-track group cache, FETCH (standalone, joining, draft-22 fills) from that cache or the publisher, TRACK_STATUS, LARGEST_OBJECT in SUBSCRIBE_OK, REQUEST_ERROR NOT_SUPPORTED for anything else, a data stream or datagram that beats its alias held for 2 s, withdrawal by reset, STOP_SENDING, or (drafts 17, 18) FIN, a cancelled subscription's open streams reset with it and an ended one's left to finish (§3.1.2) |
 | Browser | `interop/browser/moq.html` and `moq_video.html`, driven end to end by `tools/moq_browser_test.mjs` |
 | Interop test client | `moq-test-client`, 18 cases (the runner's seven, both namespace-discovery cases, `data-subgroup-basic`, and eight MoQT Test tuples of our own: subgroups, datagrams, End of Group, extensions, increments, FORWARD=0), TAP 14, containerised. Answers every request a relay opens toward it exactly once, or the request holds a stream slot for the session's life: an unasked PUBLISH_NAMESPACE or PUBLISH gets UNINTERESTED, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS, FETCH and TRACK_STATUS get NOT_SUPPORTED, and a SUBSCRIBE when it isn't publishing gets DOES_NOT_EXIST. moq-net relays send a SUBSCRIBE_NAMESPACE to every client and a PUBLISH_NAMESPACE for every live broadcast under the path, about 30 on `cdn.moq.dev/anon` |
 | Datagram objects | done — `moq-client --mode publish --datagrams`, relayed with alias remapping |
@@ -214,6 +214,8 @@ not once the earlier cases have run. See
 | Zig pub → Zig relay → Zig sub (raw QUIC) | ✅ |
 | Datagram objects, pub → relay → sub (raw QUIC) | ✅ both drafts |
 | Browser → Zig WT relay → browser (live video) | ✅ 81 frames published, 51 decoded |
+| aiomoqt 0.15.0rc8 → our relay with `--auth`, drafts 18 and 22 | ✅ token in SETUP, PUBLISH or PUBLISH_NAMESPACE: taken with the right one, UNAUTHORIZED with none, a wrong one or outside its namespace. Its `pub_example --auth-token` sends the token only with PUBLISH_NAMESPACE, which the example doesn't use |
+| moq-dev's `moq` CLI v0.22.11 → our relay with `--auth`, draft-22 | ✅ `--connect-token`, in SETUP; refused without |
 
 ## Where draft-18 differs
 
@@ -358,9 +360,20 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
 
 ## Caveats and deferred work
 
-- The relay authorises nobody: AUTHORIZATION_TOKEN is decoded and ignored.
-  Whoever can reach it may publish under any name, and has a live track for as
-  long as it publishes it too.
+- With `--auth FILE` the relay takes a PUBLISH or PUBLISH_NAMESPACE only from a
+  session that has shown a token FILE grants that namespace to, in SETUP or in
+  the request, and answers REQUEST_ERROR UNAUTHORIZED otherwise (§7.6). The
+  token's Type isn't looked at, and one nobody was given grants nothing. With
+  `--open` whoever can reach the relay may publish under any name, and tokens
+  are ignored.
+- Nothing else takes a token: anyone may subscribe, fetch, and ask what there
+  is.
+- Of several publishers of a track the newest has it, and the one before waits
+  until it leaves. Whoever holds a token for a namespace that is live can
+  therefore have its tracks for as long as it publishes them too.
+- With `--auth` a request that comes ahead of its session's SETUP waits for it
+  (§6.3), one message's length of it at most: the token may be in there.
+- FILE is read once, at the start, and a grant lasts as long as the session.
 - VP8 video is in the demo app only; MoQ core treats object payloads as opaque bytes (as the spec intends: the media codec is not part of MoQ).
 - moq-lite is implemented separately — see [DRAFT_LCURLEY_MOQ_LITE_05.md](DRAFT_LCURLEY_MOQ_LITE_05.md). It is a different wire format, not a profile of this one.
 - A connection carries one MoQ session: a second WebTransport session is refused with 429 while the first is open.

@@ -1,6 +1,9 @@
 // moq-lite relay — draft-lcurley-moq-lite-05.
 //
-//   moq-lite-relay [--port N] [--cert PATH] [--key PATH]
+//   moq-lite-relay (--auth FILE | --open) [--port N] [--cert PATH] [--key PATH]
+//
+// Publishing takes a token, the `?jwt=` of the session's URL, and FILE has
+// which may publish what (`relay_auth.zig`). With --open anyone may.
 //
 // WebTransport, because that is what browsers and the moq-dev tools reach
 // for. A session that announces a broadcast becomes its origin; a session
@@ -29,6 +32,7 @@ const lite_version = lite.version;
 const relay_test = @import("relay_test.zig");
 const limits = @import("relay_limits.zig");
 const claim = limits.claim;
+const relay_auth = @import("relay_auth.zig");
 const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
@@ -196,11 +200,15 @@ const Relay = struct {
         /// The announce stream we opened to this session to learn what it
         /// publishes. A relay is a subscriber to everyone.
         discover_stream: ?u64 = null,
+        /// The token its URL had, where publishing takes one.
+        token: ?relay_auth.Holder = null,
         next_sub_id: u64 = 0,
         /// What was opened to it for each of the others.
         asked: [MAX_CLIENTS]Asked = @splat(.{}),
     };
 
+    /// Who may publish what; null is anyone, anything.
+    grants: ?*const relay_auth.Grants = null,
     clients: [MAX_CLIENTS]Client = @splat(.{}),
     broadcasts: [MAX_BROADCASTS]Broadcast = @splat(.{}),
     subs: [MAX_SUBSCRIPTIONS]Subscription = @splat(.{}),
@@ -237,13 +245,18 @@ const Relay = struct {
         self: *Self,
         session: *event_loop.Session,
         session_id: u64,
-        _: []const u8,
+        path: []const u8,
         headers: []const qpack.Header,
     ) void {
         if (self.find(session.entry)) |i| {
             if (limits.refuseSecond(session, session_id, self.clients[i].wt_session_id)) return;
             self.releaseClient(i); // its session is over, the end not reported yet
         }
+        const token: ?relay_auth.Holder = if (self.grants) |g| g.holderOf(path) catch {
+            print("session refused: a token nobody was given\n", .{});
+            session.rejectSession(session_id, 403) catch {};
+            return;
+        } else null;
 
         var alpn_buf: [4][]const u8 = undefined;
         const supported = lite_version.alpnOffer(lite_version.PREFERRED, &alpn_buf);
@@ -257,7 +270,7 @@ const Relay = struct {
                         .{ .name = wt_protocol.HEADER_SELECTED, .value = encoded },
                     };
                     session.acceptSessionWithHeaders(session_id, &extra) catch return;
-                    self.start(session, session_id);
+                    self.start(session, session_id, token);
                     return;
                 } else |_| {}
             }
@@ -268,24 +281,27 @@ const Relay = struct {
             return;
         }
         session.acceptSession(session_id) catch return;
-        self.start(session, session_id);
+        self.start(session, session_id, token);
     }
 
-    fn start(self: *Self, session: *event_loop.Session, session_id: u64) void {
+    fn start(self: *Self, session: *event_loop.Session, session_id: u64, token: ?relay_auth.Holder) void {
         const i = self.admit(session.entry) orelse {
             session.closeSession(session_id);
             return;
         };
         const c = &self.clients[i];
         c.wt_session_id = session_id;
+        c.token = token;
         c.sess.sendSetup() catch |e| {
             print("client {d}: SETUP failed: {t}\n", .{ i, e });
             return;
         };
-        // Ask what this session publishes. Everything under the root, so
-        // one stream covers whatever it announces later.
-        c.discover_stream = c.sess.openAnnounce(.{ .prefix = "" }) catch null;
-        print("client {d} connected\n", .{i});
+        // Ask what this session publishes, if it may. Everything under the
+        // root, so one stream covers whatever it announces later.
+        if (self.grants == null or token != null) c.discover_stream = c.sess.openAnnounce(.{ .prefix = "" }) catch null;
+        // moq-lite can't tell the client, so the log has to.
+        const only = if (self.grants != null and token == null) " without a token: it can only watch" else "";
+        print("client {d} connected{s}\n", .{ i, only });
     }
 
     pub fn onBidiStream(self: *Self, session: *event_loop.Session, _: u64, stream_id: u64) void {
@@ -432,6 +448,10 @@ const Relay = struct {
             return;
         }
         if (b.suffix.len > MAX_PATH) return;
+        if (self.grants) |g| if (!g.allowsPath(self.clients[ci].token.?, b.suffix)) {
+            // There is no telling it: only the whole of its stream could end.
+            return print("client {d}: no right to announce \"{f}\"\n", .{ ci, fmtString(b.suffix) });
+        };
         const is_new = self.newest(b.suffix) == null;
         const e = claim(&self.broadcasts, "origin", ci) orelse {
             print("client {d}: no room for \"{f}\"; dropped\n", .{ ci, fmtString(b.suffix) });
@@ -718,10 +738,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var port: u16 = 4450;
     var cert_path: []const u8 = browser_files.cert_path;
     var key_path: []const u8 = browser_files.key_path;
+    var access: relay_auth.Choice = .{};
 
     var args = sys.argsIterator(init.args);
     _ = args.next();
     while (args.next()) |arg| {
+        if (access.take(arg, &args)) continue;
         if (std.mem.eql(u8, arg, "--port")) {
             if (args.next()) |v| port = std.fmt.parseInt(u16, v, 10) catch 4450;
         } else if (std.mem.eql(u8, arg, "--cert")) {
@@ -731,13 +753,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
+    const grants = access.grants(alloc) catch std.process.exit(2);
     browser_files.hintIfMissing(cert_path);
 
     // On the heap: a session is MAX_STREAMS control buffers and there are
     // MAX_CLIENTS of them, which the stack will not hold.
     const handler = try alloc.create(Relay);
     defer alloc.destroy(handler);
-    handler.* = .{};
+    handler.* = .{ .grants = if (grants) |*g| g else null };
 
     var server = try event_loop.Server(Relay).init(alloc, handler, .{
         .port = port,
@@ -749,7 +772,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer server.deinit();
 
     print("=== moq-lite relay ({s}) ===\n", .{lite_version.DEFAULT.alpn()});
-    print("https://0.0.0.0:{d}\n\n", .{port});
+    print("https://0.0.0.0:{d}\n", .{port});
+    access.print();
+    print("\n", .{});
 
     try server.run();
 }
@@ -874,7 +899,7 @@ fn TestRelay(comptime n: usize) type {
                 session0.state = .active;
                 self.entries[i] = .{ .conn = self.conns[i], .wt_conn = &self.wts[i], .h3_conn = &self.h3s[i] };
                 var s = self.session(i);
-                self.r.start(&s, 0);
+                self.r.start(&s, 0, null);
             }
         }
 
@@ -889,6 +914,14 @@ fn TestRelay(comptime n: usize) type {
 
         fn session(self: *Self, i: usize) event_loop.Session {
             return .{ .entry = &self.entries[i] };
+        }
+
+        /// Client `i` asks for its session anew, at `path`.
+        fn connect(self: *Self, i: usize, path: []const u8) !void {
+            _ = try self.conns[i].streams.getOrCreateStream(0);
+            self.wts[i].sessions[0].state = .connecting;
+            var s = self.session(i);
+            self.r.onConnectRequest(&s, 0, path, &.{});
         }
 
         /// Client `i` sends `bytes` on stream `sid`: one of the relay's, or
@@ -1262,7 +1295,7 @@ test "one subscriber can't use up an origin's streams by ending what it asks for
         // place owes nothing.
         if (leaves) {
             t.r.onSessionClosed(&viewer, 0, 0, "");
-            t.r.start(&viewer, 0);
+            t.r.start(&viewer, 0, null);
         } else {
             for (0..4) |i| streams.queueDisposal(first + 4 * i);
             streams.drainDisposalQueue();
@@ -1445,5 +1478,74 @@ test "the relay's half of a stream ends with the peer's" {
             const half = &t.conns[i].streams.getStream(sid).?.send;
             try std.testing.expect(if (by_reset) half.reset_err != null else half.fin_queued and half.reset_err == null);
         }
+    }
+}
+
+test "a broadcast is announced only by a session whose token has a right to it" {
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "/?jwt=alice", "live/alice", true },
+        .{ "/?jwt=alice", "live/alice/cam", true },
+        .{ "/room?x=1&jwt=&jwt=%61lice", "live/alice", true },
+        .{ "/?jwt=alice", "live/alice2", false },
+        .{ "/?jwt=alice", "live", false },
+        .{ "/?jwt=bob", "live/alice", false },
+    }) |case| {
+        const path, const name, const may = case;
+        var problem: relay_auth.Problem = .{};
+        var g: relay_auth.Grants = try .parse(std.testing.allocator, "alice live/alice\nbob live/bob\n", &problem);
+        defer g.deinit();
+        var tr: TestRelay(2) = undefined;
+        try tr.init();
+        defer tr.deinit();
+        tr.r.grants = &g;
+        try tr.connect(0, path);
+        try tr.watch(1, 4);
+        try tr.announce(0, .active, name);
+        var buf: [64]u8 = undefined;
+        var want: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(if (may) try std.fmt.bufPrint(&want, "+{s}", .{name}) else "", try tr.told(1, 4, &buf));
+        try std.testing.expectEqual(may, tr.r.newest(name) != null);
+        try std.testing.expect(tr.wts[0].sessionActive(0));
+    }
+}
+
+test "a session without a token may watch, and one with a token nobody was given is refused" {
+    var problem: relay_auth.Problem = .{};
+    var g: relay_auth.Grants = try .parse(std.testing.allocator, "alice live/alice\n", &problem);
+    defer g.deinit();
+    var long: [5000]u8 = @splat('a');
+    long[0..6].* = "/?jwt=".*;
+    const Case = struct { []const u8, enum { watches, refused } };
+    for ([_]Case{
+        .{ "/", .watches },
+        .{ "", .watches },
+        .{ "/?jwt=", .watches },
+        .{ "/?x=alice", .watches },
+        .{ "/?jwt=mallory", .refused },
+        .{ "/?jwt=alic", .refused },
+        .{ "/?jwt=alice%", .refused },
+        .{ "/?jwt=mallory&jwt=alice", .refused },
+        .{ &long, .refused },
+    }) |case| {
+        const path, const then = case;
+        var tr: TestRelay(2) = undefined;
+        try tr.init();
+        defer tr.deinit();
+        tr.r.grants = &g;
+        try tr.connect(0, path);
+        try std.testing.expectEqual(then == .watches, tr.wts[0].sessionActive(0));
+        try std.testing.expectEqual(then == .watches, tr.r.find(&tr.entries[0]) != null);
+        if (then == .refused) {
+            try std.testing.expect(tr.conns[0].streams.getStream(0).?.send.fin_queued);
+            continue;
+        }
+        // Nothing of its own is asked for, and it hears of the others'.
+        try std.testing.expectEqual(null, tr.r.clients[0].discover_stream);
+        try tr.connect(1, "/?jwt=alice");
+        try tr.watch(0, 4);
+        try tr.announce(1, .active, "live/alice");
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("+live/alice", try tr.told(0, 4, &buf));
     }
 }

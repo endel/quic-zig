@@ -20,4 +20,8 @@ fi
 
 mkdir -p "${MOQT_MLOG_DIR:-/mlog}" 2>/dev/null || true
 
+# The runner's clients have no tokens. Any argument is for who may publish
+# (--auth FILE), and then open is the caller's to ask for.
+[ $# -gt 0 ] || set -- --open
+
 exec /app/moq-relay --port "$PORT" --cert "$CERT" --key "$KEY" "$@"

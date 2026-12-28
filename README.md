@@ -567,9 +567,26 @@ of all, moq-lite uses the QUIC varint where draft-17 uses a leading-ones one.
 | IETF MoQ Transport draft-17 and draft-18 | `src/moq/`, `quic.moq` | [DRAFT_IETF_MOQ_TRANSPORT.md](./SPEC/DRAFT_IETF_MOQ_TRANSPORT.md) |
 | moq-lite draft-05 | `src/moq/lite/`, `quic.moq.lite` | [DRAFT_LCURLEY_MOQ_LITE_05.md](./SPEC/DRAFT_LCURLEY_MOQ_LITE_05.md) |
 
-Neither relay, `moq-relay` or `moq-lite-relay`, authorises anyone. Whoever can
-reach one may publish under any name, and has a live track for as long as they
-publish it too.
+### Who may publish
+
+`moq-relay` and `moq-lite-relay` start once they are told: `--open` lets anyone
+publish, under any name, and `--auth FILE` whoever has one of FILE's tokens.
+
+```
+# token                            namespace
+3b1f9c2ae07d4f6d8a5b9c0e1f2a3b4c   live/alice
+9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a   *
+```
+
+A token is good for its namespace and all beneath it, `*` for every one. Make
+them long and random (`openssl rand -hex 16`), and restart the relay when the
+file has changed. Watching takes no token: whoever can reach the relay may
+watch what it carries.
+
+A MoQ Transport client sends its token in SETUP, or with each PUBLISH and
+PUBLISH_NAMESPACE: `moq-client --token TOKEN`, or the video demo's token field.
+A moq-lite client has it in the URL:
+`moq-lite publish --url 'https://relay.example/?jwt=TOKEN'`.
 
 Interop with the [MoQ interop runner](https://github.com/englishm/moq-interop-runner):
 [SPEC/moq-interop.md](./SPEC/moq-interop.md), results in
@@ -578,7 +595,7 @@ Interop with the [MoQ interop runner](https://github.com/englishm/moq-interop-ru
 ### moq-lite
 
 ```bash
-zig build run-moq-lite-relay -- --port 4450
+zig build run-moq-lite-relay -- --open --port 4450
 zig build run-moq-lite -- publish   --url https://127.0.0.1:4450/ \
     --broadcast clock --track seconds --tls-disable-verify
 zig build run-moq-lite -- subscribe --url https://127.0.0.1:4450/ \
@@ -603,7 +620,7 @@ Two Chrome/Brave tabs — one publishing from webcam, the other (or many others)
 
 ```bash
 cd interop/browser && ./generate-cert.sh   # once, short-lived ECDSA cert
-zig build run-moq-relay                    # Zig MoQ relay on :4433
+zig build run-moq-relay -- --open          # Zig MoQ relay on :4433
 # Open https://127.0.0.1:4433/moq_video.html in two tabs.
 # Paste the cert SHA-256 hash from the server's startup banner.
 # Tab A: "Start Publishing (camera)"   Tab B: "Start Subscribing"
@@ -618,7 +635,7 @@ simultaneous subscribers on one publisher.
 ### Raw-QUIC MoQ (non-browser, ALPN `moqt-17`)
 
 ```bash
-zig build run-moq-relay                                                          # :4443
+zig build run-moq-relay -- --open --port 4443
 zig build run-moq-client -- --addr 127.0.0.1:4443 --ns live --track camera --mode publish
 zig build run-moq-client -- --addr 127.0.0.1:4443 --ns live --track camera       # subscribe
 ```

@@ -1,6 +1,6 @@
 // The MoQ WebTransport relay's own job: one browser publishing a track to
-// it and another subscribing, both speaking draft-17 on the wire from
-// hand-written JS.
+// it, for which it asks a token, and another subscribing, both speaking
+// draft-17 on the wire from hand-written JS.
 //
 // This exists because the page's encoders are a second implementation of
 // the draft, and they drifted from it the same way the Zig ones had. It also
@@ -8,6 +8,9 @@
 //
 // Usage: node tools/moq_browser_test.mjs
 import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 
@@ -33,12 +36,17 @@ function ensureCert() {
 
 const PORT = 4466;
 const procs = [];
-const cleanup = () => procs.forEach((p) => { try { p.kill('SIGKILL'); } catch {} });
+const tmp = mkdtempSync(join(tmpdir(), 'moq-'));
+const cleanup = () => {
+  procs.forEach((p) => { try { p.kill('SIGKILL'); } catch {} });
+  rmSync(tmp, { recursive: true, force: true });
+};
 
 try {
   ensureCert();
 
-  const server = spawn('zig-out/bin/moq-relay', ['--port', String(PORT)],
+  writeFileSync(join(tmp, 'tokens'), 'a-token video\n');
+  const server = spawn('zig-out/bin/moq-relay', ['--port', String(PORT), '--auth', join(tmp, 'tokens')],
     { stdio: ['ignore', 'pipe', 'pipe'] });
   procs.push(server);
 
@@ -114,6 +122,14 @@ try {
   await setup(pub);
   await setup(sub);
 
+  const refused = await pub.evaluate(async () => {
+    await startPublish();
+    for (let i = 0; i < 50 && mode; i++) await new Promise((r) => setTimeout(r, 100));
+    return !mode && document.getElementById('log').textContent.includes('The relay refused');
+  }).catch((e) => String(e.message));
+  console.log('publisher without a token refused:', refused === true ? 'OK' : `FAIL — ${refused}`);
+  await pub.evaluate(() => { document.getElementById('token').value = 'a-token'; });
+
   const pubOk = await pub.evaluate(async () => {
     try { await startPublish(); return 'ok'; } catch (e) { return String(e.message || e); }
   }).catch((e) => String(e.message));
@@ -136,19 +152,19 @@ try {
   const relay = out.split('\n').filter((l) => l.includes('[relay]'));
   const sawPublish = relay.some((l) => l.includes('PUBLISH client'));
   const sawSubscribeOk = relay.some((l) => l.includes('SUBSCRIBE_OK'));
-  const sawError = relay.some((l) => l.includes('REQUEST_ERROR'));
+  const errors = relay.filter((l) => l.includes('REQUEST_ERROR')).length;
   // The point of the relay: the publisher's groups reaching a subscriber.
   const sawForward = relay.some((l) => /→ [1-9]\d* subs/.test(l)) ||
                      relay.some((l) => l.includes('Replayed'));
 
   console.log('relay accepted PUBLISH:', sawPublish ? 'OK' : 'FAIL');
-  console.log('relay accepted SUBSCRIBE:', sawSubscribeOk && !sawError ? 'OK' : 'FAIL');
+  console.log('relay accepted SUBSCRIBE:', sawSubscribeOk && errors === 1 ? 'OK' : 'FAIL');
   console.log('relay forwarded groups:', sawForward ? 'OK' : 'FAIL');
   console.log('\nrelay log:\n' + relay.slice(0, 12).join('\n'));
 
   cleanup();
   process.exit(
-    plain && pubOk === 'ok' && subOk === 'ok' && sawPublish && sawSubscribeOk && sawForward && !sawError ? 0 : 1,
+    plain && refused === true && pubOk === 'ok' && subOk === 'ok' && sawPublish && sawSubscribeOk && sawForward && errors === 1 ? 0 : 1,
   );
 } catch (e) {
   console.error('ERROR:', e.message);

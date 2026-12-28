@@ -7,6 +7,11 @@
 //  - Publishers: PUBLISH on bidi + objects on uni streams
 //  - Subscribers: SUBSCRIBE on bidi + receive objects on uni streams
 //  - Relay forwards publisher uni streams to matching subscribers with alias remap
+//
+//   moq-relay (--auth FILE | --open) [--port N] [--cert PATH] [--key PATH]
+//
+// Publishing takes a token, in the client's SETUP or its request, and FILE has
+// which may publish what (`relay_auth.zig`). With --open anyone may.
 
 const std = @import("std");
 const fmtString = std.zig.fmtString;
@@ -27,10 +32,12 @@ const moq_codes = quic.moq.message_codes;
 const moq_obj = quic.moq.object;
 const moq_version = quic.moq.version;
 const moq_track = quic.moq.track;
+const moq_auth = quic.moq.auth;
 const Location = moq_track.Location;
 const relay_test = @import("relay_test.zig");
 const limits = @import("relay_limits.zig");
 const claim = limits.claim;
+const relay_auth = @import("relay_auth.zig");
 const browser_files = @import("browser_files.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
@@ -63,6 +70,8 @@ const NO_RANGE_FILTERS = "Range Filters are not supported";
 /// A control message is at most 64 KiB; a data stream waits only while its
 /// alias is unknown.
 const MAX_STREAM_BUF: usize = 1024 * 1024;
+/// A control message with its type and length.
+const MAX_MESSAGE: usize = 8 + 2 + moq_msg.MAX_PAYLOAD_LEN;
 const N_CACHED_GROUPS: usize = 2; // number of completed groups retained per track
 /// A group past this many bytes is forwarded but not cached: a cache cut
 /// mid-object would hand late subscribers a broken stream.
@@ -787,6 +796,8 @@ const Client = struct {
     control_out: ?u64 = null,
     setup_sent: bool = false,
     setup_received: bool = false,
+    /// What its SETUP lets it publish, where that takes a token.
+    held_tokens: relay_auth.Held = .{},
     next_alias: u64 = 1,
     /// Requests the relay originates: odd, as the server's are.
     next_request_id: u64 = 1,
@@ -1127,6 +1138,8 @@ const RelayHandler = struct {
     /// Everything that grows with traffic: stream buffers, caches,
     /// subscriber lists. Must reuse what it is given back (no arena).
     alloc: std.mem.Allocator = std.mem.Allocator.failing,
+    /// Who may publish what; null is anyone, anything.
+    grants: ?*const relay_auth.Grants = null,
     clients: [MAX_CLIENTS]Client = @splat(.{}),
     clients_seen: u64 = 0,
     tracks: [MAX_TRACKS]Track = @splat(.{}),
@@ -1663,8 +1676,11 @@ const RelayHandler = struct {
             self.clients[ci].setRole(stream_id, .control);
             self.clients[ci].setup_received = true;
             std.debug.print("[relay] client {d} SETUP received\n", .{ci});
+            if (self.grants) |g| self.holdTokens(ci, g, parsed.env.payload) catch |e| return self.badToken(ci, stream_id, e);
             buf.consume(parsed.consumed);
-            return self.readControl(ci, stream_id);
+            self.readControl(ci, stream_id);
+            if (self.grants != null) self.answerEarly(ci);
+            return;
         }
 
         // Data stream (subgroup header).
@@ -1683,8 +1699,75 @@ const RelayHandler = struct {
         }
     }
 
+    /// The tokens of a SETUP, which count for the session.
+    fn holdTokens(self: *RelayHandler, ci: usize, g: *const relay_auth.Grants, payload: []const u8) !void {
+        const setup = try moq_msg.decodeSetupPayload(payload);
+        for (setup.auth_tokens.slice()) |raw| {
+            const token = try moq_auth.fromSetup(raw);
+            if (g.holder(token.value)) |who| self.clients[ci].held_tokens.add(who) else {
+                std.debug.print("[relay] client {d} has a token nobody was given\n", .{ci});
+            }
+        }
+    }
+
+    /// The requests that overtook their client's SETUP, in the order of their
+    /// streams.
+    fn answerEarly(self: *RelayHandler, ci: usize) void {
+        const c = &self.clients[ci];
+        var from: u64 = 0;
+        while (true) {
+            // Looked for each time: answering one can end another.
+            var next: ?u64 = null;
+            for (c.streams.values()) |sl| {
+                if (sl.role == .request and sl.sid >= from and (next == null or sl.sid < next.?)) next = sl.sid;
+            }
+            const sid = next orelse return;
+            from = sid + 1;
+            self.tryParseRequest(ci, sid);
+            // A FIN that has come since had nothing to withdraw yet.
+            const fin = if (c.slotOf(sid)) |sl| sl.fin_seen else false;
+            if (fin and moq_version.Rules.of(c.draft).fin_withdraws_request) self.requestFinished(ci, sid);
+        }
+    }
+
+    /// Whether client `ci` may publish in `ns_key`, by a token of its SETUP
+    /// or of the request on `stream_id`. That request is refused if not.
+    fn mayPublish(self: *RelayHandler, ci: usize, stream_id: u64, ns_key: []const u8, tokens: *const moq_msg.AuthTokens) bool {
+        const g = self.grants orelse return true;
+        var may = self.clients[ci].held_tokens.allows(g, ns_key);
+        for (tokens.slice()) |raw| {
+            const token = moq_auth.fromRequest(raw) catch |e| {
+                self.badToken(ci, stream_id, e);
+                return false;
+            };
+            if (g.holder(token.value)) |who| may = may or g.allows(who, ns_key);
+        }
+        if (!may) self.failRequest(ci, stream_id, moq_codes.ERR_UNAUTHORIZED, "no token for this namespace");
+        return may;
+    }
+
+    /// A token that can't be used ends the session, or fails the request it
+    /// came with (draft-22 §8.9, §9.1.4).
+    fn badToken(self: *RelayHandler, ci: usize, stream_id: u64, e: anyerror) void {
+        const what = "authorization token";
+        std.debug.print("[relay] client {d} {s}: {t}\n", .{ ci, what, e });
+        const code = switch (e) {
+            error.UnknownAlias => return self.failRequest(ci, stream_id, moq_codes.SESSION_UNKNOWN_AUTH_TOKEN_ALIAS, what),
+            error.AliasInSetup => moq_codes.SESSION_PROTOCOL_VIOLATION,
+            error.CacheOverflow => moq_codes.SESSION_AUTH_TOKEN_CACHE_OVERFLOW,
+            else => moq_codes.SESSION_KEY_VALUE_FORMATTING_ERROR,
+        };
+        self.endSession(ci, stream_id, code, what);
+    }
+
     fn tryParseRequest(self: *RelayHandler, ci: usize, stream_id: u64) void {
         const c = &self.clients[ci];
+        // Its rights are in there (and draft-22 §6.3 has any request wait).
+        if (self.grants != null and !c.setup_received) {
+            const waiting = if (c.slotOf(stream_id)) |sl| sl.buf.len() else 0;
+            if (waiting > MAX_MESSAGE) self.refuseStream(ci, stream_id, "too much ahead of its SETUP");
+            return;
+        }
         // A peer may coalesce a request with the update that follows it.
         // Looked up for each: handling one can free the slot.
         while (c.slotOf(stream_id)) |sl| {
@@ -1760,9 +1843,13 @@ const RelayHandler = struct {
     /// Closes the client's session, and reads no more of the stream.
     fn protocolViolation(self: *RelayHandler, ci: usize, stream_id: u64, what: []const u8) void {
         std.debug.print("[relay] PROTOCOL_VIOLATION → client {d}: {s}\n", .{ ci, what });
+        self.endSession(ci, stream_id, moq_codes.SESSION_PROTOCOL_VIOLATION, what);
+    }
+
+    fn endSession(self: *RelayHandler, ci: usize, stream_id: u64, code: u64, what: []const u8) void {
         self.ignoreRest(ci, stream_id);
         var l = self.link(ci) orelse return;
-        l.closeWithError(moq_codes.SESSION_PROTOCOL_VIOLATION, what);
+        l.closeWithError(code, what);
     }
 
     /// The start of what stream `stream_id` carries wasn't read, for `e`: the
@@ -2442,10 +2529,10 @@ const RelayHandler = struct {
     /// message that is merely malformed by the codec, not by each call site.
     fn rejectRequest(self: *RelayHandler, ci: usize, stream_id: u64, e: anyerror, what: []const u8, payload: []const u8) void {
         // Bounded: the envelope allows 64 KB and a peer can send malformed
-        // messages in a loop, so the head is what gets logged.
-        std.debug.print("[relay] undecodable {s} client={d}: {t} payload({d}B)={x}\n", .{
-            what, ci, e, payload.len, payload[0..@min(payload.len, DUMP_HEAD_BYTES)],
-        });
+        // messages in a loop, so the head is what gets logged. None of it
+        // where it may hold a token.
+        const head = if (self.grants == null) payload[0..@min(payload.len, DUMP_HEAD_BYTES)] else "";
+        std.debug.print("[relay] undecodable {s} client={d}: {t} payload({d}B)={x}\n", .{ what, ci, e, payload.len, head });
         if (e == error.ProtocolViolation) return self.protocolViolation(ci, stream_id, what);
         if (e == error.InvalidFilter) return self.failRequest(ci, stream_id, moq_codes.ERR_INVALID_FILTER, NO_RANGE_FILTERS);
         self.failRequest(ci, stream_id, moq_codes.ERR_MALFORMED_TRACK, what);
@@ -2685,6 +2772,7 @@ const RelayHandler = struct {
             return;
         };
         std.debug.print("[relay] PUBLISH_NAMESPACE client={d} ns=\"{f}\"\n", .{ ci, fmtString(key[0..key_len]) });
+        if (!self.mayPublish(ci, stream_id, key[0..key_len], &pn.auth_tokens)) return;
 
         const outcome = self.registerNamespace(ci, stream_id, key[0..key_len], false);
         if (outcome == .full) {
@@ -3627,6 +3715,7 @@ const RelayHandler = struct {
         std.debug.print("[relay] PUBLISH client={d} ns=\"{f}\" track=\"{f}\" alias={d}\n", .{
             ci, fmtString(ns_key[0..ns_len]), fmtString(pub_msg.track_name), pub_msg.track_alias,
         });
+        if (!self.mayPublish(ci, stream_id, ns_key[0..ns_len], &pub_msg.auth_tokens)) return;
 
         const ti = self.findOrAddTrack(ci, ns_key[0..ns_len], pub_msg.track_name) orelse
             return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
@@ -4106,9 +4195,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cert_path: []const u8 = browser_files.cert_path;
     var key_path: []const u8 = browser_files.key_path;
 
+    var access: relay_auth.Choice = .{};
+
     var args = sys.argsIterator(init.args);
     _ = args.next();
     while (args.next()) |arg| {
+        if (access.take(arg, &args)) continue;
         if (std.mem.eql(u8, arg, "--port")) {
             if (args.next()) |v| port = std.fmt.parseInt(u16, v, 10) catch 4433;
         } else if (std.mem.eql(u8, arg, "--cert")) {
@@ -4118,6 +4210,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
+    const grants = access.grants(alloc) catch std.process.exit(2);
     browser_files.hintIfMissing(cert_path);
     const server_cert_pem = try sys.readFileAlloc(alloc, cert_path, 8192);
     var cert_der_buf: [4096]u8 = undefined;
@@ -4131,7 +4224,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("\n\n", .{});
 
     const handler = try alloc.create(RelayHandler);
-    handler.* = .{ .alloc = alloc };
+    handler.* = .{ .alloc = alloc, .grants = if (grants) |*g| g else null };
     var server = try event_loop.Server(RelayHandler).init(alloc, handler, .{
         .address = "0.0.0.0",
         .port = port,
@@ -4153,6 +4246,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     std.debug.print("Listening on https://0.0.0.0:{d}\n", .{port});
+    access.print();
     std.debug.print("Video demo: https://127.0.0.1:{d}/moq_video.html\n", .{port});
     std.debug.print("Clock demo: https://127.0.0.1:{d}/moq.html\n\n", .{port});
     try server.run();
@@ -9453,4 +9547,221 @@ test "a stream that can't have its first bytes isn't left open" {
         try std.testing.expectError(error.OutOfMemory, raw.begin(sid, "x"));
         try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 0));
     }
+}
+
+/// Client `i` opens its control stream `sid`, with a SETUP that has `tokens`.
+fn sendSetup(tr: *TestRelay, i: usize, sid: u64, tokens: moq_msg.AuthTokens) !void {
+    var buf: [128]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writeSetup(&fbs, .{ .auth_tokens = tokens });
+    var s = tr.session(i);
+    tr.r.onStreamData(&s, sid, buf[0..fbs.seek], false);
+}
+
+fn tokenOf(buf: []u8, value: ?[]const u8) !moq_msg.AuthTokens {
+    return .one(try moq_auth.encode(buf, .{ .use_value = .{ .value = value orelse return .{} } }));
+}
+
+const alices_ns: []const []const u8 = &.{ "live", "alice" };
+
+/// A relay that alice and bob may publish through, each beneath their own
+/// namespace, where client 0 has alice's token.
+fn initForTwo(tr: *TestRelay, g: *relay_auth.Grants, d: moq_version.Draft) !void {
+    var problem: relay_auth.Problem = .{};
+    g.* = try .parse(std.testing.allocator, "alice live/alice\nbob live/bob\n", &problem);
+    errdefer g.deinit();
+    try tr.init();
+    errdefer tr.deinit();
+    setDraft(tr, d);
+    tr.connect(2, d);
+    tr.r.grants = g;
+    var buf: [32]u8 = undefined;
+    try sendSetup(tr, 0, 2, try tokenOf(&buf, "alice"));
+}
+
+test "a PUBLISH without a right to its namespace is refused, and the one there goes on" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for ([_]?[]const u8{ null, "mallory", "bob", "alice" }) |token| {
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, d);
+        defer g.deinit();
+        defer tr.deinit();
+        const cam: moq_msg.Publish = .{ .track_namespace = alices_ns, .track_name = "cam", .track_alias = 7 };
+        try sendRequest(&tr, 0, 4, moq_msg.writePublish, cam);
+        try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 0, 4));
+        const t = &tr.r.tracks[tr.r.findTrack("live/alice/", "cam").?];
+        try std.testing.expectEqual(@as(?usize, 0), t.publisher_idx);
+
+        var buf: [32]u8 = undefined;
+        try sendSetup(&tr, 2, 2, try tokenOf(&buf, token));
+        try sendRequest(&tr, 2, 4, moq_msg.writePublish, cam);
+        const may = token != null and std.mem.eql(u8, token.?, "alice");
+        try std.testing.expectEqual(if (may) null else @as(?u64, moq_codes.ERR_UNAUTHORIZED), try sentError(&tr, 2, 4));
+        try std.testing.expectEqual(@as(?usize, if (may) 2 else 0), t.publisher_idx);
+        try std.testing.expectEqual(@as(usize, if (may) 1 else 0), t.standby.items.len);
+        // It may still watch.
+        try std.testing.expectEqual(@as(?u64, null), closedWith(&tr, 2));
+        try sendRequest(&tr, 2, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = alices_ns, .track_name = "cam" });
+        try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 2, 8));
+        try std.testing.expectEqual(@as(usize, 1), t.sub_count);
+    };
+}
+
+test "a PUBLISH_NAMESPACE takes a right to all of the namespace" {
+    const Case = struct { []const []const u8, bool };
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for ([_]Case{
+        .{ alices_ns, true },
+        .{ &.{ "live", "alice", "cam" }, true },
+        .{ &.{"live"}, false },
+        .{ &.{ "live", "alice2" }, false },
+        .{ &.{ "live", "bob" }, false },
+    }) |case| {
+        const ns, const may = case;
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, d);
+        defer g.deinit();
+        defer tr.deinit();
+        try sendRequest(&tr, 0, 4, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = ns });
+        try std.testing.expectEqual(if (may) null else @as(?u64, moq_codes.ERR_UNAUTHORIZED), try sentError(&tr, 0, 4));
+        try std.testing.expectEqual(may, tr.r.namespaces[0].active);
+        try std.testing.expectEqual(@as(?u64, null), closedWith(&tr, 0));
+    };
+}
+
+test "a request's own token is for that request" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, d);
+        defer g.deinit();
+        defer tr.deinit();
+        try sendSetup(&tr, 2, 2, .{});
+        var buf: [32]u8 = undefined;
+        const token = try tokenOf(&buf, "alice");
+        try sendRequest(&tr, 2, 0, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = alices_ns, .auth_tokens = token });
+        try sendRequest(&tr, 2, 4, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = alices_ns, .track_name = "a", .track_alias = 1, .auth_tokens = token });
+        try sendRequest(&tr, 2, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = alices_ns, .track_name = "b", .track_alias = 2 });
+        try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 2, 0));
+        try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 2, 4));
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_UNAUTHORIZED), try sentError(&tr, 2, 8));
+        try std.testing.expect(tr.r.findTrack("live/alice/", "a") != null and tr.r.findTrack("live/alice/", "b") == null);
+    }
+}
+
+test "of several tokens any may have the right, in SETUP and in a request" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, d);
+        defer g.deinit();
+        defer tr.deinit();
+        tr.connect(3, d);
+        var bufs: [2][32]u8 = undefined;
+        var both = try tokenOf(&bufs[0], "bob");
+        both.buf[1] = (try tokenOf(&bufs[1], "alice")).buf[0];
+        both.len = 2;
+        for ([_]usize{ 2, 3 }, [_]moq_msg.AuthTokens{ both, .{} }, [_]moq_msg.AuthTokens{ .{}, both }) |i, in_setup, in_request| {
+            try sendSetup(&tr, i, 2, in_setup);
+            try sendRequest(&tr, i, 4, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = alices_ns, .track_name = "cam", .track_alias = 7, .auth_tokens = in_request });
+            try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, i, 4));
+        }
+    }
+}
+
+test "a client has none of the tokens of the one whose place it takes" {
+    var tr: TestRelay = undefined;
+    var g: relay_auth.Grants = undefined;
+    try initForTwo(&tr, &g, .draft_18);
+    defer g.deinit();
+    defer tr.deinit();
+    tr.r.dropClient(&tr.entries[0]); // alice
+    try std.testing.expectEqual(@as(?usize, 0), tr.r.findOrCreateClient(&tr.entries[0]));
+    tr.r.clients[0].raw = true;
+    tr.r.clients[0].draft = .draft_18;
+    try sendSetup(&tr, 0, 6, .{});
+    try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = alices_ns, .track_name = "cam", .track_alias = 7 });
+    try std.testing.expectEqual(@as(?u64, moq_codes.ERR_UNAUTHORIZED), try sentError(&tr, 0, 8));
+}
+
+test "requests that overtake their client's SETUP are answered once it is there" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, d);
+        defer g.deinit();
+        defer tr.deinit();
+        var client = tr.session(2);
+        const cam: moq_msg.Publish = .{ .track_namespace = alices_ns, .track_name = "cam", .track_alias = 7 };
+        // The second takes the place of the first, in the order they were sent.
+        try sendRequest(&tr, 2, 0, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = &.{ "live", "alice", "gone" } });
+        tr.r.onStreamData(&client, 0, "", true);
+        try sendRequest(&tr, 2, 4, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = alices_ns });
+        try sendRequest(&tr, 2, 8, moq_msg.writePublish, cam);
+        try sendRequest(&tr, 2, 12, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = &.{ "live", "bob" } });
+        var types: [4]u64 = undefined;
+        for ([_]u64{ 0, 4, 8, 12 }) |sid| try std.testing.expectEqual(@as(usize, 0), sentTypes(tr.conns[2], sid, &types).len);
+
+        var buf: [32]u8 = undefined;
+        try sendSetup(&tr, 2, 2, try tokenOf(&buf, "alice"));
+        for ([_]u64{ 0, 4, 8, 12 }) |sid| try std.testing.expectEqual(@as(usize, 1), sentTypes(tr.conns[2], sid, &types).len);
+        for ([_]u64{ 0, 4, 8 }) |sid| try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 2, sid));
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_UNAUTHORIZED), try sentError(&tr, 2, 12));
+        try std.testing.expectEqual(@as(?usize, 2), tr.r.tracks[tr.r.findTrack("live/alice/", "cam").?].publisher_idx);
+        // On drafts 17 and 18 the FIN that came meanwhile took the first back.
+        const kept = for (&tr.r.namespaces) |*n| {
+            if (n.active and std.mem.eql(u8, n.key(), "live/alice/gone/")) break true;
+        } else false;
+        try std.testing.expectEqual(!moq_version.Rules.of(d).fin_withdraws_request, kept);
+    }
+}
+
+test "a request ahead of its client's SETUP may be as long as any, and no longer" {
+    const chunk: [4096]u8 = @splat(0);
+    for ([_]usize{ 16, 17 }) |chunks| {
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, .draft_22);
+        defer g.deinit();
+        defer tr.deinit();
+        _ = try tr.conns[2].streams.getOrCreateStream(0);
+        var client = tr.session(2);
+        for (0..chunks) |_| tr.r.onStreamData(&client, 0, &chunk, false);
+        try std.testing.expectEqual(chunks > 16, tr.conns[2].streams.getStream(0).?.send.reset_err != null);
+        try std.testing.expectEqual(if (chunks > 16) 0 else chunks * chunk.len, tr.r.clients[2].slotOf(0).?.buf.len());
+    }
+}
+
+test "a token that can't be used ends the session, or fails its request" {
+    const Where = enum { setup, request };
+    const Case = struct { Where, []const u8, u64 };
+    const register = "\x01\x05\x00alice";
+    for ([_]Case{
+        .{ .setup, "\x04\x00alice", moq_codes.SESSION_KEY_VALUE_FORMATTING_ERROR },
+        .{ .setup, "\x02\x05", moq_codes.SESSION_PROTOCOL_VIOLATION },
+        .{ .request, "\x04\x00alice", moq_codes.SESSION_KEY_VALUE_FORMATTING_ERROR },
+        .{ .request, register, moq_codes.SESSION_AUTH_TOKEN_CACHE_OVERFLOW },
+        .{ .request, "\x02\x05", moq_codes.SESSION_UNKNOWN_AUTH_TOKEN_ALIAS },
+        // Nothing is kept of it, so it counts as if sent by value.
+        .{ .setup, register, 0 },
+    }) |case| for ([_]bool{ true, false }) |guarded| {
+        const where, const raw, const code = case;
+        var tr: TestRelay = undefined;
+        var g: relay_auth.Grants = undefined;
+        try initForTwo(&tr, &g, .draft_22);
+        defer g.deinit();
+        defer tr.deinit();
+        // Open to anyone, the relay looks at no token.
+        if (!guarded) tr.r.grants = null;
+        try sendSetup(&tr, 2, 2, if (where == .setup) .one(raw) else .{});
+        try sendRequest(&tr, 2, 0, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{
+            .track_namespace = alices_ns,
+            .auth_tokens = if (where == .request) .one(raw) else .{},
+        });
+        const fails_request = code == moq_codes.SESSION_UNKNOWN_AUTH_TOKEN_ALIAS;
+        const ends = guarded and code != 0 and !fails_request;
+        try std.testing.expectEqual(if (ends) code else null, closedWith(&tr, 2));
+        if (!ends) try std.testing.expectEqual(if (guarded and fails_request) code else null, try sentError(&tr, 2, 0));
+        try std.testing.expectEqual(!guarded or code == 0, tr.r.namespaces[0].active);
+    };
 }

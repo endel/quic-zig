@@ -44,7 +44,7 @@ else
 fi
 
 if [ "$START_LOCAL" = 1 ]; then
-  "$RELAY" --port "$LOCAL_PORT" > "$TMP/relay.log" 2>&1 &
+  "$RELAY" --port "$LOCAL_PORT" --open > "$TMP/relay.log" 2>&1 &
   RELAY_PID=$!
   sleep 1
 fi

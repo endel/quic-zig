@@ -18,7 +18,7 @@ It is what the deployed ecosystem speaks: `moq-relay`, `cdn.moq.dev`, the
 | Binary | Purpose |
 | --- | --- |
 | `moq-lite` | `publish` / `subscribe` / `announce` over either transport, and `serve` as an origin |
-| `moq-lite-relay` | WebTransport relay: announce discovery, subscription routing, group forwarding |
+| `moq-lite-relay` | WebTransport relay: announce discovery, subscription routing, group forwarding. `--auth FILE` or `--open` says who may publish |
 
 `interop/browser/moq_lite.html` is a standalone JS subscriber — no shared
 code with the Zig encoder, which is the point of it.
@@ -197,6 +197,7 @@ so these also cross a version boundary inside the relay.
 | our `moq-lite serve` → **browser** (`interop/browser/moq_lite.html`) | ✅ via `tools/moq_lite_browser_test.mjs` |
 | our publish → **our relay** → our subscribe | ✅ |
 | our publish → **our relay** → **browser** | ✅ via `RELAY=1 tools/moq_lite_browser_test.mjs` |
+| moq-dev's `moq` CLI v0.22.11 import → **our relay** → its `announced` | ✅ with `--auth`: only with a token for the broadcast (28 Dec 2026) |
 
 ## Caveats
 
@@ -210,8 +211,15 @@ so these also cross a version boundary inside the relay.
   subscriber; its buffer bounds the largest frame it can reassemble.
 - `Publisher Max Latency` and the expiration rules in §6.2 are decoded but
   not acted on.
-- The relay authorises nobody. Whoever can reach it may announce any broadcast,
-  and one that is live already goes to them for each new subscriber.
+- With `--auth FILE` the relay takes announcements only from a session whose URL
+  has a token of FILE, `?jwt=TOKEN` as moq-dev's relay has it, and only of
+  broadcasts that token is for: lite-05 has no token of its own. A token nobody
+  was given gets a 403, and a session without one isn't asked what it announces.
+  An announcement outside the grant is only logged, since an origin can't be
+  told. Watching takes no token.
+- With `--open` whoever can reach the relay may announce any broadcast, and one
+  that is live already goes to them for each new subscriber. With `--auth` that
+  holds for whoever has a token for it.
 - A connection carries one moq-lite session, at the relay and at the origin:
   a second WebTransport session is refused with 429 while the first is open.
 - The relay's limits: 16 clients, and 128 each of broadcasts, subscriptions,

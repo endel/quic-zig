@@ -417,8 +417,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
     // Built against the `quic` module, so tested apart: the relays' routing,
-    // what the MoQ server refuses, the MoQ test client's verdicts, what the
-    // MoQ client reads, the groups
+    // who may publish through them, what the MoQ server refuses, the MoQ test
+    // client's verdicts, what the MoQ client reads, the groups
     // moq-lite publishes, how the MoQ clients resolve a host, which files the
     // servers read, the echo servers' limits, the hand-driven servers' passes,
     // what a client can make the WPT server hold, whom the balancer sends to,
@@ -426,6 +426,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "apps/moq_relay.zig",
         "apps/moq_lite_relay.zig",
+        "apps/relay_auth.zig",
         "apps/moq_server.zig",
         "apps/moq_test_client.zig",
         "apps/moq_client.zig",

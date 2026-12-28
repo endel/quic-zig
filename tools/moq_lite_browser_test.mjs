@@ -47,7 +47,7 @@ try {
   ensureCert();
 
   const serverArgs = VIA_RELAY
-    ? ['--port', String(MOQ_PORT),
+    ? ['--open', '--port', String(MOQ_PORT),
        '--cert', `${CERT_DIR}/server.crt`,
        '--key', `${CERT_DIR}/server.key`]
     : ['serve', '--port', String(MOQ_PORT),

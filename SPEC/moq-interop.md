@@ -185,6 +185,9 @@ clients dial native QUIC at that port whatever the scheme says, so
 `apps/moq_relay.zig` serves both: ALPN `h3` is WebTransport, `moqt-18` and
 `moqt-17` native QUIC.
 
+The runner's clients have no tokens, so the image starts the relay with
+`--open`. An argument to the container replaces that: `--auth /path/in/it`.
+
 Two clients (moqtopus, xquic-draft-18) refuse an `https://` URL outright, so
 the registration lists both as `roles.relay.docker.endpoints`:
 `moqt://relay:4443` and `https://relay:4443`, one run each. See
@@ -242,7 +245,7 @@ Peers to test against:
 
 | Peer | How |
 |---|---|
-| our relay | `zig build run-moq-relay -- --port 4455` |
+| our relay | `zig build run-moq-relay -- --open --port 4455` |
 | moq-rs (draft-17) | `cargo install moq-relay`, then `moq-relay <config.toml>` |
 | `cdn.moq.dev` | public; reachable, certificate verifies |
 
