@@ -2909,7 +2909,16 @@ const RelayHandler = struct {
         } else return;
         self.abandonForward(ci, stream_id, code);
         self.requestCancelled(ci, stream_id);
+        self.endOurHalf(ci, stream_id);
         self.clients[ci].clearSlot(stream_id);
+    }
+
+    /// A peer that resets its half of a request's stream needn't have stopped
+    /// ours, and the stream counts as open while either is.
+    fn endOurHalf(self: *RelayHandler, ci: usize, stream_id: u64) void {
+        var l = self.link(ci) orelse return;
+        const st = l.s.entry.conn.streams.getStream(stream_id) orelse return;
+        if (!st.send.fin_queued and !st.send.resetRequested()) l.reset(stream_id, moq_codes.STREAM_RESET_CANCELLED);
     }
 
     /// A peer that stops reading a stream cancels the request on it, as a
@@ -5211,6 +5220,58 @@ test "the relay closes its half of a PUBLISH that is over" {
         if (!fin) tr.r.onStreamData(&publisher, 8, "", true);
         try std.testing.expect(tr.r.clients[0].slotOf(8) == null);
     };
+}
+
+test "a request reset by the peer ends in our direction too" {
+    // imquic withdraws a namespace with RESET_STREAM and no STOP_SENDING. Our
+    // half stayed open, and the stream counted for good.
+    const Asked = enum { publish, publish_namespace, subscribe, subscribe_namespace, of_ours };
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for (std.enums.values(Asked)) |asked| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        var sid: u64 = 8;
+        switch (asked) {
+            .publish => try publishLive(&tr, 0, 8),
+            .publish_namespace => try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns }),
+            .subscribe => {
+                try publishLive(&tr, 1, 8);
+                try sendRequest(&tr, 0, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+            },
+            .subscribe_namespace => try sendRequest(&tr, 0, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = test_ns, .options = .namespace }),
+            .of_ours => {
+                try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+                try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+                sid = tr.r.tracks[tr.r.findTrack("ns/", "live").?].pub_stream_id.?;
+            },
+        }
+        const st = tr.conns[0].streams.getStream(sid).?;
+        try std.testing.expect(!st.send.fin_queued and !st.send.resetRequested());
+        st.recv.reset_err = 0;
+        var s = tr.session(0);
+        tr.r.onStreamReset(&s, 0, sid, 0);
+        try std.testing.expect(st.send.resetRequested());
+        try std.testing.expect(tr.r.clients[0].slotOf(sid) == null);
+    };
+}
+
+test "a peer's reset takes back no answer, and resets no stream twice" {
+    for ([_]bool{ false, true }) |stopped| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        try publishLive(&tr, 1, 8);
+        try sendRequest(&tr, 0, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = if (stopped) test_ns else &.{"none"}, .track_name = "live" });
+        const st = tr.conns[0].streams.getStream(8).?;
+        try std.testing.expectEqual(!stopped, st.send.fin_queued);
+        if (stopped) st.send.peerStopped(7);
+        st.recv.reset_err = 0;
+        var s = tr.session(0);
+        tr.r.onStreamReset(&s, 0, 8, 0);
+        try std.testing.expectEqual(if (stopped) @as(?u64, 7) else null, st.send.reset_err);
+    }
 }
 
 test "a stream that outlives its publication isn't counted for the client's next one" {
