@@ -3,7 +3,15 @@
 Notable changes to quic-zig. Versions follow [semantic versioning](https://semver.org);
 `Unreleased` collects what has landed on `main` since the last tag.
 
-## Unreleased
+## 0.7.0
+
+Upgrade any server that others can reach: one packet could stop a QUIC server,
+and a second security audit found much else. Some of the fixes are stricter
+defaults, so read Changed first: 0-RTT is off until you ask for it, certificates
+are checked harder, and both ends have to agree on a protocol (ALPN). New are
+pools that spread a port over several threads, handlers that take and answer HTTP
+requests piece by piece over HTTP/1.1 and HTTP/3 alike, and MoQ Transport
+draft-22, with relays that ask a publisher for a token.
 
 ### Added
 
@@ -65,7 +73,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   HTTP/3 alike. `onHttpWritable` paces a long answer.
 - `quic.Mailbox`: work handed back to a loop's thread from other threads.
   An exchange carries its loop's (`Exchange.mailbox`); a server stopping
-  waits for what's owed.
+  waits for what's owed. `Mailbox.deliver` runs it on the posting thread where
+  it can, so one that pushes to its clients writes to them itself.
 - `sys.connect` and `sys.connectState`: nonblocking TCP connects on every
   platform, for TCP clients.
 - `Config.new_while_draining`: a draining server hands a new connection's
@@ -96,12 +105,13 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq.object.writeSubgroupObject` and `readSubgroupObject`, and
   `ClientSession.resetQuicStream` and `stopSendingQuicStream` for native-QUIC
   clients.
-
 - Builds for iOS, tvOS, watchOS and visionOS: the UDP socket code treated them
   as unsupported, though they take the same socket options as macOS.
 - `event_loop.ClientSocket`: one UDP socket for many clients of one server,
   as a proxy has towards its backend (`ClientConfig.socket`). routez relays
   256 WebTransport clients with 16% less CPU on one, and half the memory.
+- `sendUniMessage` on `Session` and `ClientSession`: a whole message on a
+  WebTransport stream of its own, opened, written and finished in one call.
 - `stopSendingQuicStream` on `Session` and `ClientSession`, for native QUIC,
   and `ClientSession.wake`, to send what was queued on `conn` itself.
 - `accepted_ticket_keys` in `TlsConfig`, `http1.Config` and
@@ -147,15 +157,17 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   each `respond` answers 500 instead. A line break in a value, in a redirect to
   where the client asked, say, became headers of its choosing over HTTP/1.1.
   Over HTTP/3 this holds for names that aren't lowercase too.
+- An HTTP/1.1 request body has to arrive at 500 bytes a second or more, counted
+  over 30 s, or its connection is cut off: a byte now and then used to hold one
+  for good. `min_body_rate` and `stall_timeout_ms` in `http1.Config` set the two,
+  and a rate of 0 takes any speed. `Config` has the same for HTTP/3 requests that
+  a handler takes at their head.
 - Static files go out without `Access-Control-Allow-Origin: *`: any page could
   read those of a listener only its visitor reaches, on `localhost` or in a
   LAN. To share files with other origins, answer for them in `onHttpRequest`.
 - `HttpRequest.respond` and `HttpExchange.respond` leave the body and its length
   out of a 204 or 304, which can't have one: the client read it as the next
   answer. An interim status (100 to 199) becomes a 500.
-- An `Exchange`'s answer that ends up longer or shorter than the length given to
-  `sendHead` is aborted, so its client can tell: over HTTP/1.1 it read the next
-  answer as part of it.
 - An HTTP/1.1 request gets a 400 when its `Host` names no host, or its target
   is neither a path, a whole URL, nor what CONNECT and OPTIONS allow. One for
   `http://host/path` reaches a handler as `/path`, with that host as its
@@ -247,15 +259,6 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `moq.message.writeFetchOk` takes the draft, `Fetch.Standalone` carries its
   range as a `LocationFilter` (`range`) in place of `start` and `end`, and
   `FetchOk.end` is inclusive in every draft, `WHOLE_GROUP` for a whole group.
-- `Mailbox.deliver`: a post that runs on the posting thread where it can.
-  On HTTP/1.1's shared queue that is whenever the connection is idle, on
-  a worker's context that worker isn't using, so a thread that pushes to
-  its clients writes to them itself and wakes nobody.
-- `Mailbox.post` wakes its loop only when nothing else was waiting there,
-  not once a post: a thread posting many in a row made a system call each.
-- HTTP/1.1's shared queue serves work posted to many connections at once,
-  a broadcast's writes say, in bursts: one wake for the lot where each
-  cost a wake and a wait.
 - A WebSocket's answers to frames that arrive together leave in one send,
   not a syscall each: pipelined echo runs 6× faster or more. In
   `onWsMessage`, `uncork` now sends with the rest of that read's answers.
@@ -400,20 +403,12 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   query, asks for a path servers accept (`moq.url.Locator.connectPath`).
 - A server on port 0 with an HTTP/1.1 listener no longer fails to start now and
   then: it takes a port that is free on TCP as well as on UDP.
-- An HTTP/3 answer streamed through an `Exchange` to a client that keeps its
-  window under 64 KiB no longer stops short: `onHttpWritable` waited for more
-  room than such a client ever gives.
-- An HTTP/3 answer still being written isn't reset after `stall_timeout_ms`
-  while its client reads, however slowly. One written in large pieces was.
 - A client that takes nothing is cut off after `stall_timeout_ms` while its
   WebSocket waits to be handed over (`WsConn.handOver`). Its connection stayed
   for as long as it liked.
 - A client that resets its HTTP/1.1 connection before a handler has answered is
   told of at once (`onHttpGone`, `onHttpExchangeGone`, `onRawClose`). Its
   connection counted against `max_connections` until the handler answered.
-- An `Exchange`'s headers have a `host` over HTTP/3 too, where a browser names it
-  in `:authority` only. A handler checking it against `Origin`, or against the
-  names it serves, found none.
 - A client whose packets somebody sends on from another address keeps its
   connection: the first copy to arrive before the original took it away.
 - A client goes to a server's `preferred_address` once that has answered, and
@@ -448,9 +443,6 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   panicked.
 - HTTP/1.1: out of file descriptors, a server with a loop per thread no
   longer spends every core retrying `accept`: it looks again in 50 ms.
-- HTTP/1.1: a streamed response whose client has gone now ends, with
-  `onHttpGone`, at the first write that fails. It stayed open, taking
-  writes, when the request had been read whole.
 - HTTP/1.1: `HttpRequest.respond` and `HttpExchange.respond` send a
   response's head and body in one system call, where `respond` made two:
   a quarter more requests per second on small answers.
@@ -475,31 +467,22 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   one, which left the client waiting out the deadline, may signal End of
   Group in cases without markers if it doesn't cut a group short, and may add
   properties of its own.
-- `moq-relay`'s PUBLISH_DONE counts the stream a draft-22 fill arrives on, so
-  a subscriber that waits for exactly that many streams, as moq-mbt does,
-  sees its subscription end.
 - `moq-test-client` refuses a relay's SUBSCRIBE for any track but the one it
   publishes, such as the `.session/analytics` aiomoqt's relay asks for.
 - HTTP/3: an empty `:path` makes a request malformed only for http and https
   (RFC 9114 §4.3.1). A WebTransport CONNECT without one opens its session at
   `/`, so moq-dev-js clients dialling `moqt://host:port` reach the MoQ relay.
   An `onHttpHead` server answers a request for any other scheme with 421.
-
 - `xev_backend.PortWatch` no longer reorders a tick's completions: it took
   the first packet off the port and posted it back, behind any that came
   meanwhile, so the earliest event of a tick ran last. It now waits on the
   port without taking anything, and `start` returns `error.Unsupported`
   where the port can't be waited on.
-
 - A WebTransport server closing a connection after its last session now sends
   its GOAWAY after the session's end rather than beside it.
   `@fails-components/webtransport` clients rejected `closed` with "Opening
   handshake failed" when the GOAWAY was read first, which failed every
   moq-playa test against the MoQ relay over WebTransport.
-- `moq-test-client`'s namespace cases withdraw a publisher only once the relay
-  has answered it. Against a relay that tells subscribers first,
-  `subscribe-namespace-lifecycle` failed about one run in ten with "publisher
-  never got REQUEST_OK".
 - A native-QUIC handler now gets `onStopSending` for a bidi stream, as a
   WebTransport one does, and `ClientSession.stopSendingQuicStream` reaches a
   peer's uni streams. The MoQ relay takes a STOP_SENDING as a cancelled
@@ -520,15 +503,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   subscribers hear NAMESPACE_DONE.
 - The relay no longer drops a group or datagram that arrives before the
   publisher's SUBSCRIBE_OK; it waits up to 2 s for the alias.
-- The MoQ relay answers every REQUEST_UPDATE, as both drafts require, and
+- The MoQ relay answers every REQUEST_UPDATE, as the drafts require, and does
+  what it asks: a new filter, a delivery timeout, a pause or a resumption. It
   resumes a publication that started paused once a subscriber wants objects.
-- The MoQ relay does what a REQUEST_UPDATE asks: a new filter, a delivery timeout
-  or a draft-22 fill got REQUEST_OK and nothing else. A paused subscription's
-  streams end at once, a resumed one goes on in the group under way, and an
-  update that fails ends its subscription.
-- The MoQ relay and `moq.session.Session` refuse a draft-22 request with a Range
-  Filter, which nothing here applies: it was granted, and everything sent. The
-  relay also refuses to move a namespace subscription to another prefix.
 - NAMESPACE_DONE reaches subscribers even when another publisher holds a
   shorter prefix of the namespace, and the relay's group cache no longer mixes
   two groups that arrive at once.
@@ -568,11 +545,6 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - `drain()` reaches the handler's `onPass` on a server with nobody connected.
   An idle one that waits there for `isDrained()`, as the README shows, never
   stopped.
-- The MoQ relay answers nothing more on a request it has finished: a
-  REQUEST_UPDATE that crossed the end of its subscription, or a publisher's
-  second answer to a FETCH, cost the client its connection. A subscription
-  that ends no longer keeps one of the 512 streams the relay follows for a
-  client.
 - When a publisher leaves `moq-relay` or `moq-lite-relay` in the middle of a
   group, its subscribers get what had arrived and then a reset. Their streams
   stayed open for good.
@@ -582,8 +554,6 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   answered SUBSCRIBE_OK and nothing came. One client's unanswered requests no
   longer take every stream the publisher allows, and an EXCESSIVE_LOAD error
   says to try again a second later.
-- A track that its publisher ends on the MoQ relay and publishes again at once
-  goes on for its subscribers, where it could end two seconds later.
 - A client of the MoQ relay can publish and end any number of tracks in one
   session. After a hundred it could open no more, and the same after a hundred
   requests it had reset without a STOP_SENDING, as imquic does.
@@ -602,12 +572,6 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 - A namespace at the MoQ relay stays for as long as its publisher has a track
   in it or announces it. It went with the first of its tracks to end by a
   reset, while others were still live, and with the first of two announcements.
-- A FETCH at the MoQ relay lost an object with more than 1 KiB of properties,
-  and between drafts what came after it couldn't be read.
-- A FETCH that the publisher has no objects for ends at once at the MoQ relay,
-  where it took a minute.
-- The MoQ relay answers a FETCH whose objects reach it before the publisher's
-  FETCH_OK, as they do when that packet is lost. The requester waited for good.
 - A subscriber of the MoQ relay whose WebTransport session ran out of credit
   got groups with a piece missing. Such a group's stream is reset now.
 - `moq-relay` and `moq-lite-relay` refuse a second WebTransport session on a
@@ -679,9 +643,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Security
 
-The fixes from a second security audit, of the whole library and its programs.
-Upgrade any server that others can reach: one packet was enough to stop it. What
-is described under Changed and Fixed isn't repeated.
+From the audit of the whole library and its programs. What is described under
+Changed and Fixed isn't repeated.
 
 - Anyone could stop a process with one packet: any QUIC server, with a
   ClientHello whose session ID, ALPN list or PSK identities gave a wrong length,
