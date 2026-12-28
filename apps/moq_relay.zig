@@ -41,6 +41,9 @@ pub const std_options: std.Options = .{ .log_level = .err };
 const MAX_CLIENTS: usize = cm.ConnectionManager.DEFAULT_MAX_CONNECTIONS;
 const MAX_TRACKS: usize = 1024;
 const MAX_SUBS_PER_TRACK: usize = 1024;
+/// Publications that may wait behind the one a track has (`Track.standby`).
+/// Past this the second to come goes: the first is likeliest the track's own.
+const MAX_STANDBY: usize = 4;
 /// Above the 100 bidi and 100 uni streams a peer may hold open at once.
 const MAX_STREAMS_PER_CLIENT: usize = 512;
 const MAX_NAMESPACES: usize = 1024;
@@ -121,6 +124,8 @@ const CachedGroup = struct {
     payload: std.ArrayListUnmanaged(u8) = .empty,
     /// It outgrew CACHE_GROUP_SIZE, or memory ran out: not to be cached.
     overflowed: bool = false,
+    /// It came while its publication stood by: no subscriber was sent it.
+    unsent: bool = false,
     /// How far its objects have been read, which is as they arrive: up to
     /// 350,000 fit, too many to go through for a request.
     read: ReadPos = .{},
@@ -293,6 +298,8 @@ const Sub = struct {
     alias: u64 = 0,
     /// Its SUBSCRIBE stream — where its PUBLISH_DONE goes.
     stream_id: u64 = 0,
+    /// `Track.gen` of the oldest publication it has been sent from.
+    gen: u32 = 0,
     /// Data streams opened for it, for PUBLISH_DONE's Stream Count.
     streams: u64 = 0,
     /// False while its SUBSCRIBE waits on the publisher's answer upstream.
@@ -435,9 +442,16 @@ const Track = struct {
     /// publisher had before the relay saw any of it.
     upstream_largest: ?Location = null,
     active: bool = false,
-    /// Moves on whenever the slot's publication changes, reuse included: a
-    /// data stream feeds the cache only while the one it began in stands.
+    /// Tells its publication from every other the slot has had: a data stream
+    /// feeds the cache of the one it began in.
     gen: u32 = 0,
+    last_gen: u32 = 0,
+    /// The publications other clients' newer ones took the track from, the
+    /// newest last. Each goes on as a track without subscribers, until the
+    /// newer ones are over and it has the track back (`goBack`).
+    standby: std.ArrayListUnmanaged(Track) = .empty,
+    /// When one of those was taken over.
+    since_ns: i64 = 0,
     /// Grown on demand up to MAX_SUBS_PER_TRACK; the first `sub_count` live.
     subs: []Sub = &.{},
     sub_count: usize = 0,
@@ -481,6 +495,14 @@ const Track = struct {
         return limits.withinShare(own, MAX_SUBS_PER_TRACK - self.sub_count);
     }
 
+    /// The stream of client `ci`'s PUBLISH for it, standing by included.
+    fn publishOf(self: *const Track, ci: usize) ?u64 {
+        if (self.publisher_idx == ci and self.upstream_idx == null) return self.pub_stream_id;
+        return for (self.standby.items) |*t| {
+            if (t.publishOf(ci)) |sid| break sid;
+        } else null;
+    }
+
     /// Someone publishes it, or has been or is about to be asked to.
     fn hasPublisher(self: *const Track) bool {
         return self.publisher_idx != null or self.upstream_pending;
@@ -515,7 +537,8 @@ const Track = struct {
     // already ended. moq-rs's test client catches this as
     // `publish-track-subscribe` receiving `publish-track-only`'s payload.
     fn dropPublisherState(self: *Track, alloc: std.mem.Allocator) void {
-        self.gen +%= 1;
+        self.last_gen +%= 1;
+        self.gen = self.last_gen;
         self.publisher_idx = null;
         self.pub_alias = 0;
         self.pub_stream_id = null;
@@ -524,15 +547,52 @@ const Track = struct {
         self.upstream_idx = null;
         self.upstream_pending = false;
         self.new_group_request = null;
-        for (&self.cached) |*g| g.deinit(alloc);
-        self.next_cache_idx = 0;
-        self.live.deinit(alloc);
-        self.live_owner = null;
+        self.dropCache(alloc);
         self.done = null;
         self.streams_closed = 0;
     }
 
+    fn dropCache(self: *Track, alloc: std.mem.Allocator) void {
+        for (&self.cached) |*g| g.deinit(alloc);
+        self.next_cache_idx = 0;
+        self.live.deinit(alloc);
+        self.live_owner = null;
+    }
+
+    /// Its publication goes to `standby`, where there is room for it. Only the
+    /// first there has a cache.
+    fn setAside(self: *Track, alloc: std.mem.Allocator) void {
+        var was = self.*;
+        was.subs = &.{};
+        was.sub_count = 0;
+        was.ends_ns = null;
+        was.standby = .empty;
+        was.since_ns = sys.nanoTimestamp();
+        self.cached = @splat(.{});
+        self.live = .{};
+        if (self.standby.items.len > 0) {
+            was.upstream_largest = was.largest();
+            was.dropCache(alloc);
+        }
+        self.standby.appendAssumeCapacity(was);
+        self.dropPublisherState(alloc);
+    }
+
+    /// Its publication is over, and the last of `standby` takes the place.
+    fn takeBack(self: *Track, alloc: std.mem.Allocator) void {
+        var last = self.standby.pop().?;
+        self.dropPublisherState(alloc);
+        last.last_gen = self.last_gen;
+        last.subs = self.subs;
+        last.sub_count = self.sub_count;
+        last.standby = self.standby;
+        self.* = last;
+    }
+
     fn deinit(self: *Track, alloc: std.mem.Allocator) void {
+        for (self.standby.items) |*t| t.deinit(alloc);
+        self.standby.deinit(alloc);
+        self.standby = .empty;
         self.dropPublisherState(alloc);
         alloc.free(self.subs);
         self.subs = &.{};
@@ -1218,6 +1278,19 @@ const RelayHandler = struct {
         self.cutForwards(ci); // while its tracks still have the live group
         for (self.tracks[0..self.track_count]) |*t| {
             if (!t.active) continue;
+            // What it subscribed to first: nothing goes on for its sake.
+            var si: usize = 0;
+            while (si < t.sub_count) {
+                if (t.subs[si].client_idx != ci) {
+                    si += 1;
+                    continue;
+                }
+                t.removeSub(si);
+            }
+            for (t.standby.items, 0..) |*s, i| if (s.publisher_idx == ci) {
+                self.forgetStandby(t, i);
+                break;
+            };
             if (t.upstream_pending and t.upstream_idx == ci) {
                 self.failWaitingSubs(t, requestError(moq_codes.ERR_INTERNAL_ERROR, "publisher gone"));
             }
@@ -1230,14 +1303,6 @@ const RelayHandler = struct {
                 } else {
                     self.endPublication(t, moq_codes.DONE_TRACK_ENDED, "publisher gone");
                 }
-            }
-            var si: usize = 0;
-            while (si < t.sub_count) {
-                if (t.subs[si].client_idx != ci) {
-                    si += 1;
-                    continue;
-                }
-                t.removeSub(si);
             }
             self.releaseUpstream(t);
             t.reapIfIdle();
@@ -1786,7 +1851,7 @@ const RelayHandler = struct {
         const f = self.findSub(ci, stream_id) orelse {
             // A publication is its publisher's to end.
             for (self.tracks[0..self.track_count]) |*t| {
-                if (t.active and t.publisher_idx == ci and t.pub_stream_id == stream_id) return;
+                if (t.active and t.publishOf(ci) == stream_id) return;
             }
             self.requestWithdrawn(ci, stream_id);
             return self.finishAnswered(ci, stream_id);
@@ -2520,6 +2585,7 @@ const RelayHandler = struct {
                         f.sub.filter = filter;
                         f.sub.setRange(f.track.largest());
                     }
+                    f.sub.gen = f.track.gen;
                     std.debug.print("[relay] PUBLISH accepted by client {d} alias={d}\n", .{ ci, f.sub.alias });
                     self.startDelivery(f.track, f.sub);
                     self.resumeIfWanted(f.track);
@@ -2661,8 +2727,8 @@ const RelayHandler = struct {
     /// its client has in it.
     fn withdrawNamespace(self: *RelayHandler, n: *AnnouncedNamespace) void {
         for (self.tracks[0..self.track_count]) |*t| {
-            if (!t.active or t.done != null or t.publisher_idx != n.client_idx or t.upstream_idx != null) continue;
-            const publish = t.pub_stream_id orelse continue;
+            if (!t.active or (t.publisher_idx == n.client_idx and t.done != null)) continue;
+            const publish = t.publishOf(n.client_idx) orelse continue;
             if (publish == n.stream_id or !std.mem.eql(u8, t.namespace_buf[0..t.namespace_len], n.key())) continue;
             n.stream_id = publish;
             n.via_publish = true;
@@ -2794,7 +2860,8 @@ const RelayHandler = struct {
         };
         const t = &self.tracks[idx];
         t.deinit(self.alloc);
-        t.* = .{ .active = true, .gen = t.gen +% 1 };
+        const gen = t.gen;
+        t.* = .{ .active = true, .gen = gen, .last_gen = gen };
         @memcpy(t.namespace_buf[0..ns_key.len], ns_key);
         t.namespace_len = ns_key.len;
         @memcpy(t.name_buf[0..name.len], name);
@@ -2885,7 +2952,7 @@ const RelayHandler = struct {
         if (slot.role != .data) return;
         const fs = &slot.fwd;
         while (fs.out_count > 0) self.resetOut(fs, fs.out_count - 1, code);
-        if (self.fwdTrack(fs)) |t| {
+        if (self.publicationOf(fs)) |t| {
             if (t.ownsLive(ci, stream_id)) {
                 t.live.reset();
                 t.live_owner = null;
@@ -2894,14 +2961,58 @@ const RelayHandler = struct {
         }
     }
 
+    /// The publication client `ci` sends the data of under `alias`, and its
+    /// track: the publication is another `Track` if it stands by.
+    fn publicationUnder(self: *RelayHandler, ci: usize, alias: u64) ?struct { usize, *Track } {
+        const tracks = self.tracks[0..self.track_count];
+        for (tracks, 0..) |*t, ti| if (t.active and t.publisher_idx == ci and t.pub_alias == alias) return .{ ti, t };
+        for (tracks, 0..) |*t, ti| for (t.standby.items) |*s| if (s.publisher_idx == ci and s.pub_alias == alias) return .{ ti, s };
+        return null;
+    }
+
     /// The track a data stream feeds, while it still carries the publication
     /// the stream began in.
     fn fwdTrack(self: *RelayHandler, fs: *FwdState) ?*Track {
+        const p = self.publicationOf(fs) orelse return null;
+        const t = &self.tracks[fs.track_idx.?];
+        return if (p == t) t else null;
+    }
+
+    /// The publication a data stream began in, until that is over: `fwdTrack`,
+    /// or one standing by there.
+    fn publicationOf(self: *RelayHandler, fs: *FwdState) ?*Track {
         const ti = fs.track_idx orelse return null;
         const t = &self.tracks[ti];
-        if (t.active and t.gen == fs.track_gen) return t;
+        if (t.active) {
+            if (t.gen == fs.track_gen) return t;
+            for (t.standby.items) |*s| if (s.gen == fs.track_gen) return s;
+        }
         fs.track_idx = null;
         return null;
+    }
+
+    fn forgetStandby(self: *RelayHandler, t: *Track, i: usize) void {
+        var was = t.standby.orderedRemove(i);
+        was.deinit(self.alloc);
+    }
+
+    /// The relay ends client `ci`'s PUBLISH on `sid`.
+    fn cancelPublish(self: *RelayHandler, ci: usize, sid: u64) void {
+        self.cancelRequest(ci, sid);
+        for (&self.namespaces) |*n| {
+            if (n.active and n.client_idx == ci and n.stream_id == sid) self.withdrawNamespace(n);
+        }
+    }
+
+    /// The publication standing by on client `ci`'s stream is over. False if
+    /// none is.
+    fn standbyEnded(self: *RelayHandler, ci: usize, stream_id: u64) bool {
+        for (self.tracks[0..self.track_count]) |*t| for (t.standby.items, 0..) |*s, i| {
+            if (s.publisher_idx != ci or s.pub_stream_id != stream_id) continue;
+            self.forgetStandby(t, i);
+            return true;
+        };
+        return false;
     }
 
     fn requestWithdrawn(self: *RelayHandler, ci: usize, stream_id: u64) void {
@@ -2915,6 +3026,8 @@ const RelayHandler = struct {
             self.resetFed(ci, stream_id, moq_codes.STREAM_RESET_CANCELLED);
             self.releaseUpstream(f.track);
             f.track.reapIfIdle();
+        } else if (self.standbyEnded(ci, stream_id)) {
+            // It served nobody.
         } else for (self.tracks[0..self.track_count]) |*t| {
             // Its PUBLISH, or the publisher's answer to our SUBSCRIBE: the
             // publication is over for everyone it served.
@@ -3004,8 +3117,13 @@ const RelayHandler = struct {
     /// Cancels the relay's own subscription to a track once nobody
     /// downstream wants it (§3.3.3, a withdrawn request is a reset stream).
     fn releaseUpstream(self: *RelayHandler, t: *Track) void {
-        const owner = t.upstream_idx orelse return;
         if (t.sub_count > 0) return;
+        // The relay asks where nobody publishes, so what it asked for is first.
+        if (t.standby.items.len > 0) if (t.standby.items[0].upstream_idx) |owner| {
+            self.cancelRequest(owner, t.standby.items[0].pub_stream_id.?);
+            self.forgetStandby(t, 0);
+        };
+        const owner = t.upstream_idx orelse return;
         if (t.pub_stream_id) |sid| self.cancelRequest(owner, sid);
         t.dropPublisherState(self.alloc);
         t.active = false;
@@ -3068,7 +3186,10 @@ const RelayHandler = struct {
                     return self.endUpstream(ci, stream_id);
                 },
                 else => std.debug.print("[relay] upstream client {d} type=0x{x}\n", .{ ci, parsed.env.type }),
-            };
+            } else switch (parsed.env.type) {
+                moq_codes.MSG_PUBLISH_DONE, moq_codes.MSG_REQUEST_ERROR => if (self.standbyEnded(ci, stream_id)) return self.endUpstream(ci, stream_id),
+                else => {},
+            }
 
             c.consume(stream_id, parsed.consumed);
         }
@@ -3095,6 +3216,7 @@ const RelayHandler = struct {
         sub.answered = true;
         sub.joined_at = t.largest();
         sub.setRange(sub.joined_at);
+        sub.gen = t.gen;
         if (sub.joined_at) |l| if (sub.pastEnd(l.group) and !t.holdsAnyFor(sub) and
             moq_version.Rules.of(self.clients[sub.client_idx].draft).range_ends_subscription)
         {
@@ -3293,7 +3415,7 @@ const RelayHandler = struct {
     /// keyframe, and the rest of the group in flight.
     fn startDelivery(self: *RelayHandler, t: *Track, sub: *Sub) void {
         if (sub.fill) |f| self.openFill(t, sub, f, sub.request_id, sub.joined_at);
-        self.replayCachedGroups(t, sub);
+        self.replayCachedGroups(t, sub, .all);
         self.joinLiveGroup(t, sub, sub.start);
         if (t.largest()) |l| if (sub.pastEnd(l.group)) self.rangePassed(t, sub);
     }
@@ -3353,7 +3475,7 @@ const RelayHandler = struct {
     /// that have caught up, and resets those the cache stopped covering: a
     /// newer group's stream took it over, or the group outgrew it.
     fn feedResyncs(self: *RelayHandler, fs: *FwdState, ci: usize, stream_id: u64, fin: bool) void {
-        const t = self.fwdTrack(fs);
+        const t = self.publicationOf(fs);
         const live: ?*const Track = if (t) |tr| (if (tr.ownsLive(ci, stream_id) and !tr.live.overflowed) tr else null) else null;
         var i: usize = 0;
         while (i < fs.resyncs.items.len) {
@@ -3367,6 +3489,7 @@ const RelayHandler = struct {
                 self.resetOut(fs, oi, moq_codes.STREAM_RESET_INTERNAL_ERROR);
                 continue;
             };
+            rs.it.g = &tr.live; // moved, if the track was taken over since
             // Its turn comes with the group's next bytes, if there are any.
             if (l.backlog() + (tr.live.bytes().len - rs.it.at.pos) > MAX_CLIENT_BACKLOG) {
                 if (fin) self.resetOut(fs, oi, moq_codes.STREAM_RESET_TOO_FAR_BEHIND) else i += 1;
@@ -3407,10 +3530,11 @@ const RelayHandler = struct {
         return false;
     }
 
-    // Replay every cached complete group to a freshly-subscribed subscriber.
+    // Replay every cached complete group to a freshly-subscribed subscriber,
+    // or those that no other was sent either.
     // Each cached group is sent as a fresh uni stream on the subscriber's WT
     // session with the subscriber's track alias remapped.
-    fn replayCachedGroups(self: *RelayHandler, t: *const Track, sub: *Sub) void {
+    fn replayCachedGroups(self: *RelayHandler, t: *const Track, sub: *Sub, which: enum { all, unsent }) void {
         if (!sub.forward) return;
         const sub_ci = sub.client_idx;
         var l = self.link(sub_ci) orelse return;
@@ -3422,7 +3546,7 @@ const RelayHandler = struct {
         const n = t.cachedInOrder(&slots);
         var replayed: usize = 0;
         for (slots[0..n]) |cg| {
-            if (!sub.wantsGroup(cg.hdr.group)) continue;
+            if (!sub.wantsGroup(cg.hdr.group) or (which == .unsent and !cg.unsent)) continue;
             var objs = cg.from(sub.start);
             const head = objs.nextWithin(sub.start, sub.end) orelse continue;
             const whole = head.id == cg.read.first and sub.passes(.{ .group = cg.hdr.group, .object = cg.read.prev.? });
@@ -3478,40 +3602,50 @@ const RelayHandler = struct {
         const ti = self.findOrAddTrack(ci, ns_key[0..ns_len], pub_msg.track_name) orelse
             return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
         var t = &self.tracks[ti];
-        if (t.publisher_idx == ci and t.upstream_idx == null) if (t.pub_stream_id) |first| {
-            const l = self.link(ci) orelse return;
-            if (t.done == null and !l.ended(first)) {
-                if (moq_version.Rules.of(self.clients[ci].draft).one_subscription_per_track)
-                    return self.failRequest(ci, stream_id, moq_codes.ERR_DUPLICATE_SUBSCRIPTION, "already publishing this track");
-                // draft-22 §3.1 allows several; the relay keeps one (§7.3).
-                self.cancelRequest(ci, first);
-            }
+        const first = t.publishOf(ci);
+        const first_over = if (first) |sid|
+            (self.link(ci) orelse return).ended(sid) or (t.publisher_idx == ci and t.done != null)
+        else
+            true;
+        if (!first_over and moq_version.Rules.of(self.clients[ci].draft).one_subscription_per_track)
+            return self.failRequest(ci, stream_id, moq_codes.ERR_DUPLICATE_SUBSCRIPTION, "already publishing this track");
+        // Another client's publication stands by, if it isn't over: one that
+        // only waits for its streams is.
+        const taken_over = if (t.publisher_idx) |prev| prev != ci and t.done == null else false;
+        if (taken_over) t.standby.ensureUnusedCapacity(self.alloc, 1) catch
+            return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
+        if (first) |sid| {
+            // draft-22 §3.1 allows several; the relay keeps one (§7.3).
+            if (!first_over) self.cancelRequest(ci, sid);
             // It goes on under this one, and isn't withdrawn with the first.
             for (&self.namespaces) |*n| {
-                if (n.active and n.client_idx == ci and n.stream_id == first) n.stream_id = stream_id;
+                if (n.active and n.client_idx == ci and n.stream_id == sid) n.stream_id = stream_id;
             }
-            t.dropPublisherState(self.alloc);
-        };
+            if (!self.standbyEnded(ci, sid)) t.dropPublisherState(self.alloc);
+        }
         t.active = true;
         @memcpy(t.namespace_buf[0..ns_len], ns_key[0..ns_len]);
         t.namespace_len = ns_len;
         @memcpy(t.name_buf[0..pub_msg.track_name.len], pub_msg.track_name);
         t.name_len = pub_msg.track_name.len;
-        // §5.1: a subscription of the relay's own to the track, answered or
-        // not, has ended by the time the PUBLISH is accepted.
+        // §5.1: a subscription of the relay's own to the same client, or one
+        // nobody has answered, has ended by the time the PUBLISH is accepted.
         const waiting = t.upstream_pending;
-        if (t.upstream_idx) |owner| {
+        for (t.standby.items, 0..) |*s, i| if (s.publisher_idx == ci) {
+            self.cancelRequest(ci, s.pub_stream_id.?);
+            self.forgetStandby(t, i);
+            break;
+        };
+        if (t.upstream_idx) |owner| if (!taken_over) {
             if (t.pub_stream_id) |sid| self.cancelRequest(owner, sid);
             t.upstream_idx = null;
             t.upstream_pending = false;
-        }
-        // A different publisher taking the track over makes everything the
-        // last one left behind stale — it belongs to a broadcast that is no
-        // longer this one. Dropping it only when the old publisher's session
-        // closes is too late: it may still be connected, and the next
-        // subscriber would be replayed the previous broadcast's groups.
-        if (t.publisher_idx) |prev| {
-            // As stale is a publication whose end only waits for its streams.
+        };
+        // What the last publisher left behind belongs to a broadcast that is
+        // no longer this one: the next subscriber isn't replayed its groups.
+        if (taken_over) {
+            self.standBy(t);
+        } else if (t.publisher_idx) |prev| {
             if (prev != ci or t.done != null) t.dropPublisherState(self.alloc);
         }
         t.publisher_idx = ci;
@@ -3576,6 +3710,7 @@ const RelayHandler = struct {
             if (t.pub_stream_id != stream_id) continue;
             self.publicationDone(t, done);
         }
+        _ = self.standbyEnded(ci, stream_id);
     }
 
     /// §9.9: the publication ends once the data streams PUBLISH_DONE counts
@@ -3612,9 +3747,69 @@ const RelayHandler = struct {
         self.endPublication(t, p.status, p.reason_buf[0..p.reason_len]);
     }
 
-    /// Sends PUBLISH_DONE to every subscriber of `t`, then forgets both them
-    /// and the publisher — a publication cannot end for one and not the other.
+    /// `t`'s publication makes way for another client's. It isn't paused: over
+    /// that REQUEST_UPDATE some publishers end it, and others never resume. Nor
+    /// are its streams stopped: what they carry may come only once. The PING is
+    /// for `goBack`.
+    fn standBy(self: *RelayHandler, t: *Track) void {
+        if (t.standby.items.len == MAX_STANDBY) {
+            const ci = t.standby.items[1].publisher_idx.?;
+            const sid = t.standby.items[1].pub_stream_id.?;
+            self.forgetStandby(t, 1);
+            self.cancelPublish(ci, sid);
+        }
+        std.debug.print("[relay] client {d}'s publication stands by\n", .{t.publisher_idx.?});
+        if (self.link(t.publisher_idx.?)) |l_| {
+            var l = l_;
+            l.s.sendKeepAlive();
+        }
+        t.setAside(self.alloc);
+    }
+
+    /// Gives `t` to the newest publication standing by that still has its
+    /// publisher. False without one.
+    fn goBack(self: *RelayHandler, t: *Track) bool {
+        while (t.standby.items.len > 0) {
+            t.takeBack(self.alloc);
+            const ci = t.publisher_idx.?;
+            if (!self.clientLive(ci)) continue;
+            // A publisher that reconnects takes the track from its own old
+            // session, which has yet to time out: nothing more comes of that.
+            const conn = self.clients[ci].entry.?.conn;
+            if (sys.nanoTimestamp() - t.since_ns >= HELD_STREAM_MS * std.time.ns_per_ms and conn.last_packet_received_time < t.since_ns) {
+                self.cancelPublish(ci, t.pub_stream_id.?);
+                continue;
+            }
+            std.debug.print("[relay] track goes back to client {d}\n", .{ci});
+            const largest = t.largest();
+            const next: Location = .{ .group = if (largest) |l| l.group +| 1 else 0, .object = 0 };
+            for (t.subs[0..t.sub_count]) |*sub| {
+                if (!sub.answered) continue;
+                sub.ends_ns = null; // it was the other's groups that passed its range
+                // By the other's numbers it may begin far ahead of what comes now.
+                if (sub.start.order(next) == .gt) {
+                    sub.joined_at = largest;
+                    sub.setRange(largest);
+                }
+                const is_new = sub.gen > t.gen; // and has had nothing of it
+                sub.gen = @min(sub.gen, t.gen);
+                self.replayCachedGroups(t, sub, if (is_new) .all else .unsent);
+                if (is_new or t.live.unsent) self.joinLiveGroup(t, sub, sub.start);
+                if (largest) |l| if (sub.pastEnd(l.group)) self.rangePassed(t, sub);
+            }
+            for (&t.cached) |*g| g.unsent = false;
+            t.live.unsent = false;
+            self.resumeIfWanted(t);
+            return true;
+        }
+        return false;
+    }
+
+    /// The subscribers of `t` go on with an older publication, if there is one.
+    /// If not, each is sent PUBLISH_DONE, then both they and the publisher are
+    /// forgotten — a publication cannot end for one and not the other.
     fn endPublication(self: *RelayHandler, t: *Track, status: u64, reason: []const u8) void {
+        if (self.goBack(t)) return;
         for (t.subs[0..t.sub_count]) |*sub| self.sendDone(sub, status, reason);
         t.sub_count = 0;
         t.dropPublisherState(self.alloc);
@@ -3682,15 +3877,7 @@ const RelayHandler = struct {
             const parsed = moq_obj.readSubgroupHeader(&fbs, self.clients[ci].draft) catch |e| return self.unread(ci, stream_id, e, "stream header");
             const h = parsed.header;
 
-            // Find the track by publisher alias.
-            var track_idx: ?usize = null;
-            for (self.tracks[0..self.track_count], 0..) |*t, ti| {
-                if (t.active and t.publisher_idx == ci and t.pub_alias == h.track_alias) {
-                    track_idx = ti;
-                    break;
-                }
-            }
-            const ti = track_idx orelse {
+            const ti, const t = self.publicationUnder(ci, h.track_alias) orelse {
                 if (fs.held_since_ns != 0) return;
                 fs.held_since_ns = sys.nanoTimestamp();
                 self.clients[ci].held.append(&sl.held);
@@ -3701,17 +3888,20 @@ const RelayHandler = struct {
             // timeout when data goes to the transport, which is now.
             const held_ns: i128 = if (fs.held_since_ns != 0) sys.nanoTimestamp() - fs.held_since_ns else 0;
             self.clients[ci].letGo(sl);
-            const t = &self.tracks[ti];
             fs.track_idx = ti;
             fs.track_gen = t.gen;
             fs.group = h.group;
 
             // Initialize the live cache for this group on the track.
-            t.live.reset();
-            t.live.valid = false;
-            t.live.hdr = h;
             const from: StreamRef = .{ .ci = ci, .sid = stream_id };
-            t.live_owner = from;
+            const is_standby = t != &self.tracks[ti];
+            if (!is_standby or t == &self.tracks[ti].standby.items[0]) {
+                t.live.reset();
+                t.live.valid = false;
+                t.live.hdr = h;
+                t.live.unsent = is_standby;
+                t.live_owner = from;
+            }
 
             // Open a subscriber output stream for each subscriber, write rewritten header.
             for (t.subs[0..t.sub_count]) |*sub| {
@@ -3742,7 +3932,7 @@ const RelayHandler = struct {
         if (fs.forwarded_pos < buf.len()) {
             const chunk = buf.slice()[fs.forwarded_pos..];
             // Append to live cache (so late subscribers can catch up later).
-            if (self.fwdTrack(fs)) |t| if (t.ownsLive(ci, stream_id)) {
+            if (self.publicationOf(fs)) |t| if (t.ownsLive(ci, stream_id)) {
                 t.live.append(self.alloc, chunk);
             };
             // Forward to currently-attached subscribers, last to first: one
@@ -3790,7 +3980,7 @@ const RelayHandler = struct {
                 _ = self.dueIn(@min(o.timeout_ms, ACKED_MS));
             }
             self.removeOuts(fs);
-            if (self.fwdTrack(fs)) |t| if (t.ownsLive(ci, stream_id)) {
+            if (self.publicationOf(fs)) |t| if (t.ownsLive(ci, stream_id)) {
                 const group = t.live.hdr.group;
                 if (t.live.overflowed) {
                     std.debug.print("[relay] group {d} for track {d} too large to cache\n", .{ group, fs.track_idx.? });
@@ -3802,7 +3992,7 @@ const RelayHandler = struct {
                 }
                 t.live_owner = null;
             };
-            if (self.fwdTrack(fs)) |t| self.streamClosed(t);
+            if (self.publicationOf(fs)) |t| self.streamClosed(t);
         }
 
         // Compact the buffer: once we've forwarded bytes, we can drop them.
@@ -3845,9 +4035,7 @@ const RelayHandler = struct {
         if (!moq_codes.isDatagramObjectType(dtype)) return true;
         const rest = data[fbs.seek..];
 
-        const t = for (self.tracks[0..self.track_count]) |*t| {
-            if (t.active and t.publisher_idx == ci and t.pub_alias == alias) break t;
-        } else return false;
+        _, const t = self.publicationUnder(ci, alias) orelse return false;
         const obj = moq_obj.readDatagramObject(data) catch return true;
         const at: Location = .{ .group = obj.group, .object = obj.object orelse 0 };
 
@@ -4014,8 +4202,8 @@ fn resetTrack(r: *RelayHandler, t: *Track, sub: Sub) !void {
 
 const TestRelay = struct {
     r: *RelayHandler,
-    conns: [3]*connection_mod.Connection,
-    entries: [3]cm.ConnEntry,
+    conns: [MAX_STANDBY + 3]*connection_mod.Connection,
+    entries: [MAX_STANDBY + 3]cm.ConnEntry,
 
     /// With clients 0 and 1; `connect(2)` makes a third.
     fn init(self: *TestRelay) !void {
@@ -4387,14 +4575,17 @@ test "a PUBLISH ends the relay's own SUBSCRIBE for its track" {
         const pub_sid: u64 = if (by == 0) 16 else 12;
         try sendRequest(&tr, by, pub_sid, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "x", .track_alias = 8 });
         const st = tr.conns[0].streams.getStream(ours).?;
-        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.send.reset_err);
-        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.recv.stop_sending_err);
+        // Answered, it stands by for another client's.
+        const over: ?u64 = if (answered and by == 1) null else moq_codes.STREAM_RESET_CANCELLED;
+        try std.testing.expectEqual(over, st.send.reset_err);
+        try std.testing.expectEqual(over, st.recv.stop_sending_err);
         var types: [4]u64 = undefined;
         try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_SUBSCRIBE_OK}, sentTypes(tr.conns[1], 8, &types));
 
         // The last subscriber leaves, and both publications stand.
         var subscriber = tr.session(1);
         r.onStreamReset(&subscriber, 0, 8, 0);
+        try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.send.reset_err);
         for ([_]usize{ 0, by }, [_]u64{ 12, pub_sid }) |ci, sid| {
             const theirs = tr.conns[ci].streams.getStream(sid).?;
             try std.testing.expectEqual(@as(?u64, null), theirs.send.reset_err);
@@ -4420,6 +4611,651 @@ test "a track published by another client outlives the one the relay had asked f
     const t = &r.tracks[r.findTrack("ns/", "x") orelse return error.TrackGone];
     try std.testing.expectEqual(@as(?usize, 1), t.publisher_idx);
     try std.testing.expectEqual(@as(usize, 1), t.sub_count);
+}
+
+/// The alias everyone gives `ns/live`.
+const LIVE = 7;
+
+/// Client `ci` publishes `ns/live` on its stream `sid`.
+fn publishLive(tr: *TestRelay, ci: usize, sid: u64) !void {
+    try sendRequest(tr, ci, sid, moq_msg.writePublish, moq_msg.Publish{ .request_id = sid, .track_namespace = test_ns, .track_name = "live", .track_alias = LIVE });
+}
+
+/// A group of it from client `ci`, on its uni stream `sid`.
+fn sendLive(tr: *TestRelay, ci: usize, sid: u64, group: u64, objects: []const []const u8, fin: bool) !void {
+    return publishGroupAs(tr, ci, LIVE, sid, group, objects, fin);
+}
+
+fn liveTrack(tr: *TestRelay) *Track {
+    return &tr.r.tracks[tr.r.findTrack("ns/", "live").?];
+}
+
+/// Client 1 watches `ns/live`, which client 0 publishes and then client 2 as
+/// well, each on its stream 8. With `asked`, client 0 has it as the relay
+/// asked for it, on the stream this returns.
+fn takeOver(tr: *TestRelay, d: moq_version.Draft, asked: bool) !u64 {
+    setDraft(tr, d);
+    tr.connect(2, d);
+    if (!asked) try publishLive(tr, 0, 8) else try sendRequest(tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    try sendRequest(tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+    const first = liveTrack(tr).pub_stream_id.?;
+    if (asked) {
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        try moq_msg.writeSubscribeOk(&fbs, .{ .track_alias = LIVE });
+        var owner = tr.session(0);
+        tr.r.onStreamData(&owner, first, buf[0..fbs.seek], false);
+    }
+    try sendLive(tr, 0, 2, 1, &.{"a"}, true);
+    try publishLive(tr, 2, 8);
+    return first;
+}
+
+const Ending = enum { done, done_before_its_data, reset, stopped, gone };
+
+/// Ends client `ci`'s publication on its stream `sid`.
+fn endPublish(tr: *TestRelay, ci: usize, sid: u64, how: Ending) !void {
+    var s = tr.session(ci);
+    switch (how) {
+        .done, .done_before_its_data => {
+            var buf: [64]u8 = undefined;
+            var fbs = io_compat.fixedBufferStream(&buf);
+            try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = if (how == .done) 0 else 9, .reason = "" });
+            tr.r.onStreamData(&s, sid, buf[0..fbs.seek], true);
+            if (how != .done) waitHeld(tr);
+        },
+        .reset => tr.r.onStreamReset(&s, 0, sid, 0),
+        .stopped => tr.r.onStopSending(&s, 0, sid, 0),
+        .gone => tr.r.onConnectionClosed(&s),
+    }
+}
+
+/// The payloads client 1 got, one stream after the other.
+fn watched(tr: *TestRelay, out: []u8) ![]u8 {
+    var n: usize = 0;
+    var sid: u64 = 3;
+    while (tr.conns[1].streams.send_streams.contains(sid)) : (sid += 4) {
+        var ids: [8]u64 = undefined;
+        var payloads: [8][]const u8 = undefined;
+        for (payloads[0..(try relayedObjects(tr, sid, &ids, &payloads)).n]) |p| {
+            @memcpy(out[n..][0..p.len], p);
+            n += p.len;
+        }
+    }
+    return out[0..n];
+}
+
+test "a track goes back to the publisher it had once a newer one is over" {
+    // That one was forgotten at the newer one's PUBLISH: any client's, even
+    // without an object, ended the track for everybody watching.
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for (std.enums.values(Ending)) |how| for ([_]bool{ false, true }) |asked| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const first = try takeOver(&tr, d, asked);
+        try sendLive(&tr, 2, 2, 2, &.{"b"}, true);
+        try endPublish(&tr, 2, 8, how);
+
+        try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 8));
+        try sendLive(&tr, 0, 6, 3, &.{"c"}, true);
+        var got: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("abc", try watched(&tr, &got));
+        try std.testing.expectEqual(@as(?u64, first), liveTrack(&tr).pub_stream_id);
+        try std.testing.expectEqual(asked, liveTrack(&tr).upstream_idx != null);
+
+        // Its own end is one.
+        try endPublish(&tr, 0, first, .reset);
+        try std.testing.expect((try sentPublishDone(&tr, 8)) != null);
+    };
+}
+
+test "a publication that ends while another has its track is not gone back to" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| for (std.enums.values(Ending)) |how| for ([_]bool{ false, true }) |asked| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const first = try takeOver(&tr, d, asked);
+        try endPublish(&tr, 0, first, how);
+        try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, 8));
+        // Stopped, it waits for the publisher's FIN.
+        if (asked and how != .stopped) try std.testing.expect(tr.r.clients[0].slotOf(first) == null);
+
+        try endPublish(&tr, 2, 8, .reset);
+        try std.testing.expect((try sentPublishDone(&tr, 8)) != null);
+        try std.testing.expectEqual(@as(?usize, null), tr.r.findTrack("ns/", "live"));
+    };
+}
+
+test "nor is one that was over but for its streams, or whose client is leaving" {
+    for ([_]bool{ true, false }) |over| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        tr.connect(2, .draft_18);
+        try publishLive(&tr, 0, 8);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+        if (over) try sendRequest(&tr, 0, 8, writeDone, moq_msg.PublishDone{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 1, .reason = "" });
+        try publishLive(&tr, 2, 8);
+        if (!over) tr.conns[0].state = .draining;
+        try endPublish(&tr, 2, 8, .reset);
+        try std.testing.expect((try sentPublishDone(&tr, 8)) != null);
+    }
+}
+
+/// For `sendRequest`: PUBLISH_DONE is the same in each draft.
+fn writeDone(w: anytype, done: moq_msg.PublishDone, _: moq_version.Draft) !void {
+    return moq_msg.writePublishDone(w, done);
+}
+
+test "what comes of a publication while another has its track goes to nobody" {
+    // Nor is it held for two seconds, as if its alias were still to come.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    _ = try takeOver(&tr, .draft_18, false);
+    const rs = try tr.conns[0].streams.getOrCreateRecvStream(6);
+    try sendLive(&tr, 0, 6, 2, &.{"no"}, false);
+    try std.testing.expectEqual(@as(?*std.DoublyLinkedList.Node, null), tr.r.clients[0].held.first);
+    // Stopped, it couldn't be begun again.
+    try std.testing.expectEqual(@as(?u64, null), rs.stop_sending_err);
+
+    var buf: [32]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_obj.writeDatagramObject(&fbs, .{ .track_alias = LIVE, .group = 2, .object = 0, .publisher_priority = 128, .end_of_group = false, .body = .{ .payload = "no" } });
+    var publisher = tr.session(0);
+    tr.conns[1].datagrams_enabled = true;
+    tr.r.onDatagram(&publisher, 0, buf[0..fbs.seek]);
+    for (&tr.r.held_dgrams) |*h| try std.testing.expect(!h.active);
+    try std.testing.expectEqual(@as(usize, 0), tr.conns[1].datagram_send_queue.count);
+
+    var got: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("a", try watched(&tr, &got));
+}
+
+test "whoever watched on is sent what the older publisher sent meanwhile, once" {
+    // A catalog's update comes once.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    tr.connect(2, .draft_18);
+    try publishLive(&tr, 0, 8);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live", .filter = null });
+    try sendLive(&tr, 0, 2, 1, &.{"a,"}, true);
+    try sendLive(&tr, 0, 6, 2, &.{"b"}, false);
+    try publishLive(&tr, 2, 8);
+    try publishObject(&tr, 6, 1, "c,", true);
+    try sendLive(&tr, 2, 2, 900, &.{"theirs,"}, true);
+    try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .filter = .{ .type = .absolute_start, .start = .{ .group = 1, .object = 0 } } });
+    try sendLive(&tr, 0, 10, 3, &.{"update,"}, true);
+    try sendLive(&tr, 0, 14, 4, &.{"d"}, false);
+    var got: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a,bc,theirs,", try watched(&tr, &got));
+
+    try endPublish(&tr, 2, 8, .reset);
+    try publishObject(&tr, 14, 1, "e", false);
+    try std.testing.expectEqualStrings("a,bc,theirs,update,de", try watched(&tr, &got));
+
+    // Two more take it over, one from the other, and leave.
+    try publishLive(&tr, 2, 12);
+    tr.connect(3, .draft_18);
+    try publishLive(&tr, 3, 8);
+    try publishObject(&tr, 14, 2, "f,", true);
+    try endPublish(&tr, 3, 8, .reset);
+    try endPublish(&tr, 2, 12, .reset);
+    try sendLive(&tr, 0, 18, 5, &.{"g"}, true);
+    try std.testing.expectEqualStrings("a,bc,theirs,update,def,g", try watched(&tr, &got));
+}
+
+test "past MAX_STANDBY the second publication to come has to go, and is told" {
+    // With all of them kept, one datagram of any could have cost the relay 2.5 ms.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    try publishLive(&tr, 0, 8);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+    for (2..tr.conns.len) |ci| {
+        tr.connect(ci, .draft_18);
+        try publishLive(&tr, ci, 8);
+        const st = tr.conns[2].streams.getStream(8).?;
+        try std.testing.expectEqual(ci == tr.conns.len - 1, st.send.reset_err != null and st.recv.stop_sending_err != null);
+    }
+    for (&tr.r.namespaces) |*n| try std.testing.expect(!n.active or n.client_idx != 2);
+    // The rest have it in turn, the first of all last.
+    const t = liveTrack(&tr);
+    try std.testing.expectEqual(MAX_STANDBY, t.standby.items.len);
+    for (0..MAX_STANDBY) |i| {
+        const ci = tr.conns.len - 1 - i;
+        try std.testing.expectEqual(@as(?usize, ci), t.publisher_idx);
+        try endPublish(&tr, ci, 8, .reset);
+    }
+    try std.testing.expectEqual(@as(?usize, 0), t.publisher_idx);
+    try std.testing.expectEqual(@as(usize, 1), t.sub_count);
+}
+
+test "a client publishing again what it has standing by is told which PUBLISH stands" {
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        _ = try takeOver(&tr, d, false);
+        try publishLive(&tr, 0, 12);
+        const first = tr.conns[0].streams.getStream(8).?;
+        const t = liveTrack(&tr);
+        if (d == .draft_22) {
+            try std.testing.expectEqual(@as(?u64, null), try sentError(&tr, 0, 12));
+            try std.testing.expect(first.send.reset_err != null and first.recv.stop_sending_err != null);
+            try std.testing.expectEqual(@as(?u64, 12), t.pub_stream_id);
+            // And the one in between, once that is over.
+            try endPublish(&tr, 0, 12, .reset);
+        } else {
+            try std.testing.expectEqual(@as(?u64, moq_codes.ERR_DUPLICATE_SUBSCRIPTION), try sentError(&tr, 0, 12));
+            try std.testing.expect(first.send.reset_err == null);
+        }
+        try std.testing.expectEqual(@as(?usize, 2), t.publisher_idx);
+        try endPublish(&tr, 2, 8, .reset);
+        if (d == .draft_22) {
+            try std.testing.expect((try sentPublishDone(&tr, 8)) != null);
+        } else try std.testing.expectEqual(@as(?u64, 8), t.pub_stream_id);
+    }
+}
+
+test "what a client publishes is no longer asked of it, standing by or not" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const ours = try takeOver(&tr, .draft_18, true);
+    try publishLive(&tr, 0, 12);
+    const st = tr.conns[0].streams.getStream(ours).?;
+    try std.testing.expect(st.send.reset_err != null and st.recv.stop_sending_err != null);
+    try std.testing.expectEqual(@as(?u64, 12), liveTrack(&tr).pub_stream_id);
+    try endPublish(&tr, 0, 12, .reset);
+    try std.testing.expectEqual(@as(?usize, 2), liveTrack(&tr).publisher_idx);
+    try endPublish(&tr, 2, 8, .reset);
+    try std.testing.expect((try sentPublishDone(&tr, 8)) != null);
+}
+
+test "an update a publisher gets wrong ends nothing, standing by or not" {
+    for ([_]usize{ 0, 2 }) |ci| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        _ = try takeOver(&tr, .draft_18, false);
+        try sendRequest(&tr, ci, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .namespace_prefix = "\x01\x01b" });
+        try std.testing.expectEqual(@as(?u64, moq_codes.ERR_NOT_SUPPORTED), try sentError(&tr, ci, 8));
+        try std.testing.expectEqual(@as(?u64, 8), liveTrack(&tr).publishOf(ci));
+    }
+}
+
+test "the relay's own subscription ends with its last subscriber, another client publishing the track or not" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const ours = try takeOver(&tr, .draft_18, true);
+    const st = tr.conns[0].streams.getStream(ours).?;
+    try std.testing.expect(st.send.reset_err == null and st.recv.stop_sending_err == null);
+    var subscriber = tr.session(1);
+    tr.r.onStreamReset(&subscriber, 0, 8, 0);
+    try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.send.reset_err);
+    try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_CANCELLED), st.recv.stop_sending_err);
+    try std.testing.expectEqual(@as(?usize, 2), liveTrack(&tr).publisher_idx);
+    try endPublish(&tr, 2, 8, .reset);
+    try std.testing.expectEqual(@as(?usize, null), tr.r.findTrack("ns/", "live"));
+}
+
+test "whoever joined a newer publication goes on where the older one is" {
+    // It would have waited for the numbers the newer one had come to.
+    for ([_]Location{ .{ .group = 1000, .object = 7 }, .{ .group = 6, .object = 0 } }) |ahead| for ([_]?moq_msg.Filter{
+        null,
+        .{ .type = .latest_object },
+        .{ .type = .next_group_start },
+        .{ .type = .absolute_start, .start = .{ .group = 1001, .object = 0 } },
+    }, [_][]const u8{ "bc", "bc", "c", "" }) |filter, want| for ([_]bool{ false, true }) |updated| {
+        if (updated and filter == null) continue; // an update without one changes none
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_22);
+        tr.connect(2, .draft_22);
+        try publishLive(&tr, 0, 8);
+        try sendLive(&tr, 0, 2, 5, &.{"a"}, true);
+        if (updated) try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+        try sendRequest(&tr, 2, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "live", .track_alias = LIVE, .largest = ahead });
+        if (updated)
+            try sendRequest(&tr, 1, 8, moq_msg.writeRequestUpdate, moq_msg.RequestUpdate{ .request_id = 10, .filter = filter })
+        else
+            try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live", .filter = filter });
+        try endPublish(&tr, 2, 8, .reset);
+
+        const t = liveTrack(&tr);
+        try std.testing.expectEqual(@as(?Location, .{ .group = 5, .object = 0 }), t.largest());
+        // Object {5, 1}, and the group after it.
+        const next: Location = .{ .group = 5, .object = 1 };
+        var got: [4]u8 = undefined;
+        var n: usize = 0;
+        if (t.subs[0].passes(next)) {
+            got[n] = 'b';
+            n += 1;
+        }
+        if (t.subs[0].passes(.{ .group = 6, .object = 0 })) {
+            got[n] = 'c';
+            n += 1;
+        }
+        try std.testing.expectEqualStrings(want, got[0..n]);
+        // From where a joining FETCH would lead up to it.
+        if (filter) |f| if (f.type == .latest_object) try std.testing.expectEqual(t.largest(), t.subs[0].joined_at);
+    };
+}
+
+test "a paused publication that has its track back is resumed for whoever wants it" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    tr.connect(2, .draft_22);
+    try sendRequest(&tr, 0, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = test_ns, .track_name = "live", .track_alias = LIVE, .forward = false });
+    try publishLive(&tr, 2, 8);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+    var types: [4]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{moq_codes.MSG_REQUEST_OK}, sentTypes(tr.conns[0], 8, &types));
+    try endPublish(&tr, 2, 8, .reset);
+    try std.testing.expectEqualSlices(u64, &.{ moq_codes.MSG_REQUEST_OK, moq_codes.MSG_REQUEST_UPDATE }, sentTypes(tr.conns[0], 8, &types));
+}
+
+test "a range is over by the groups of the publication that has the track" {
+    // The other's went past it, or this one's did before it was taken over.
+    for ([_]bool{ false, true }) |passed| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        tr.connect(2, .draft_18);
+        try publishLive(&tr, 0, 8);
+        try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+            .track_namespace = test_ns,
+            .track_name = "live",
+            .filter = .{ .type = .absolute_range, .start = .{ .group = 5, .object = 0 }, .end_group_delta = 1 },
+        });
+        try sendLive(&tr, 0, 2, if (passed) 7 else 5, &.{"a"}, true);
+        try publishLive(&tr, 2, 8);
+        try sendLive(&tr, 2, 2, 900, &.{"b"}, true);
+        try endPublish(&tr, 2, 8, .reset);
+        waitHeld(&tr);
+        const done = try sentPublishDone(&tr, 8);
+        try std.testing.expectEqual(passed, done != null);
+        if (done) |d| try std.testing.expectEqual(moq_codes.DONE_SUBSCRIPTION_ENDED, d.status_code);
+    }
+}
+
+test "a fill is answered once, whoever has the track by then" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_22);
+    tr.connect(2, .draft_22);
+    try publishLive(&tr, 0, 8);
+    try sendLive(&tr, 0, 2, 3, &.{"a"}, true);
+    try publishLive(&tr, 2, 8);
+    try sendLive(&tr, 2, 2, 9, &.{"b"}, true);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .track_namespace = test_ns,
+        .track_name = "live",
+        .fill = .{ .range = .{ .type = moq_msg.LocationFilter.RELATIVE_START, .start_group = 1 } },
+    });
+    try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
+    try endPublish(&tr, 2, 8, .reset);
+    try std.testing.expectEqual(@as(usize, 1), tr.conns[1].streams.send_streams.count());
+}
+
+test "what the relay held of a track it holds again once its publisher has it back" {
+    // A catalog is sent once: without it nobody who came later could play
+    // the rest.
+    for ([_]enum { subscribed, offered, later }{ .subscribed, .offered, .later }) |viewer| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, .draft_18);
+        tr.connect(2, .draft_18);
+        try publishLive(&tr, 0, 8);
+        try sendLive(&tr, 0, 2, 1, &.{"catalog,"}, true);
+        try sendLive(&tr, 0, 6, 2, &.{"a"}, false);
+        try publishLive(&tr, 2, 8);
+        try sendLive(&tr, 2, 2, 900, &.{"theirs,"}, true);
+        const sub: moq_msg.Subscribe = .{ .track_namespace = test_ns, .track_name = "live", .filter = null };
+        switch (viewer) {
+            .subscribed => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub),
+            .offered => {
+                try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .track_namespace_prefix = test_ns });
+                try sendRequest(&tr, 1, liveTrack(&tr).subs[0].stream_id, moq_msg.writePublishOk, moq_msg.PublishOk{});
+            },
+            .later => {},
+        }
+        try publishObject(&tr, 6, 1, "b", false);
+        try endPublish(&tr, 2, 8, .reset);
+        if (viewer == .later) try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, sub);
+        try publishObject(&tr, 6, 2, "c", true);
+        // Taken over and given back again: there is no more to send.
+        try publishLive(&tr, 2, 12);
+        try endPublish(&tr, 2, 12, .reset);
+
+        var got: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(if (viewer == .later) "catalog,abc" else "theirs,catalog,abc", try watched(&tr, &got));
+    }
+}
+
+test "a subscriber catching up with a group gets the rest of it, whoever has the track by then" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    tr.connect(2, .draft_18);
+    try publishLive(&tr, 0, 8);
+    try sendLive(&tr, 0, 2, 5, &.{ "a", "b" }, false);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{
+        .track_namespace = test_ns,
+        .track_name = "live",
+        .filter = .{ .type = .absolute_range, .start = .{ .group = 5, .object = 3 }, .end_group_delta = 0 },
+    });
+    try publishLive(&tr, 2, 8);
+    try sendLive(&tr, 2, 2, 1, &.{ "not", "this", "but", "that" }, false);
+    try publishObject(&tr, 2, 2, "c", false);
+    try publishObject(&tr, 2, 3, "d", false);
+    try publishObject(&tr, 2, 4, "e", true);
+    var got: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("de", try watched(&tr, &got));
+}
+
+test "of the publications standing by, the first keeps what the relay holds of it" {
+    // Each keeping its own would multiply what a track may take.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    tr.connect(2, .draft_18);
+    for ([_]usize{ 0, 1, 2 }, [_][]const u8{ "a", "b", "c" }) |ci, object| {
+        try publishLive(&tr, ci, 8);
+        try sendLive(&tr, ci, 2, 7, &.{object}, true);
+        try sendLive(&tr, ci, 6, 8, &.{object}, false);
+    }
+    const t = liveTrack(&tr);
+    try std.testing.expectEqualStrings("a", t.standby.items[0].cached[0].bytes()[2..]);
+    try std.testing.expectEqualStrings("a", t.standby.items[0].live.bytes()[2..]);
+    for (t.standby.items[1].cached) |g| try std.testing.expectEqual(@as(usize, 0), g.payload.capacity);
+    try std.testing.expectEqual(@as(usize, 0), t.standby.items[1].live.payload.capacity);
+    // What it still sends isn't kept either.
+    var second = tr.session(1);
+    tr.r.onStreamData(&second, 6, "more", true);
+    try sendLive(&tr, 1, 10, 9, &.{"more"}, false);
+    try std.testing.expectEqual(@as(usize, 0), t.standby.items[1].live.payload.capacity);
+
+    try endPublish(&tr, 2, 8, .reset);
+    try std.testing.expectEqual(@as(?Location, .{ .group = 8, .object = 0 }), t.largest());
+    try endPublish(&tr, 1, 8, .reset);
+    try std.testing.expectEqualStrings("a", t.cached[0].bytes()[2..]);
+}
+
+test "a publisher that has left its old session behind isn't gone back to" {
+    // One that reconnects publishes from the new session while the old one has
+    // yet to time out. Going back there would keep its subscribers waiting.
+    for ([_]bool{ false, true }) |answers| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        tr.conns[0].state = .connected;
+        tr.conns[0].handshake_confirmed = true;
+        _ = try takeOver(&tr, .draft_18, false);
+        try std.testing.expectEqual(.ping, std.meta.activeTag(tr.conns[0].pending_frames.queued()[0]));
+        const ms: i64 = if (answers) 20 else -20; // from the takeover
+        tr.conns[0].last_packet_received_time = @intCast(sys.nanoTimestamp() + ms * std.time.ns_per_ms);
+        sys.test_clock.? += 5 * std.time.ns_per_s;
+
+        try endPublish(&tr, 2, 8, .done);
+        try std.testing.expectEqual(answers, (try sentPublishDone(&tr, 8)) == null);
+        const old = tr.conns[0].streams.getStream(8).?;
+        try std.testing.expectEqual(!answers, old.send.reset_err != null);
+        for (&tr.r.namespaces) |*n| if (n.active and n.client_idx == 0) try std.testing.expect(answers);
+    }
+}
+
+test "a publication's streams are counted while another has its track" {
+    // The end of one that had been taken over would have waited two seconds
+    // for streams that had closed long since.
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    setDraft(&tr, .draft_18);
+    tr.connect(2, .draft_18);
+    try publishLive(&tr, 0, 8);
+    try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = test_ns, .track_name = "live" });
+    try sendLive(&tr, 0, 2, 1, &.{"a"}, true);
+    // One closes meanwhile, one after, one is reset, and one comes and goes.
+    for ([_]u64{ 6, 10, 14 }, 2..) |sid, group| try sendLive(&tr, 0, sid, group, &.{"a"}, false);
+    try publishLive(&tr, 2, 8);
+    var publisher = tr.session(0);
+    tr.r.onStreamData(&publisher, 6, "", true);
+    tr.r.onStreamReset(&publisher, 0, 14, 0);
+    try sendLive(&tr, 0, 18, 5, &.{"a"}, true);
+    try endPublish(&tr, 2, 8, .reset);
+    tr.r.onStreamData(&publisher, 10, "", true);
+    try sendLive(&tr, 0, 22, 6, &.{"a"}, true);
+
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_msg.writePublishDone(&fbs, .{ .status_code = moq_codes.DONE_TRACK_ENDED, .stream_count = 6, .reason = "" });
+    tr.r.onStreamData(&publisher, 8, buf[0..fbs.seek], true);
+    const done = (try sentPublishDone(&tr, 8)) orelse return error.StillWaiting;
+    try std.testing.expectEqual(@as(u64, 6), done.stream_count);
+}
+
+test "a stream that outlives its publication isn't counted for the client's next one" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    _ = try takeOver(&tr, .draft_18, false);
+    try sendLive(&tr, 2, 2, 2, &.{"b"}, false);
+    try endPublish(&tr, 2, 8, .reset);
+    try publishLive(&tr, 2, 12);
+    var second = tr.session(2);
+    tr.r.onStreamData(&second, 2, "", true);
+    try std.testing.expectEqual(@as(u64, 0), liveTrack(&tr).streams_closed);
+}
+
+test "a namespace stays while its client has a track standing by in it" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    _ = try takeOver(&tr, .draft_18, false);
+    try sendRequest(&tr, 0, 12, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = test_ns });
+    var publisher = tr.session(0);
+    tr.r.onStreamReset(&publisher, 0, 12, 0);
+    try endPublish(&tr, 2, 8, .gone);
+    try std.testing.expectEqual(@as(?usize, 0), tr.r.namespaceOwner("ns/"));
+    try endPublish(&tr, 0, 8, .reset);
+    try std.testing.expectEqual(@as(?usize, null), tr.r.namespaceOwner("ns/"));
+}
+
+test "the newest publication there is has the track, whoever comes and goes" {
+    var prng = std.Random.DefaultPrng.init(73);
+    const random = prng.random();
+    for ([_]moq_version.Draft{ .draft_17, .draft_18, .draft_22 }) |d| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, d);
+        tr.connect(2, d);
+        for (tr.conns) |c| {
+            c.streams.setMaxIncomingStreams(10_000, 10_000);
+            c.streams.setMaxStreams(10_000, 10_000);
+            c.conn_flow_ctrl.base.send_window = 1 << 30;
+        }
+        // Every live PUBLISH of the track, newest last.
+        var live: [3]StreamRef = undefined;
+        var n: usize = 0;
+        var watching: ?u64 = null;
+        for (3..1500) |k| {
+            const ci = random.uintLessThan(usize, 3);
+            const mine = for (live[0..n], 0..) |p, i| {
+                if (p.ci == ci) break i;
+            } else null;
+            if (random.boolean()) {
+                try publishLive(&tr, ci, 4 * k);
+                const refused = mine != null and d != .draft_22;
+                try std.testing.expectEqual(refused, (try sentError(&tr, ci, 4 * k)) != null);
+                if (!refused) {
+                    if (mine) |i| {
+                        std.mem.copyForwards(StreamRef, live[i .. n - 1], live[i + 1 .. n]);
+                        n -= 1;
+                    }
+                    live[n] = .{ .ci = ci, .sid = 4 * k };
+                    n += 1;
+                }
+            } else if (mine) |i| {
+                const how = random.enumValue(Ending);
+                try endPublish(&tr, ci, live[i].sid, how);
+                if (how == .gone) {
+                    tr.connect(ci, d);
+                    if (ci == 1) watching = null;
+                }
+                std.mem.copyForwards(StreamRef, live[i .. n - 1], live[i + 1 .. n]);
+                n -= 1;
+            }
+            for (tr.conns) |c| c.last_packet_received_time = @intCast(sys.nanoTimestamp());
+
+            const ti = tr.r.findTrack("ns/", "live");
+            if (n == 0) {
+                try std.testing.expectEqual(@as(?usize, null), ti);
+                if (watching) |sid| try std.testing.expect((try sentPublishDone(&tr, sid)) != null);
+                watching = null;
+                continue;
+            }
+            const t = &tr.r.tracks[ti.?];
+            try std.testing.expectEqual(live[n - 1], StreamRef{ .ci = t.publisher_idx.?, .sid = t.pub_stream_id.? });
+            if (watching) |sid| {
+                try std.testing.expectEqual(@as(usize, 1), t.sub_count);
+                try std.testing.expectEqual(@as(?moq_msg.PublishDone, null), try sentPublishDone(&tr, sid));
+            } else {
+                watching = 4 * (2000 + k);
+                try sendRequest(&tr, 1, watching.?, moq_msg.writeSubscribe, moq_msg.Subscribe{ .request_id = watching.?, .track_namespace = test_ns, .track_name = "live" });
+            }
+            // Its objects are the ones that get through.
+            const from = random.uintLessThan(usize, 3);
+            const before = tr.conns[1].streams.next_uni_stream_id;
+            try sendLive(&tr, from, 4 * k + 2, k, &.{"x"}, true);
+            try std.testing.expectEqual(from == live[n - 1].ci, tr.conns[1].streams.next_uni_stream_id != before);
+        }
+    }
 }
 
 test "a track with no publisher and no subscribers gives its slot back" {
@@ -6616,18 +7452,24 @@ test "a paused draft-22 publication is resumed for a subscriber that wants objec
 /// Publisher (client 0) sends group `group` of track alias 5 on its uni
 /// stream `sid`, one object per payload.
 fn publishGroup(tr: *TestRelay, sid: u64, group: u64, objects: []const []const u8, fin: bool) !void {
+    return publishGroupAs(tr, 0, 5, sid, group, objects, fin);
+}
+
+/// The same of client `ci`'s track `alias`.
+fn publishGroupAs(tr: *TestRelay, ci: usize, alias: u64, sid: u64, group: u64, objects: []const []const u8, fin: bool) !void {
     var buf: [256]u8 = undefined;
     var fbs = io_compat.fixedBufferStream(&buf);
     try moq_obj.writeSubgroupHeader(&fbs, .{
-        .track_alias = 5,
+        .track_alias = alias,
         .group = group,
         .subgroup = 0,
         .publisher_priority = 128,
         .end_of_group = false,
         .per_object_properties = false,
-    }, tr.r.clients[0].draft);
+    }, tr.r.clients[ci].draft);
     for (objects, 0..) |o, i| try moq_obj.writeSubgroupObject(&fbs, .{ .id = i, .payload = o }, if (i == 0) null else i - 1, false);
-    var s = tr.session(0);
+    tr.conns[ci].last_packet_received_time = @intCast(sys.nanoTimestamp());
+    var s = tr.session(ci);
     tr.r.onStreamData(&s, sid, buf[0..fbs.seek], fin);
 }
 
@@ -8216,7 +9058,7 @@ test "a group or FETCH that can't be sent whole is reset, not carried on past th
                 sub.forward = true;
                 if (case == .cached_from) sub.start = .{ .group = 1, .object = 1 };
                 wt_client.grant(6);
-                tr.r.replayCachedGroups(t, sub);
+                tr.r.replayCachedGroups(t, sub, .all);
             },
             .fetched => {
                 wt_client.grant(3);
@@ -8270,7 +9112,7 @@ test "a stream that can't have its first bytes isn't left open" {
         try publishGroup(&tr, 2, 1, &.{"object"}, true);
         try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 1));
         const t = &tr.r.tracks[0];
-        tr.r.replayCachedGroups(t, &t.subs[0]);
+        tr.r.replayCachedGroups(t, &t.subs[0], .all);
         try std.testing.expectEqual(@as(usize, 2), try openedAndReset(&tr, 1));
         var l = tr.r.link(1).?;
         try std.testing.expectEqual(@as(?u64, null), RelayHandler.openFetchStream(&l, 8));

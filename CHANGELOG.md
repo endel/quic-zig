@@ -567,6 +567,9 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   says to try again a second later.
 - A track that its publisher ends on the MoQ relay and publishes again at once
   goes on for its subscribers, where it could end two seconds later.
+- When a second client publishes a track that is live on the MoQ relay, the
+  first has it back once the second leaves. The track ended for everyone
+  watching, while the first went on sending to nobody.
 - When a publisher gave a long reason for ending a track or refusing one, the
   MoQ relay's subscribers weren't told. The reason is cut to 200 bytes of text.
 - The MoQ relay told those subscribed to namespaces that one only a PUBLISH had

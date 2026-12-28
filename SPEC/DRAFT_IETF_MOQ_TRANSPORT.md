@@ -359,8 +359,8 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
 ## Caveats and deferred work
 
 - The relay authorises nobody: AUTHORIZATION_TOKEN is decoded and ignored.
-  Whoever can reach it may publish under any name, and take over a live track
-  by publishing it too.
+  Whoever can reach it may publish under any name, and has a live track for as
+  long as it publishes it too.
 - VP8 video is in the demo app only; MoQ core treats object payloads as opaque bytes (as the spec intends: the media codec is not part of MoQ).
 - moq-lite is implemented separately — see [DRAFT_LCURLEY_MOQ_LITE_05.md](DRAFT_LCURLEY_MOQ_LITE_05.md). It is a different wire format, not a profile of this one.
 - A connection carries one MoQ session: a second WebTransport session is refused with 429 while the first is open.
@@ -370,7 +370,8 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   8 MiB waiting for one client, 1 MiB per cached group. Past any of them a
   request gets EXCESSIVE_LOAD or a stream STOP_SENDING; nothing is dropped
   where the peer can't see it. A group too large to cache is still
-  forwarded. There is no relay-wide cache budget yet.
+  forwarded. Four publications may stand by for a track, and the first of
+  them has a cache too. There is no relay-wide cache budget yet.
 - What all clients share (tracks, namespaces, a track's subscribers, and 256
   held SUBSCRIBEs, 256 namespace subscriptions, 32 FETCHes and 32
   TRACK_STATUSes passed on at a time) is shared by one rule: a client may
@@ -419,7 +420,10 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   namespace's publisher; LARGEST_OBJECT is the larger of what the publisher
   reported and what the relay has received, as §9.20.17 asks.
 - The relay reads moxygen's private SUBSCRIBE filter type 250 (LargestGroup) as Largest Object rather than closing the session; the codec's default is still the PROTOCOL_VIOLATION §5.1.2 asks for.
-- A track has one publisher, the last to PUBLISH it. A SUBSCRIBE of the relay's own for that track, answered or not, is cancelled before the PUBLISH_OK (draft-18 §5.1), and the subscribers waiting on it are answered from the PUBLISH.
+- A track has one publisher at a time, the last to PUBLISH it. The drafts would have a relay forward the objects of all of them and drop duplicates (draft-17 §8.3, draft-18 §9.3, draft-22 §7.3).
+- The publication it takes the track from stands by, the relay's own SUBSCRIBE for it included, and has the track back once the newer one ends. Its subscribers are then sent what the relay kept of it meanwhile, the last two groups and the one in flight, so a group that both published comes twice. Past four standing by, the second to have come is cancelled. One that sent nothing for 2 s or more after it was taken over isn't gone back to: it is the old session of a publisher that reconnected.
+- A publication that stands by isn't paused, though nobody gets its objects: in December 2026 moq-rs (Cloudflare) ends a publication over that REQUEST_UPDATE, and imquic doesn't resume one.
+- A SUBSCRIBE of the relay's own that nobody has answered, or whose publisher now sends a PUBLISH for the track, is cancelled before the PUBLISH_OK (draft-18 §5.1), and the subscribers waiting on it are answered from the PUBLISH.
 - When a publisher's session ends, its subscribers get PUBLISH_DONE in its name, and a group it was in the middle of ends with a reset (CANCELLED) once what the relay had of it, the header at least, is acknowledged: RESET_STREAM_AT with that Reliable Size to a peer that takes one (§11.3.2).
 - A publisher's reason, in REQUEST_ERROR or PUBLISH_DONE, is passed on as far as it is UTF-8 and 200 bytes at most. One longer than the 1024 bytes §8.5 allows doesn't end the publisher's session.
 - The relay's own upstream subscription is not told FORWARD=0 when no subscriber wants objects; they are dropped at the relay instead.

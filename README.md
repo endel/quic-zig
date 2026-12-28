@@ -568,7 +568,8 @@ of all, moq-lite uses the QUIC varint where draft-17 uses a leading-ones one.
 | moq-lite draft-05 | `src/moq/lite/`, `quic.moq.lite` | [DRAFT_LCURLEY_MOQ_LITE_05.md](./SPEC/DRAFT_LCURLEY_MOQ_LITE_05.md) |
 
 Neither relay, `moq-relay` or `moq-lite-relay`, authorises anyone. Whoever can
-reach one may publish under any name, and take over a track that is live.
+reach one may publish under any name, and has a live track for as long as they
+publish it too.
 
 Interop with the [MoQ interop runner](https://github.com/englishm/moq-interop-runner):
 [SPEC/moq-interop.md](./SPEC/moq-interop.md), results in
