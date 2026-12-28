@@ -1150,9 +1150,14 @@ test "a broadcast that two origins carry ends when the last of them ends it" {
         try t.watch(2, 8);
         try std.testing.expectEqualStrings("+alice", try t.told(2, 8, &buf));
 
-        for ([_]usize{ 1, 0 }) |i| {
+        for ([_]usize{ 1, 0 }, [_]u64{ 12, 16 }) |i, sid| {
             try std.testing.expectEqualStrings("+alice", try t.told(2, 4, &buf));
             try std.testing.expectEqual(@as(?usize, i), t.r.originOf("alice"));
+            try t.subscribe(2, sid, "alice", "video");
+            const sub = for (&t.r.subs) |*s| {
+                if (s.active and s.down_stream == sid) break s;
+            } else return error.Refused;
+            try std.testing.expectEqual(i, sub.up_ci);
             var origin = t.session(i);
             if (leaves) t.r.onSessionClosed(&origin, 0, 0, "") else try t.announce(i, .ended, "alice");
         }
