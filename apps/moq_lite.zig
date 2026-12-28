@@ -805,6 +805,7 @@ fn serveMain(
     handler.* = .{ .broadcast = broadcast, .track = track };
 
     var server = event_loop.Server(H).init(alloc, handler, .{
+        .address = "0.0.0.0",
         .port = port,
         .cert_path = cert_path,
         .key_path = key_path,

@@ -130,6 +130,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   publish: `--auth FILE` takes a token for it, and FILE says which token is for
   which namespace; `--open` lets anyone, as both did until now. The
   `quic-zig-moq-relay` image is open unless it is given an argument.
+- `moq-lite-relay` and `moq-lite serve` can be reached from other machines, as
+  the address they print says. They listened on 127.0.0.1 only.
 - A server with several names answers 421 when a request's host has a
   `CertEntry.client_auth` that its connection's handshake didn't ask by. A
   client could open its connection for a name without one, and then ask for the

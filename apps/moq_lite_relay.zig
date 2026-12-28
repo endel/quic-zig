@@ -763,6 +763,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     handler.* = .{ .grants = if (grants) |*g| g else null };
 
     var server = try event_loop.Server(Relay).init(alloc, handler, .{
+        .address = "0.0.0.0",
         .port = port,
         .cert_path = cert_path,
         .key_path = key_path,
