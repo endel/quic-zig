@@ -215,7 +215,7 @@ not once the earlier cases have run. See
 | Datagram objects, pub → relay → sub (raw QUIC) | ✅ both drafts |
 | Browser → Zig WT relay → browser (live video) | ✅ 81 frames published, 51 decoded |
 | aiomoqt 0.15.0rc8 → our relay with `--auth`, drafts 18 and 22 | ✅ token in SETUP, PUBLISH or PUBLISH_NAMESPACE: taken with the right one, UNAUTHORIZED with none, a wrong one or outside its namespace. Its `pub_example --auth-token` sends the token only with PUBLISH_NAMESPACE, which the example doesn't use |
-| moq-dev's `moq` CLI v0.22.11 → our relay with `--auth`, draft-22 | ✅ `--connect-token`, in SETUP; refused without |
+| moq-dev's `moq` CLI v0.22.11 → our relay with `--auth`, draft-22 | ✅ `--connect-token`, in SETUP; refused without one, with a wrong one, and with one that is only in the URL |
 
 ## Where draft-18 differs
 
@@ -363,7 +363,8 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
 - With `--auth FILE` the relay takes a PUBLISH or PUBLISH_NAMESPACE only from a
   session that has shown a token FILE grants that namespace to, in SETUP or in
   the request, and answers REQUEST_ERROR UNAUTHORIZED otherwise (§7.6). The
-  token's Type isn't looked at, and one nobody was given grants nothing. With
+  token's Type isn't looked at, nor is a `?jwt=` in the URL, and a token nobody
+  was given grants nothing. With
   `--open` whoever can reach the relay may publish under any name, and tokens
   are ignored.
 - Nothing else takes a token: anyone may subscribe, fetch, and ask what there

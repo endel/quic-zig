@@ -585,8 +585,10 @@ watch what it carries.
 
 A MoQ Transport client sends its token in SETUP, or with each PUBLISH and
 PUBLISH_NAMESPACE: `moq-client --token TOKEN`, or the video demo's token field.
-A moq-lite client has it in the URL:
-`moq-lite publish --url 'https://relay.example/?jwt=TOKEN'`.
+`moq-relay` doesn't look for one in the URL. A moq-lite client has it there, and
+`moq-lite-relay` nowhere else:
+`moq-lite publish --url 'https://relay.example/?jwt=TOKEN'`. With moq-dev's
+tools `--connect-token TOKEN` is right for both.
 
 Interop with the [MoQ interop runner](https://github.com/englishm/moq-interop-runner):
 [SPEC/moq-interop.md](./SPEC/moq-interop.md), results in
