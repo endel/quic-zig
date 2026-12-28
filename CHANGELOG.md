@@ -587,6 +587,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
   and between drafts what came after it couldn't be read.
 - A FETCH that the publisher has no objects for ends at once at the MoQ relay,
   where it took a minute.
+- The MoQ relay answers a FETCH whose objects reach it before the publisher's
+  FETCH_OK, as they do when that packet is lost. The requester waited for good.
 - A subscriber of the MoQ relay whose WebTransport session ran out of credit
   got groups with a piece missing. Such a group's stream is reset now.
 - `moq-relay` and `moq-lite-relay` refuse a second WebTransport session on a

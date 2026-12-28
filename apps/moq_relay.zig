@@ -1059,8 +1059,10 @@ const FetchFwd = struct {
     down_request_id: u64 = 0,
     /// Put off by each sign of the publisher.
     deadline_ns: i128 = 0,
-    /// Our FETCH stream to the requester.
+    /// Our FETCH stream to the requester, until it is finished.
     out: ?u64 = null,
+    /// Every object is passed on: only the answer is still to come.
+    delivered: bool = false,
     /// FETCH_OK or REQUEST_ERROR passed down.
     answered: bool = false,
     /// A subscription's fill (§3.4.1): neither answer goes down, and a
@@ -2261,6 +2263,7 @@ const RelayHandler = struct {
                 const ok = try moq_msg.decodeFetchOk(env.payload, self.clients[f.up_ci].draft);
                 if (!f.fill) try moq_msg.writeFetchOk(&fbs, ok, self.clients[f.down_ci].draft);
                 f.answered = true;
+                f.active = !f.delivered;
                 f.deadline_ns = self.dueIn(PUBLISHER_WAIT_MS);
             },
             moq_codes.MSG_REQUEST_ERROR => {
@@ -2322,6 +2325,9 @@ const RelayHandler = struct {
         if (fin) {
             if (buf.len() > 0) return self.fetchGarbled(f); // §11.3: cut short in an object
             dl.finish(out);
+            f.out = null;
+            f.delivered = true;
+            if (!f.answered) return;
             self.endUpstream(ci, f.up_sid);
             f.active = false;
         }
@@ -8262,7 +8268,7 @@ test "a FETCH ends with a reset where its requester can't be told what comes nex
 
         const out = tr.conns[1].streams.send_streams.get(3).?;
         try std.testing.expectEqual(case.code, out.reset_err);
-        try std.testing.expect(!f.active);
+        try std.testing.expect(if (case.code == null) f.delivered else !f.active);
         if (case.code == null) {
             var items: [8]moq_obj.FetchItem = undefined;
             const got = try fetched(&tr, 3, &items);
@@ -8296,6 +8302,52 @@ test "a FETCH from the cache ends with a reset when it can't all be sent" {
     try std.testing.expectEqual(@as(usize, 1), try openedAndReset(&tr, 1));
 }
 
+test "a FETCH is answered as its publisher does, even behind the objects" {
+    // Its FETCH_OK can be the packet that was lost. The relay had closed the
+    // request by then, and the requester waited for an answer for good.
+    for ([_]enum { ok, refused, closed, silent }{ .ok, .refused, .closed, .silent }) |then| {
+        sys.test_clock = std.time.ns_per_s;
+        defer sys.test_clock = null;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const f = try fetchAcross(&tr);
+        const ours = f.up_sid;
+        try answerFetch(&tr, f, &.{.{ .object = .{ .group = 2, .id = 0, .payload = "x" } }});
+        var publisher = tr.session(0);
+        var buf: [64]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        switch (then) {
+            .ok => try moq_msg.writeFetchOk(&fbs, .{ .end = .{ .group = 9, .object = 4 } }, .draft_17),
+            .refused => try moq_msg.writeRequestError(&fbs, .{ .error_code = moq_codes.ERR_DOES_NOT_EXIST, .reason = "" }),
+            .closed, .silent => {},
+        }
+        if (then == .silent) {
+            sys.test_clock.? += (PUBLISHER_WAIT_MS + 1) * std.time.ns_per_ms;
+            _ = tr.r.onPass(sys.nanoTimestamp());
+        } else tr.r.onStreamData(&publisher, ours, buf[0..fbs.seek], then == .closed);
+
+        var types: [2]u64 = undefined;
+        const answer: u64 = if (then == .ok) moq_codes.MSG_FETCH_OK else moq_codes.MSG_REQUEST_ERROR;
+        try std.testing.expectEqualSlices(u64, &.{answer}, sentTypes(tr.conns[1], 8, &types));
+        try std.testing.expectEqual(@as(?u64, switch (then) {
+            .ok => null,
+            .refused => moq_codes.ERR_DOES_NOT_EXIST,
+            .closed => moq_codes.ERR_INTERNAL_ERROR,
+            .silent => moq_codes.ERR_TIMEOUT,
+        }), try sentError(&tr, 1, 8));
+        // The objects arrive whole, and nothing is left open.
+        var items: [2]moq_obj.FetchItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), (try fetched(&tr, 3, &items)).len);
+        const out = tr.conns[1].streams.send_streams.get(3).?;
+        try std.testing.expect(out.fin_queued and !out.resetRequested());
+        const up = tr.conns[0].streams.getStream(ours).?;
+        try std.testing.expect(up.send.fin_queued or up.send.resetRequested());
+        try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.fin_queued);
+        try std.testing.expect(!f.active);
+    }
+}
+
 test "a FETCH the publisher has nothing for ends as soon as it says so" {
     // §3.2.1: the FETCH_HEADER and a FIN, two bytes in all. They were taken
     // for a stream not begun yet, and the requester waited out the minute.
@@ -8314,7 +8366,7 @@ test "a FETCH the publisher has nothing for ends as soon as it says so" {
             tr.r.onStreamData(&s, 2, "", true);
         }
 
-        try std.testing.expect(!f.active);
+        try std.testing.expect(f.delivered);
         var items: [1]moq_obj.FetchItem = undefined;
         try std.testing.expectEqual(@as(usize, 0), (try fetched(&tr, 3, &items)).len);
         try std.testing.expect(tr.conns[1].streams.send_streams.get(3).?.fin_queued);
