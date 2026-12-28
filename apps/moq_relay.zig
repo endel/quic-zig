@@ -2272,6 +2272,10 @@ const RelayHandler = struct {
                 e.reason = passable(e.reason);
                 try moq_msg.writeRequestError(&fbs, e);
                 f.active = false;
+                if (f.out) |begun| if (self.link(f.down_ci)) |l_| {
+                    var l = l_;
+                    l.reset(begun, moq_codes.STREAM_RESET_INTERNAL_ERROR);
+                };
             },
             else => return,
         }
@@ -8346,6 +8350,26 @@ test "a FETCH is answered as its publisher does, even behind the objects" {
         try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.fin_queued);
         try std.testing.expect(!f.active);
     }
+}
+
+test "a FETCH refused once it has begun has its stream reset" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const f = try fetchAcross(&tr);
+    var publisher = tr.session(0);
+    var buf: [64]u8 = undefined;
+    var fbs = io_compat.fixedBufferStream(&buf);
+    try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+    var c = moq_obj.FetchCursor.init(.draft_17, false);
+    try moq_obj.writeFetchItem(&fbs, .{ .object = .{ .group = 2, .id = 0, .payload = "x" } }, &c);
+    tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], false);
+    fbs.seek = 0;
+    try moq_msg.writeRequestError(&fbs, .{ .error_code = moq_codes.ERR_DOES_NOT_EXIST, .reason = "" });
+    tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], false);
+
+    try std.testing.expectEqual(@as(?u64, moq_codes.ERR_DOES_NOT_EXIST), try sentError(&tr, 1, 8));
+    try std.testing.expectEqual(@as(?u64, moq_codes.STREAM_RESET_INTERNAL_ERROR), tr.conns[1].streams.send_streams.get(3).?.reset_err);
 }
 
 test "a FETCH the publisher has nothing for ends as soon as it says so" {
