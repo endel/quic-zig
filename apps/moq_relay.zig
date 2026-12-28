@@ -2959,7 +2959,10 @@ const RelayHandler = struct {
         for (&self.fetch_fwds) |*f| {
             if (!f.active) continue;
             if (f.up_ci == ci and (f.up_sid == stream_id or f.up_data == stream_id)) self.fetchFailed(f);
-            if (f.down_ci == ci and (f.down_sid == stream_id or f.out == stream_id)) self.cancelFetchFwd(f, moq_codes.STREAM_RESET_CANCELLED);
+            if (f.down_ci != ci or (f.down_sid != stream_id and f.out != stream_id)) continue;
+            // It stopped the objects of a request that waits for its answer.
+            if (f.down_sid != stream_id and !f.answered and !f.fill) self.cancelRequest(ci, f.down_sid);
+            self.cancelFetchFwd(f, moq_codes.STREAM_RESET_CANCELLED);
         }
     }
 
@@ -8110,6 +8113,23 @@ test "a fill the publisher refuses is a reset fill stream, and the subscription 
     try std.testing.expect(!tr.r.fetch_fwds[0].active);
 }
 
+test "a subscriber that stops its fill keeps its subscription" {
+    var tr: TestRelay = undefined;
+    try tr.init();
+    defer tr.deinit();
+    const t = try coldFill(&tr, "video", .{ .group = 3, .object = 2 });
+    const f = &tr.r.fetch_fwds[0];
+    try std.testing.expect(f.active and f.fill);
+    var subscriber = tr.session(1);
+    tr.conns[1].streams.send_streams.get(f.out.?).?.peerStopped(0);
+    tr.r.onStopSending(&subscriber, 0, f.out.?, 0);
+
+    try std.testing.expect(!f.active);
+    try std.testing.expectEqual(@as(usize, 1), t.sub_count);
+    const sub = tr.conns[1].streams.getStream(12).?;
+    try std.testing.expect(!sub.send.fin_queued and !sub.send.resetRequested());
+}
+
 test "a FETCH for what the relay doesn't hold goes to the publisher, across drafts" {
     var tr: TestRelay = undefined;
     try tr.init();
@@ -8349,6 +8369,36 @@ test "a FETCH is answered as its publisher does, even behind the objects" {
         try std.testing.expect(up.send.fin_queued or up.send.resetRequested());
         try std.testing.expect(tr.conns[1].streams.getStream(8).?.send.fin_queued);
         try std.testing.expect(!f.active);
+    }
+}
+
+test "a FETCH whose requester stops its objects is over, answered or not" {
+    for ([_]bool{ false, true }) |answered| {
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        const f = try fetchAcross(&tr);
+        var publisher = tr.session(0);
+        var buf: [32]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        if (answered) {
+            try moq_msg.writeFetchOk(&fbs, .{ .end = .{ .group = 9, .object = 4 } }, .draft_17);
+            tr.r.onStreamData(&publisher, f.up_sid, buf[0..fbs.seek], false);
+            fbs.seek = 0;
+        }
+        try moq_obj.writeFetchStreamHeader(&fbs, f.up_request_id);
+        tr.r.onStreamData(&publisher, 2, buf[0..fbs.seek], false);
+        try std.testing.expect(f.active and f.answered == answered);
+        var requester = tr.session(1);
+        tr.conns[1].streams.send_streams.get(f.out.?).?.peerStopped(0);
+        tr.r.onStopSending(&requester, 0, f.out.?, 0);
+
+        try std.testing.expect(!f.active);
+        const asked = tr.conns[1].streams.getStream(8).?;
+        try std.testing.expectEqual(answered, asked.send.fin_queued);
+        // What was said stays said.
+        try std.testing.expectEqual(if (answered) null else @as(?u64, moq_codes.STREAM_RESET_CANCELLED), asked.send.reset_err);
+        try std.testing.expectEqual(StreamRole.answered, tr.r.clients[1].getRole(8));
     }
 }
 
