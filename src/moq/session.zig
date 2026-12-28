@@ -84,7 +84,8 @@ pub const Event = union(enum) {
     /// A message we decode but have no specific event for, and anything on
     /// a data stream. Carries the raw envelope so the caller can decide.
     other: struct { stream_id: u64, type: u64, payload: []const u8 },
-    /// Peer closed the stream.
+    /// Peer closed the stream. Ours to close too, with `finishStream`, once
+    /// nothing more goes out on it: until then the stream counts as open.
     stream_finished: struct { stream_id: u64 },
 };
 
