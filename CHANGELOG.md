@@ -386,6 +386,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Fixed
 
+- A server on port 0 with an HTTP/1.1 listener no longer fails to start now and
+  then: it takes a port that is free on TCP as well as on UDP.
 - An HTTP/3 answer streamed through an `Exchange` to a client that keeps its
   window under 64 KiB no longer stops short: `onHttpWritable` waited for more
   room than such a client ever gives.

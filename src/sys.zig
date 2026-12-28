@@ -695,6 +695,9 @@ pub var test_date: if (builtin.is_test) ?i64 else void = if (builtin.is_test) nu
 /// network is deterministic and seconds of loss recovery take none.
 pub var test_clock: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {};
 
+/// How many more TCP listeners find their port taken.
+pub var test_ports_taken: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {};
+
 /// Wall-clock nanoseconds, to compare with what the kernel stamped on that
 /// clock, such as SO_TIMESTAMPNS, or what another host or an earlier run did.
 /// It can step, so it is never the clock for a deadline.

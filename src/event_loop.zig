@@ -1383,6 +1383,19 @@ pub fn Server(comptime Handler: type) type {
         };
 
         pub fn init(alloc: std.mem.Allocator, handler: *Handler, config: Config) !Self {
+            // For port 0 the kernel picks a UDP port, whoever has it on TCP.
+            const shares_pick = config.port == 0 and config.http1 != null and config.http1.?.port == null;
+            var tries: u8 = if (shares_pick) 16 else 1;
+            while (true) {
+                tries -= 1;
+                return initOnce(alloc, handler, config) catch |err| switch (err) {
+                    error.AddressInUse, error.AccessDenied => if (tries > 0) continue else err, // the second on Windows
+                    else => err,
+                };
+            }
+        }
+
+        fn initOnce(alloc: std.mem.Allocator, handler: *Handler, config: Config) !Self {
             if (@hasDecl(Handler, "onWsUpgrade") and config.http1 == null) return error.WebSocketNeedsHttp1;
 
             // Determine TLS config: use advanced or build from cert/key paths
@@ -7709,6 +7722,30 @@ test "Server: port 0 puts the HTTP/1.1 listener and Alt-Svc on the port UDP got"
     var buf: [32]u8 = undefined;
     const want = try std.fmt.bufPrint(&buf, "h3=\":{d}\"", .{s.port()});
     try testing.expect(std.mem.startsWith(u8, h1.altSvc().?, want));
+}
+
+test "Server: port 0 is one that is free on TCP too" {
+    // The kernel picks it for UDP without a look at who has it on TCP.
+    var handler = TestH3Handler{};
+    const S = Server(TestH3Handler);
+    defer sys.test_ports_taken = 0;
+    sys.test_ports_taken = 3;
+    var s = try S.init(testing.allocator, &handler, .{ .port = 0, .http1 = .{ .tls = false }, .tls_config = makeTestTlsConfig() });
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 0), sys.test_ports_taken);
+    try testing.expectEqual(s.port(), s.http1_server.?.port());
+
+    // A port that was asked for is that one or none.
+    const Ports = struct { u16, ?u16 };
+    for ([_]Ports{ .{ 29425, null }, .{ 0, 29425 } }) |ports| {
+        sys.test_ports_taken = 3;
+        try testing.expectError(error.AddressInUse, S.init(testing.allocator, &handler, .{
+            .port = ports[0],
+            .http1 = .{ .tls = false, .port = ports[1] },
+            .tls_config = makeTestTlsConfig(),
+        }));
+        try testing.expectEqual(@as(u32, 2), sys.test_ports_taken);
+    }
 }
 
 test "Server and Client sockets send with DF set, IPv4 and dual-stack" {

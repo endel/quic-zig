@@ -881,6 +881,10 @@ pub fn openListener(opts: ListenOptions, tcp_port: u16) !posix.socket_t {
     sys.setReuseAddr(fd);
     if (opts.reuse_port) try sys.setReusePort(fd);
     socket.setNoSigpipe(fd);
+    if (builtin.is_test and sys.test_ports_taken > 0) {
+        sys.test_ports_taken -= 1;
+        return error.AddressInUse;
+    }
     try sys.bind(fd, &addr.any, addr.getOsSockLen());
     try sys.listen(fd, 1024);
     return fd;
