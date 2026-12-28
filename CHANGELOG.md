@@ -7,6 +7,8 @@ Notable changes to quic-zig. Versions follow [semantic versioning](https://semve
 
 ### Added
 
+- `moq.auth`: MoQ Transport's authorization tokens, to write into SETUP, PUBLISH
+  and PUBLISH_NAMESPACE (`auth_tokens`) and to read from them.
 - `tls()` on `WsRequest`, `HttpRequest`, `HttpExchange`, `Exchange` and
   `RawConn`: the name the client asked for, its certificate and the policy it
   was asked for one under, so that HTTP/1.1 and WebSocket handlers can tell who

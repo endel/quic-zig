@@ -77,16 +77,55 @@ pub const SetupOptions = struct {
     authority: ?[]const u8 = null,
     implementation: ?[]const u8 = null,
     max_auth_token_cache_size: ?u64 = null,
-    // AUTHORIZATION_TOKEN (0x03) is decoded at wire level but not
-    // surfaced here in the first pass; see auth.zig (TBD).
+    auth_tokens: AuthTokens = .{},
+};
+
+/// The AUTHORIZATION TOKENs of one message, each a Token structure as it
+/// travels: `auth` writes and reads them. They borrow from the message.
+pub const AuthTokens = struct {
+    buf: [MAX][]const u8 = undefined,
+    len: usize = 0,
+
+    pub const MAX = MAX_PARAMS;
+
+    pub fn one(token: []const u8) AuthTokens {
+        var self: AuthTokens = .{ .len = 1 };
+        self.buf[0] = token;
+        return self;
+    }
+
+    pub fn slice(self: *const AuthTokens) []const []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn add(self: *AuthTokens, token: []const u8) !void {
+        if (self.len == MAX) return Error.MalformedMessage;
+        self.buf[self.len] = token;
+        self.len += 1;
+    }
+
+    fn fromParams(params: []const Param) !AuthTokens {
+        var self: AuthTokens = .{};
+        for (params) |p| if (p.type == ParamType.AUTHORIZATION_TOKEN) try self.add(p.value.bytes);
+        return self;
+    }
+
+    fn toParams(self: *const AuthTokens, out: []Param) usize {
+        for (self.slice(), out[0..self.len]) |t, *p| p.* = .{ .type = ParamType.AUTHORIZATION_TOKEN, .value = .{ .bytes = t } };
+        return self.len;
+    }
 };
 
 pub fn encodeSetupPayload(writer: anytype, opts: SetupOptions) !void {
     // Build a KV list sorted by key.
-    var kvs: [8]wire.KvEntry = undefined;
+    var kvs: [4 + AuthTokens.MAX]wire.KvEntry = undefined;
     var n: usize = 0;
     if (opts.path) |p| {
         kvs[n] = .{ .key = codes.OPT_PATH, .value = .{ .bytes = p } };
+        n += 1;
+    }
+    for (opts.auth_tokens.slice()) |t| {
+        kvs[n] = .{ .key = codes.OPT_AUTHORIZATION_TOKEN, .value = .{ .bytes = t } };
         n += 1;
     }
     if (opts.max_auth_token_cache_size) |v| {
@@ -110,7 +149,7 @@ pub fn decodeSetupPayload(payload: []const u8) !SetupOptions {
     while (try it.next()) |e| {
         switch (e.key) {
             codes.OPT_PATH => opts.path = e.value.bytes,
-            codes.OPT_AUTHORIZATION_TOKEN => {}, // ignored in first pass
+            codes.OPT_AUTHORIZATION_TOKEN => try opts.auth_tokens.add(e.value.bytes),
             codes.OPT_MAX_AUTH_TOKEN_CACHE_SIZE => opts.max_auth_token_cache_size = e.value.varint,
             codes.OPT_AUTHORITY => opts.authority = e.value.bytes,
             codes.OPT_MOQT_IMPLEMENTATION => opts.implementation = e.value.bytes,
@@ -337,7 +376,8 @@ pub fn writeParams(writer: anytype, params: []const Param) !void {
     try wire.writeVarInt(writer, params.len);
     var prev: u64 = 0;
     for (params, 0..) |p, i| {
-        if (i > 0 and p.type <= prev) return Error.MalformedMessage; // ascending order
+        // Ascending order, and only a token may repeat (§8.9).
+        if (i > 0 and (p.type < prev or (p.type == prev and p.type != ParamType.AUTHORIZATION_TOKEN))) return Error.MalformedMessage;
         try wire.writeVarInt(writer, if (i == 0) p.type else p.type - prev);
         prev = p.type;
         switch (p.value) {
@@ -871,6 +911,7 @@ pub const Publish = struct {
     track_alias: track.TrackAlias,
     forward: ?bool = null,
     largest: ?track.Location = null,
+    auth_tokens: AuthTokens = .{},
 };
 
 pub fn writePublish(writer: anytype, p: Publish, draft: version.Draft) !void {
@@ -885,8 +926,8 @@ pub fn writePublish(writer: anytype, p: Publish, draft: version.Draft) !void {
     try wire.writeVarBytes(w, p.track_name);
     try wire.writeVarInt(w, p.track_alias);
 
-    var params: [MAX_PARAMS]Param = undefined;
-    var n: usize = 0;
+    var params: [AuthTokens.MAX + 2]Param = undefined;
+    var n = p.auth_tokens.toParams(&params);
     if (p.largest) |l| {
         params[n] = .{ .type = ParamType.LARGEST_OBJECT, .value = .{ .location = l } };
         n += 1;
@@ -916,6 +957,7 @@ pub fn decodePublish(payload: []const u8, ns_buf: *NamespaceBuf, draft: version.
     const parsed = try readParams(&fbs, &params, draft);
     if (findParam(parsed, ParamType.LARGEST_OBJECT)) |v| p.largest = v.location;
     if (findParam(parsed, ParamType.FORWARD)) |v| p.forward = v.uint8 != 0;
+    p.auth_tokens = try .fromParams(parsed);
     return p;
 }
 
@@ -1226,6 +1268,7 @@ pub const PublishNamespace = struct {
     request_id: track.RequestId = 0,
     required_request_id_delta: u64 = 0,
     track_namespace: []const []const u8,
+    auth_tokens: AuthTokens = .{},
 };
 
 pub fn writePublishNamespace(writer: anytype, p: PublishNamespace, draft: version.Draft) !void {
@@ -1237,14 +1280,15 @@ pub fn writePublishNamespace(writer: anytype, p: PublishNamespace, draft: versio
         try wire.writeVarInt(w, p.required_request_id_delta);
     }
     try wire.writeTuple(w, p.track_namespace);
-    try writeParams(w, &.{});
+    var params: [MAX_PARAMS]Param = undefined;
+    try writeParams(w, params[0..p.auth_tokens.toParams(&params)]);
     try writeEnvelope(writer, codes.MSG_PUBLISH_NAMESPACE, scratch[0..fbs.seek]);
 }
 
 /// See the NamespaceBuf contract: `ns_buf` must outlive the result.
 pub fn decodePublishNamespace(payload: []const u8, ns_buf: *NamespaceBuf, draft: version.Draft) !PublishNamespace {
     var fbs = io.fixedBufferStream(payload);
-    const p = PublishNamespace{
+    var p = PublishNamespace{
         .request_id = try wire.readVarInt(&fbs),
         .required_request_id_delta = if (version.Rules.of(draft).required_request_id_delta)
             try wire.readVarInt(&fbs)
@@ -1253,7 +1297,7 @@ pub fn decodePublishNamespace(payload: []const u8, ns_buf: *NamespaceBuf, draft:
         .track_namespace = wire.readNamespace(&fbs, ns_buf) catch return Error.MalformedMessage,
     };
     var params: [MAX_PARAMS]Param = undefined;
-    _ = try readParams(&fbs, &params, draft);
+    p.auth_tokens = try .fromParams(try readParams(&fbs, &params, draft));
     return p;
 }
 
@@ -1700,6 +1744,45 @@ test "PUBLISH round-trip" {
     try testing.expectEqual(@as(u64, 7), pub_.track_alias);
     try testing.expect(pub_.forward.?);
     try testing.expectEqual(@as(u64, 3), pub_.largest.?.group);
+}
+
+test "PUBLISH, PUBLISH_NAMESPACE and SETUP carry authorization tokens" {
+    var tokens: AuthTokens = .one("\x03\x00secret");
+    try tokens.add("\x03\x00another");
+    var buf: [256]u8 = undefined;
+    var ns_buf: NamespaceBuf = undefined;
+    for ([_]version.Draft{ .draft_17, .draft_18, .draft_22 }) |draft| {
+        var fbs = io.fixedBufferStream(&buf);
+        try writePublish(&fbs, .{
+            .track_namespace = &.{"live"},
+            .track_name = "v",
+            .track_alias = 1,
+            .largest = .{ .group = 1, .object = 2 },
+            .forward = true,
+            .auth_tokens = tokens,
+        }, draft);
+        const p = try decodePublish((try parseEnvelope(buf[0..fbs.seek])).env.payload, &ns_buf, draft);
+        try testing.expectEqualDeep(tokens.slice(), p.auth_tokens.slice());
+        try testing.expectEqual(true, p.forward);
+        try testing.expectEqual(@as(u64, 2), p.largest.?.object);
+
+        fbs = io.fixedBufferStream(&buf);
+        try writePublishNamespace(&fbs, .{ .track_namespace = &.{"live"}, .auth_tokens = tokens }, draft);
+        const n = try decodePublishNamespace((try parseEnvelope(buf[0..fbs.seek])).env.payload, &ns_buf, draft);
+        try testing.expectEqualDeep(tokens.slice(), n.auth_tokens.slice());
+    }
+    var fbs = io.fixedBufferStream(&buf);
+    try writeSetup(&fbs, .{ .path = "/", .authority = "relay.example", .auth_tokens = tokens });
+    const s = try decodeSetupPayload((try parseEnvelope(buf[0..fbs.seek])).env.payload);
+    try testing.expectEqualDeep(tokens.slice(), s.auth_tokens.slice());
+    try testing.expectEqualStrings("relay.example", s.authority.?);
+}
+
+test "only a token may be there twice" {
+    var buf: [64]u8 = undefined;
+    var fbs = io.fixedBufferStream(&buf);
+    const forward: Param = .{ .type = ParamType.FORWARD, .value = .{ .uint8 = 1 } };
+    try testing.expectError(Error.MalformedMessage, writeParams(&fbs, &.{ forward, forward }));
 }
 
 test "PUBLISH_OK is parameters only" {

@@ -40,6 +40,7 @@ pub const moq = struct {
     pub const track = @import("moq/track.zig");
     pub const version = @import("moq/version.zig");
     pub const url = @import("moq/url.zig");
+    pub const auth = @import("moq/auth.zig");
     pub const session = @import("moq/session.zig");
 
     /// moq-lite (draft-lcurley-moq-lite-05) — a separate wire format from

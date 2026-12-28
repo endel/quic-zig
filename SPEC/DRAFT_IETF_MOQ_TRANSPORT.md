@@ -192,7 +192,7 @@ Invalid datagram types: `0x22, 0x23, 0x26, 0x27, 0x2A, 0x2B, 0x2E, 0x2F` (STATUS
 | Interop test client | `moq-test-client`, 18 cases (the runner's seven, both namespace-discovery cases, `data-subgroup-basic`, and eight MoQT Test tuples of our own: subgroups, datagrams, End of Group, extensions, increments, FORWARD=0), TAP 14, containerised. Answers every request a relay opens toward it exactly once, or the request holds a stream slot for the session's life: an unasked PUBLISH_NAMESPACE or PUBLISH gets UNINTERESTED, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS, FETCH and TRACK_STATUS get NOT_SUPPORTED, and a SUBSCRIBE when it isn't publishing gets DOES_NOT_EXIST. moq-net relays send a SUBSCRIBE_NAMESPACE to every client and a PUBLISH_NAMESPACE for every live broadcast under the path, about 30 on `cdn.moq.dev/anon` |
 | Datagram objects | done — `moq-client --mode publish --datagrams`, relayed with alias remapping |
 | FETCH | relay answers from its cache when that holds the start of the range, and passes the FETCH to the track's publisher when it doesn't; in each draft's shape (see below) |
-| AUTHORIZATION_TOKEN | decoded at the KV level and discarded; no policy engine |
+| AUTHORIZATION_TOKEN | written and read in SETUP, PUBLISH and PUBLISH_NAMESPACE (`src/moq/auth.zig`), skipped in other requests. None is kept for a later message: our SETUP has no MAX_AUTH_TOKEN_CACHE_SIZE, so a request that registers one ends the session with AUTH_TOKEN_CACHE_OVERFLOW (§8.9) |
 | draft-18 | done — see below for what it changes, and what of it is skipped |
 
 ## Verified interop

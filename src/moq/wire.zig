@@ -205,7 +205,7 @@ pub fn encodeKvList(writer: anytype, entries: []const KvEntry) !void {
     var prev: u64 = 0;
     var first = true;
     for (entries) |e| {
-        if (!first and e.key <= prev) return Error.KeyOrderViolation;
+        if (!first and e.key < prev) return Error.KeyOrderViolation;
         const delta = if (first) e.key else e.key - prev;
         try writeVarInt(writer, delta);
         switch (e.value) {
