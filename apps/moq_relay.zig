@@ -1949,6 +1949,23 @@ const RelayHandler = struct {
         f.track.reapIfIdle();
     }
 
+    /// The namespace, or prefix of one, that a request names, flattened into
+    /// `buf`. Null when the request has been refused over it: for its length,
+    /// or for `.session`, whose names are each session's own and never passed
+    /// on (draft-22 §6.5). Draft-17 clients are refused too, or what they
+    /// published there would reach the sessions of later drafts.
+    fn requestNamespace(self: *RelayHandler, ci: usize, stream_id: u64, fields: []const []const u8, buf: *[256]u8) ?[]const u8 {
+        const len = moq_wire.flattenNamespace(fields, buf) orelse {
+            self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
+            return null;
+        };
+        if (std.mem.startsWith(u8, buf[0..len], ".session/")) {
+            self.failRequest(ci, stream_id, moq_codes.ERR_DOES_NOT_EXIST, "no such session-level name");
+            return null;
+        }
+        return buf[0..len];
+    }
+
     fn failRequest(self: *RelayHandler, ci: usize, stream_id: u64, code: u64, reason: []const u8) void {
         std.debug.print("[relay] REQUEST_ERROR → client {d}: code={d} {s}\n", .{ ci, code, reason });
         self.refuse(ci, stream_id, requestError(code, reason));
@@ -1985,9 +2002,8 @@ const RelayHandler = struct {
         switch (f.body) {
             .standalone => |s| {
                 var ns_key: [256]u8 = undefined;
-                const ns_len = moq_wire.flattenNamespace(s.track_namespace, &ns_key) orelse
-                    return self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
-                const ti = self.findTrack(ns_key[0..ns_len], s.track_name) orelse
+                const ns = self.requestNamespace(ci, stream_id, s.track_namespace, &ns_key) orelse return;
+                const ti = self.findTrack(ns, s.track_name) orelse
                     return self.failRequest(ci, stream_id, moq_codes.ERR_DOES_NOT_EXIST, "no such track");
                 t = &self.tracks[ti];
                 const r = s.range.resolve(t.largest()) orelse
@@ -2103,9 +2119,7 @@ const RelayHandler = struct {
             return;
         };
         var ns_key: [256]u8 = undefined;
-        const ns_len = moq_wire.flattenNamespace(ts.track_namespace, &ns_key) orelse
-            return self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
-        const ns = ns_key[0..ns_len];
+        const ns = self.requestNamespace(ci, stream_id, ts.track_namespace, &ns_key) orelse return;
         if (self.findTrack(ns, ts.track_name)) |ti| {
             const t = &self.tracks[ti];
             const largest = t.largest();
@@ -2560,10 +2574,7 @@ const RelayHandler = struct {
             req.namespaces = sn.options != .publish;
             req.tracks = sn.options != .namespace;
         }
-        req.prefix_len = moq_wire.flattenNamespace(sn.track_namespace_prefix, &req.prefix_buf) orelse {
-            self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace prefix too long");
-            return;
-        };
+        req.prefix_len = (self.requestNamespace(ci, stream_id, sn.track_namespace_prefix, &req.prefix_buf) orelse return).len;
         // §10.18/§10.19: nested prefixes in one space, one session.
         for (&self.ns_subs) |*n| {
             if (!n.active or n.client_idx != ci or n.space != req.space) continue;
@@ -2767,14 +2778,11 @@ const RelayHandler = struct {
             return;
         };
         var key: [256]u8 = undefined;
-        const key_len = moq_wire.flattenNamespace(pn.track_namespace, &key) orelse {
-            self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
-            return;
-        };
-        std.debug.print("[relay] PUBLISH_NAMESPACE client={d} ns=\"{f}\"\n", .{ ci, fmtString(key[0..key_len]) });
-        if (!self.mayPublish(ci, stream_id, key[0..key_len], &pn.auth_tokens)) return;
+        const ns = self.requestNamespace(ci, stream_id, pn.track_namespace, &key) orelse return;
+        std.debug.print("[relay] PUBLISH_NAMESPACE client={d} ns=\"{f}\"\n", .{ ci, fmtString(ns) });
+        if (!self.mayPublish(ci, stream_id, ns, &pn.auth_tokens)) return;
 
-        const outcome = self.registerNamespace(ci, stream_id, key[0..key_len], false);
+        const outcome = self.registerNamespace(ci, stream_id, ns, false);
         if (outcome == .full) {
             self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "namespace table full");
             return;
@@ -2782,8 +2790,8 @@ const RelayHandler = struct {
         self.sendRequestOk(ci, stream_id, null);
         // §6.2: a relay holding a namespace MUST tell anyone subscribed to a
         // prefix of it — once, when it appears, not again per announcer.
-        if (outcome == .added) self.announceNamespace(key[0..key_len], false);
-        self.resolvePending(key[0..key_len]);
+        if (outcome == .added) self.announceNamespace(ns, false);
+        self.resolvePending(ns);
     }
 
     const Registered = enum { added, already_held, full };
@@ -2887,31 +2895,28 @@ const RelayHandler = struct {
         };
 
         var ns_key: [256]u8 = undefined;
-        const ns_len = moq_wire.flattenNamespace(sub.track_namespace, &ns_key) orelse {
-            self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
-            return;
-        };
-        std.debug.print("[relay] SUBSCRIBE client={d} ns=\"{f}\" track=\"{f}\"\n", .{ ci, fmtString(ns_key[0..ns_len]), fmtString(sub.track_name) });
-        if (moq_version.Rules.of(self.clients[ci].draft).one_subscription_per_track and self.subscribesTo(ci, ns_key[0..ns_len], sub.track_name)) {
+        const ns = self.requestNamespace(ci, stream_id, sub.track_namespace, &ns_key) orelse return;
+        std.debug.print("[relay] SUBSCRIBE client={d} ns=\"{f}\" track=\"{f}\"\n", .{ ci, fmtString(ns), fmtString(sub.track_name) });
+        if (moq_version.Rules.of(self.clients[ci].draft).one_subscription_per_track and self.subscribesTo(ci, ns, sub.track_name)) {
             self.failRequest(ci, stream_id, moq_codes.ERR_DUPLICATE_SUBSCRIPTION, "already subscribed to this track");
             return;
         }
 
         // §9.3.4: with no RENDEZVOUS_TIMEOUT — the default is 0 — a
         // subscriber wants DOES_NOT_EXIST now, not an open subscription.
-        if (!self.isServed(ns_key[0..ns_len], sub.track_name)) {
+        if (!self.isServed(ns, sub.track_name)) {
             const wait_ms = sub.rendezvous_timeout_ms orelse 0;
             if (wait_ms == 0) {
                 self.failRequest(ci, stream_id, moq_codes.ERR_DOES_NOT_EXIST, "no such namespace");
                 return;
             }
-            if (!self.holdPending(ci, stream_id, ns_key[0..ns_len], sub.track_name, wait_ms, SubOpts.of(sub))) {
+            if (!self.holdPending(ci, stream_id, ns, sub.track_name, wait_ms, SubOpts.of(sub))) {
                 self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "too many pending subscriptions");
             }
             return;
         }
 
-        self.admitSubscriber(ci, stream_id, ns_key[0..ns_len], sub.track_name, SubOpts.of(sub));
+        self.admitSubscriber(ci, stream_id, ns, sub.track_name, SubOpts.of(sub));
     }
 
     /// Whether client `ci` has a subscription to the track, or a held one.
@@ -3708,16 +3713,13 @@ const RelayHandler = struct {
         };
 
         var ns_key: [256]u8 = undefined;
-        const ns_len = moq_wire.flattenNamespace(pub_msg.track_namespace, &ns_key) orelse {
-            self.failRequest(ci, stream_id, moq_codes.ERR_NAMESPACE_TOO_LARGE, "namespace too long");
-            return;
-        };
+        const ns = self.requestNamespace(ci, stream_id, pub_msg.track_namespace, &ns_key) orelse return;
         std.debug.print("[relay] PUBLISH client={d} ns=\"{f}\" track=\"{f}\" alias={d}\n", .{
-            ci, fmtString(ns_key[0..ns_len]), fmtString(pub_msg.track_name), pub_msg.track_alias,
+            ci, fmtString(ns), fmtString(pub_msg.track_name), pub_msg.track_alias,
         });
-        if (!self.mayPublish(ci, stream_id, ns_key[0..ns_len], &pub_msg.auth_tokens)) return;
+        if (!self.mayPublish(ci, stream_id, ns, &pub_msg.auth_tokens)) return;
 
-        const ti = self.findOrAddTrack(ci, ns_key[0..ns_len], pub_msg.track_name) orelse
+        const ti = self.findOrAddTrack(ci, ns, pub_msg.track_name) orelse
             return self.failRequest(ci, stream_id, moq_codes.ERR_EXCESSIVE_LOAD, "no room for this track");
         var t = &self.tracks[ti];
         const first = t.publishOf(ci);
@@ -3742,8 +3744,8 @@ const RelayHandler = struct {
             if (!self.standbyEnded(ci, sid)) t.dropPublisherState(self.alloc);
         }
         t.active = true;
-        @memcpy(t.namespace_buf[0..ns_len], ns_key[0..ns_len]);
-        t.namespace_len = ns_len;
+        @memcpy(t.namespace_buf[0..ns.len], ns);
+        t.namespace_len = ns.len;
         @memcpy(t.name_buf[0..pub_msg.track_name.len], pub_msg.track_name);
         t.name_len = pub_msg.track_name.len;
         // §5.1: a subscription of the relay's own to the same client, or one
@@ -3776,7 +3778,7 @@ const RelayHandler = struct {
             !moq_version.Rules.of(self.clients[ci].draft).publish_ok_sets_forward;
         // A PUBLISH means this namespace exists here, so a later SUBSCRIBE
         // under it is legitimate even if the publisher never announced.
-        if (self.registerNamespace(ci, stream_id, ns_key[0..ns_len], true) == .added) self.announceNamespace(ns_key[0..ns_len], false);
+        if (self.registerNamespace(ci, stream_id, ns, true) == .added) self.announceNamespace(ns, false);
 
         var buf: [256]u8 = undefined;
         var fbs = io_compat.fixedBufferStream(&buf);
@@ -3787,7 +3789,7 @@ const RelayHandler = struct {
 
         // A held subscriber may be waiting on this track (§9.3.4); it takes
         // the SUBSCRIBE it sent, not a PUBLISH as well.
-        self.resolvePending(ns_key[0..ns_len]);
+        self.resolvePending(ns);
         self.offerToWatchers(t);
         self.resumeIfWanted(t);
         self.retryHeld(ci);
@@ -6034,6 +6036,54 @@ test "one client can't fill a table the others need room in" {
     try expectRoomAfter(.pending, moq_msg.writeSubscribe, Ask.wait, null);
     try expectRoomAfter(.ns_subs, moq_msg.writeSubscribeNamespace, Ask.watch, moq_codes.MSG_REQUEST_OK);
     try expectRoomAfter(.subs, moq_msg.writeSubscribe, Ask.subscribe, moq_codes.MSG_SUBSCRIBE_OK);
+}
+
+test "a request for a .session name is refused, and reaches no other session" {
+    // A client could announce .session, and was then asked for what other
+    // sessions wanted from the relay's own (draft-22 §6.5).
+    const Kind = enum { subscribe, subscribe_waiting, fetch, track_status, publish, publish_namespace, subscribe_namespace, subscribe_tracks };
+    const Case = struct { ns: []const []const u8, refused: bool };
+    const cases = [_]Case{
+        .{ .ns = &.{".session"}, .refused = true },
+        .{ .ns = &.{ ".session", "x" }, .refused = true },
+        // Only the first field counts, and the whole of it.
+        .{ .ns = &.{".sessions"}, .refused = false },
+        .{ .ns = &.{ "ns", ".session" }, .refused = false },
+    };
+    for (moq_version.PREFERRED) |draft| for (cases) |case| for (std.enums.values(Kind)) |kind| {
+        if (kind == .subscribe_tracks and !moq_version.Rules.of(draft).has_subscribe_tracks) continue;
+        var tr: TestRelay = undefined;
+        try tr.init();
+        defer tr.deinit();
+        setDraft(&tr, draft);
+        try sendRequest(&tr, 0, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = case.ns });
+        const refused: ?u64 = if (case.refused) moq_codes.ERR_DOES_NOT_EXIST else null;
+        try std.testing.expectEqual(refused, try sentError(&tr, 0, 8));
+        // Whatever let a route in, a request doesn't take it.
+        if (case.refused) {
+            var key: [32]u8 = undefined;
+            const len = moq_wire.flattenNamespace(case.ns, &key).?;
+            _ = tr.r.registerNamespace(0, 8, key[0..len], false);
+        }
+
+        const before = openedAt(&tr, 0);
+        const name = "analytics";
+        switch (kind) {
+            .subscribe => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = case.ns, .track_name = name }),
+            .subscribe_waiting => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribe, moq_msg.Subscribe{ .track_namespace = case.ns, .track_name = name, .rendezvous_timeout_ms = 500 }),
+            .fetch => try sendRequest(&tr, 1, 8, moq_msg.writeFetch, moq_msg.Fetch{ .body = .{ .standalone = .{ .track_namespace = case.ns, .track_name = name } } }),
+            .track_status => try sendRequest(&tr, 1, 8, moq_msg.writeTrackStatus, moq_msg.TrackStatus{ .track_namespace = case.ns, .track_name = name }),
+            .publish => try sendRequest(&tr, 1, 8, moq_msg.writePublish, moq_msg.Publish{ .track_namespace = case.ns, .track_name = name, .track_alias = 1 }),
+            .publish_namespace => try sendRequest(&tr, 1, 8, moq_msg.writePublishNamespace, moq_msg.PublishNamespace{ .track_namespace = case.ns }),
+            .subscribe_namespace => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeNamespace, moq_msg.SubscribeNamespace{ .track_namespace_prefix = case.ns }),
+            .subscribe_tracks => try sendRequest(&tr, 1, 8, moq_msg.writeSubscribeTracks, moq_msg.SubscribeNamespace{ .track_namespace_prefix = case.ns }),
+        }
+        // A FETCH is only ever answered for a track the relay has.
+        const answer = if (kind == .fetch) moq_codes.ERR_DOES_NOT_EXIST else refused;
+        try std.testing.expectEqual(answer, try sentError(&tr, 1, 8));
+        const forwards = !case.refused and (kind == .subscribe or kind == .subscribe_waiting or kind == .track_status);
+        try std.testing.expectEqual(before + @intFromBool(forwards), openedAt(&tr, 0));
+    };
 }
 
 test "a request stream carries one request, and begins with it" {

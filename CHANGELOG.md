@@ -3,6 +3,14 @@
 Notable changes to quic-zig. Versions follow [semantic versioning](https://semver.org);
 `Unreleased` collects what has landed on `main` since the last tag.
 
+## Unreleased
+
+### Fixed
+
+- `moq-relay` refuses every request for a `.session` name with DOES_NOT_EXIST,
+  as MoQ Transport §6.5 requires. A client could announce the namespace and be
+  asked for other clients' `.session` tracks.
+
 ## 0.7.0
 
 Upgrade any server that others can reach: one packet could stop a QUIC server,

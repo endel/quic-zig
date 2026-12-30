@@ -369,6 +369,11 @@ The one-stream-per-group design is what allowed scaling past ~1000 frames per su
   are ignored.
 - Nothing else takes a token: anyone may subscribe, fetch, and ask what there
   is.
+- The relay has no session-level tracks of its own, so it answers any request
+  whose namespace, or prefix of one, begins with the field `.session` with
+  DOES_NOT_EXIST (§6.5), and passes none on. Draft-17 doesn't reserve the
+  name, but its clients are refused as well: they share the relay with later
+  drafts' sessions.
 - Of several publishers of a track the newest has it, and the one before waits
   until it leaves. Whoever holds a token for a namespace that is live can
   therefore have its tracks for as long as it publishes them too.
